@@ -326,28 +326,101 @@ priv fn sf_evidence_ok(obj: std.json.Value) -> bool needs { std.sys.Fs } {
     linked
 }
 
-priv fn sf_scenario_mentions(name: str, evidence: Vec<str>) -> bool needs { std.sys.Fs } {
-    for path in evidence {
-        if path.starts_with("conformance/scenarios/") {
-            try {
-                let text: str = std.sys.Fs.read_text(path)?
-                if text.contains("\"${name}\"") {
+priv fn sf_evidence_registered(obj: std.json.Value, registered: Vec<str>) -> bool needs { std.sys.Fs } {
+    if !sf_evidence_ok(obj) {
+        return false
+    }
+    for path in sf_strings(obj, "evidence") {
+        if path.starts_with("conformance/scenarios/") && !sf_contains(registered, path) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn sf_args_first_name(step: std.json.Value, name: str) -> bool {
+    match sf_field(step, "args") {
+        .Some(value) => match value {
+            .List { items } => {
+                if items.len() == 0u64 {
+                    return false
+                }
+                let first: std.json.Value = items.get(0u64).clone()
+                sf_value_str(first) == name
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn sf_scenario_uses_member(path: str, name: str, section: str) -> bool needs { std.sys.Fs } {
+    let parsed: std.json.Value = try {
+        let text: str = std.sys.Fs.read_text(path)?
+        std.json.Value.parse(text)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.json.Bad { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    for step in sf_list(parsed, "steps") {
+        let action: str = sf_str(step, "action")
+        if section == "methods" {
+            if action == "call" {
+                let method: str = sf_str(step, "method")
+                if method == name {
                     return true
                 }
-            } catch {
-                std.sys.IoError { .. } => return false,
-                std.Malformed { .. } => return false,
+                if (method == "call" || method == "callv") && sf_args_first_name(step, name) {
+                    return true
+                }
+            }
+        } else if section == "properties" {
+            if (action == "get_property" || action == "set_property")
+                && sf_str(step, "property") == name
+            {
+                return true
+            }
+            if action == "call" {
+                let method: str = sf_str(step, "method")
+                if (method == "get" || method == "set") && sf_args_first_name(step, name) {
+                    return true
+                }
+            }
+        } else {
+            if action == "watch_signal" && sf_str(step, "signal") == name {
+                return true
+            }
+            if action == "call" {
+                let method: str = sf_str(step, "method")
+                if (method == "connect" || method == "disconnect" || method == "is_connected"
+                    || method == "has_signal" || method == "has_connections"
+                    || method == "add_user_signal" || method == "remove_user_signal"
+                    || method == "emit_signal") && sf_args_first_name(step, name)
+                {
+                    return true
+                }
             }
         }
     }
     false
 }
 
-priv fn sf_member_evidence_ok(obj: std.json.Value) -> bool needs { std.sys.Fs } {
-    if !sf_evidence_ok(obj) {
+priv fn sf_member_evidence_ok(
+    obj: std.json.Value,
+    section: str,
+    registered: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    if !sf_evidence_registered(obj, registered) {
         return false
     }
-    sf_scenario_mentions(sf_str(obj, "name"), sf_strings(obj, "evidence"))
+    let name: str = sf_str(obj, "name")
+    for path in sf_strings(obj, "evidence") {
+        if path.starts_with("conformance/scenarios/") && sf_scenario_uses_member(path, name, section) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn sf_member_names(items: Vec<std.json.Value>) -> Vec<str> {
@@ -408,6 +481,7 @@ priv fn sf_check_members(
     manifest_items: Vec<std.json.Value>,
     capability_items: Vec<std.json.Value>,
     unsupported: Vec<std.json.Value>,
+    registered: Vec<str>,
 ) -> bool needs { std.sys.Fs } {
     let manifest_names: Vec<str> = sf_member_names(manifest_items)
     let capability_names: Vec<str> = sf_member_names(capability_items)
@@ -434,12 +508,12 @@ priv fn sf_check_members(
         return false
     }
     for item in manifest_items {
-        if !sf_member_evidence_ok(item) {
+        if !sf_member_evidence_ok(item, section, registered) {
             return false
         }
     }
     for item in capability_items {
-        if !sf_member_evidence_ok(item) {
+        if !sf_member_evidence_ok(item, section, registered) {
             return false
         }
     }
@@ -469,6 +543,11 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
         assert sf_str(manifest, "reference_version") == bloodot.core.CLASSDB_GODOT_VERSION
         assert sf_str(manifest, "classdb_source_blake3") == bloodot.core.CLASSDB_SOURCE_BLAKE3
 
+        let cases: Vec<Case> = load_cases()?
+        let registered: Vec<str> = Vec.new()
+        for case in cases {
+            registered.push(case.scenario.clone())
+        }
         let manifest_classes: Vec<std.json.Value> = sf_list(manifest, "supported_classes")
         let capability_classes: Vec<std.json.Value> = sf_list(capability, "supported_classes")
         assert manifest_classes.len() == capability_classes.len()
@@ -487,8 +566,8 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
                 .None => "",
             }
             assert sf_str(capability_class, "parent") == actual_parent
-            assert sf_evidence_ok(manifest_class)
-            assert sf_evidence_ok(capability_class)
+            assert sf_evidence_registered(manifest_class, registered)
+            assert sf_evidence_registered(capability_class, registered)
             let unsupported: std.json.Value = sf_required(unsupported_members, class_name)?
             assert sf_check_members(
                 class_name,
@@ -496,6 +575,7 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
                 sf_list(manifest_class, "methods"),
                 sf_list(capability_class, "methods"),
                 sf_list(unsupported, "methods"),
+                registered,
             )
             assert sf_check_members(
                 class_name,
@@ -503,6 +583,7 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
                 sf_list(manifest_class, "properties"),
                 sf_list(capability_class, "properties"),
                 sf_list(unsupported, "properties"),
+                registered,
             )
             assert sf_check_members(
                 class_name,
@@ -510,6 +591,7 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
                 sf_list(manifest_class, "signals"),
                 sf_list(capability_class, "signals"),
                 sf_list(unsupported, "signals"),
+                registered,
             )
             m += 1u64
         }
@@ -522,14 +604,14 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
             let item: std.json.Value = builtins_manifest[b]
             let cap_item: std.json.Value = builtins_capability[b]
             assert sf_str(item, "name") == sf_str(cap_item, "name")
-            assert sf_evidence_ok(item)
-            assert sf_evidence_ok(cap_item)
+            assert sf_evidence_registered(item, registered)
+            assert sf_evidence_registered(cap_item, registered)
             assert sf_names_equal(
                 sf_member_names(sf_list(item, "methods")),
                 sf_member_names(sf_list(cap_item, "methods")),
             )
             for method in sf_list(cap_item, "methods") {
-                assert sf_member_evidence_ok(method)
+                assert sf_member_evidence_ok(method, "methods", registered)
             }
             b += 1u64
         }
@@ -596,19 +678,19 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
         let formats_capability: Vec<std.json.Value> = sf_list(capability, "formats")
         assert sf_names_equal(sf_member_names(formats_manifest), sf_member_names(formats_capability))
         for item in formats_manifest {
-            assert sf_evidence_ok(item)
+            assert sf_evidence_registered(item, registered)
         }
         for item in formats_capability {
-            assert sf_evidence_ok(item)
+            assert sf_evidence_registered(item, registered)
         }
         let flags_manifest: Vec<std.json.Value> = sf_list(manifest, "flags")
         let flags_capability: Vec<std.json.Value> = sf_list(capability, "flags")
         assert sf_names_equal(sf_member_names(flags_manifest), sf_member_names(flags_capability))
         for item in flags_manifest {
-            assert sf_evidence_ok(item)
+            assert sf_evidence_registered(item, registered)
         }
         for item in flags_capability {
-            assert sf_evidence_ok(item)
+            assert sf_evidence_registered(item, registered)
         }
     }
 }

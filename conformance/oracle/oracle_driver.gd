@@ -1975,6 +1975,14 @@ func _strict_accepts(value, builtin_type: int, class_type_name: String) -> bool:
 	if builtin_type == TYPE_NIL:
 		return true
 	var vt = typeof(value)
+	if builtin_type == TYPE_OBJECT:
+		if value == null:
+			return true
+		if vt != TYPE_OBJECT:
+			return false
+		if class_type_name == "":
+			return true
+		return value.is_class(class_type_name)
 	if vt == builtin_type:
 		return true
 	if builtin_type == TYPE_BOOL:
@@ -1989,8 +1997,6 @@ func _strict_accepts(value, builtin_type: int, class_type_name: String) -> bool:
 		return vt == TYPE_STRING
 	if builtin_type == TYPE_COLOR:
 		return vt == TYPE_STRING or vt == TYPE_INT
-	if builtin_type == TYPE_OBJECT:
-		return value == null or vt == TYPE_OBJECT
 	return false
 
 

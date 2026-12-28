@@ -111,6 +111,7 @@ priv struct Execution {
     settings: bloodot.formats.ProjectSettings,
     main_scene: str,
     services: RuntimeServices,
+    container_roots: Map<str, u64>,
 }
 
 priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -1295,15 +1296,65 @@ priv fn eval_args(args: Vec<Expr>, mut state: Execution) -> Vec<bloodot.core.Var
     values
 }
 
+priv fn variant_root_key(value: bloodot.core.Variant) -> Option<str> {
+    match value {
+        .Array { id } => .Some("a:${id}"),
+        .Dictionary { id } => .Some("d:${id}"),
+        .Callable { id } => .Some("c:${id}"),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Object { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn vars_retain_root(mut state: Execution, value: bloodot.core.Variant) {
+    match variant_root_key(value) {
+        .Some(key) => {
+            let current: u64 = match state.container_roots.lookup(key.clone()) {
+                .Some(count) => count,
+                .None => 0u64,
+            }
+            if current == 0u64 {
+                state.store.retain_value_objects(value)
+            }
+            let _ = state.container_roots.insert(key, current + 1u64)
+        },
+        .None => state.store.retain_value_objects(value),
+    }
+}
+
+priv fn vars_release_root(mut state: Execution, value: bloodot.core.Variant) {
+    match variant_root_key(value) {
+        .Some(key) => {
+            let current: u64 = match state.container_roots.lookup(key.clone()) {
+                .Some(count) => count,
+                .None => 0u64,
+            }
+            if current <= 1u64 {
+                let _ = state.container_roots.insert(key, 0u64)
+                state.store.release_value_objects(value)
+            } else {
+                let _ = state.container_roots.insert(key, current - 1u64)
+            }
+        },
+        .None => state.store.release_value_objects(value),
+    }
+}
+
 priv fn vars_set(mut state: Execution, name: str, value: bloodot.core.Variant) {
     let old: Option<bloodot.core.Variant> = match state.vars.get_view(name) {
         .Some(existing) => .Some(existing.to_owned()),
         .None => .None,
     }
-    state.store.retain_value_objects(value)
+    vars_retain_root(mut state, value)
     let _ = state.vars.insert(name.clone(), value.clone())
     match old {
-        .Some(previous) => state.store.release_value_objects(previous),
+        .Some(previous) => vars_release_root(mut state, previous),
         .None => (),
     }
 }
@@ -1606,7 +1657,13 @@ priv fn exec_load_scene(scene: str, mut state: Execution) needs { std.sys.Fs } f
     if resource_is_binary_path(relative) {
         fail resource_binary_fault(scene)
     }
-    let path: str = join_path(state.project_path, relative)
+    let .Some(path) = contained_project_path(state.project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "path.invalid",
+            "scene '$scene' resolves outside the project directory",
+            .Project,
+        )
+    }
     let _ = read_text(
         path,
         "scene.file_missing",
@@ -3463,6 +3520,7 @@ priv fn array_method(
         }
         let item: bloodot.core.Variant = variant_arg(args, 0u64, "Array.append")?
         store.array_append(id, item)?
+        store.retain_value_objects(item)
         bloodot.core.Variant.nil()
     } else if method == "set" {
         if args.len() != 2u64 {
@@ -3477,7 +3535,13 @@ priv fn array_method(
             )
         }
         let item: bloodot.core.Variant = variant_arg(args, 1u64, "Array.set")?
+        let previous: Option<bloodot.core.Variant> = store.array_get(id, index.to_u64())
         store.array_set(id, index.to_u64(), item)?
+        store.retain_value_objects(item)
+        match previous {
+            .Some(old) => store.release_value_objects(old),
+            .None => (),
+        }
         bloodot.core.Variant.nil()
     } else if method == "get" {
         if args.len() != 1u64 {
@@ -3510,7 +3574,11 @@ priv fn array_method(
         store.array_duplicate(id)
     } else if method == "clear" {
         ensure_no_args(args, "Array.clear")?
+        let previous: Vec<bloodot.core.Variant> = store.array_items(id)
         store.array_clear(id)
+        for old in previous {
+            store.release_value_objects(old)
+        }
         bloodot.core.Variant.nil()
     } else if method == "is_typed" {
         ensure_no_args(args, "Array.is_typed")?
@@ -3591,7 +3659,25 @@ priv fn dictionary_method(
         }
         let key: bloodot.core.Variant = variant_arg(args, 0u64, "Dictionary.set")?
         let value: bloodot.core.Variant = variant_arg(args, 1u64, "Dictionary.set")?
+        let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+        let previous: Option<bloodot.core.DictEntry> = for entry in entries {
+            if bloodot.core.dict_key_matches(entry.key, key, store) {
+                break .Some(entry.clone())
+            }
+        } else {
+            .None
+        }
         store.dict_set(id, key, value)?
+        match previous {
+            .Some(old) => {
+                store.release_value_objects(old.value)
+                store.retain_value_objects(value)
+            },
+            .None => {
+                store.retain_value_objects(key)
+                store.retain_value_objects(value)
+            },
+        }
         bloodot.core.Variant.nil()
     } else if method == "size" {
         ensure_no_args(args, "Dictionary.size")?
@@ -3604,7 +3690,12 @@ priv fn dictionary_method(
         store.dict_duplicate(id)
     } else if method == "clear" {
         ensure_no_args(args, "Dictionary.clear")?
+        let previous: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
         store.dict_clear(id)
+        for entry in previous {
+            store.release_value_objects(entry.key)
+            store.release_value_objects(entry.value)
+        }
         bloodot.core.Variant.nil()
     } else if method == "is_typed" {
         ensure_no_args(args, "Dictionary.is_typed")?
@@ -5488,6 +5579,9 @@ priv fn callable_method(
         }
     }
     if method == "bind" {
+        if args.len() == 0u64 {
+            return bloodot.core.Variant.Callable { id }
+        }
         match state.store.callable_bind(id, args) {
             .Some(value) => return value,
             .None => fail bloodot.core.Fault.new(
@@ -5514,6 +5608,9 @@ priv fn callable_method(
             )
         }
         let items: Vec<bloodot.core.Variant> = state.store.array_items(array_id)
+        if items.len() == 0u64 {
+            return bloodot.core.Variant.Callable { id }
+        }
         match state.store.callable_bind(id, items) {
             .Some(value) => return value,
             .None => fail bloodot.core.Fault.new(
@@ -5605,11 +5702,11 @@ priv fn callable_method(
     }
     if method == "is_custom" {
         ensure_no_args(args, "Callable.is_custom")?
-        return bloodot.core.Variant.from_bool(state.store.callable_has_binds(id))
+        return bloodot.core.Variant.from_bool(state.store.callable_is_custom(id))
     }
     if method == "is_standard" {
         ensure_no_args(args, "Callable.is_standard")?
-        return bloodot.core.Variant.from_bool(!state.store.callable_has_binds(id))
+        return bloodot.core.Variant.from_bool(state.store.callable_is_standard(id))
     }
     if method == "call_deferred" {
         queue_deferred_callable(mut state, id, args)
@@ -6105,7 +6202,13 @@ priv fn exec_read_text(
     mut state: Execution,
 ) needs { std.sys.Fs } fails { bloodot.core.Fault } {
     let relative: str = res_relative(path, "file")?
-    let full_path: str = join_path(state.project_path, relative)
+    let .Some(full_path) = contained_project_path(state.project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "path.invalid",
+            "file '$path' resolves outside the project directory",
+            .Project,
+        )
+    }
     let text: str = read_text(full_path, "scenario.file_missing", "file '$path' not found")?
     let value: bloodot.core.Variant = bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(text))
     store_into(mut state, into, value)
@@ -6374,7 +6477,14 @@ priv fn run_scenario(
     move services: RuntimeServices,
 ) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
     let scenario: Scenario = parse_scenario(scenario_text)?
-    let settings_path: str = join_path(project_path, "project.godot")
+    let settings_path: str = match contained_project_path(project_path, "project.godot") {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "path.invalid",
+            "project.godot resolves outside the project directory",
+            .Project,
+        ),
+    }
     let settings_text: str = read_text(
         settings_path,
         "project.settings_missing",
@@ -6424,6 +6534,7 @@ priv fn run_scenario(
         settings,
         main_scene: selected_scene.clone(),
         services,
+        container_roots: Map.new(),
     }
     execute_steps(scenario.steps, mut state)?
     state.trace.push(run_finished(state.frames))
@@ -6471,6 +6582,7 @@ pub fn run_project_scene_trace(
         settings,
         main_scene: main_scene.clone(),
         services,
+        container_roots: Map.new(),
     }
     install_scene_node(move loaded_node, mut state)?
     exec_advance_frames(quit_after, mut state)?

@@ -61,8 +61,7 @@ priv fn lexical_normalize(path: str) -> str {
     out
 }
 
-/// Returns an absolute normalized path for containment checks, resolving symlinks when possible.
-pub fn canonical_path(path: str) -> str needs { std.sys.Fs } {
+pub fn lexical_absolute_path(path: str) -> str needs { std.sys.Fs } {
     let cleaned: str = trim_trailing_slash(path)
     let candidate: str = if path_is_absolute(cleaned) {
         cleaned
@@ -74,12 +73,127 @@ pub fn canonical_path(path: str) -> str needs { std.sys.Fs } {
         }
         join_path(cwd, cleaned)
     }
-    let lexical: str = lexical_normalize(candidate)
-    try {
-        trim_trailing_slash(std.sys.Fs.resolve(lexical)?)
-    } catch {
-        std.sys.IoError { .. } => lexical,
+    lexical_normalize(candidate)
+}
+
+priv fn path_parent(path: str) -> str {
+    let cleaned: str = trim_trailing_slash(path)
+    if cleaned == "/" {
+        return "/"
     }
+    let i: u64 = cleaned.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cleaned.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return cleaned[..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn path_leaf(path: str) -> str {
+    let cleaned: str = trim_trailing_slash(path)
+    if cleaned == "/" {
+        return ""
+    }
+    let i: u64 = cleaned.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cleaned.byte(i) == 47u8 {
+            return cleaned[i + 1u64..].clone()
+        }
+    }
+    cleaned
+}
+
+/// Returns an absolute normalized path for containment checks, resolving symlinks of the path
+/// or its deepest existing ancestor when possible.
+pub fn canonical_path(path: str) -> str needs { std.sys.Fs } {
+    let lexical: str = lexical_absolute_path(path)
+    let missing: Vec<str> = Vec.new()
+    let current: str = lexical.clone()
+    while true {
+        let exists: bool = try {
+            std.sys.Fs.exists(current)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            let resolved: Option<str> = try {
+                .Some(trim_trailing_slash(std.sys.Fs.resolve(current)?))
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match resolved {
+                .Some(value) => {
+                    let out: str = value.clone()
+                    let i: u64 = missing.len()
+                    while i > 0u64 {
+                        i -= 1u64
+                        out = join_path(out, missing[i].clone())
+                    }
+                    return lexical_normalize(out)
+                },
+                .None => (),
+            }
+        }
+        let parent: str = path_parent(current)
+        if parent == current {
+            return lexical
+        }
+        missing.push(path_leaf(current))
+        current = parent
+    }
+    lexical
+}
+
+pub fn path_is_within_root(path: str, root: str) -> bool {
+    if root == "/" {
+        return path.starts_with("/")
+    }
+    path == root || path.starts_with("${root}/")
+}
+
+/// Returns true when writing `candidate` could touch the project tree: its lexical path is inside
+/// `project_path`, or its resolved target or immediate resolved parent is inside `project_path`.
+pub fn project_path_write_forbidden(
+    project_path: str,
+    candidate: str,
+) -> bool needs { std.sys.Fs } {
+    let lexical_root: str = lexical_absolute_path(project_path)
+    let lexical_candidate: str = lexical_absolute_path(candidate)
+    if path_is_within_root(lexical_candidate, lexical_root) {
+        return true
+    }
+    let canonical_root: str = canonical_path(project_path)
+    if path_is_within_root(canonical_path(candidate), canonical_root) {
+        return true
+    }
+    let parent: str = path_parent(lexical_candidate)
+    parent != lexical_candidate && path_is_within_root(canonical_path(parent), canonical_root)
+}
+
+/// Resolves a project-relative path and returns it only when both its lexical path and its
+/// symlink-resolved target stay inside `project_path`.
+pub fn contained_project_path(
+    project_path: str,
+    relative: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let full: str = join_path(project_path, relative)
+    let lexical_root: str = lexical_absolute_path(project_path)
+    let lexical_full: str = lexical_absolute_path(full)
+    if !path_is_within_root(lexical_full, lexical_root) {
+        return .None
+    }
+    let canonical_root: str = canonical_path(project_path)
+    let canonical_full: str = canonical_path(full)
+    if !path_is_within_root(canonical_full, canonical_root) {
+        return .None
+    }
+    .Some(full)
 }
 
 /// Returns the OS data root that Godot uses for `user://` (XDG_DATA_HOME on Linux, Application
@@ -374,6 +488,13 @@ pub fn globalize_vfs_path(
 priv fn strip_display_prefix(path: str, prefix: str, token: str) -> str {
     if path == prefix {
         return token.clone()
+    }
+    if prefix == "/" {
+        if path.starts_with("/") {
+            let rest: str = path[1u64..].clone()
+            return "${token}/${rest}"
+        }
+        return path.clone()
     }
     if path.starts_with("${prefix}/") {
         let rest: str = path[prefix.len() + 1u64..].clone()

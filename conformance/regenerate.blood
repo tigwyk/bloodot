@@ -22,8 +22,11 @@ priv fn option_value(args: [str], name: str) -> Option<str> {
     let i: u64 = 0u64
     while i < args.len() {
         if args[i] == name {
-            if i + 1u64 < args.len() && args[i + 1u64].len() > 0u64 {
-                return .Some(args[i + 1u64].clone())
+            if i + 1u64 < args.len() {
+                let value: str = args[i + 1u64]
+                if value.len() > 0u64 && value != "-h" && !value.starts_with("--") {
+                    return .Some(value.clone())
+                }
             }
             return .None
         }
@@ -191,6 +194,89 @@ priv fn fixture_hashes_equal(a: Vec<FixtureHash>, b: Vec<FixtureHash>) -> bool {
     true
 }
 
+priv fn optional_str_field(obj: std.json.Value, key: str) -> Option<str> {
+    try {
+        obj.get(key)?.as_str()
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn verify_golden_metadata(
+    golden: std.json.Value,
+    case: Case,
+    current_fixture: Vec<FixtureHash>,
+) needs { std.sys.Fs } fails { std.sys.IoError, HarnessFailure } {
+    let schema: Option<u64> = try {
+        golden.get("schema")?.as_u64()
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if schema != .Some(1u64) {
+        fail HarnessFailure {
+            message: "golden for '${case.name}' has an unsupported schema",
+        }
+    }
+    let scenario_obj: std.json.Value = try {
+        golden.get("scenario")?
+    } catch {
+        NotFound { .. } => fail HarnessFailure {
+            message: "golden for '${case.name}' is missing its scenario record",
+        },
+    }
+    if optional_str_field(scenario_obj, "path") != .Some(case.scenario.clone()) {
+        fail HarnessFailure {
+            message: "golden scenario path differs from cases.json for '${case.name}'",
+        }
+    }
+    let expected_hash: str = blake3_hex(case.scenario)?
+    if optional_str_field(scenario_obj, "blake3") != .Some(expected_hash) {
+        fail HarnessFailure {
+            message: "golden scenario hash differs from '${case.scenario}' for '${case.name}'",
+        }
+    }
+    let recorded_override: Option<str> = optional_str_field(scenario_obj, "scene_override")
+    match case.scene_override {
+        .Some(override_scene) => {
+            let expected_override: str = override_scene.clone()
+            if recorded_override != .Some(expected_override) {
+                fail HarnessFailure {
+                    message: "golden scene override differs from cases.json for '${case.name}'",
+                }
+            }
+        },
+        .None => if recorded_override is .Some(_) {
+            fail HarnessFailure {
+                message: "golden has an unexpected scene override for '${case.name}'",
+            }
+        },
+    }
+    let fixture_obj: std.json.Value = try {
+        golden.get("fixture")?
+    } catch {
+        NotFound { .. } => fail HarnessFailure {
+            message: "golden for '${case.name}' is missing its fixture record",
+        },
+    }
+    if optional_str_field(fixture_obj, "path") != .Some(case.fixture.clone()) {
+        fail HarnessFailure {
+            message: "golden fixture path differs from cases.json for '${case.name}'",
+        }
+    }
+    let golden_files: std.json.Value = try {
+        fixture_obj.get("files")?
+    } catch {
+        NotFound { .. } => fail HarnessFailure {
+            message: "golden for '${case.name}' is missing fixture hashes",
+        },
+    }
+    if !golden_fixture_hashes_match(golden_files, current_fixture) {
+        fail HarnessFailure {
+            message: "fixture '${case.fixture}' does not match golden hashes for '${case.name}'",
+        }
+    }
+}
+
 priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
     std.sys.Fs,
     std.sys.Env,
@@ -224,6 +310,7 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
         },
     }
     let before: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+    verify_golden_metadata(golden, case, before)?
     let dir = std.r#test.TempDir.with_prefix("bloodot-oracle-verify")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let base: str = std.r#test.TempDir.path(dir)
@@ -301,6 +388,12 @@ priv fn verify_all(
     std.Malformed,
     HarnessFailure,
 } {
+    let manifest_text: str = std.sys.Fs.read_text("metadata/provenance_manifest.json")?
+    if manifest_text != render_provenance()? {
+        fail HarnessFailure {
+            message: "metadata/provenance_manifest.json is stale; run --generate-provenance",
+        }
+    }
     let oracle_version: str = query_pinned_oracle_version(oracle_path)?
     let cases: Vec<Case> = load_cases()?
     let count: u64 = cases.len()
@@ -355,13 +448,7 @@ priv fn verify_release_case(binary_path: str, case: Case) needs {
     let expected_lines: Vec<str> = trace_lines(golden)?
     let expected_text: str = trace_lines_text(expected_lines)
     let before: Vec<FixtureHash> = fixture_hashes(case.fixture)?
-    let fixture_obj: std.json.Value = golden.get("fixture")?
-    let golden_files: std.json.Value = fixture_obj.get("files")?
-    if !golden_fixture_hashes_match(golden_files, before) {
-        fail HarnessFailure {
-            message: "fixture '${case.fixture}' does not match golden hashes for '${case.name}'",
-        }
-    }
+    verify_golden_metadata(golden, case, before)?
     let dir = std.r#test.TempDir.with_prefix("bloodot-release")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let base: str = std.r#test.TempDir.path(dir)

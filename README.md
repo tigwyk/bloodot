@@ -159,9 +159,10 @@ bloodot capabilities
   with `cli.scene_unsupported`; malformed, absolute, backslash, empty, `.` or `..` segments fail
   with `cli.scene_invalid`.
 - `--cache-dir <dir>` or `--cache-dir=<dir>` selects the isolated Bloodot cache directory. It
-  must not equal the project directory or resolve inside it (`cache.dir_invalid`). Without it,
-  the cache defaults to `<OS cache root>/bloodot`; an unavailable OS cache directory reports
-  `cache.dir_unavailable` instead of writing into the project.
+  must not equal the project directory or resolve inside it (`cache.dir_invalid`); lexical paths
+  and symlink-resolved targets/parents are checked so a link cannot redirect cache writes into
+  the project. Without it, the cache defaults to `<OS cache root>/bloodot`; an unavailable OS
+  cache directory reports `cache.dir_unavailable` instead of writing into the project.
 - `--headless` is required in Stage 1. A run without it reports that display support is not yet
   implemented instead of silently running headless.
 - Display/window options (`--windowed`, `--fullscreen`, `--maximized`, `--minimized`,
@@ -181,8 +182,9 @@ bloodot capabilities
 - `--trace <file>` or `--trace=<file>` writes the completed trace atomically to `<file>` and
   leaves standard output empty. The path must be a filesystem path outside the project; `res://`
   and `user://` paths and paths equal to or inside the project report `cli.trace_invalid`
-  (exit 2), and write failures report `io.write_failed` (exit 1). The trace file is only written
-  after the run succeeds, so failed runs leave no partial trace.
+  (exit 2), including symlink targets or parents that resolve into the project, and write failures
+  report `io.write_failed` (exit 1). The trace file is only written after the run succeeds, so
+  failed runs leave no partial trace.
 - `-h` / `--help` prints usage and exits 0.
 - `capabilities` prints the self-contained machine-readable supported-surface JSON report
   (supported classes/members with evidence, unsupported classes and direct members, formats,
@@ -229,9 +231,11 @@ line applies. Stable codes in Stage 1:
   `container.index_out_of_range`, `variant.type_unsupported`
 - `io.read_failed`, `io.write_failed`
 
-Failures never emit a success trace or report success. The runtime reads project files and
-writes only its isolated cache directory; it never writes to the project directory, Godot's
-editor cache, or user data.
+ Failures never emit a success trace or report success. The runtime reads project files and
+ writes only its isolated cache directory; it never writes to the project directory, Godot's
+ editor cache, or user data. Project `res://` reads reject regular files and directory segments
+ whose resolved target escapes the project root with `path.invalid` (or
+ `resource.path_invalid` for resource loads).
 
 ## Project settings, VFS, and user data
 
@@ -296,7 +300,8 @@ editor cache, or user data.
   set only on scene/instance roots. A loaded scene produces a `PackedScene` resource that holds
   its dependency handles; `load_scene_node` validates the whole template before committing and
   returns the composed tree with retained metadata/bind resources. Invalid parent/override/owner
-  paths, unknown/unsupported node properties or classes, invalid instance references, and missing
+  paths, unknown/unsupported node properties or classes, scene node nesting beyond 256 levels,
+  invalid instance references, and missing
   connection endpoints fail explicitly (`scene.node_parent_missing`, `scene.node_path_missing`,
   `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`,
   `scene.property_unsupported`, `scene.property_invalid`, `scene.unsupported`, `scene.malformed`)
