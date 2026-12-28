@@ -198,7 +198,7 @@ bloodot capabilities
 | `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); I/O failure |
 | `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache directory inside the project, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, `wait_signal` |
+| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion |
 
 ## Diagnostics
 
@@ -225,7 +225,7 @@ line applies. Stable codes in Stage 1:
 - `scenario.file_missing`, `scenario.malformed`, `scenario.schema_unsupported`,
   `scenario.action_unknown`, `scenario.variable_missing`, `scenario.target_not_found`,
   `scenario.target_invalid`, `scenario.property_unsupported`, `scenario.method_unsupported`,
-  `scenario.argument_invalid`, `scenario.class_unsupported`, `scenario.signal_unsupported`,
+  `scenario.argument_invalid`, `scenario.class_unsupported`,
   `scenario.tree_invalid`, `scenario.internal`
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
@@ -401,7 +401,7 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `class_property_default` | `class`, `property`, optional `into` | Stores the generated ClassDB property default (`null` when absent), with no trace event; unknown classes fail with `scenario.class_unsupported` |
 | `callable` | `target_var`, `method`, optional `into` | Creates a `Callable` bound to an object variable and method `StringName`, with no trace event; non-object targets fail with `scenario.argument_invalid` |
 | `probe` | `parent`, `name`, optional `label`, optional `into`, optional `process`/`physics_process` bools (default `true`), optional `process_mode`/`process_priority`/`physics_priority` ints | Creates an instrumented child Node and emits `probe` events for `parented`, `enter_tree`, `post_enter_tree`, `ready`, `exit_tree`, `process`, `physics_process`, `unparented`, and `predelete` in Godot order |
-| `watch_signal` | `target` or `target_var`, `signal`, `name` | Connects an internal trace recorder to a signal; each emission emits `signal_emitted` with `name` as its label; missing targets/signals fail with `scenario.target_not_found`/`scenario.argument_invalid` |
+| `watch_signal` | `target` or `target_var`, `signal`, `name` | Connects an internal trace recorder to a signal; each emission emits `signal_emitted` with `name` as its label and satisfies `wait_signal` for that label; missing targets/signals fail with `scenario.target_not_found`/`scenario.argument_invalid` |
 | `project_setting` | `key`, optional `into` | Looks up a full `project.godot` setting with built-in defaults and stores the Godot `Variant`; unknown keys return the null default |
 | `resolve_path` | `path` (`res://...` or `user://...`), optional `into` | Stores the trace-safe resolved path token (`<project>/...`, `<data>/<engine>/...`, `<data>/...`); invalid or unsupported paths fail with `path.invalid`/`path.unsupported` |
 | `advance_frames` | `count` (non-negative integer) | Per frame: emits `frame_started`; idle phase emits `process_frame`, flushes deferred calls, runs active `Timer` callbacks and processing probes in priority order with delta `1 / fixed_fps`, flushes deferred calls, flushes pending frees; physics phase emits `physics_frame`, runs active physics `Timer` callbacks and probes in priority order, flushes deferred calls and pending frees; emits `frame_finished`; advances the tree frame count |
@@ -412,7 +412,7 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `set_var` | `name`, `value` or `value_var` | Stores a literal or variable value locally, with no trace event |
 | `snapshot` | `name`, `from_var` or `target` | Emits `snapshot` with the normalized value or node reference |
 | `expect_diagnostic` | `code` | Must immediately follow a failing step; matching code emits `diagnostic` and succeeds |
-| `wait_signal` | `signal` | Recognized in schema; fails with `scenario.signal_unsupported` until implemented |
+| `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
 | `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, and detached `"Node"`, `"Node2D"`, and `"Timer"` objects; other classes fail with `scenario.class_unsupported` |

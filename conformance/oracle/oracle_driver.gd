@@ -19,6 +19,9 @@ var _started := false
 var _finished := false
 var _effective_main_scene := ""
 var _watch_sinks: Array = []
+var _signal_counts: Dictionary = {}
+var _waiting_signal: String = ""
+var _wait_signal_initial: int = 0
 
 
 class WatchSink extends RefCounted:
@@ -61,6 +64,8 @@ class ProbeNode extends Node:
 
 func _record_watched_signal(label: String) -> void:
 	_trace_lines.append('{"v":1,"event":"signal_emitted","name":' + _js(label) + "}")
+	var current: int = int(_signal_counts.get(label, 0))
+	_signal_counts[label] = current + 1
 
 
 func _record_probe(label: String, phase: String) -> void:
@@ -146,6 +151,16 @@ func _process(delta: float) -> bool:
 		_started = true
 		_run_until_block()
 		return _finished
+	if _waiting_signal != "":
+		_trace_lines.append('{"v":1,"event":"frame_finished","frame":' + str(_frames) + "}")
+		_frames += 1
+		var current: int = int(_signal_counts.get(_waiting_signal, 0))
+		if current > _wait_signal_initial:
+			_waiting_signal = ""
+			_run_until_block()
+			return _finished
+		_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
+		return false
 	if _pending_frames > 0:
 		_trace_lines.append('{"v":1,"event":"frame_finished","frame":' + str(_frames) + "}")
 		_frames += 1
@@ -170,6 +185,21 @@ func _wait_timer_frames(seconds: float) -> int:
 	if frames <= 0.0:
 		return 0
 	return int(frames)
+
+
+func _try_expected_error(err: Dictionary) -> bool:
+	var next_index := _step_index + 1
+	if next_index < _steps.size() and typeof(_steps[next_index]) == TYPE_DICTIONARY:
+		var next_step = _steps[next_index]
+		if _string_or_empty(next_step.get("action")) == "expect_diagnostic":
+			if _string_or_empty(next_step.get("code")) == err["code"]:
+				_trace_lines.append(
+					'{"v":1,"event":"diagnostic","code":' + _js(err["code"]) + "}"
+				)
+				_step_index += 2
+				return true
+	_fatal(err["code"], err["message"], _exit_code_for(err["code"]))
+	return false
 
 
 func _run_until_block() -> void:
@@ -208,19 +238,33 @@ func _run_until_block() -> void:
 				_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
 				return
 			continue
+		if action == "wait_signal":
+			var sig = step.get("signal")
+			if typeof(sig) != TYPE_STRING or str(sig) == "":
+				if not _try_expected_error(
+					_err("scenario.malformed", "wait_signal requires field 'signal'")
+				):
+					return
+				continue
+			var label := str(sig)
+			if not _signal_counts.has(label):
+				if not _try_expected_error(
+					_err(
+						"scenario.argument_invalid",
+						"wait_signal signal '" + label + "' is not watched"
+					)
+				):
+					return
+				continue
+			_step_index += 1
+			_waiting_signal = label
+			_wait_signal_initial = int(_signal_counts[label])
+			_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
+			return
 		var err = _execute_step(step, action)
 		if err != null:
-			var next_index := _step_index + 1
-			if next_index < _steps.size() and typeof(_steps[next_index]) == TYPE_DICTIONARY:
-				var next_step = _steps[next_index]
-				if _string_or_empty(next_step.get("action")) == "expect_diagnostic":
-					if _string_or_empty(next_step.get("code")) == err["code"]:
-						_trace_lines.append(
-							'{"v":1,"event":"diagnostic","code":' + _js(err["code"]) + "}"
-						)
-						_step_index += 2
-						continue
-			_fatal(err["code"], err["message"], _exit_code_for(err["code"]))
+			if _try_expected_error(err):
+				continue
 			return
 		_step_index += 1
 	_finish_run()
@@ -300,11 +344,6 @@ func _execute_step(step: Dictionary, action: String):
 		return _step_probe(step)
 	if action == "expect_diagnostic":
 		return _err("scenario.malformed", "expect_diagnostic must immediately follow a failing step")
-	if action == "wait_signal":
-		var sig = step.get("signal")
-		if typeof(sig) != TYPE_STRING or str(sig) == "":
-			return _err("scenario.malformed", "wait_signal requires field 'signal'")
-		return _err("scenario.signal_unsupported", "wait_signal is not supported in this stage")
 	if action == "instantiate":
 		var class_value = step.get("class")
 		if typeof(class_value) != TYPE_STRING or str(class_value) == "":
@@ -717,6 +756,8 @@ func _step_watch_signal(step: Dictionary):
 	var code = target_obj.connect(sig, Callable(sink, "record"), 0)
 	if code != OK:
 		return _err("scenario.argument_invalid", "could not watch signal '" + sig + "'")
+	if not _signal_counts.has(sink.label):
+		_signal_counts[sink.label] = 0
 	return null
 
 

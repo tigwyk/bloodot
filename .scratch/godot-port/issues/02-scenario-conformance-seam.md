@@ -15,3 +15,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-1`: `runtime/scenario.blood` executes the documented action vocabulary, `conformance/oracle/oracle_driver.gd` drives the pinned Godot oracle, and `conformance/cases.json` + `conformance/goldens/` record normalized traces with scenario/fixture hashes and pinned commit/version/version-string provenance. Offline tests require no oracle; `--oracle` regenerates explicitly and `--verify` passes all 26 cases against `4.9.dev.custom_build.b729a56c8`.
+- Follow-up completed: `wait_signal` now advances fixed-fps frames until a `watch_signal` label emits again, matching Bloodot and oracle traces in `timer-behavior`, with unwatched labels reported as `scenario.argument_invalid`.

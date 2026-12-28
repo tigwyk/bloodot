@@ -112,6 +112,7 @@ priv struct Execution {
     main_scene: str,
     services: RuntimeServices,
     container_roots: Map<str, u64>,
+    signal_counts: Map<str, u64>,
 }
 
 priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -1699,27 +1700,52 @@ priv fn install_scene_node(
     state.trace.push(node_added_events(state.tree.node_summaries()))
 }
 
-priv fn exec_advance_frames(count: u64, mut state: Execution) fails { bloodot.core.Fault } {
+priv fn advance_one_frame(mut state: Execution) fails { bloodot.core.Fault } {
     let delta: f64 = state.services.frame_delta()
+    let frame: u64 = state.frames
+    state.trace.push(frame_started(frame))
+    state.trace.push("\n")
+    emit_tree_signal(mut state, "process_frame", Vec.new())?
+    flush_deferred(mut state)
+    process_phase(mut state, false, delta)?
+    flush_deferred(mut state)
+    flush_pending_free(mut state)?
+    emit_tree_signal(mut state, "physics_frame", Vec.new())?
+    process_phase(mut state, true, delta)?
+    flush_deferred(mut state)
+    flush_pending_free(mut state)?
+    let _ = state.tree.advance_frame()
+    state.frames += 1u64
+    state.trace.push(frame_finished(frame))
+    state.trace.push("\n")
+}
+
+priv fn exec_advance_frames(count: u64, mut state: Execution) fails { bloodot.core.Fault } {
     let i: u64 = 0u64
     while i < count {
-        let frame: u64 = state.frames
-        state.trace.push(frame_started(frame))
-        state.trace.push("\n")
-        emit_tree_signal(mut state, "process_frame", Vec.new())?
-        flush_deferred(mut state)
-        process_phase(mut state, false, delta)?
-        flush_deferred(mut state)
-        flush_pending_free(mut state)?
-        emit_tree_signal(mut state, "physics_frame", Vec.new())?
-        process_phase(mut state, true, delta)?
-        flush_deferred(mut state)
-        flush_pending_free(mut state)?
-        let _ = state.tree.advance_frame()
-        state.frames += 1u64
-        state.trace.push(frame_finished(frame))
-        state.trace.push("\n")
+        advance_one_frame(mut state)?
         i += 1u64
+    }
+}
+
+priv fn exec_wait_signal(signal: str, mut state: Execution) fails { bloodot.core.Fault } {
+    let initial: u64 = match state.signal_counts.get_view(signal) {
+        .Some(count) => count.to_owned(),
+        .None => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "wait_signal signal '$signal' is not watched",
+            .Cli,
+        ),
+    }
+    while true {
+        advance_one_frame(mut state)?
+        let seen: u64 = match state.signal_counts.get_view(signal) {
+            .Some(count) => count.to_owned(),
+            .None => initial,
+        }
+        if seen > initial {
+            break
+        }
     }
 }
 
@@ -5192,7 +5218,13 @@ priv fn invoke_object_method(
         let last_index: u64 = args.len() - 1u64
         let label_value: bloodot.core.Variant = variant_arg(args, last_index, "ScenarioRecorder.record")?
         let label_text: bloodot.core.GodotString = variant_string_arg(label_value, "ScenarioRecorder.record label")?
-        state.trace.push(signal_emitted_event(bloodot.core.GodotString.to_str_lossy(label_text)))
+        let label: str = bloodot.core.GodotString.to_str_lossy(label_text)
+        let current: u64 = match state.signal_counts.lookup(label.clone()) {
+            .Some(count) => count,
+            .None => 0u64,
+        }
+        let _ = state.signal_counts.insert(label.clone(), current + 1u64)
+        state.trace.push(signal_emitted_event(label))
         state.trace.push("\n")
         return bloodot.core.Variant.nil()
     }
@@ -6144,6 +6176,12 @@ priv fn exec_watch_signal(
             .Cli,
         )
     }
+    match state.signal_counts.lookup(name.clone()) {
+        .Some(_) => (),
+        .None => {
+            let _ = state.signal_counts.insert(name.clone(), 0u64)
+        },
+    }
 }
 
 priv fn exec_probe(
@@ -6351,11 +6389,7 @@ priv fn execute_step(
             "expect_diagnostic must immediately follow a failing step",
             .Cli,
         ),
-        .WaitSignal { signal } => fail bloodot.core.Fault.new(
-            "scenario.signal_unsupported",
-            "wait_signal '$signal' is not supported in this stage",
-            .Unsupported,
-        ),
+        .WaitSignal { signal } => exec_wait_signal(signal, mut state)?,
         .WaitTimer { seconds } => {
             let frames: u64 = state.services.wait_frame_count(seconds)
             exec_advance_frames(frames, mut state)?
@@ -6542,6 +6576,7 @@ priv fn run_scenario(
         main_scene: selected_scene.clone(),
         services,
         container_roots: Map.new(),
+        signal_counts: Map.new(),
     }
     execute_steps(scenario.steps, mut state)?
     state.trace.push(run_finished(state.frames))
@@ -6590,6 +6625,7 @@ pub fn run_project_scene_trace(
         main_scene: main_scene.clone(),
         services,
         container_roots: Map.new(),
+        signal_counts: Map.new(),
     }
     install_scene_node(move loaded_node, mut state)?
     exec_advance_frames(quit_after, mut state)?
