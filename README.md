@@ -300,7 +300,10 @@ editor cache, or user data.
   connection endpoints fail explicitly (`scene.node_parent_missing`, `scene.node_path_missing`,
   `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`,
   `scene.property_unsupported`, `scene.property_invalid`, `scene.unsupported`, `scene.malformed`)
-  without producing a partial tree. Stored connections attach to the source node with their
+  without producing a partial tree. Text Variant parsing accepts the documented constructors
+  (`Vector*`, `Color`, `NodePath`, `Array`, `Dictionary`, `Packed*Array`, `ExtResource`,
+  `SubResource`, and `Callable()` for the null callable). Stored connections attach to the
+  source node with their
   effective flags (`2 | declared | 32`), target node id, signal, method, binds, and unbinds.
 - Document sections: `ext_resource` declarations (`id`, `type`, `path`, optional `uid`) must
   precede `sub_resource`, `resource`/`node`, and `connection` sections; `sub_resource`
@@ -619,8 +622,11 @@ with non-string keys as `{"dictionary":[[k,v],...]}`, packed arrays as
 and string-keyed dictionaries use plain JSON arrays and objects in insertion order. `run` emits
 one `frame_started`/`frame_finished` pair per `--quit-after` frame and ends with `run_finished`
 carrying the advanced frame count; `scenario` emits its step events between `project_loaded` and
-`run_finished`. With `--trace <file>` the same trace is written atomically to `<file>` after
-success and stdout stays empty; failed runs emit no success trace.
+`run_finished`. Containers nested beyond the render/parse depth limit render as
+`{"trace_depth_limited":true}` (and parsing rejects excessive nesting with `variant.malformed`)
+so cyclic or adversarial values cannot overflow the stack. With `--trace <file>` the same trace
+is written atomically to `<file>` after success and stdout stays empty; failed runs emit no
+success trace.
 
 Fixture output:
 
