@@ -4,10 +4,14 @@
 
 **Blocked by:** 04 (Project settings, VFS, user data, and cache)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] A conformance scenario loads text `.tscn` and `.tres` fixtures containing subresources, external text resources, UID references, and path fallbacks, and snapshots resource properties matching the oracle.
-- [ ] Resource identity and retain/release behavior is observable through public validity/reference APIs and weak references, matches the oracle for shared resources, and never exposes partially initialized resources.
-- [ ] Binary resources, unknown class or resource types, missing dependencies, unsupported feature tags, and newer config versions fail with stable diagnostics and nonzero status.
-- [ ] Parsing handles escaping, dotted names, and edge values; a malformed-input corpus yields diagnostics or failures, never traps or crashes.
-- [ ] The loader is read-only against `res://`, stores any UID index only in Bloodot's cache, and does not depend on Godot's editor cache format.
+- [x] A conformance scenario loads text `.tscn` and `.tres` fixtures containing subresources, external text resources, UID references, and path fallbacks, and snapshots resource properties matching the oracle.
+- [x] Resource identity and retain/release behavior is observable through public validity/reference APIs and weak references, matches the oracle for shared resources, and never exposes partially initialized resources.
+- [x] Binary resources, unknown class or resource types, missing dependencies, unsupported feature tags, and newer config versions fail with stable diagnostics and nonzero status.
+- [x] Parsing handles escaping, dotted names, and edge values; a malformed-input corpus yields diagnostics or failures, never traps or crashes.
+- [x] The loader is read-only against `res://`, stores any UID index only in Bloodot's cache, and does not depend on Godot's editor cache format.
+
+## Comments
+
+- Resolved on `integration/godot-stage-1`: `formats/scene.blood`, `formats/resource_text.blood`, and `runtime/resources.blood` parse `.tscn`/`.tres`, UID headers/sidecars and path fallback, Retain/Release lifecycle, and transactional dependencies. Resource/load scenarios match the oracle; malformed corpus and overflowing attributes fail with stable diagnostics; binary `.res`/`.scn` are rejected before reads with `resource.binary_unsupported` and no host-path leakage.

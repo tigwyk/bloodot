@@ -4,10 +4,14 @@
 
 **Blocked by:** 01 (Headless walking skeleton)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] The walking-skeleton scenario produces equivalent normalized traces on Bloodot and the pinned upstream Godot oracle, with object references normalized to node paths or scenario-local labels.
-- [ ] The scenario runner supports the declared action vocabulary, rejects unknown actions and unsupported schema versions with diagnostics, and keeps oracle-only driving code out of the runtime packages.
-- [ ] Trace schema versioning and field normalization are documented and covered by tests; raw pointers, allocation addresses, absolute host paths, and generation counters never appear.
-- [ ] Goldens carry the pinned Godot commit and fixture provenance; normal `blood test` runs without the oracle binary or network access; golden regeneration is explicit and tampering with a golden fails comparison.
-- [ ] The conformance harness is a test-only package and its process capability is isolated from the engine runtime.
+- [x] The walking-skeleton scenario produces equivalent normalized traces on Bloodot and the pinned upstream Godot oracle, with object references normalized to node paths or scenario-local labels.
+- [x] The scenario runner supports the declared action vocabulary, rejects unknown actions and unsupported schema versions with diagnostics, and keeps oracle-only driving code out of the runtime packages.
+- [x] Trace schema versioning and field normalization are documented and covered by tests; raw pointers, allocation addresses, absolute host paths, and generation counters never appear.
+- [x] Goldens carry the pinned Godot commit and fixture provenance; normal `blood test` runs without the oracle binary or network access; golden regeneration is explicit and tampering with a golden fails comparison.
+- [x] The conformance harness is a test-only package and its process capability is isolated from the engine runtime.
+
+## Comments
+
+- Resolved on `integration/godot-stage-1`: `runtime/scenario.blood` executes the documented action vocabulary, `conformance/oracle/oracle_driver.gd` drives the pinned Godot oracle, and `conformance/cases.json` + `conformance/goldens/` record normalized traces with scenario/fixture hashes and pinned commit/version/version-string provenance. Offline tests require no oracle; `--oracle` regenerates explicitly and `--verify` passes all 26 cases against `4.9.dev.custom_build.b729a56c8`.

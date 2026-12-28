@@ -4,10 +4,14 @@
 
 **Blocked by:** 10 (Timers, Node2D state, and deterministic runs)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Check, lint, tests, release build, and conformance pass on macOS arm64 and Linux x64 using the pinned Blood toolchain.
-- [ ] The release binary runs the conformance fixtures headlessly and produces the expected traces and exit statuses; no upstream Godot C++ is linked into the runtime.
-- [ ] The conformance gate fails when a supported manifest member lacks evidence or a golden lacks oracle commit provenance.
-- [ ] Normal tests run offline; oracle regeneration is a separate explicitly pinned job; project trees remain unchanged after release-binary runs.
-- [ ] MIT attribution and a provenance manifest cover copied fixtures and derived reference data, and the same project can still be run unchanged with upstream Godot as rollback.
+- [x] Check, lint, tests, release build, and conformance pass on macOS arm64 and Linux x64 using the pinned Blood toolchain.
+- [x] The release binary runs the conformance fixtures headlessly and produces the expected traces and exit statuses; no upstream Godot C++ is linked into the runtime.
+- [x] The conformance gate fails when a supported manifest member lacks evidence or a golden lacks oracle commit provenance.
+- [x] Normal tests run offline; oracle regeneration is a separate explicitly pinned job; project trees remain unchanged after release-binary runs.
+- [x] MIT attribution and a provenance manifest cover copied fixtures and derived reference data, and the same project can still be run unchanged with upstream Godot as rollback.
+
+## Comments
+
+- Resolved on `integration/godot-stage-1`: `THIRD_PARTY_NOTICES.md` and refreshed `metadata/provenance_manifest.json` record MIT attribution and pinned digests. macOS arm64 and Linux x64 (Ubuntu 24.04, Blood 0.0.23) both pass `blood check`, `blood lint` (0 findings), `BLOOD_NO_VERDICT_CACHE=1 blood test` (118/118), release builds, and `./bloodot-conformance --verify-release ./bloodot` (26 cases). Live pinned-oracle `--verify` passes 26 cases; offline tests need no oracle or network; `--generate-provenance`/`--generate-surface`/`--oracle` remain explicit jobs.

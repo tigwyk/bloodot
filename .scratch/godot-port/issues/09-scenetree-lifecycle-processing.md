@@ -4,10 +4,14 @@
 
 **Blocked by:** 08 (Object lifetime, signals, and deferred calls)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] A conformance scenario traces enter, ready, exit, and free ordering for nested nodes, reparenting, removal, and queue-freeing; the normalized trace matches the oracle.
-- [ ] Process mode inheritance, pause, priorities, and processing order match oracle traces for the fixture.
-- [ ] Deferred flush points and node deletion timing match the oracle during frame phases.
-- [ ] Supported `MainLoop`/`SceneTree` frame signals emit in oracle order, and invalid tree operations produce diagnostics without corrupting the tree.
-- [ ] Repeated deterministic runs of the lifecycle and processing scenarios produce identical traces.
+- [x] A conformance scenario traces enter, ready, exit, and free ordering for nested nodes, reparenting, removal, and queue-freeing; the normalized trace matches the oracle.
+- [x] Process mode inheritance, pause, priorities, and processing order match oracle traces for the fixture.
+- [x] Deferred flush points and node deletion timing match the oracle during frame phases.
+- [x] Supported `MainLoop`/`SceneTree` frame signals emit in oracle order, and invalid tree operations produce diagnostics without corrupting the tree.
+- [x] Repeated deterministic runs of the lifecycle and processing scenarios produce identical traces.
+
+## Comments
+
+- Resolved on `integration/godot-stage-1`: `scene/tree.blood` and `runtime/lifecycle.blood` implement enter/ready/exit/free ordering, reparenting, removal, queue-free timing, process modes/inheritance/pause/priorities, and `SceneTree` frame signals (with `MainLoop` in the supported manifest). `scene-tree-lifecycle`, `scene-tree-probes`, `scene-tree-processing`, `scene-tree-frames`, and `scene-tree-errors` match the oracle and repeat deterministically.

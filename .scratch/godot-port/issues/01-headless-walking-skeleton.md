@@ -4,10 +4,14 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `bloodot run --headless --path <project>` loads a fixture `project.godot` and minimal text `.tscn` with a root `Node`, advances one frame, emits the documented trace events, and exits 0.
-- [ ] Missing project/settings/scene files and unsupported options emit stable diagnostics and distinct nonzero exit statuses; no silent fallback or partial run is reported as success.
-- [ ] The project tree digest is identical before and after the run.
-- [ ] Core, formats, and scene packages declare no FFI and no host capabilities; filesystem access is confined to the runtime package.
-- [ ] The workspace pins the Blood baseline and records the Godot reference revision; `blood check`, `blood lint`, and `blood test` pass for the packages created here.
+- [x] `bloodot run --headless --path <project>` loads a fixture `project.godot` and minimal text `.tscn` with a root `Node`, advances one frame, emits the documented trace events, and exits 0.
+- [x] Missing project/settings/scene files and unsupported options emit stable diagnostics and distinct nonzero exit statuses; no silent fallback or partial run is reported as success.
+- [x] The project tree digest is identical before and after the run.
+- [x] Core, formats, and scene packages declare no FFI and no host capabilities; filesystem access is confined to the runtime package.
+- [x] The workspace pins the Blood baseline and records the Godot reference revision; `blood check`, `blood lint`, and `blood test` pass for the packages created here.
+
+## Comments
+
+- Resolved on `integration/godot-stage-1`: `bloodot run` loads `project.godot` and the selected text `.tscn`, emits `run_started`, `project_loaded`, preorder `node_added` events for loaded nodes, `frame_started`/`frame_finished` pairs for `--quit-after`, and `run_finished`; diagnostics and exit statuses are covered by `runtime/main_tests.blood` and `runtime/cli_tests.blood`; no host capabilities or FFI in pure packages; project trees remain unchanged.

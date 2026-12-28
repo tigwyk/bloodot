@@ -4,10 +4,14 @@
 
 **Blocked by:** 05 (Text scene and resource loading with UIDs)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Generated descriptors are deterministic, checked in with source hash and upstream provenance, and pass a class-surface diff test against the pinned API dump for names, inheritance, methods, properties, signals, enums, constants, and signatures.
-- [ ] Conformance scenarios call supported properties and methods by name through public reflection and `Callable` paths, matching oracle conversions, defaults, and failure results.
-- [ ] The container aliasing scenario loads a `Gradient`, reads its packed `colors` property, mutates the returned value without reassigning (resource unchanged), reassigns it (resource changed), and matches the oracle.
-- [ ] Unsupported classes and members return Godot-style failures with stable diagnostics; loading a project that requires unsupported surface fails explicitly; the capability report accurately lists supported and unsupported surface.
-- [ ] The manifest links each supported member to conformance or metadata evidence, and unimplemented members cannot silently succeed.
+- [x] Generated descriptors are deterministic, checked in with source hash and upstream provenance, and pass a class-surface diff test against the pinned API dump for names, inheritance, methods, properties, signals, enums, constants, and signatures.
+- [x] Conformance scenarios call supported properties and methods by name through public reflection and `Callable` paths, matching oracle conversions, defaults, and failure results.
+- [x] The container aliasing scenario loads a `Gradient`, reads its packed `colors` property, mutates the returned value without reassigning (resource unchanged), reassigns it (resource changed), and matches the oracle.
+- [x] Unsupported classes and members return Godot-style failures with stable diagnostics; loading a project that requires unsupported surface fails explicitly; the capability report accurately lists supported and unsupported surface.
+- [x] The manifest links each supported member to conformance or metadata evidence, and unimplemented members cannot silently succeed.
+
+## Comments
+
+- Resolved on `integration/godot-stage-1`: generated `core/classdb_generated.blood` descriptors are diffed against `metadata/godot_classdb_api.json`; `metadata/supported_surface.json` and `core/surface_generated.blood` include `MainLoop` with ancestor coverage and link every member to scenario/golden/metadata evidence. The conformance gate now also requires each supported member name to appear in a linked scenario file. `classdb-reflection.json` covers reflection, `Callable()`/null-callable semantics, and unsupported failures; surface tests assert manifest/capability agreement and unsupported-member diagnostics.

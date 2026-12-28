@@ -4,10 +4,14 @@
 
 **Blocked by:** 09 (SceneTree lifecycle and processing)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Timer conformance scenarios match oracle timeout frame order, pause/process-mode behavior, autostart, one-shot mode, and signal timing.
-- [ ] `Node2D` and `CanvasItem` transform, visibility, and ordering properties round-trip through reflection and snapshots matching the oracle; tree ordering is correct.
-- [ ] `--fixed-fps`, `--quit-after`, `--seed`, and `--trace` runs produce identical traces across repeated runs, with injected clock and randomness only.
-- [ ] Documented exit statuses and diagnostics cover success, project/runtime failure, CLI/config failure, and unsupported-feature requests; windowed mode fails explicitly without starting a partial run.
-- [ ] Trace output contains the required normalized events and snapshots for the full Stage 1 scenario set, without host paths or pointer values.
+- [x] Timer conformance scenarios match oracle timeout frame order, pause/process-mode behavior, autostart, one-shot mode, and signal timing.
+- [x] `Node2D` and `CanvasItem` transform, visibility, and ordering properties round-trip through reflection and snapshots matching the oracle; tree ordering is correct.
+- [x] `--fixed-fps`, `--quit-after`, `--seed`, and `--trace` runs produce identical traces across repeated runs, with injected clock and randomness only.
+- [x] Documented exit statuses and diagnostics cover success, project/runtime failure, CLI/config failure, and unsupported-feature requests; windowed mode fails explicitly without starting a partial run.
+- [x] Trace output contains the required normalized events and snapshots for the full Stage 1 scenario set, without host paths or pointer values.
+
+## Comments
+
+- Resolved on `integration/godot-stage-1`: `scene/node.blood`/`scene/node2d.blood` implement Timer autostart/one-shot/wait/pause/process modes and Node2D/CanvasItem state, including raw-transform retention across reparent with `keep_global_transform`. `timer-behavior`, `timer-modes`, and `node2d-state` match the oracle (including direct member calls for every claimed surface method); injected `RuntimeServices` drive fixed fps/seed; `README.md` documents all reachable diagnostics and exit statuses including binary scenes, `scenario.target_invalid`, `scene.connection_invalid`, and `scenario.internal`.

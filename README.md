@@ -93,11 +93,12 @@ Linux builds use Clang 16 or newer. Release binaries link only the platform C ru
 `libSystem`, Linux `libc`); no upstream Godot C++ is linked.
 
 `blood test` is the offline conformance gate: it verifies every supported-surface manifest
-class/member/builtin/format/flag has existing scenario or metadata evidence, every checked-in
-golden is registered in `conformance/cases.json` and carries the pinned Godot commit/version
-and matching oracle version, recomputes scenario and fixture BLAKE3 hashes, compares Bloodot's
-trace byte-for-byte with each golden, and requires every fixture to remain unchanged after a
-run. The same assertions fail if an evidence file is missing or outside
+class/member/builtin/format/flag has existing scenario or metadata evidence, every supported
+member's name appears in at least one linked scenario step file, every checked-in golden is
+registered in `conformance/cases.json` and carries the pinned Godot commit/version and matching
+oracle version, recomputes scenario and fixture BLAKE3 hashes, compares Bloodot's trace
+byte-for-byte with each golden, and requires every fixture to remain unchanged after a run.
+The same assertions fail if an evidence file is missing or outside
 `conformance/scenarios/`, `conformance/goldens/`, or `metadata/`, or if a golden lacks the
 pinned upstream provenance.
 
@@ -213,16 +214,17 @@ line applies. Stable codes in Stage 1:
 - `cache.dir_invalid`, `cache.dir_unavailable`
 - `scene.file_missing`, `scene.malformed`, `scene.unsupported`, `scene.property_unsupported`,
   `scene.property_invalid`, `scene.node_parent_missing`, `scene.node_path_missing`,
-  `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`
+  `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`,
+  `scene.connection_invalid`
 - `resource.path_invalid`, `resource.file_missing`, `resource.malformed`, `resource.unsupported`,
   `resource.format_unsupported`, `resource.binary_unsupported`, `resource.type_unsupported`,
   `resource.type_mismatch`, `resource.dependency_missing`, `resource.dependency_cycle`,
   `resource.property_invalid`, `resource.property_unsupported`
 - `scenario.file_missing`, `scenario.malformed`, `scenario.schema_unsupported`,
   `scenario.action_unknown`, `scenario.variable_missing`, `scenario.target_not_found`,
-  `scenario.property_unsupported`, `scenario.method_unsupported`, `scenario.argument_invalid`,
-  `scenario.class_unsupported`, `scenario.signal_unsupported`, `scenario.timer_unsupported`,
-  `scenario.tree_invalid`
+  `scenario.target_invalid`, `scenario.property_unsupported`, `scenario.method_unsupported`,
+  `scenario.argument_invalid`, `scenario.class_unsupported`, `scenario.signal_unsupported`,
+  `scenario.timer_unsupported`, `scenario.tree_invalid`, `scenario.internal`
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
 - `io.read_failed`, `io.write_failed`
@@ -587,7 +589,7 @@ generation counters never appear.
 | --- | --- |
 | `run_started` | `mode` (`"headless"`) |
 | `project_loaded` | `project` (project name, `""` if unset), `main_scene` (effective `res://...` main scene, including a `--scene` override) |
-| `node_added` | `path` (`/root/<root node name>`), `class` (`"Node"`, `"Node2D"`, or `"Timer"`) |
+| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, or `"Timer"`) |
 | `frame_started` | `frame` (0-based) |
 | `frame_finished` | `frame` (same index as its start) |
 | `property_read` | `target`, `property`, `value` (normalized value) |
@@ -748,7 +750,8 @@ require `.Process`; release verification is the offline `--verify-release` comma
   built-ins (`Callable`), formats, and flags (`headless`, `timers`, `node2d-state`,
   `deterministic-runs`, and the earlier surface flags). Supported classes include `Object`,
   `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
-  `CanvasItem`, `Node2D`, `Timer`, and `SceneTree`.
+  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, and `SceneTree`; every supported class's
+  ancestors are also required to be present in the manifest.
   `core/surface_generated.blood` embeds the self-contained capability report;
   `bloodot-conformance --generate-surface` regenerates it from the manifest and API dump.
   `bloodot capabilities` prints that report without reading host metadata files.
