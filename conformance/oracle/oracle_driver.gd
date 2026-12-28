@@ -10,6 +10,7 @@ var _steps: Array = []
 var _step_index := 0
 var _pending_frames := 0
 var _frames := 0
+var _process_delta := 1.0 / 60.0
 var _vars := {}
 var _trace_lines: Array[String] = []
 var _out_path := ""
@@ -137,7 +138,8 @@ func _initialize() -> void:
 	_register_project_uids()
 
 
-func _process(_delta: float) -> bool:
+func _process(delta: float) -> bool:
+	_process_delta = delta
 	if _finished:
 		return true
 	if not _started:
@@ -155,6 +157,19 @@ func _process(_delta: float) -> bool:
 		return _finished
 	_run_until_block()
 	return _finished
+
+
+func _wait_timer_frames(seconds: float) -> int:
+	if seconds <= 0.0:
+		return 0
+	var ratio := seconds / _process_delta
+	if ratio <= 0.0:
+		return 0
+	var nearest: float = round(ratio)
+	var frames: float = nearest if abs(ratio - nearest) <= 0.000000001 else ceil(ratio)
+	if frames <= 0.0:
+		return 0
+	return int(frames)
 
 
 func _run_until_block() -> void:
@@ -178,6 +193,18 @@ func _run_until_block() -> void:
 			_step_index += 1
 			if count > 0:
 				_pending_frames = count
+				_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
+				return
+			continue
+		if action == "wait_timer":
+			var seconds = step.get("seconds")
+			if not _is_number(seconds) or float(seconds) < 0.0:
+				_fatal("scenario.malformed", "wait_timer field 'seconds' must be a non-negative number", 2)
+				return
+			_step_index += 1
+			var wait_frames := _wait_timer_frames(float(seconds))
+			if wait_frames > 0:
+				_pending_frames = wait_frames
 				_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
 				return
 			continue
@@ -278,11 +305,6 @@ func _execute_step(step: Dictionary, action: String):
 		if typeof(sig) != TYPE_STRING or str(sig) == "":
 			return _err("scenario.malformed", "wait_signal requires field 'signal'")
 		return _err("scenario.signal_unsupported", "wait_signal is not supported in this stage")
-	if action == "wait_timer":
-		var seconds = step.get("seconds")
-		if not _is_number(seconds):
-			return _err("scenario.malformed", "wait_timer field 'seconds' must be a number")
-		return _err("scenario.timer_unsupported", "wait_timer is not supported in this stage")
 	if action == "instantiate":
 		var class_value = step.get("class")
 		if typeof(class_value) != TYPE_STRING or str(class_value) == "":

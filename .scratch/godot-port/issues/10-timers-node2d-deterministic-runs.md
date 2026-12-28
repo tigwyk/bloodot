@@ -15,3 +15,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-1`: `scene/node.blood`/`scene/node2d.blood` implement Timer autostart/one-shot/wait/pause/process modes and Node2D/CanvasItem state, including raw-transform retention across reparent with `keep_global_transform`. `timer-behavior`, `timer-modes`, and `node2d-state` match the oracle (including direct member calls for every claimed surface method); injected `RuntimeServices` drive fixed fps/seed; `README.md` documents all reachable diagnostics and exit statuses including binary scenes, `scenario.target_invalid`, `scene.connection_invalid`, and `scenario.internal`.
+- Follow-up completed: `wait_timer` now advances whole fixed-fps frames in both the runtime and oracle driver (proven in `timer-behavior`), `RuntimeServices.wait_frame_count` is covered by tests, and Node2D skew math clamps `acos` inputs to Godot's domain instead of propagating NaNs.
