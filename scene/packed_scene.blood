@@ -1,0 +1,946 @@
+namespace bloodot.scene
+
+/// One parsed node property ready for instantiation.
+pub struct SceneProperty {
+    pub name: str,
+    pub value: bloodot.core.Variant,
+}
+
+/// One node declaration from a text scene, resolved to external scene paths when applicable.
+pub struct SceneNodeDef {
+    pub name: str,
+    pub class: Option<str>,
+    pub parent: Option<str>,
+    pub owner: Option<str>,
+    pub index: Option<i64>,
+    pub groups: Vec<str>,
+    pub instance_path: Option<str>,
+    pub properties: Vec<SceneProperty>,
+    pub line: u64,
+}
+
+/// One stored scene connection, with raw flags as written in the `.tscn` file.
+pub struct SceneConnectionDef {
+    pub signal: str,
+    pub from: str,
+    pub to: str,
+    pub method: str,
+    pub flags: i64,
+    pub binds: Vec<bloodot.core.Variant>,
+    pub unbinds: u64,
+    pub line: u64,
+}
+
+/// Parsed immutable scene template. Instantiating it builds a fresh node tree with freshly
+/// localized resource references; the template itself is never mutated.
+pub struct SceneTemplate {
+    pub scene_path: str,
+    pub nodes: Vec<SceneNodeDef>,
+    pub connections: Vec<SceneConnectionDef>,
+}
+
+/// One registered scene template in a loader.
+pub struct SceneTemplateEntry {
+    pub scene_path: str,
+    pub template: SceneTemplate,
+}
+
+priv struct ArenaNode {
+    id: u64,
+    name: str,
+    class: str,
+    parent: Option<u64>,
+    children: Vec<u64>,
+    owner: Option<u64>,
+    groups: Vec<str>,
+    unique_name_in_owner: bool,
+    scene_file_path: str,
+    instance_root: bool,
+    connections: Vec<NodeConnection>,
+    metadata: Vec<NodeMetadata>,
+    properties: Vec<SceneProperty>,
+}
+
+priv struct Arena {
+    nodes: Vec<ArenaNode>,
+    next_id: u64,
+}
+
+@derive(Copy)
+priv struct LocalResourceEntry {
+    scope: u64,
+    source: u64,
+    local: u64,
+}
+
+pub fn scene_find_template(
+    templates: view Vec<SceneTemplateEntry>,
+    scene_path: str,
+) -> Option<SceneTemplate> {
+    let i: u64 = 0u64
+    while i < templates.len() {
+        if templates[i].scene_path == scene_path {
+            return .Some(templates[i].template.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn arena_create(
+    mut arena: Arena,
+    name: str,
+    class_name: str,
+    parent: Option<u64>,
+    instance_root: bool,
+    scene_path: str,
+) -> u64 {
+    let id: u64 = arena.next_id
+    arena.next_id += 1u64
+    let children: Vec<u64> = Vec.new()
+    arena.nodes.push(ArenaNode {
+        id,
+        name: name.clone(),
+        class: class_name.clone(),
+        parent,
+        children,
+        owner: .None,
+        groups: Vec.new(),
+        unique_name_in_owner: false,
+        scene_file_path: scene_path.clone(),
+        instance_root,
+        connections: Vec.new(),
+        metadata: Vec.new(),
+        properties: Vec.new(),
+    })
+    match parent {
+        .Some(parent_id) => arena.nodes[parent_id - 1u64].children.push(id),
+        .None => (),
+    }
+    id
+}
+
+priv fn arena_child_by_name(arena: view Arena, parent: u64, name: str) -> Option<u64> {
+    if parent == 0u64 || parent > arena.nodes.len() {
+        return .None
+    }
+    let children: Vec<u64> = arena.nodes[parent - 1u64].children.clone()
+    for child in children {
+        if arena.nodes[child - 1u64].name == name {
+            return .Some(child)
+        }
+    }
+    .None
+}
+
+priv fn path_segment_names(raw: str) -> Option<Vec<str>> {
+    let text: bloodot.core.GodotString = bloodot.core.GodotString.from_str(raw)
+    let .Some(np) = bloodot.core.NodePath.parse(text) else {
+        return .None
+    }
+    if bloodot.core.NodePath.is_empty(np) || bloodot.core.NodePath.is_absolute(np) {
+        return .None
+    }
+    let out: Vec<str> = Vec.new()
+    let count: u64 = bloodot.core.NodePath.name_count(np)
+    let i: u64 = 0u64
+    while i < count {
+        match bloodot.core.NodePath.name_at(np, i) {
+            .Some(part) => out.push(bloodot.core.GodotString.to_str_lossy(part)),
+            .None => (),
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+priv fn arena_resolve(arena: view Arena, base: u64, raw: str) -> Option<u64> {
+    let .Some(names) = path_segment_names(raw) else {
+        return .None
+    }
+    let current: u64 = base
+    for part in names {
+        let segment: str = part.clone()
+        if segment == "." {
+            continue
+        }
+        if segment == ".." {
+            match arena.nodes[current - 1u64].parent {
+                .Some(parent) => current = parent,
+                .None => return .None,
+            }
+            continue
+        }
+        let .Some(child) = arena_child_by_name(arena, current, segment) else {
+            return .None
+        }
+        current = child
+    }
+    .Some(current)
+}
+
+priv fn arena_is_ancestor_or_self(arena: view Arena, ancestor: u64, node: u64) -> bool {
+    let current: u64 = node
+    while true {
+        if current == ancestor {
+            return true
+        }
+        match arena.nodes[current - 1u64].parent {
+            .Some(parent) => current = parent,
+            .None => return false,
+        }
+    }
+    false
+}
+
+priv fn arena_set_meta(mut arena: Arena, id: u64, key: str, value: bloodot.core.Variant) {
+    let entries: Vec<NodeMetadata> = arena.nodes[id - 1u64].metadata.clone()
+    let replaced: bool = false
+    let index: u64 = 0u64
+    while index < entries.len() {
+        if entries[index].key == key {
+            arena.nodes[id - 1u64].metadata[index].value = value.clone()
+            replaced = true
+            break
+        }
+        index += 1u64
+    }
+    if !replaced {
+        arena.nodes[id - 1u64].metadata.push(NodeMetadata {
+            key: key.clone(),
+            value: value.clone(),
+        })
+    }
+}
+
+priv fn arena_add_groups(mut arena: Arena, id: u64, groups: view Vec<str>) {
+    let items: Vec<str> = groups.to_owned()
+    for group in items {
+        if group.len() == 0u64 {
+            continue
+        }
+        let current: Vec<str> = arena.nodes[id - 1u64].groups.clone()
+        let found: bool = for existing in current {
+            if existing == group {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            arena.nodes[id - 1u64].groups.push(group.clone())
+        }
+    }
+}
+
+priv fn arena_apply_properties(mut arena: Arena, id: u64, properties: view Vec<SceneProperty>) {
+    let items: Vec<SceneProperty> = properties.to_owned()
+    for prop in items {
+        let name: str = prop.name.clone()
+        if name == "unique_name_in_owner" {
+            match prop.value {
+                .Bool { value } => {
+                    arena.nodes[id - 1u64].unique_name_in_owner = value
+                },
+                .Null | .Int { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. } | .Vector3 { .. }
+                    | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
+                    | .Object { .. } | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                    | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                    | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                    | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                    | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                    | .PackedVector4Array { .. } | .PackedColorArray { .. } => (),
+            }
+        } else if name == "scene_file_path" {
+            match prop.value {
+                .String { value } => {
+                    arena.nodes[id - 1u64].scene_file_path =
+                        bloodot.core.GodotString.to_str_lossy(value)
+                },
+                .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. } | .Vector3 { .. }
+                    | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
+                    | .Object { .. } | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                    | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                    | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                    | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                    | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                    | .PackedVector4Array { .. } | .PackedColorArray { .. } => (),
+            }
+        } else if name.starts_with("metadata/") && name.len() > 9u64 {
+            let key: str = name[9u64..].clone()
+            arena_set_meta(mut arena, id, key, prop.value)
+        } else {
+            arena.nodes[id - 1u64].properties.push(SceneProperty {
+                name: prop.name.clone(),
+                value: prop.value.clone(),
+            })
+        }
+    }
+}
+
+priv fn arena_move_child(mut arena: Arena, parent: u64, child: u64, index: i64) {
+    let children: Vec<u64> = arena.nodes[parent - 1u64].children.clone()
+    let remaining: Vec<u64> = Vec.new()
+    for item in children {
+        if item != child {
+            remaining.push(item)
+        }
+    }
+    let length: i64 = remaining.len().to_i64()
+    let clamped: i64 = if index < 0i64 {
+        let shifted: i64 = length + index + 1i64
+        if shifted < 0i64 { 0i64 } else { shifted }
+    } else if index > length {
+        length
+    } else {
+        index
+    }
+    let position: u64 = clamped.to_u64()
+    let reordered: Vec<u64> = Vec.new()
+    let inserted: bool = false
+    for item in remaining {
+        if !inserted && reordered.len() == position {
+            reordered.push(child)
+            inserted = true
+        }
+        reordered.push(item)
+    }
+    if !inserted {
+        reordered.push(child)
+    }
+    arena.nodes[parent - 1u64].children = reordered
+}
+
+priv fn resolve_owner_attr(
+    arena: view Arena,
+    template_root: u64,
+    def: view SceneNodeDef,
+    parent_id: u64,
+) -> Option<u64> fails { bloodot.core.Fault } {
+    match def.owner {
+        .Some(raw) => {
+            let .Some(owner_id) = arena_resolve(arena, template_root, raw) else {
+                fail bloodot.core.Fault.at(
+                    "scene.owner_path_invalid",
+                    "owner path '$raw' on node '${def.name}' does not resolve in its scene",
+                    def.line,
+                    .Project,
+                )
+            }
+            if !arena_is_ancestor_or_self(arena, owner_id, parent_id) {
+                fail bloodot.core.Fault.at(
+                    "scene.owner_path_invalid",
+                    "owner path '$raw' on node '${def.name}' is not an ancestor",
+                    def.line,
+                    .Project,
+                )
+            }
+            .Some(owner_id)
+        },
+        .None => .None,
+    }
+}
+
+priv fn build_node_def(
+    mut arena: Arena,
+    template_root: u64,
+    templates: view Vec<SceneTemplateEntry>,
+    def: view SceneNodeDef,
+    depth: u64,
+) fails { bloodot.core.Fault } {
+    let .Some(parent_raw) = def.parent.clone() else {
+        fail bloodot.core.Fault.at(
+            "scene.node_parent_missing",
+            "node '${def.name}' has no parent path",
+            def.line,
+            .Project,
+        )
+    }
+    let .Some(parent_id) = arena_resolve(arena, template_root, parent_raw) else {
+        fail bloodot.core.Fault.at(
+            "scene.node_parent_missing",
+            "parent path '$parent_raw' of node '${def.name}' could not be resolved",
+            def.line,
+            .Project,
+        )
+    }
+    let explicit_owner: Option<u64> = resolve_owner_attr(arena, template_root, def, parent_id)?
+    let target_id: u64 = 0u64
+    if def.instance_path is .Some(_) {
+        let instance_path: str = match def.instance_path {
+            .Some(path) => path.clone(),
+            .None => "",
+        }
+        let .Some(nested) = scene_find_template(templates, instance_path) else {
+            fail bloodot.core.Fault.at(
+                "scene.instance_invalid",
+                "instance scene '$instance_path' for node '${def.name}' is not available",
+                def.line,
+                .Project,
+            )
+        }
+        let owner: u64 = match explicit_owner {
+            .Some(value) => value,
+            .None => template_root,
+        }
+        if !arena_is_ancestor_or_self(arena, owner, parent_id) {
+            fail bloodot.core.Fault.at(
+                "scene.owner_path_invalid",
+                "owner for instance '${def.name}' is not an ancestor",
+                def.line,
+                .Project,
+            )
+        }
+        target_id = build_template_instance(
+            mut arena,
+            nested,
+            templates,
+            .Some(parent_id),
+            .Some(owner),
+            .Some(def.name.clone()),
+            .Some(def.to_owned()),
+            depth + 1u64,
+        )?
+        if def.class is .Some(_) {
+            let expected_class: str = match def.class {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            if arena.nodes[target_id - 1u64].class != expected_class {
+                fail bloodot.core.Fault.at(
+                    "scene.instance_invalid",
+                    "instance node '${def.name}' declares class '$expected_class' but scene root is '${arena.nodes[target_id - 1u64].class}'",
+                    def.line,
+                    .Project,
+                )
+            }
+        }
+    } else if def.class is .Some(_) {
+        let class_name: str = match def.class {
+            .Some(value) => value.clone(),
+            .None => "",
+        }
+        if !node_class_supported(class_name) {
+            fail bloodot.core.Fault.at(
+                "scene.unsupported",
+                "node class '$class_name' is not supported (expected ${node_class_expected()})",
+                def.line,
+                .Unsupported,
+            )
+        }
+        let owner: u64 = match explicit_owner {
+            .Some(value) => value,
+            .None => template_root,
+        }
+        if !arena_is_ancestor_or_self(arena, owner, parent_id) {
+            fail bloodot.core.Fault.at(
+                "scene.owner_path_invalid",
+                "owner for node '${def.name}' is not an ancestor",
+                def.line,
+                .Project,
+            )
+        }
+        target_id = arena_create(
+            mut arena,
+            def.name.clone(),
+            class_name,
+            .Some(parent_id),
+            false,
+            "",
+        )
+        arena.nodes[target_id - 1u64].owner = .Some(owner)
+        arena_apply_properties(mut arena, target_id, def.properties)
+        arena_add_groups(mut arena, target_id, def.groups)
+    } else {
+        let .Some(existing) = arena_child_by_name(arena, parent_id, def.name) else {
+            fail bloodot.core.Fault.at(
+                "scene.node_path_missing",
+                "override node '${def.name}' under '$parent_raw' was not found",
+                def.line,
+                .Project,
+            )
+        }
+        target_id = existing
+        arena_apply_properties(mut arena, target_id, def.properties)
+        arena_add_groups(mut arena, target_id, def.groups)
+        match explicit_owner {
+            .Some(owner) => {
+                arena.nodes[target_id - 1u64].owner = .Some(owner)
+            },
+            .None => (),
+        }
+    }
+    match def.index {
+        .Some(index) => arena_move_child(mut arena, parent_id, target_id, index),
+        .None => (),
+    }
+}
+
+priv fn apply_template_connections(
+    mut arena: Arena,
+    template_root: u64,
+    connections: view Vec<SceneConnectionDef>,
+) fails { bloodot.core.Fault } {
+    let items: Vec<SceneConnectionDef> = connections.to_owned()
+    for conn in items {
+        let from_path: str = conn.from.clone()
+        let .Some(source_id) = arena_resolve(arena, template_root, from_path) else {
+            fail bloodot.core.Fault.at(
+                "scene.node_path_missing",
+                "connection source path '$from_path' could not be resolved",
+                conn.line,
+                .Project,
+            )
+        }
+        let to_path: str = conn.to.clone()
+        let .Some(target_id) = arena_resolve(arena, template_root, to_path) else {
+            fail bloodot.core.Fault.at(
+                "scene.connection_target_missing",
+                "connection target path '$to_path' could not be resolved",
+                conn.line,
+                .Project,
+            )
+        }
+        let effective_flags: i64 = 2i64 | conn.flags | 32i64
+        arena.nodes[source_id - 1u64].connections.push(NodeConnection {
+            signal: conn.signal.clone(),
+            target_id,
+            method: conn.method.clone(),
+            flags: effective_flags,
+            binds: conn.binds.clone(),
+            unbinds: conn.unbinds,
+        })
+    }
+}
+
+priv fn build_template_instance(
+    mut arena: Arena,
+    template: view SceneTemplate,
+    templates: view Vec<SceneTemplateEntry>,
+    parent_id: Option<u64>,
+    outer_owner: Option<u64>,
+    name_override: Option<str>,
+    def_override: Option<SceneNodeDef>,
+    depth: u64,
+) -> u64 fails { bloodot.core.Fault } {
+    if depth > 64u64 {
+        fail bloodot.core.Fault.at(
+            "scene.instance_invalid",
+            "scene instance nesting exceeds 64 levels",
+            1u64,
+            .Project,
+        )
+    }
+    if template.nodes.len() == 0u64 {
+        fail bloodot.core.Fault.at(
+            "scene.malformed",
+            "scene template has no root node",
+            1u64,
+            .Project,
+        )
+    }
+    let root_def: SceneNodeDef = template.nodes[0u64].clone()
+    let root_name: str = match name_override {
+        .Some(value) => value.clone(),
+        .None => root_def.name.clone(),
+    }
+    let template_root: u64 = 0u64
+    if root_def.instance_path is .Some(_) {
+        let instance_path: str = match root_def.instance_path {
+            .Some(path) => path.clone(),
+            .None => "",
+        }
+        let .Some(nested) = scene_find_template(templates, instance_path) else {
+            fail bloodot.core.Fault.at(
+                "scene.instance_invalid",
+                "root instance scene '$instance_path' is not available",
+                root_def.line,
+                .Project,
+            )
+        }
+        template_root = build_template_instance(
+            mut arena,
+            nested,
+            templates,
+            parent_id,
+            outer_owner,
+            .Some(root_name),
+            .Some(root_def.clone()),
+            depth + 1u64,
+        )?
+        if root_def.class is .Some(_) {
+            let expected_class: str = match root_def.class {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            if arena.nodes[template_root - 1u64].class != expected_class {
+                fail bloodot.core.Fault.at(
+                    "scene.instance_invalid",
+                    "root instance class '$expected_class' does not match scene root '${arena.nodes[template_root - 1u64].class}'",
+                    root_def.line,
+                    .Project,
+                )
+            }
+        }
+        arena.nodes[template_root - 1u64].scene_file_path = template.scene_path.clone()
+    } else {
+        let class_name: str = match root_def.class {
+            .Some(value) => value.clone(),
+            .None => fail bloodot.core.Fault.at(
+                "scene.malformed",
+                "root node '${root_def.name}' requires a type or instance",
+                root_def.line,
+                .Project,
+            ),
+        }
+        if !node_class_supported(class_name) {
+            fail bloodot.core.Fault.at(
+                "scene.unsupported",
+                "node class '$class_name' is not supported (expected ${node_class_expected()})",
+                root_def.line,
+                .Unsupported,
+            )
+        }
+        match parent_id {
+            .Some(parent) => match outer_owner {
+                .Some(owner) => {
+                    if !arena_is_ancestor_or_self(arena, owner, parent) {
+                        fail bloodot.core.Fault.at(
+                            "scene.owner_path_invalid",
+                            "instance owner is not an ancestor of its parent",
+                            root_def.line,
+                            .Project,
+                        )
+                    }
+                },
+                .None => fail bloodot.core.Fault.at(
+                    "scene.owner_path_invalid",
+                    "nested instance is missing an owner",
+                    root_def.line,
+                    .Project,
+                ),
+            },
+            .None => (),
+        }
+        template_root = arena_create(
+            mut arena,
+            root_name,
+            class_name,
+            parent_id,
+            true,
+            template.scene_path.clone(),
+        )
+        match parent_id {
+            .Some(_) => {
+                arena.nodes[template_root - 1u64].owner = outer_owner
+            },
+            .None => (),
+        }
+        arena_apply_properties(mut arena, template_root, root_def.properties)
+        arena_add_groups(mut arena, template_root, root_def.groups)
+        match def_override {
+            .Some(override_def) => {
+                if override_def.class is .Some(_) {
+                    let expected_class: str = match override_def.class {
+                        .Some(value) => value.clone(),
+                        .None => "",
+                    }
+                    if expected_class != class_name {
+                        fail bloodot.core.Fault.at(
+                            "scene.instance_invalid",
+                            "instance node '${override_def.name}' declares class '$expected_class' but scene root is '$class_name'",
+                            override_def.line,
+                            .Project,
+                        )
+                    }
+                }
+                arena_apply_properties(mut arena, template_root, override_def.properties)
+                arena_add_groups(mut arena, template_root, override_def.groups)
+            },
+            .None => (),
+        }
+    }
+    let index: u64 = 1u64
+    while index < template.nodes.len() {
+        let def: SceneNodeDef = template.nodes[index].clone()
+        build_node_def(
+            mut arena,
+            template_root,
+            templates,
+            def,
+            depth,
+        )?
+        index += 1u64
+    }
+    apply_template_connections(mut arena, template_root, template.connections)?
+    template_root
+}
+
+/// Validates a template by building its node arena without retaining resources or mutating the
+/// template. Fails with the same diagnostics instantiation would produce.
+pub fn scene_validate_template(
+    template: view SceneTemplate,
+    templates: view Vec<SceneTemplateEntry>,
+) -> () fails { bloodot.core.Fault } {
+    let arena: Arena = Arena { nodes: Vec.new(), next_id: 1u64 }
+    let _ = build_template_instance(
+        mut arena,
+        template,
+        templates,
+        .None,
+        .None,
+        .None,
+        .None,
+        0u64,
+    )?
+}
+
+priv fn enforce_unique_names(mut arena: Arena, id: u64, mut seen: Vec<(u64, str)>) {
+    let unique: bool = arena.nodes[id - 1u64].unique_name_in_owner
+    let owner: Option<u64> = arena.nodes[id - 1u64].owner
+    let name: str = arena.nodes[id - 1u64].name.clone()
+    if unique {
+        match owner {
+            .Some(owner_id) => {
+                let found: bool = for entry in seen {
+                    if entry.0 == owner_id && entry.1 == name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if found {
+                    arena.nodes[id - 1u64].unique_name_in_owner = false
+                } else {
+                    seen.push((owner_id, name.clone()))
+                }
+            },
+            .None => (),
+        }
+    }
+    let children: Vec<u64> = arena.nodes[id - 1u64].children.clone()
+    for child in children {
+        enforce_unique_names(mut arena, child, mut seen)
+    }
+}
+
+priv fn local_map_lookup(
+    entries: view Vec<LocalResourceEntry>,
+    scope: u64,
+    source: u64,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].scope == scope && entries[i].source == source {
+            return .Some(entries[i].local)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn localize_value(
+    mut store: bloodot.core.ValueStore,
+    scope: u64,
+    input: bloodot.core.Variant,
+    mut entries: Vec<LocalResourceEntry>,
+) -> bloodot.core.Variant {
+    match input {
+        .Object { id } => {
+            let is_local: bool = match store.object_get_property(id, "resource_local_to_scene") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            }
+            if !is_local {
+                return bloodot.core.Variant.from_object(id)
+            }
+            match local_map_lookup(entries, scope, id) {
+                .Some(local_id) => return bloodot.core.Variant.from_object(local_id),
+                .None => (),
+            }
+            match resource_duplicate(mut store, id) {
+                .Some(local_id) => {
+                    entries.push(LocalResourceEntry { scope, source: id, local: local_id })
+                    bloodot.core.Variant.from_object(local_id)
+                },
+                .None => bloodot.core.Variant.from_object(id),
+            }
+        },
+        .Array { id } => {
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            let localized: Vec<bloodot.core.Variant> = Vec.new()
+            for item in items {
+                localized.push(localize_value(
+                    mut store,
+                    scope,
+                    item,
+                    mut entries,
+                ))
+            }
+            let duplicate: bloodot.core.Variant = store.array_duplicate(id)
+            match duplicate {
+                .Array { id: copy_id } => {
+                    let _ = store.array_assign(copy_id, move localized)
+                    duplicate
+                },
+                .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                    | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                    | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                    | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+                    | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                    | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                    | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                    | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                    | .PackedVector4Array { .. } | .PackedColorArray { .. } => duplicate,
+            }
+        },
+        .Dictionary { id } => {
+            let items: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+            let localized: Vec<bloodot.core.DictEntry> = Vec.new()
+            for item in items {
+                let key: bloodot.core.Variant = localize_value(
+                    mut store,
+                    scope,
+                    item.key,
+                    mut entries,
+                )
+                let entry_value: bloodot.core.Variant = localize_value(
+                    mut store,
+                    scope,
+                    item.value,
+                    mut entries,
+                )
+                localized.push(bloodot.core.DictEntry { key, value: entry_value })
+            }
+            let duplicate: bloodot.core.Variant = store.dict_duplicate(id)
+            match duplicate {
+                .Dictionary { id: copy_id } => {
+                    let _ = store.dict_assign(copy_id, move localized)
+                    duplicate
+                },
+                .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                    | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                    | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                    | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+                    | .Array { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                    | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                    | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                    | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                    | .PackedVector4Array { .. } | .PackedColorArray { .. } => duplicate,
+            }
+        },
+        .PackedByteArray { id } => store.packed_byte_duplicate(id),
+        .PackedInt32Array { id } => store.packed_int32_duplicate(id),
+        .PackedInt64Array { id } => store.packed_int64_duplicate(id),
+        .PackedFloat32Array { id } => store.packed_float32_duplicate(id),
+        .PackedFloat64Array { id } => store.packed_float64_duplicate(id),
+        .PackedStringArray { id } => store.packed_string_duplicate(id),
+        .PackedVector2Array { id } => store.packed_vector2_duplicate(id),
+        .PackedVector3Array { id } => store.packed_vector3_duplicate(id),
+        .PackedVector4Array { id } => store.packed_vector4_duplicate(id),
+        .PackedColorArray { id } => store.packed_color_duplicate(id),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Callable { .. } => input.clone(),
+    }
+}
+
+priv fn arena_scope(arena: view Arena, id: u64) -> u64 {
+    let node: ArenaNode = arena.nodes[id - 1u64].clone()
+    if node.instance_root || node.owner is .None {
+        id
+    } else {
+        match node.owner {
+            .Some(owner) => owner,
+            .None => id,
+        }
+    }
+}
+
+priv fn convert_arena_node(
+    mut store: bloodot.core.ValueStore,
+    arena: view Arena,
+    id: u64,
+    mut local_entries: Vec<LocalResourceEntry>,
+) -> Node {
+    let source: ArenaNode = arena.nodes[id - 1u64].clone()
+    let node: Node = Node.new(source.name, source.class)
+    node.id = source.id
+    node.owner = source.owner
+    node.groups = source.groups.clone()
+    node.unique_name_in_owner = source.unique_name_in_owner
+    node.scene_file_path = source.scene_file_path.clone()
+    for prop in source.properties {
+        node.apply_property(prop.name, prop.value)
+    }
+    let scope: u64 = arena_scope(arena, id)
+    for entry in source.metadata {
+        let value: bloodot.core.Variant = localize_value(
+            mut store,
+            scope,
+            entry.value,
+            mut local_entries,
+        )
+        let _ = node.set_meta(entry.key, value)
+        store.retain_value_objects(value)
+    }
+    for connection in source.connections {
+        let binds: Vec<bloodot.core.Variant> = Vec.new()
+        for bind in connection.binds {
+            let value: bloodot.core.Variant = localize_value(
+                mut store,
+                scope,
+                bind,
+                mut local_entries,
+            )
+            store.retain_value_objects(value)
+            binds.push(value)
+        }
+        node.connections.push(NodeConnection {
+            signal: connection.signal.clone(),
+            target_id: connection.target_id,
+            method: connection.method.clone(),
+            flags: connection.flags,
+            binds,
+            unbinds: connection.unbinds,
+        })
+    }
+    for child_id in source.children {
+        let child: Node = convert_arena_node(
+            mut store,
+            arena,
+            child_id,
+            mut local_entries,
+        )
+        node.children.push(child)
+    }
+    node
+}
+
+/// Instantiates a validated template into a fresh node tree. Metadata and connection bind objects
+/// are retained by the store once, per owning node entry; localized resources are duplicated per
+/// scene/instance/owner scope.
+pub fn scene_instantiate_template(
+    mut store: bloodot.core.ValueStore,
+    template: view SceneTemplate,
+    templates: view Vec<SceneTemplateEntry>,
+) -> Node fails { bloodot.core.Fault } {
+    let arena: Arena = Arena { nodes: Vec.new(), next_id: 1u64 }
+    let root_id: u64 = build_template_instance(
+        mut arena,
+        template,
+        templates,
+        .None,
+        .None,
+        .None,
+        .None,
+        0u64,
+    )?
+    let seen: Vec<(u64, str)> = Vec.new()
+    enforce_unique_names(mut arena, root_id, mut seen)
+    let entries: Vec<LocalResourceEntry> = Vec.new()
+    convert_arena_node(mut store, arena, root_id, mut entries)
+}

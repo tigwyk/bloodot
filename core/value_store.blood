@@ -1,0 +1,905 @@
+namespace bloodot.core
+
+pub struct DictEntry {
+    pub key: Variant,
+    pub value: Variant,
+}
+
+pub fn DictEntry.new(key: Variant, value: Variant) -> DictEntry {
+    DictEntry { key: key.clone(), value: value.clone() }
+}
+
+priv struct ArraySlot {
+    items: Vec<Variant>,
+    element_type: ContainerType,
+}
+
+priv struct DictSlot {
+    entries: Vec<DictEntry>,
+    key_type: ContainerType,
+    value_type: ContainerType,
+}
+
+priv struct CallableSlot {
+    object: u64,
+    method: StringName,
+    bound: Vec<Variant>,
+    unbound: u64,
+}
+
+/// Engine-owned value storage for every Godot container variant. Containers in `Variant` hold
+/// handles into this store; no hidden Blood reference counting or copy-on-write is involved.
+pub struct ValueStore {
+    priv arrays: Vec<ArraySlot>,
+    priv dicts: Vec<DictSlot>,
+    priv packed_bytes: Vec<Vec<u8>>,
+    priv packed_int32s: Vec<Vec<i32>>,
+    priv packed_int64s: Vec<Vec<i64>>,
+    priv packed_float32s: Vec<Vec<f32>>,
+    priv packed_float64s: Vec<Vec<f64>>,
+    priv packed_strings: Vec<Vec<GodotString>>,
+    priv packed_vector2s: Vec<Vec<Vector2>>,
+    priv packed_vector3s: Vec<Vec<Vector3>>,
+    priv packed_vector4s: Vec<Vec<Vector4>>,
+    priv packed_colors: Vec<Vec<Color>>,
+    priv names: StringNameTable,
+    priv callables: Vec<CallableSlot>,
+    priv objects: ObjectStore,
+}
+
+pub fn ValueStore.new() -> ValueStore {
+    ValueStore {
+        arrays: Vec.new(),
+        dicts: Vec.new(),
+        packed_bytes: Vec.new(),
+        packed_int32s: Vec.new(),
+        packed_int64s: Vec.new(),
+        packed_float32s: Vec.new(),
+        packed_float64s: Vec.new(),
+        packed_strings: Vec.new(),
+        packed_vector2s: Vec.new(),
+        packed_vector3s: Vec.new(),
+        packed_vector4s: Vec.new(),
+        packed_colors: Vec.new(),
+        names: StringNameTable.new(),
+        callables: Vec.new(),
+        objects: ObjectStore.new(),
+    }
+}
+
+pub fn ValueStore.intern_name(mut s: ValueStore, name: view GodotString) -> StringName {
+    s.names.intern(name)
+}
+
+pub fn ValueStore.string_name_text(s: view ValueStore, name: view StringName) -> GodotString {
+    s.names.text(name)
+}
+
+pub fn ValueStore.name_count(s: view ValueStore) -> u64 {
+    s.names.len()
+}
+
+pub fn ValueStore.callable_new_id(mut s: ValueStore, object: u64, method: StringName) -> u64 {
+    let id: u64 = s.callables.len()
+    s.callables.push(CallableSlot {
+        object,
+        method,
+        bound: Vec.new(),
+        unbound: 0u64,
+    })
+    id
+}
+
+pub fn ValueStore.callable_new(mut s: ValueStore, object: u64, method: StringName) -> Variant {
+    Variant.Callable { id: ValueStore.callable_new_id(mut s, object, method) }
+}
+
+pub fn ValueStore.callable_object(s: view ValueStore, id: u64) -> Option<u64> {
+    if id >= s.callables.len() {
+        return .None
+    }
+    .Some(s.callables[id].object)
+}
+
+pub fn ValueStore.callable_method(s: view ValueStore, id: u64) -> Option<StringName> {
+    if id >= s.callables.len() {
+        return .None
+    }
+    .Some(s.callables[id].method)
+}
+
+pub fn ValueStore.callable_bound_count(s: view ValueStore, id: u64) -> Option<u64> {
+    if id >= s.callables.len() {
+        return .None
+    }
+    .Some(s.callables[id].bound.len())
+}
+
+pub fn ValueStore.callable_unbound_count(s: view ValueStore, id: u64) -> Option<u64> {
+    if id >= s.callables.len() {
+        return .None
+    }
+    .Some(s.callables[id].unbound)
+}
+
+pub fn ValueStore.callable_bound_arguments(s: view ValueStore, id: u64) -> Option<Vec<Variant>> {
+    if id >= s.callables.len() {
+        return .None
+    }
+    .Some(s.callables[id].bound.clone())
+}
+
+pub fn ValueStore.callable_has_binds(s: view ValueStore, id: u64) -> bool {
+    if id >= s.callables.len() {
+        return false
+    }
+    s.callables[id].bound.len() > 0u64 || s.callables[id].unbound > 0u64
+}
+
+pub fn ValueStore.callable_bind(
+    mut s: ValueStore,
+    id: u64,
+    args: Vec<Variant>,
+) -> Option<Variant> {
+    if id >= s.callables.len() {
+        return .None
+    }
+    let old_unbound: u64 = s.callables[id].unbound
+    let consumed: u64 = if old_unbound < args.len() { old_unbound } else { args.len() }
+    let keep: u64 = args.len() - consumed
+    let bound: Vec<Variant> = args.slice(0u64, keep)
+    let old_bound: Vec<Variant> = s.callables[id].bound.clone()
+    for item in old_bound {
+        bound.push(item.clone())
+    }
+    let object: u64 = s.callables[id].object
+    let method: StringName = s.callables[id].method
+    let unbound: u64 = old_unbound - consumed
+    let new_id: u64 = s.callables.len()
+    s.callables.push(CallableSlot { object, method, bound, unbound })
+    .Some(Variant.Callable { id: new_id })
+}
+
+pub fn ValueStore.callable_unbind(
+    mut s: ValueStore,
+    id: u64,
+    argcount: u64,
+) -> Option<Variant> {
+    if id >= s.callables.len() || argcount == 0u64 {
+        return .None
+    }
+    let object: u64 = s.callables[id].object
+    let method: StringName = s.callables[id].method
+    let bound: Vec<Variant> = s.callables[id].bound.clone()
+    let unbound: u64 = s.callables[id].unbound + argcount
+    let new_id: u64 = s.callables.len()
+    s.callables.push(CallableSlot { object, method, bound, unbound })
+    .Some(Variant.Callable { id: new_id })
+}
+
+pub fn ValueStore.callable_apply_args(
+    s: view ValueStore,
+    id: u64,
+    args: Vec<Variant>,
+) -> Option<Vec<Variant>> {
+    if id >= s.callables.len() {
+        return .None
+    }
+    let bound: Vec<Variant> = s.callables[id].bound.clone()
+    let unbound: u64 = s.callables[id].unbound
+    if unbound > args.len() {
+        return .None
+    }
+    let keep: u64 = args.len() - unbound
+    let combined: Vec<Variant> = args.slice(0u64, keep)
+    for item in bound {
+        combined.push(item.clone())
+    }
+    .Some(combined)
+}
+
+pub fn ValueStore.callable_same_base(s: view ValueStore, a: u64, b: u64) -> bool {
+    if a >= s.callables.len() || b >= s.callables.len() {
+        return false
+    }
+    if s.callables[a].object != s.callables[b].object {
+        return false
+    }
+    StringName.is_same(s.callables[a].method, s.callables[b].method)
+}
+
+pub fn ValueStore.callable_is_valid(s: view ValueStore, id: u64) -> bool {
+    if id >= s.callables.len() {
+        return false
+    }
+    let target: u64 = s.callables[id].object
+    if !s.object_is_valid(target) {
+        return false
+    }
+    let .Some(class_name) = s.object_class_name(target) else {
+        return false
+    }
+    let method_text: str = s.string_name_text(s.callables[id].method).to_str_lossy()
+    if class_name == "ScenarioRecorder" {
+        return method_text == "record"
+    }
+    classdb_has_method(class_name, method_text)
+}
+
+priv fn clone_container_type(ct: view ContainerType) -> ContainerType {
+    ContainerType { builtin: ct.builtin, class_name: ct.class_name.clone() }
+}
+
+// --- Arrays ---
+
+pub fn ValueStore.array_new(mut s: ValueStore, move items: Vec<Variant>) -> Variant {
+    let id: u64 = s.arrays.len()
+    s.arrays.push(ArraySlot { items, element_type: ContainerType.untyped() })
+    Variant.Array { id }
+}
+
+pub fn ValueStore.array_new_typed(mut s: ValueStore, element_type: ContainerType) -> Variant {
+    let id: u64 = s.arrays.len()
+    s.arrays.push(ArraySlot { items: Vec.new(), element_type: clone_container_type(element_type) })
+    Variant.Array { id }
+}
+
+pub fn ValueStore.array_assign(mut s: ValueStore, id: u64, move items: Vec<Variant>) -> bool {
+    let ct: ContainerType = clone_container_type(s.arrays[id].element_type)
+    if ct.builtin != .Nil {
+        let converted: Vec<Variant> = Vec.new()
+        for i in 0..items.len() {
+            let item: Variant = items[i].clone()
+            match variant_convert_strict(mut s, item, ct) {
+                .Some(v) => converted.push(v),
+                .None => return false,
+            }
+        }
+        s.arrays[id].items = converted
+        return true
+    }
+    s.arrays[id].items = items
+    true
+}
+
+pub fn ValueStore.array_len(s: view ValueStore, id: u64) -> u64 {
+    s.arrays[id].items.len()
+}
+
+pub fn ValueStore.array_get(s: view ValueStore, id: u64, index: u64) -> Option<Variant> {
+    if index >= s.arrays[id].items.len() {
+        return .None
+    }
+    .Some(s.arrays[id].items[index].clone())
+}
+
+pub fn ValueStore.array_items(s: view ValueStore, id: u64) -> Vec<Variant> {
+    s.arrays[id].items.clone()
+}
+
+pub fn ValueStore.array_append(mut s: ValueStore, id: u64, value: Variant) -> () fails { Fault } {
+    let ct: ContainerType = clone_container_type(s.arrays[id].element_type)
+    let converted: Variant = match variant_convert_strict(mut s, value, ct) {
+        .Some(v) => v,
+        .None => fail Fault.new(
+            "container.type_mismatch",
+            "cannot convert value of type '${VariantType.name(Variant.type_of(value))}' into 'Array[${ContainerType.display(ct)}]'",
+            .Project,
+        ),
+    }
+    s.arrays[id].items.push(converted)
+}
+
+pub fn ValueStore.array_set(mut s: ValueStore, id: u64, index: u64, value: Variant) -> () fails { Fault } {
+    if index >= s.arrays[id].items.len() {
+        fail Fault.new("container.index_out_of_range", "Array index ${index} is out of range", .Project)
+    }
+    let ct: ContainerType = clone_container_type(s.arrays[id].element_type)
+    let converted: Variant = match variant_convert_strict(mut s, value, ct) {
+        .Some(v) => v,
+        .None => fail Fault.new(
+            "container.type_mismatch",
+            "cannot convert value of type '${VariantType.name(Variant.type_of(value))}' into 'Array[${ContainerType.display(ct)}]'",
+            .Project,
+        ),
+    }
+    s.arrays[id].items[index] = converted
+}
+
+pub fn ValueStore.array_clear(mut s: ValueStore, id: u64) {
+    s.arrays[id].items.clear()
+}
+
+pub fn ValueStore.array_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let items: Vec<Variant> = s.arrays[id].items.clone()
+    let ct: ContainerType = clone_container_type(s.arrays[id].element_type)
+    let new_id: u64 = s.arrays.len()
+    s.arrays.push(ArraySlot { items, element_type: ct })
+    Variant.Array { id: new_id }
+}
+
+pub fn ValueStore.array_element_type(s: view ValueStore, id: u64) -> ContainerType {
+    clone_container_type(s.arrays[id].element_type)
+}
+
+pub fn ValueStore.array_is_typed(s: view ValueStore, id: u64) -> bool {
+    s.arrays[id].element_type.builtin != .Nil
+}
+
+pub fn ValueStore.array_is_same_typed(s: view ValueStore, a: u64, b: u64) -> bool {
+    let ta: ContainerType = clone_container_type(s.arrays[a].element_type)
+    let tb: ContainerType = clone_container_type(s.arrays[b].element_type)
+    ta.builtin == tb.builtin && GodotString.equals(ta.class_name, tb.class_name)
+}
+
+// --- Dictionaries ---
+
+pub fn ValueStore.dict_new(mut s: ValueStore, move entries: Vec<DictEntry>) -> Variant {
+    let id: u64 = s.dicts.len()
+    s.dicts.push(DictSlot {
+        entries,
+        key_type: ContainerType.untyped(),
+        value_type: ContainerType.untyped(),
+    })
+    Variant.Dictionary { id }
+}
+
+pub fn ValueStore.dict_new_typed(
+    mut s: ValueStore,
+    key_type: ContainerType,
+    value_type: ContainerType,
+) -> Variant {
+    let id: u64 = s.dicts.len()
+    s.dicts.push(DictSlot {
+        entries: Vec.new(),
+        key_type: clone_container_type(key_type),
+        value_type: clone_container_type(value_type),
+    })
+    Variant.Dictionary { id }
+}
+
+pub fn ValueStore.dict_assign(mut s: ValueStore, id: u64, move entries: Vec<DictEntry>) -> bool {
+    let kt: ContainerType = clone_container_type(s.dicts[id].key_type)
+    let vt: ContainerType = clone_container_type(s.dicts[id].value_type)
+    let converted: Vec<DictEntry> = Vec.new()
+    for i in 0..entries.len() {
+        let key: Variant = entries[i].key.clone()
+        let value: Variant = entries[i].value.clone()
+        let new_key: Variant = match variant_convert_strict(mut s, key, kt) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let new_value: Variant = match variant_convert_strict(mut s, value, vt) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        // Replace an equal key in place so assignment keeps first-insertion ordering.
+        let found: Option<u64> = dict_find_key(converted, new_key, s)
+        match found {
+            .Some(index) => converted[index].value = new_value,
+            .None => converted.push(DictEntry { key: new_key, value: new_value }),
+        }
+    }
+    s.dicts[id].entries = converted
+    true
+}
+
+pub fn ValueStore.dict_len(s: view ValueStore, id: u64) -> u64 {
+    s.dicts[id].entries.len()
+}
+
+pub fn ValueStore.dict_get(s: view ValueStore, id: u64, key: view Variant) -> Option<Variant> {
+    let entries: Vec<DictEntry> = s.dicts[id].entries.clone()
+    for entry in entries {
+        if dict_key_matches(entry.key, key, s) {
+            return .Some(entry.value)
+        }
+    }
+    .None
+}
+
+pub fn ValueStore.dict_has(s: view ValueStore, id: u64, key: view Variant) -> bool {
+    s.dict_get(id, key) is .Some(_)
+}
+
+pub fn ValueStore.dict_entries(s: view ValueStore, id: u64) -> Vec<DictEntry> {
+    s.dicts[id].entries.clone()
+}
+
+pub fn ValueStore.dict_set(mut s: ValueStore, id: u64, key: Variant, value: Variant) -> () fails { Fault } {
+    let kt: ContainerType = clone_container_type(s.dicts[id].key_type)
+    let vt: ContainerType = clone_container_type(s.dicts[id].value_type)
+    let new_key: Variant = match variant_convert_strict(mut s, key, kt) {
+        .Some(v) => v,
+        .None => fail Fault.new(
+            "container.type_mismatch",
+            "cannot convert dictionary key of type '${VariantType.name(Variant.type_of(key))}' into '${ContainerType.display(kt)}'",
+            .Project,
+        ),
+    }
+    let new_value: Variant = match variant_convert_strict(mut s, value, vt) {
+        .Some(v) => v,
+        .None => fail Fault.new(
+            "container.type_mismatch",
+            "cannot convert dictionary value of type '${VariantType.name(Variant.type_of(value))}' into '${ContainerType.display(vt)}'",
+            .Project,
+        ),
+    }
+    let entries: Vec<DictEntry> = s.dicts[id].entries.clone()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if dict_key_matches(entries[i].key, new_key, s) {
+            entries[i].value = new_value
+            s.dicts[id].entries = entries
+            return
+        }
+        i += 1u64
+    }
+    entries.push(DictEntry { key: new_key, value: new_value })
+    s.dicts[id].entries = entries
+}
+
+pub fn ValueStore.dict_clear(mut s: ValueStore, id: u64) {
+    s.dicts[id].entries.clear()
+}
+
+pub fn ValueStore.dict_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let entries: Vec<DictEntry> = s.dicts[id].entries.clone()
+    let kt: ContainerType = clone_container_type(s.dicts[id].key_type)
+    let vt: ContainerType = clone_container_type(s.dicts[id].value_type)
+    let new_id: u64 = s.dicts.len()
+    s.dicts.push(DictSlot { entries, key_type: kt, value_type: vt })
+    Variant.Dictionary { id: new_id }
+}
+
+pub fn ValueStore.dict_key_type(s: view ValueStore, id: u64) -> ContainerType {
+    clone_container_type(s.dicts[id].key_type)
+}
+
+pub fn ValueStore.dict_value_type(s: view ValueStore, id: u64) -> ContainerType {
+    clone_container_type(s.dicts[id].value_type)
+}
+
+pub fn ValueStore.dict_is_typed_key(s: view ValueStore, id: u64) -> bool {
+    s.dicts[id].key_type.builtin != .Nil
+}
+
+pub fn ValueStore.dict_is_typed_value(s: view ValueStore, id: u64) -> bool {
+    s.dicts[id].value_type.builtin != .Nil
+}
+
+pub fn ValueStore.dict_is_typed(s: view ValueStore, id: u64) -> bool {
+    s.dict_is_typed_key(id) || s.dict_is_typed_value(id)
+}
+
+pub fn ValueStore.dict_is_same_typed(s: view ValueStore, a: u64, b: u64) -> bool {
+    let ka: ContainerType = clone_container_type(s.dicts[a].key_type)
+    let kb: ContainerType = clone_container_type(s.dicts[b].key_type)
+    let va: ContainerType = clone_container_type(s.dicts[a].value_type)
+    let vb: ContainerType = clone_container_type(s.dicts[b].value_type)
+    ka.builtin == kb.builtin && GodotString.equals(ka.class_name, kb.class_name)
+        && va.builtin == vb.builtin && GodotString.equals(va.class_name, vb.class_name)
+}
+
+priv fn dict_find_key(entries: view Vec<DictEntry>, key: view Variant, store: view ValueStore) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if dict_key_matches(entries[i].key, key, store) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// --- Packed arrays ---
+
+pub fn ValueStore.packed_byte_new(mut s: ValueStore, move data: Vec<u8>) -> Variant {
+    let id: u64 = s.packed_bytes.len()
+    s.packed_bytes.push(data)
+    Variant.PackedByteArray { id }
+}
+
+pub fn ValueStore.packed_byte_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_bytes[id].len()
+}
+
+pub fn ValueStore.packed_byte_get(s: view ValueStore, id: u64, index: u64) -> Option<u8> {
+    if index >= s.packed_bytes[id].len() {
+        return .None
+    }
+    .Some(s.packed_bytes[id][index])
+}
+
+pub fn ValueStore.packed_byte_set(mut s: ValueStore, id: u64, index: u64, value: u8) -> () fails { Fault } {
+    if index >= s.packed_bytes[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedByteArray index ${index} is out of range", .Project)
+    }
+    s.packed_bytes[id][index] = value
+}
+
+pub fn ValueStore.packed_byte_append(mut s: ValueStore, id: u64, value: u8) {
+    s.packed_bytes[id].push(value)
+}
+
+pub fn ValueStore.packed_byte_clear(mut s: ValueStore, id: u64) {
+    s.packed_bytes[id].clear()
+}
+
+pub fn ValueStore.packed_byte_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<u8> = s.packed_bytes[id].clone()
+    s.packed_byte_new(move copy)
+}
+
+pub fn ValueStore.packed_byte_items(s: view ValueStore, id: u64) -> Vec<u8> {
+    s.packed_bytes[id].clone()
+}
+
+pub fn ValueStore.packed_int32_new(mut s: ValueStore, move data: Vec<i32>) -> Variant {
+    let id: u64 = s.packed_int32s.len()
+    s.packed_int32s.push(data)
+    Variant.PackedInt32Array { id }
+}
+
+pub fn ValueStore.packed_int32_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_int32s[id].len()
+}
+
+pub fn ValueStore.packed_int32_get(s: view ValueStore, id: u64, index: u64) -> Option<i32> {
+    if index >= s.packed_int32s[id].len() {
+        return .None
+    }
+    .Some(s.packed_int32s[id][index])
+}
+
+pub fn ValueStore.packed_int32_set(mut s: ValueStore, id: u64, index: u64, value: i32) -> () fails { Fault } {
+    if index >= s.packed_int32s[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedInt32Array index ${index} is out of range", .Project)
+    }
+    s.packed_int32s[id][index] = value
+}
+
+pub fn ValueStore.packed_int32_append(mut s: ValueStore, id: u64, value: i32) {
+    s.packed_int32s[id].push(value)
+}
+
+pub fn ValueStore.packed_int32_clear(mut s: ValueStore, id: u64) {
+    s.packed_int32s[id].clear()
+}
+
+pub fn ValueStore.packed_int32_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<i32> = s.packed_int32s[id].clone()
+    s.packed_int32_new(move copy)
+}
+
+pub fn ValueStore.packed_int32_items(s: view ValueStore, id: u64) -> Vec<i32> {
+    s.packed_int32s[id].clone()
+}
+
+pub fn ValueStore.packed_int64_new(mut s: ValueStore, move data: Vec<i64>) -> Variant {
+    let id: u64 = s.packed_int64s.len()
+    s.packed_int64s.push(data)
+    Variant.PackedInt64Array { id }
+}
+
+pub fn ValueStore.packed_int64_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_int64s[id].len()
+}
+
+pub fn ValueStore.packed_int64_get(s: view ValueStore, id: u64, index: u64) -> Option<i64> {
+    if index >= s.packed_int64s[id].len() {
+        return .None
+    }
+    .Some(s.packed_int64s[id][index])
+}
+
+pub fn ValueStore.packed_int64_set(mut s: ValueStore, id: u64, index: u64, value: i64) -> () fails { Fault } {
+    if index >= s.packed_int64s[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedInt64Array index ${index} is out of range", .Project)
+    }
+    s.packed_int64s[id][index] = value
+}
+
+pub fn ValueStore.packed_int64_append(mut s: ValueStore, id: u64, value: i64) {
+    s.packed_int64s[id].push(value)
+}
+
+pub fn ValueStore.packed_int64_clear(mut s: ValueStore, id: u64) {
+    s.packed_int64s[id].clear()
+}
+
+pub fn ValueStore.packed_int64_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<i64> = s.packed_int64s[id].clone()
+    s.packed_int64_new(move copy)
+}
+
+pub fn ValueStore.packed_int64_items(s: view ValueStore, id: u64) -> Vec<i64> {
+    s.packed_int64s[id].clone()
+}
+
+pub fn ValueStore.packed_float32_new(mut s: ValueStore, move data: Vec<f32>) -> Variant {
+    let id: u64 = s.packed_float32s.len()
+    s.packed_float32s.push(data)
+    Variant.PackedFloat32Array { id }
+}
+
+pub fn ValueStore.packed_float32_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_float32s[id].len()
+}
+
+pub fn ValueStore.packed_float32_get(s: view ValueStore, id: u64, index: u64) -> Option<f32> {
+    if index >= s.packed_float32s[id].len() {
+        return .None
+    }
+    .Some(s.packed_float32s[id][index])
+}
+
+pub fn ValueStore.packed_float32_set(mut s: ValueStore, id: u64, index: u64, value: f32) -> () fails { Fault } {
+    if index >= s.packed_float32s[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedFloat32Array index ${index} is out of range", .Project)
+    }
+    s.packed_float32s[id][index] = value
+}
+
+pub fn ValueStore.packed_float32_append(mut s: ValueStore, id: u64, value: f32) {
+    s.packed_float32s[id].push(value)
+}
+
+pub fn ValueStore.packed_float32_clear(mut s: ValueStore, id: u64) {
+    s.packed_float32s[id].clear()
+}
+
+pub fn ValueStore.packed_float32_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<f32> = s.packed_float32s[id].clone()
+    s.packed_float32_new(move copy)
+}
+
+pub fn ValueStore.packed_float32_items(s: view ValueStore, id: u64) -> Vec<f32> {
+    s.packed_float32s[id].clone()
+}
+
+pub fn ValueStore.packed_float64_new(mut s: ValueStore, move data: Vec<f64>) -> Variant {
+    let id: u64 = s.packed_float64s.len()
+    s.packed_float64s.push(data)
+    Variant.PackedFloat64Array { id }
+}
+
+pub fn ValueStore.packed_float64_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_float64s[id].len()
+}
+
+pub fn ValueStore.packed_float64_get(s: view ValueStore, id: u64, index: u64) -> Option<f64> {
+    if index >= s.packed_float64s[id].len() {
+        return .None
+    }
+    .Some(s.packed_float64s[id][index])
+}
+
+pub fn ValueStore.packed_float64_set(mut s: ValueStore, id: u64, index: u64, value: f64) -> () fails { Fault } {
+    if index >= s.packed_float64s[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedFloat64Array index ${index} is out of range", .Project)
+    }
+    s.packed_float64s[id][index] = value
+}
+
+pub fn ValueStore.packed_float64_append(mut s: ValueStore, id: u64, value: f64) {
+    s.packed_float64s[id].push(value)
+}
+
+pub fn ValueStore.packed_float64_clear(mut s: ValueStore, id: u64) {
+    s.packed_float64s[id].clear()
+}
+
+pub fn ValueStore.packed_float64_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<f64> = s.packed_float64s[id].clone()
+    s.packed_float64_new(move copy)
+}
+
+pub fn ValueStore.packed_float64_items(s: view ValueStore, id: u64) -> Vec<f64> {
+    s.packed_float64s[id].clone()
+}
+
+pub fn ValueStore.packed_string_new(mut s: ValueStore, move data: Vec<GodotString>) -> Variant {
+    let id: u64 = s.packed_strings.len()
+    s.packed_strings.push(data)
+    Variant.PackedStringArray { id }
+}
+
+pub fn ValueStore.packed_string_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_strings[id].len()
+}
+
+pub fn ValueStore.packed_string_get(s: view ValueStore, id: u64, index: u64) -> Option<GodotString> {
+    if index >= s.packed_strings[id].len() {
+        return .None
+    }
+    .Some(s.packed_strings[id][index].clone())
+}
+
+pub fn ValueStore.packed_string_set(mut s: ValueStore, id: u64, index: u64, value: GodotString) -> () fails { Fault } {
+    if index >= s.packed_strings[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedStringArray index ${index} is out of range", .Project)
+    }
+    s.packed_strings[id][index] = value.clone()
+}
+
+pub fn ValueStore.packed_string_append(mut s: ValueStore, id: u64, value: GodotString) {
+    s.packed_strings[id].push(value.clone())
+}
+
+pub fn ValueStore.packed_string_clear(mut s: ValueStore, id: u64) {
+    s.packed_strings[id].clear()
+}
+
+pub fn ValueStore.packed_string_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<GodotString> = s.packed_strings[id].clone()
+    s.packed_string_new(move copy)
+}
+
+pub fn ValueStore.packed_string_items(s: view ValueStore, id: u64) -> Vec<GodotString> {
+    s.packed_strings[id].clone()
+}
+
+pub fn ValueStore.packed_vector2_new(mut s: ValueStore, move data: Vec<Vector2>) -> Variant {
+    let id: u64 = s.packed_vector2s.len()
+    s.packed_vector2s.push(data)
+    Variant.PackedVector2Array { id }
+}
+
+pub fn ValueStore.packed_vector2_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_vector2s[id].len()
+}
+
+pub fn ValueStore.packed_vector2_get(s: view ValueStore, id: u64, index: u64) -> Option<Vector2> {
+    if index >= s.packed_vector2s[id].len() {
+        return .None
+    }
+    .Some(s.packed_vector2s[id][index])
+}
+
+pub fn ValueStore.packed_vector2_set(mut s: ValueStore, id: u64, index: u64, value: Vector2) -> () fails { Fault } {
+    if index >= s.packed_vector2s[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedVector2Array index ${index} is out of range", .Project)
+    }
+    s.packed_vector2s[id][index] = value
+}
+
+pub fn ValueStore.packed_vector2_append(mut s: ValueStore, id: u64, value: Vector2) {
+    s.packed_vector2s[id].push(value)
+}
+
+pub fn ValueStore.packed_vector2_clear(mut s: ValueStore, id: u64) {
+    s.packed_vector2s[id].clear()
+}
+
+pub fn ValueStore.packed_vector2_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<Vector2> = s.packed_vector2s[id].clone()
+    s.packed_vector2_new(move copy)
+}
+
+pub fn ValueStore.packed_vector2_items(s: view ValueStore, id: u64) -> Vec<Vector2> {
+    s.packed_vector2s[id].clone()
+}
+
+pub fn ValueStore.packed_vector3_new(mut s: ValueStore, move data: Vec<Vector3>) -> Variant {
+    let id: u64 = s.packed_vector3s.len()
+    s.packed_vector3s.push(data)
+    Variant.PackedVector3Array { id }
+}
+
+pub fn ValueStore.packed_vector3_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_vector3s[id].len()
+}
+
+pub fn ValueStore.packed_vector3_get(s: view ValueStore, id: u64, index: u64) -> Option<Vector3> {
+    if index >= s.packed_vector3s[id].len() {
+        return .None
+    }
+    .Some(s.packed_vector3s[id][index])
+}
+
+pub fn ValueStore.packed_vector3_set(mut s: ValueStore, id: u64, index: u64, value: Vector3) -> () fails { Fault } {
+    if index >= s.packed_vector3s[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedVector3Array index ${index} is out of range", .Project)
+    }
+    s.packed_vector3s[id][index] = value
+}
+
+pub fn ValueStore.packed_vector3_append(mut s: ValueStore, id: u64, value: Vector3) {
+    s.packed_vector3s[id].push(value)
+}
+
+pub fn ValueStore.packed_vector3_clear(mut s: ValueStore, id: u64) {
+    s.packed_vector3s[id].clear()
+}
+
+pub fn ValueStore.packed_vector3_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<Vector3> = s.packed_vector3s[id].clone()
+    s.packed_vector3_new(move copy)
+}
+
+pub fn ValueStore.packed_vector3_items(s: view ValueStore, id: u64) -> Vec<Vector3> {
+    s.packed_vector3s[id].clone()
+}
+
+pub fn ValueStore.packed_vector4_new(mut s: ValueStore, move data: Vec<Vector4>) -> Variant {
+    let id: u64 = s.packed_vector4s.len()
+    s.packed_vector4s.push(data)
+    Variant.PackedVector4Array { id }
+}
+
+pub fn ValueStore.packed_vector4_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_vector4s[id].len()
+}
+
+pub fn ValueStore.packed_vector4_get(s: view ValueStore, id: u64, index: u64) -> Option<Vector4> {
+    if index >= s.packed_vector4s[id].len() {
+        return .None
+    }
+    .Some(s.packed_vector4s[id][index])
+}
+
+pub fn ValueStore.packed_vector4_set(mut s: ValueStore, id: u64, index: u64, value: Vector4) -> () fails { Fault } {
+    if index >= s.packed_vector4s[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedVector4Array index ${index} is out of range", .Project)
+    }
+    s.packed_vector4s[id][index] = value
+}
+
+pub fn ValueStore.packed_vector4_append(mut s: ValueStore, id: u64, value: Vector4) {
+    s.packed_vector4s[id].push(value)
+}
+
+pub fn ValueStore.packed_vector4_clear(mut s: ValueStore, id: u64) {
+    s.packed_vector4s[id].clear()
+}
+
+pub fn ValueStore.packed_vector4_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<Vector4> = s.packed_vector4s[id].clone()
+    s.packed_vector4_new(move copy)
+}
+
+pub fn ValueStore.packed_vector4_items(s: view ValueStore, id: u64) -> Vec<Vector4> {
+    s.packed_vector4s[id].clone()
+}
+
+pub fn ValueStore.packed_color_new(mut s: ValueStore, move data: Vec<Color>) -> Variant {
+    let id: u64 = s.packed_colors.len()
+    s.packed_colors.push(data)
+    Variant.PackedColorArray { id }
+}
+
+pub fn ValueStore.packed_color_len(s: view ValueStore, id: u64) -> u64 {
+    s.packed_colors[id].len()
+}
+
+pub fn ValueStore.packed_color_get(s: view ValueStore, id: u64, index: u64) -> Option<Color> {
+    if index >= s.packed_colors[id].len() {
+        return .None
+    }
+    .Some(s.packed_colors[id][index])
+}
+
+pub fn ValueStore.packed_color_set(mut s: ValueStore, id: u64, index: u64, value: Color) -> () fails { Fault } {
+    if index >= s.packed_colors[id].len() {
+        fail Fault.new("container.index_out_of_range", "PackedColorArray index ${index} is out of range", .Project)
+    }
+    s.packed_colors[id][index] = value
+}
+
+pub fn ValueStore.packed_color_append(mut s: ValueStore, id: u64, value: Color) {
+    s.packed_colors[id].push(value)
+}
+
+pub fn ValueStore.packed_color_clear(mut s: ValueStore, id: u64) {
+    s.packed_colors[id].clear()
+}
+
+pub fn ValueStore.packed_color_duplicate(mut s: ValueStore, id: u64) -> Variant {
+    let copy: Vec<Color> = s.packed_colors[id].clone()
+    s.packed_color_new(move copy)
+}
+
+pub fn ValueStore.packed_color_items(s: view ValueStore, id: u64) -> Vec<Color> {
+    s.packed_colors[id].clone()
+}

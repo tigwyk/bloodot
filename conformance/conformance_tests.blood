@@ -1,0 +1,297 @@
+namespace bloodot.conformance
+
+priv fn is_trace_v1(line: str) -> bool {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(line)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let version: Option<u64> = try {
+        parsed.get("v")?.as_u64()
+    } catch {
+        NotFound { .. } => .None,
+    }
+    version == .Some(1u64)
+}
+
+priv fn run_case(args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    let code: u8 = bloodot.runtime.run_cli(args.view_of())
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (code, out, err)
+}
+
+test "walking skeleton golden matches Bloodot and carries verified provenance" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let cases: Vec<Case> = load_cases()?
+        assert cases.len() >= 1u64
+        let golden_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("conformance/goldens")?
+        assert golden_entries.len() == cases.len()
+        for entry in golden_entries {
+            let golden_path: str = "conformance/goldens/${entry.name}"
+            let registered: bool = false
+            let g: u64 = 0u64
+            while g < cases.len() {
+                if cases[g].golden == golden_path {
+                    registered = true
+                }
+                g += 1u64
+            }
+            assert registered
+        }
+        for case in cases {
+            let golden_text: str = std.sys.Fs.read_text(case.golden)?
+            let golden: std.json.Value = std.json.Value.parse(golden_text)?
+            let schema: Option<u64> = golden.get("schema")?.as_u64()
+            assert schema == .Some(1u64)
+
+            assert golden_provenance_ok(golden)
+            let godot: std.json.Value = golden.get("godot")?
+            assert godot.get("reference_commit")?.as_str() == .Some(GODOT_REFERENCE_COMMIT)
+            assert godot.get("reference_version")?.as_str() == .Some(GODOT_REFERENCE_VERSION)
+            let oracle_version: Option<str> = godot.get("oracle_version")?.as_str()
+            match oracle_version {
+                .Some(version) => assert version.len() > 0u64,
+                .None => assert false,
+            }
+
+            let scenario_obj: std.json.Value = golden.get("scenario")?
+            assert scenario_obj.get("path")?.as_str() == .Some(case.scenario.clone())
+            match case.scene_override {
+                .Some(override_value) => {
+                    let override_scene: str = override_value.clone()
+                    assert scenario_obj.get("scene_override")?.as_str() == .Some(override_scene)
+                },
+                .None => (),
+            }
+            let scenario_hash: Option<str> = scenario_obj.get("blake3")?.as_str()
+            match scenario_hash {
+                .Some(hash) => assert hash == blake3_hex(case.scenario)?,
+                .None => assert false,
+            }
+
+            let fixture_obj: std.json.Value = golden.get("fixture")?
+            assert fixture_obj.get("path")?.as_str() == .Some(case.fixture.clone())
+            let golden_files: std.json.Value = fixture_obj.get("files")?
+            let recomputed_hashes: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+            assert golden_fixture_hashes_match(golden_files, recomputed_hashes)
+
+            let expected_lines: Vec<str> = trace_lines(golden)?
+            assert expected_lines.len() > 0u64
+            for line in expected_lines {
+                assert is_trace_v1(line)
+            }
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let cache_dir = std.r#test.TempDir.with_prefix("bloodot-cache")?
+            defer std.r#test.TempDir.close_quiet(move cache_dir)
+            let args: Vec<str> = Vec.new()
+            args.push("scenario")
+            args.push("--headless")
+            args.push("--path")
+            args.push(case.fixture.clone())
+            args.push("--scenario")
+            args.push(case.scenario.clone())
+            args.push("--cache-dir")
+            args.push(std.r#test.TempDir.path(cache_dir))
+            match case.scene_override {
+                .Some(override_value) => {
+                    let override_scene: str = override_value.clone()
+                    args.push("--scene")
+                    args.push(override_scene)
+                },
+                .None => (),
+            }
+            let result = run_case(args)?
+            assert result.0 == 0u8
+            assert result.2 == ""
+            assert trace_matches(expected_lines, result.1)
+            assert golden_fixture_hashes_match(golden_files, fixture_hashes(case.fixture)?)
+        }
+    }
+}
+
+test "lifecycle, processing, timer, and Node2D traces are deterministic across repeated runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let selected: Vec<str> = Vec.new()
+        selected.push("scene-tree-lifecycle")
+        selected.push("scene-tree-processing")
+        selected.push("timer-behavior")
+        selected.push("timer-modes")
+        selected.push("node2d-state")
+        let cases: Vec<Case> = load_cases()?
+        for case in cases {
+            let wanted: bool = false
+            for name in selected {
+                if name == case.name {
+                    wanted = true
+                }
+            }
+            if !wanted {
+                continue
+            }
+            let cache_one = std.r#test.TempDir.with_prefix("bloodot-cache")?
+            defer std.r#test.TempDir.close_quiet(move cache_one)
+            let args_one: Vec<str> = Vec.new()
+            args_one.push("scenario")
+            args_one.push("--headless")
+            args_one.push("--path")
+            args_one.push(case.fixture.clone())
+            args_one.push("--scenario")
+            args_one.push(case.scenario.clone())
+            args_one.push("--cache-dir")
+            args_one.push(std.r#test.TempDir.path(cache_one))
+            args_one.push("--fixed-fps")
+            args_one.push("60")
+            args_one.push("--seed")
+            args_one.push("12345")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let first = run_case(args_one)?
+
+            let cache_two = std.r#test.TempDir.with_prefix("bloodot-cache")?
+            defer std.r#test.TempDir.close_quiet(move cache_two)
+            let args_two: Vec<str> = Vec.new()
+            args_two.push("scenario")
+            args_two.push("--headless")
+            args_two.push("--path")
+            args_two.push(case.fixture.clone())
+            args_two.push("--scenario")
+            args_two.push(case.scenario.clone())
+            args_two.push("--cache-dir")
+            args_two.push(std.r#test.TempDir.path(cache_two))
+            args_two.push("--fixed-fps")
+            args_two.push("60")
+            args_two.push("--seed")
+            args_two.push("12345")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let second = run_case(args_two)?
+
+            assert first.0 == 0u8
+            assert second.0 == 0u8
+            assert first.2 == ""
+            assert second.2 == ""
+            assert first.1.len() > 0u64
+            assert first.1 == second.1
+        }
+    }
+}
+
+test "golden comparison detects tampered trace output" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<Case> = load_cases()?
+        let golden_text: str = std.sys.Fs.read_text(cases.get(0)?.golden)?
+        let golden: std.json.Value = std.json.Value.parse(golden_text)?
+        let expected_lines: Vec<str> = trace_lines(golden)?
+        let expected_text: str = trace_lines_text(expected_lines)
+        assert trace_matches(expected_lines, expected_text)
+        assert !trace_matches(expected_lines, "${expected_text}{\"v\":1,\"event\":\"tampered\"}\n")
+        assert !trace_matches(expected_lines, "")
+    }
+}
+
+test "golden provenance gate requires pinned commit and oracle version" {
+    let good: std.json.Value = std.json.Value.parse(
+        "{\"godot\":{\"reference_commit\":\"b729a56c899680fdc5093270d727c5c8f31479a9\",\"reference_version\":\"4.9.dev\",\"oracle_version\":\"4.9.dev.custom_build.b729a56c8\"}}",
+    )?
+    assert golden_provenance_ok(good)
+    let wrong_commit: std.json.Value = std.json.Value.parse(
+        "{\"godot\":{\"reference_commit\":\"0000000000000000000000000000000000000000\",\"reference_version\":\"4.9.dev\",\"oracle_version\":\"4.9.dev.custom_build.b729a56c8\"}}",
+    )?
+    assert !golden_provenance_ok(wrong_commit)
+    let wrong_version: std.json.Value = std.json.Value.parse(
+        "{\"godot\":{\"reference_commit\":\"b729a56c899680fdc5093270d727c5c8f31479a9\",\"reference_version\":\"4.8\",\"oracle_version\":\"4.9.dev.custom_build.b729a56c8\"}}",
+    )?
+    assert !golden_provenance_ok(wrong_version)
+    let wrong_oracle: std.json.Value = std.json.Value.parse(
+        "{\"godot\":{\"reference_commit\":\"b729a56c899680fdc5093270d727c5c8f31479a9\",\"reference_version\":\"4.9.dev\",\"oracle_version\":\"4.9.dev.custom_build.deadbeef\"}}",
+    )?
+    assert !golden_provenance_ok(wrong_oracle)
+    let missing_oracle: std.json.Value = std.json.Value.parse(
+        "{\"godot\":{\"reference_commit\":\"b729a56c899680fdc5093270d727c5c8f31479a9\",\"reference_version\":\"4.9.dev\"}}",
+    )?
+    assert !golden_provenance_ok(missing_oracle)
+    let missing_godot: std.json.Value = std.json.Value.parse("{}")?
+    assert !golden_provenance_ok(missing_godot)
+}
+
+test "pinned oracle version rejects mismatched binaries" {
+    assert oracle_version_matches_pin("4.9.dev.custom_build.b729a56c8")
+    assert !oracle_version_matches_pin("4.9.dev.custom_build.b729a56c8-dirty")
+    assert !oracle_version_matches_pin("4.9.dev.custom_build.deadbeef")
+    assert !oracle_version_matches_pin("4.8.stable")
+    assert !oracle_version_matches_pin("")
+}
+
+test "provenance manifest covers fixtures and derived reference data with matching digests" {
+    provide { std.sys.SystemFs } {
+        let manifest_text: str = std.sys.Fs.read_text("metadata/provenance_manifest.json")?
+        assert manifest_text == render_provenance()?
+        let manifest: std.json.Value = std.json.Value.parse(manifest_text)?
+        assert manifest.get("schema")?.as_u64() == .Some(1u64)
+        assert manifest.get("project")?.as_str() == .Some("bloodot")
+        assert manifest.get("license")?.as_str() == .Some("MIT")
+        assert manifest.get("license_file")?.as_str() == .Some("LICENSE")
+        assert manifest.get("third_party_notices")?.as_str() == .Some("THIRD_PARTY_NOTICES.md")
+        assert std.sys.Fs.read_text("LICENSE")?.len() > 0u64
+        assert std.sys.Fs.read_text("THIRD_PARTY_NOTICES.md")?.len() > 0u64
+        let upstream: std.json.Value = manifest.get("upstream")?
+        assert upstream.get("reference_commit")?.as_str() == .Some(GODOT_REFERENCE_COMMIT)
+        assert upstream.get("reference_version")?.as_str() == .Some(GODOT_REFERENCE_VERSION)
+        assert upstream.get("license")?.as_str() == .Some("MIT")
+        let oracle_opt: Option<str> = upstream.get("oracle_version")?.as_str()
+        assert oracle_opt == .Some(GODOT_ORACLE_VERSION)
+        let entries: std.json.Value = manifest.get("entries")?
+        match entries {
+            .List { items } => {
+                assert items.len() > 0u64
+                let fixture_files: u64 = fixture_hashes("fixtures")?.len()
+                let cases: Vec<Case> = load_cases()?
+                let fixture_count: u64 = 0u64
+                let golden_count: u64 = 0u64
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let entry = items.get(i)
+                    let path: Option<str> = entry.get("path")?.as_str()
+                    let kind: Option<str> = entry.get("kind")?.as_str()
+                    let origin: Option<str> = entry.get("origin")?.as_str()
+                    let license: Option<str> = entry.get("license")?.as_str()
+                    let digest: Option<str> = entry.get("blake3")?.as_str()
+                    let .Some(entry_path) = path else {
+                        assert false
+                        continue
+                    }
+                    assert license == .Some("MIT")
+                    assert digest == .Some(blake3_hex(entry_path)?)
+                    match kind {
+                        .Some(value) => {
+                            if value == "fixture" {
+                                assert origin == .Some("original")
+                                fixture_count += 1u64
+                            } else if value == "derived_reference_data" {
+                                assert origin == .Some("derived")
+                                assert entry.get("upstream_commit")?.as_str() == .Some(GODOT_REFERENCE_COMMIT)
+                                assert entry.get("upstream_version")?.as_str() == .Some(GODOT_REFERENCE_VERSION)
+                                let generator: Option<str> = entry.get("generator")?.as_str()
+                                match generator {
+                                    .Some(text) => assert text.len() > 0u64,
+                                    .None => assert false,
+                                }
+                                if entry_path.starts_with("conformance/goldens/") {
+                                    golden_count += 1u64
+                                }
+                            }
+                        },
+                        .None => assert false,
+                    }
+                    i += 1u64
+                }
+                assert fixture_count == fixture_files
+                assert golden_count == cases.len()
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
+        }
+    }
+}

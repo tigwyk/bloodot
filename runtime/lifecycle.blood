@@ -1,0 +1,1414 @@
+namespace bloodot.runtime
+
+/// Returns whether a node has any state record; each in-tree or detached node receives one when
+/// the tree is loaded or a probe node is created.
+priv fn node_state_index(state: view Execution, node_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.node_states.len() {
+        if state.node_states[i].node_id == node_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ensure_node_state(mut state: Execution, node_id: u64) -> u64 {
+    match node_state_index(state, node_id) {
+        .Some(index) => index,
+        .None => {
+            let index: u64 = state.node_states.len()
+            state.node_states.push(NodeState {
+                node_id,
+                process_mode: 0i64,
+                process_priority: 0i64,
+                physics_priority: 0i64,
+                processing: false,
+                physics_processing: false,
+                ready_notified: false,
+                ready_first: true,
+                probe_label: .None,
+            })
+            index
+        },
+    }
+}
+
+priv fn remove_node_states_for_ids(mut state: Execution, ids: view Vec<u64>) {
+    let kept: Vec<NodeState> = Vec.new()
+    for item in state.node_states {
+        let drop_it: bool = false
+        let s: u64 = 0u64
+        while s < ids.len() {
+            if ids[s] == item.node_id {
+                drop_it = true
+                break
+            }
+            s += 1u64
+        }
+        if !drop_it {
+            kept.push(item.clone())
+        }
+    }
+    state.node_states = kept
+}
+
+priv fn emit_probe_phase(mut state: Execution, node_id: u64, phase: str) {
+    let .Some(index) = node_state_index(state, node_id) else {
+        return
+    }
+    match state.node_states[index].probe_label {
+        .Some(label) => {
+            state.trace.push(probe_event(state.frames, label, phase))
+            state.trace.push("\n")
+        },
+        .None => (),
+    }
+}
+
+priv fn find_node_in_subtree(node: view bloodot.scene.Node, node_id: u64) -> Option<bloodot.scene.Node> {
+    if node.id == node_id {
+        return .Some(bloodot.scene.Node.duplicate(node))
+    }
+    for child in node.children {
+        match find_node_in_subtree(child, node_id) {
+            .Some(found) => return .Some(found),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn find_node_anywhere(state: view Execution, node_id: u64) -> Option<bloodot.scene.Node> {
+    if state.loaded {
+        match state.tree.find_node_by_id(node_id) {
+            .Some(node) => return .Some(node),
+            .None => (),
+        }
+    }
+    for entry in state.detached_nodes {
+        match find_node_in_subtree(entry.node, node_id) {
+            .Some(found) => return .Some(found),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn replace_node_in_subtree(
+    n: view bloodot.scene.Node,
+    node_id: u64,
+    updated: view bloodot.scene.Node,
+) -> Option<bloodot.scene.Node> {
+    if n.id == node_id {
+        return .Some(bloodot.scene.Node.duplicate(updated))
+    }
+    let kept: Vec<bloodot.scene.Node> = Vec.new()
+    let found: bool = false
+    for child in n.children {
+        if found {
+            kept.push(child.clone())
+        } else {
+            match replace_node_in_subtree(child, node_id, updated) {
+                .Some(changed) => {
+                    found = true
+                    kept.push(changed)
+                },
+                .None => kept.push(child.clone()),
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    let current: bloodot.scene.Node = bloodot.scene.Node.duplicate(n)
+    current.children = kept
+    .Some(current)
+}
+
+/// Installs updated node fields into the in-tree or detached tree, preserving parent/children.
+priv fn install_node_update(mut state: Execution, updated: view bloodot.scene.Node) -> bool {
+    if state.loaded && state.tree.find_node_by_id(updated.id) is .Some(_) {
+        return state.tree.update_node(updated.id, updated)
+    }
+    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
+    let kept: Vec<DetachedNode> = Vec.new()
+    let changed: bool = false
+    for entry in entries {
+        if entry.id == updated.id {
+            changed = true
+            kept.push(DetachedNode {
+                id: updated.id,
+                node: bloodot.scene.Node.duplicate(updated),
+            })
+        } else {
+            match replace_node_in_subtree(entry.node, updated.id, updated) {
+                .Some(root) => {
+                    changed = true
+                    kept.push(DetachedNode { id: root.id, node: root })
+                },
+                .None => kept.push(entry.clone()),
+            }
+        }
+    }
+    if changed {
+        state.detached_nodes = kept
+        true
+    } else {
+        false
+    }
+}
+
+priv fn find_parent_id_in_subtree(n: view bloodot.scene.Node, child_id: u64) -> Option<u64> {
+    for child in n.children {
+        if child.id == child_id {
+            return .Some(n.id)
+        }
+        match find_parent_id_in_subtree(child, child_id) {
+            .Some(parent_id) => return .Some(parent_id),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn node_parent_id_anywhere(state: view Execution, node_id: u64) -> Option<u64> {
+    if state.loaded && state.tree.find_node_by_id(node_id) is .Some(_) {
+        return state.tree.parent_id_by_id(node_id)
+    }
+    for entry in state.detached_nodes {
+        match find_parent_id_in_subtree(entry.node, node_id) {
+            .Some(parent_id) => return .Some(parent_id),
+            .None => (),
+        }
+    }
+    .None
+}
+
+/// Immediate CanvasItem parent transform for a Node2D, or None for root/top-level/non-Node2D parent.
+priv fn node2d_parent_matrix(state: view Execution, node: view bloodot.scene.Node) -> Option<bloodot.scene.Transform2DMat> {
+    if node.top_level {
+        return .None
+    }
+    let .Some(parent_id) = node_parent_id_anywhere(state, node.id) else {
+        return .None
+    }
+    let .Some(parent) = find_node_anywhere(state, parent_id) else {
+        return .None
+    }
+    if parent.class != "Node2D" {
+        return .None
+    }
+    .Some(node2d_global_matrix(state, parent))
+}
+
+priv fn node2d_global_matrix(state: view Execution, node: view bloodot.scene.Node) -> bloodot.scene.Transform2DMat {
+    bloodot.scene.node2d_global_transform(node, node2d_parent_matrix(state, node))
+}
+
+/// Derived CanvasItem parent visibility state (immediate parent CanvasItem, else viewport/root).
+priv fn canvas_parent_visible(state: view Execution, node_id: u64, node: view bloodot.scene.Node) -> bool {
+    if !state.loaded || state.tree.find_node_by_id(node_id) is .None {
+        return false
+    }
+    let _ = node
+    let .Some(parent_id) = state.tree.parent_id_by_id(node_id) else {
+        return true
+    }
+    let .Some(parent) = state.tree.find_node_by_id(parent_id) else {
+        return true
+    }
+    if parent.class != "Node2D" {
+        return true
+    }
+    canvas_visible_in_tree(state, parent_id)
+}
+
+priv fn canvas_visible_in_tree(state: view Execution, node_id: u64) -> bool {
+    if !state.loaded {
+        return false
+    }
+    let .Some(node) = state.tree.find_node_by_id(node_id) else {
+        return false
+    }
+    if node.class != "Node2D" {
+        return false
+    }
+    node.visible && canvas_parent_visible(state, node_id, node)
+}
+
+/// Emits CanvasItem visibility signals to direct children for a parent visibility transition.
+priv fn propagate_canvas_children(
+    mut state: Execution,
+    parent_id: u64,
+    parent_visible: bool,
+) fails { bloodot.core.Fault } {
+    let .Some(parent) = state.tree.find_node_by_id(parent_id) else {
+        return
+    }
+    let child_ids: Vec<u64> = Vec.new()
+    for child in parent.children {
+        child_ids.push(child.id)
+    }
+    for child_id in child_ids {
+        let .Some(child) = state.tree.find_node_by_id(child_id) else {
+            continue
+        }
+        if child.class != "Node2D" || !child.visible {
+            continue
+        }
+        emit_node_signal_ensured(mut state, child_id, "visibility_changed", Vec.new())?
+        if !parent_visible {
+            emit_node_signal_ensured(mut state, child_id, "hidden", Vec.new())?
+        }
+        propagate_canvas_children(mut state, child_id, parent_visible)?
+    }
+}
+
+/// Updates a Node2D `visible` property with Godot {@code visibility_changed}/{@code hidden}
+/// signaling and CanvasItem child propagation. Returns whether the value changed.
+priv fn set_node_visible(
+    mut state: Execution,
+    node_id: u64,
+    value: bool,
+) -> bool fails { bloodot.core.Fault } {
+    let .Some(node) = find_node_anywhere(state, node_id) else {
+        return false
+    }
+    if node.visible == value {
+        return false
+    }
+    let parent_visible: bool = canvas_parent_visible(state, node_id, node)
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    updated.visible = value
+    let _ = install_node_update(mut state, updated)
+    if !parent_visible {
+        emit_node_signal_ensured(mut state, node_id, "visibility_changed", Vec.new())?
+        return true
+    }
+    emit_node_signal_ensured(mut state, node_id, "visibility_changed", Vec.new())?
+    if !value {
+        emit_node_signal_ensured(mut state, node_id, "hidden", Vec.new())?
+    }
+    propagate_canvas_children(mut state, node_id, value)?
+    true
+}
+
+priv fn emit_enter_visibility(mut state: Execution, node: view bloodot.scene.Node) fails { bloodot.core.Fault } {
+    if node.class != "Node2D" || !node.visible {
+        return
+    }
+    if canvas_parent_visible(state, node.id, node) {
+        emit_node_signal_ensured(mut state, node.id, "visibility_changed", Vec.new())?
+    }
+}
+
+priv fn collect_subtree_ids(node: view bloodot.scene.Node, mut out: Vec<u64>) {
+    out.push(node.id)
+    for child in node.children {
+        collect_subtree_ids(child, mut out)
+    }
+}
+
+priv fn collect_subtree_paths(
+    node: view bloodot.scene.Node,
+    prefix: str,
+    mut out: Vec<str>,
+) {
+    out.push(prefix.clone())
+    for child in node.children {
+        collect_subtree_paths(child, "${prefix}/${child.name}", mut out)
+    }
+}
+
+priv fn node_handle_for_id(state: view Execution, node_id: u64) -> Option<u64> {
+    for handle in state.node_handles {
+        if state.store.object_is_valid(handle)
+            && state.store.object_node_id(handle) == .Some(node_id)
+        {
+            return .Some(handle)
+        }
+    }
+    .None
+}
+
+priv fn ensure_node_handle_for_node(
+    mut state: Execution,
+    node: view bloodot.scene.Node,
+    path: Option<str>,
+) -> u64 {
+    match node_handle_for_id(state, node.id) {
+        .Some(handle) => {
+            match path {
+                .Some(text) => {
+                    let _ = state.store.object_set_node_path(handle, text)
+                },
+                .None => {
+                    let _ = state.store.object_clear_node_path(handle)
+                },
+            }
+            handle
+        },
+        .None => {
+            let handle: u64 = state.store.object_new_node_id(node.class, node.id, path)
+            state.node_handles.push(handle)
+            handle
+        },
+    }
+}
+
+priv fn update_node_handle_paths(mut state: Execution, old_path: str, new_path: str) {
+    let handles: Vec<u64> = state.node_handles.clone()
+    for handle in handles {
+        if !state.store.object_is_valid(handle) {
+            continue
+        }
+        match state.store.object_node_path(handle) {
+            .Some(handle_path) => {
+                if handle_path == old_path {
+                    let _ = state.store.object_set_node_path(handle, new_path)
+                } else if handle_path.starts_with("${old_path}/") {
+                    let suffix: str = handle_path[old_path.len()..].clone()
+                    let _ = state.store.object_set_node_path(handle, "${new_path}${suffix}")
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn update_handle_path_for_id(mut state: Execution, node_id: u64, path: Option<str>) {
+    let handles: Vec<u64> = state.node_handles.clone()
+    for handle in handles {
+        if !state.store.object_is_valid(handle) {
+            continue
+        }
+        if state.store.object_node_id(handle) != .Some(node_id) {
+            continue
+        }
+        match path {
+            .Some(text) => {
+                let _ = state.store.object_set_node_path(handle, text)
+            },
+            .None => {
+                let _ = state.store.object_clear_node_path(handle)
+            },
+        }
+    }
+}
+
+priv fn refresh_subtree_handle_paths(
+    mut state: Execution,
+    node: view bloodot.scene.Node,
+    prefix: Option<str>,
+) {
+    update_handle_path_for_id(mut state, node.id, prefix)
+    for child in node.children {
+        let child_prefix: Option<str> = match prefix {
+            .Some(text) => .Some("${text}/${child.name}"),
+            .None => .None,
+        }
+        refresh_subtree_handle_paths(mut state, child, child_prefix)
+    }
+}
+
+priv fn release_node_handles(mut state: Execution) {
+    let handles: Vec<u64> = state.node_handles.clone()
+    for handle in handles {
+        if state.store.object_is_valid(handle) {
+            let _ = state.store.object_free_nonrefcounted(handle)
+        }
+    }
+    state.node_handles.clear()
+    state.pending_free.clear()
+}
+
+priv fn ensure_node_handle(mut state: Execution, path: str) -> u64 fails { bloodot.core.Fault } {
+    let .Some(node) = lookup_node(state, path) else {
+        fail bloodot.core.Fault.new(
+            "scenario.target_not_found",
+            "node target '$path' was not found",
+            .Project,
+        )
+    }
+    ensure_node_handle_for_node(mut state, node, .Some(path.clone()))
+}
+
+priv fn node_object_variant(mut state: Execution, path: str) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let handle: u64 = ensure_node_handle(mut state, path)?
+    bloodot.core.Variant.from_object(handle)
+}
+
+priv fn node_object_variant_by_id(
+    mut state: Execution,
+    node_id: u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let .Some(node) = find_node_anywhere(state, node_id) else {
+        fail bloodot.core.Fault.new(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        )
+    }
+    let path: Option<str> = if state.loaded {
+        state.tree.node_path_by_id(node_id)
+    } else {
+        .None
+    }
+    let handle: u64 = ensure_node_handle_for_node(mut state, node, path)
+    bloodot.core.Variant.from_object(handle)
+}
+
+priv fn release_node_values(
+    mut store: bloodot.core.ValueStore,
+    node: view bloodot.scene.Node,
+) {
+    let metas: Vec<bloodot.scene.NodeMetadata> = node.meta_entries()
+    for entry in metas {
+        store.release_value_objects(entry.value)
+    }
+    let connections: Vec<bloodot.scene.NodeConnection> = node.connections.clone()
+    for conn in connections {
+        for bind in conn.binds {
+            store.release_value_objects(bind)
+        }
+    }
+    for child in node.children {
+        release_node_values(mut store, child)
+    }
+}
+
+priv fn release_tree_metadata(mut state: Execution) {
+    if state.loaded {
+        let entries: Vec<bloodot.scene.NodeMetadata> = state.tree.root_meta_entries()
+        for entry in entries {
+            state.store.release_value_objects(entry.value)
+        }
+        let binds: Vec<bloodot.core.Variant> = state.tree.root_connection_binds()
+        for bind in binds {
+            state.store.release_value_objects(bind)
+        }
+    }
+    let detached: Vec<DetachedNode> = state.detached_nodes.clone()
+    for entry in detached {
+        release_node_values(mut state.store, entry.node)
+    }
+    state.detached_nodes.clear()
+    state.node_states.clear()
+    release_node_handles(mut state)
+}
+
+priv fn emit_tree_signal(
+    mut state: Execution,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+) fails { bloodot.core.Fault } {
+    let _ = emit_signal_on(mut state, state.tree_handle, signal, args)?
+}
+
+priv fn emit_node_signal(
+    mut state: Execution,
+    node_id: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+) fails { bloodot.core.Fault } {
+    let .Some(handle) = node_handle_for_id(state, node_id) else {
+        return
+    }
+    if !state.store.object_is_valid(handle) {
+        return
+    }
+    let _ = emit_signal_on(mut state, handle, signal, args)?
+}
+
+priv fn ensure_node_signal_handle(
+    mut state: Execution,
+    node_id: u64,
+) -> Option<u64> {
+    match node_handle_for_id(state, node_id) {
+        .Some(handle) => {
+            if state.store.object_is_valid(handle) {
+                return .Some(handle)
+            }
+        },
+        .None => (),
+    }
+    let .Some(node) = find_node_anywhere(state, node_id) else {
+        return .None
+    }
+    let path: Option<str> = if state.loaded {
+        state.tree.node_path_by_id(node_id)
+    } else {
+        .None
+    }
+    .Some(ensure_node_handle_for_node(mut state, node, path))
+}
+
+priv fn emit_node_signal_ensured(
+    mut state: Execution,
+    node_id: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+) fails { bloodot.core.Fault } {
+    let .Some(handle) = ensure_node_signal_handle(mut state, node_id) else {
+        return
+    }
+    let _ = emit_signal_on(mut state, handle, signal, args)?
+}
+
+priv fn node_handle_arg(mut state: Execution, node_id: u64) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    node_object_variant_by_id(mut state, node_id)?
+}
+
+priv fn node_state_value(state: view Execution, node_id: u64) -> NodeState {
+    match node_state_index(state, node_id) {
+        .Some(index) => state.node_states[index].clone(),
+        .None => NodeState {
+            node_id,
+            process_mode: 0i64,
+            process_priority: 0i64,
+            physics_priority: 0i64,
+            processing: false,
+            physics_processing: false,
+            ready_notified: false,
+            ready_first: true,
+            probe_label: .None,
+        },
+    }
+}
+
+priv fn set_node_ready_flags(
+    mut state: Execution,
+    node_id: u64,
+    ready_notified: bool,
+    ready_first: Option<bool>,
+) {
+    let index: u64 = ensure_node_state(mut state, node_id)
+    state.node_states[index].ready_notified = ready_notified
+    match ready_first {
+        .Some(flag) => state.node_states[index].ready_first = flag,
+        .None => (),
+    }
+}
+
+priv fn set_node_processing(
+    mut state: Execution,
+    node_id: u64,
+    processing: Option<bool>,
+    physics_processing: Option<bool>,
+) {
+    let index: u64 = ensure_node_state(mut state, node_id)
+    match processing {
+        .Some(flag) => state.node_states[index].processing = flag,
+        .None => (),
+    }
+    match physics_processing {
+        .Some(flag) => state.node_states[index].physics_processing = flag,
+        .None => (),
+    }
+}
+
+priv fn set_node_process_mode(mut state: Execution, node_id: u64, mode: i64) {
+    let index: u64 = ensure_node_state(mut state, node_id)
+    state.node_states[index].process_mode = mode
+}
+
+priv fn set_node_process_priority(mut state: Execution, node_id: u64, priority: i64) {
+    let index: u64 = ensure_node_state(mut state, node_id)
+    state.node_states[index].process_priority = priority
+}
+
+priv fn set_node_physics_priority(mut state: Execution, node_id: u64, priority: i64) {
+    let index: u64 = ensure_node_state(mut state, node_id)
+    state.node_states[index].physics_priority = priority
+}
+
+priv fn effective_process_mode(state: view Execution, node_id: u64) -> i64 {
+    let current: NodeState = node_state_value(state, node_id)
+    if current.process_mode != 0i64 {
+        return current.process_mode
+    }
+    if !state.loaded {
+        return 1i64
+    }
+    match state.tree.parent_id_by_id(node_id) {
+        .Some(parent_id) => effective_process_mode(state, parent_id),
+        .None => 1i64,
+    }
+}
+
+priv fn node_can_process(state: view Execution, node_id: u64) -> bool {
+    if !state.loaded || state.tree.find_node_by_id(node_id) is .None {
+        return false
+    }
+    let mode: i64 = effective_process_mode(state, node_id)
+    if mode == 4i64 {
+        return false
+    }
+    if mode == 3i64 {
+        return true
+    }
+    if state.tree.is_paused() {
+        return mode == 2i64
+    }
+    mode == 1i64
+}
+
+priv fn emit_enter_subtree(
+    mut state: Execution,
+    node: bloodot.scene.Node,
+    parent_id: Option<u64>,
+) fails { bloodot.core.Fault } {
+    emit_probe_phase(mut state, node.id, "enter_tree")
+    emit_enter_visibility(mut state, node)?
+    emit_node_signal_ensured(mut state, node.id, "tree_entered", Vec.new())?
+    let node_arg: bloodot.core.Variant = node_handle_arg(mut state, node.id)?
+    emit_tree_signal(mut state, "node_added", vec_new_variant(node_arg))?
+    match parent_id {
+        .Some(pid) => {
+            emit_node_signal_ensured(mut state, pid, "child_entered_tree", vec_new_variant(node_arg))?
+        },
+        .None => (),
+    }
+    for child in node.children {
+        emit_enter_subtree(mut state, child, .Some(node.id))?
+    }
+}
+
+priv fn vec_new_variant(value: bloodot.core.Variant) -> Vec<bloodot.core.Variant> {
+    let args: Vec<bloodot.core.Variant> = Vec.new()
+    args.push(value.clone())
+    args
+}
+
+priv fn emit_ready_subtree(
+    mut state: Execution,
+    node: bloodot.scene.Node,
+) fails { bloodot.core.Fault } {
+    set_node_ready_flags(mut state, node.id, true, .None)
+    for child in node.children {
+        emit_ready_subtree(mut state, child)?
+    }
+    emit_probe_phase(mut state, node.id, "post_enter_tree")
+    let current: NodeState = node_state_value(state, node.id)
+    if current.ready_first {
+        set_node_ready_flags(mut state, node.id, true, .Some(false))
+        emit_probe_phase(mut state, node.id, "ready")
+        if node.class == "Timer" {
+            let .Some(fresh) = find_node_anywhere(state, node.id) else {
+                return
+            }
+            if fresh.timer_autostart {
+                let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(fresh)
+                updated.timer_start(-1.0)
+                updated.timer_autostart = false
+                let _ = install_node_update(mut state, updated)
+            }
+        }
+        emit_node_signal_ensured(mut state, node.id, "ready", Vec.new())?
+    }
+}
+
+priv fn emit_enter_ready_subtree(
+    mut state: Execution,
+    node: bloodot.scene.Node,
+    parent_id: Option<u64>,
+    parent_ready: bool,
+) fails { bloodot.core.Fault } {
+    emit_probe_phase(mut state, node.id, "parented")
+    emit_enter_subtree(mut state, node, parent_id)?
+    if parent_ready {
+        emit_ready_subtree(mut state, node)?
+    }
+    emit_tree_signal(mut state, "tree_changed", Vec.new())?
+}
+
+priv fn start_tree_lifecycle(mut state: Execution) fails { bloodot.core.Fault } {
+    let root_id: u64 = state.tree.root_id()
+    let .Some(root) = state.tree.find_node_by_id(root_id) else {
+        return
+    }
+    let ids: Vec<u64> = state.tree.node_ids_preorder()
+    for id in ids {
+        let _ = ensure_node_state(mut state, id)
+    }
+    emit_enter_subtree(mut state, root, .None)?
+    emit_ready_subtree(mut state, root)?
+    emit_tree_signal(mut state, "tree_changed", Vec.new())?
+}
+
+priv fn emit_exit_pre_subtree(
+    mut state: Execution,
+    node: bloodot.scene.Node,
+    parent_id: Option<u64>,
+) fails { bloodot.core.Fault } {
+    let children: Vec<bloodot.scene.Node> = node.children.clone()
+    let count: u64 = children.len()
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        emit_exit_pre_subtree(mut state, children[i].clone(), .Some(node.id))?
+    }
+    emit_probe_phase(mut state, node.id, "exit_tree")
+    emit_node_signal_ensured(mut state, node.id, "tree_exiting", Vec.new())?
+    let node_arg: bloodot.core.Variant = node_handle_arg(mut state, node.id)?
+    emit_tree_signal(mut state, "node_removed", vec_new_variant(node_arg))?
+    match parent_id {
+        .Some(pid) => {
+            emit_node_signal_ensured(mut state, pid, "child_exiting_tree", vec_new_variant(node_arg))?
+        },
+        .None => (),
+    }
+    emit_tree_signal(mut state, "tree_changed", Vec.new())?
+    set_node_ready_flags(mut state, node.id, false, .None)
+}
+
+priv fn emit_exit_post_subtree(
+    mut state: Execution,
+    node: bloodot.scene.Node,
+) fails { bloodot.core.Fault } {
+    let children: Vec<bloodot.scene.Node> = node.children.clone()
+    let count: u64 = children.len()
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        emit_exit_post_subtree(mut state, children[i].clone())?
+    }
+    emit_node_signal_ensured(mut state, node.id, "tree_exited", Vec.new())?
+}
+
+priv fn clean_owners_outside_subtree(
+    node: bloodot.scene.Node,
+    ids: view Vec<u64>,
+) -> bloodot.scene.Node {
+    let out: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    match out.owner {
+        .Some(owner_id) => {
+            let inside: bool = false
+            let s: u64 = 0u64
+            while s < ids.len() {
+                if ids[s] == owner_id {
+                    inside = true
+                    break
+                }
+                s += 1u64
+            }
+            if !inside {
+                out.owner = .None
+            }
+        },
+        .None => (),
+    }
+    let kept: Vec<bloodot.scene.Node> = Vec.new()
+    let child_index: u64 = 0u64
+    while child_index < out.children.len() {
+        kept.push(clean_owners_outside_subtree(out.children[child_index].clone(), ids))
+        child_index += 1u64
+    }
+    out.children = kept
+    out
+}
+
+/// Detaches a node subtree from the tree with full exit signal ordering. The detached subtree is
+/// returned so callers can drop it (free) or immediately reattach it (reparent).
+priv fn detach_node_with_lifecycle(
+    mut state: Execution,
+    node_id: u64,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    let .Some(node) = state.tree.find_node_by_id(node_id) else {
+        return .None
+    }
+    let .Some(parent_id) = state.tree.parent_id_by_id(node_id) else {
+        fail tree_invalid_fault("the scene tree root cannot be removed")
+    }
+    emit_exit_pre_subtree(mut state, node, .Some(parent_id))?
+    let .Some((detached_parent, detached)) = state.tree.detach_node_by_id(node_id) else {
+        return .None
+    }
+    let _ = detached_parent
+    let ids: Vec<u64> = Vec.new()
+    collect_subtree_ids(detached, mut ids)
+    refresh_subtree_handle_paths(mut state, detached, .None)
+    emit_tree_signal(mut state, "tree_changed", Vec.new())?
+    emit_probe_phase(mut state, detached.id, "unparented")
+    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
+    let cleaned: bloodot.scene.Node = clean_owners_outside_subtree(detached, ids)
+    emit_exit_post_subtree(mut state, cleaned)?
+    state.detached_nodes.push(DetachedNode { id: cleaned.id, node: cleaned.clone() })
+    .Some(cleaned)
+}
+
+priv fn tree_invalid_fault(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("scenario.tree_invalid", message, .Project)
+}
+
+priv fn extract_detached_node(mut state: Execution, node_id: u64) -> Option<bloodot.scene.Node> {
+    let kept: Vec<DetachedNode> = Vec.new()
+    let found: Option<bloodot.scene.Node> = .None
+    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
+    for entry in entries {
+        if found.is_some() {
+            kept.push(entry.clone())
+        } else if entry.id == node_id {
+            found = .Some(entry.node)
+        } else {
+            let pruned: bloodot.scene.Node = bloodot.scene.Node.duplicate(entry.node)
+            match detach_subtree_in_node(pruned, node_id) {
+                .Some((remaining, extracted)) => {
+                    found = .Some(extracted)
+                    kept.push(DetachedNode { id: remaining.id, node: remaining })
+                },
+                .None => kept.push(entry.clone()),
+            }
+        }
+    }
+    state.detached_nodes = kept
+    found
+}
+
+priv fn detach_subtree_in_node(
+    n: bloodot.scene.Node,
+    node_id: u64,
+) -> Option<(bloodot.scene.Node, bloodot.scene.Node)> {
+    let kept: Vec<bloodot.scene.Node> = Vec.new()
+    let removed: Option<bloodot.scene.Node> = .None
+    for child in n.children {
+        if removed.is_none() && child.id == node_id {
+            removed = .Some(child.clone())
+        } else if removed.is_none() {
+            match detach_subtree_in_node(child, node_id) {
+                .Some((remaining, extracted)) => {
+                    removed = .Some(extracted)
+                    kept.push(remaining)
+                },
+                .None => kept.push(child.clone()),
+            }
+        } else {
+            kept.push(child.clone())
+        }
+    }
+    let .Some(extracted) = removed else {
+        return .None
+    }
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(n)
+    updated.children = kept
+    .Some((updated, extracted))
+}
+
+/// Attaches a detached subtree below an in-tree parent with full enter/ready ordering.
+priv fn attach_node_with_lifecycle(
+    mut state: Execution,
+    parent_id: u64,
+    node: bloodot.scene.Node,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    if state.tree.find_node_by_id(parent_id) is .None {
+        return .None
+    }
+    let .Some(attached) = state.tree.add_child_node(parent_id, node) else {
+        return .None
+    }
+    match state.tree.node_path_by_id(attached.id) {
+        .Some(path) => refresh_subtree_handle_paths(mut state, attached, .Some(path)),
+        .None => refresh_subtree_handle_paths(mut state, attached, .None),
+    }
+    let ids: Vec<u64> = Vec.new()
+    collect_subtree_ids(attached, mut ids)
+    for id in ids {
+        let _ = ensure_node_state(mut state, id)
+    }
+    let parent_state: NodeState = node_state_value(state, parent_id)
+    emit_enter_ready_subtree(mut state, attached, .Some(parent_id), parent_state.ready_notified)?
+    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
+    .Some(attached)
+}
+
+/// Creates a new node attached to an in-tree parent with lifecycle events (used by probes).
+priv fn create_node_with_lifecycle(
+    mut state: Execution,
+    parent_id: u64,
+    node: bloodot.scene.Node,
+    probe_label: Option<str>,
+    processing: bool,
+    physics_processing: bool,
+    process_mode: Option<i64>,
+    process_priority: Option<i64>,
+    physics_priority: Option<i64>,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    if state.tree.find_node_by_id(parent_id) is .None {
+        return .None
+    }
+    let _ = ensure_node_state(mut state, node.id)
+    let index: u64 = ensure_node_state(mut state, node.id)
+    state.node_states[index].probe_label = probe_label.clone()
+    state.node_states[index].processing = processing
+    state.node_states[index].physics_processing = physics_processing
+    match process_mode {
+        .Some(value) => state.node_states[index].process_mode = value,
+        .None => (),
+    }
+    match process_priority {
+        .Some(value) => state.node_states[index].process_priority = value,
+        .None => (),
+    }
+    match physics_priority {
+        .Some(value) => state.node_states[index].physics_priority = value,
+        .None => (),
+    }
+    attach_node_with_lifecycle(mut state, parent_id, node)?
+}
+
+priv fn invalidate_subtree_handles(mut state: Execution, ids: view Vec<u64>) {
+    let kept: Vec<u64> = Vec.new()
+    let handles: Vec<u64> = state.node_handles.clone()
+    for handle in handles {
+        if !state.store.object_is_valid(handle) {
+            continue
+        }
+        let node_id: Option<u64> = state.store.object_node_id(handle)
+        let matched: bool = false
+        match node_id {
+            .Some(id) => {
+                let s: u64 = 0u64
+                while s < ids.len() {
+                    if ids[s] == id {
+                        matched = true
+                        break
+                    }
+                    s += 1u64
+                }
+            },
+            .None => (),
+        }
+        if matched {
+            let _ = state.store.object_free_nonrefcounted(handle)
+        } else {
+            kept.push(handle)
+        }
+    }
+    state.node_handles = kept
+}
+
+priv fn destroy_detached_child(
+    mut state: Execution,
+    child: bloodot.scene.Node,
+    parent_id: u64,
+) fails { bloodot.core.Fault } {
+    emit_probe_phase(mut state, child.id, "predelete")
+    emit_probe_phase(mut state, child.id, "unparented")
+    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
+    let children: Vec<bloodot.scene.Node> = child.children.clone()
+    let count: u64 = children.len()
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        destroy_detached_child(mut state, children[i].clone(), child.id)?
+    }
+}
+
+priv fn free_detached_root(mut state: Execution, root: bloodot.scene.Node, predelete_emitted: bool) fails { bloodot.core.Fault } {
+    let ids: Vec<u64> = Vec.new()
+    collect_subtree_ids(root, mut ids)
+    if !predelete_emitted {
+        emit_probe_phase(mut state, root.id, "predelete")
+    }
+    let children: Vec<bloodot.scene.Node> = root.children.clone()
+    let count: u64 = children.len()
+    let i: u64 = count
+    while i > 0u64 {
+        i -= 1u64
+        destroy_detached_child(mut state, children[i].clone(), root.id)?
+    }
+    invalidate_subtree_handles(mut state, ids)
+    remove_node_states_for_ids(mut state, ids)
+    release_node_values(mut state.store, root)
+}
+
+/// Frees an in-tree or detached node subtree immediately with Godot's predelete/exit ordering.
+priv fn free_node_by_id(mut state: Execution, node_id: u64) -> bool fails { bloodot.core.Fault } {
+    if state.loaded && state.tree.find_node_by_id(node_id) is .Some(_) {
+        emit_probe_phase(mut state, node_id, "predelete")
+        if node_id == state.tree.root_id() {
+            let .Some(root_node) = state.tree.find_node_by_id(node_id) else {
+                return false
+            }
+            emit_exit_pre_subtree(mut state, root_node, .None)?
+            let path: str = state.tree.root_path()
+            let .Some(removed) = state.tree.remove_node(path) else {
+                return false
+            }
+            refresh_subtree_handle_paths(mut state, removed, .None)
+            emit_exit_post_subtree(mut state, removed)?
+            free_detached_root(mut state, removed, true)?
+            return true
+        }
+        let .Some(detached) = detach_node_with_lifecycle(mut state, node_id)? else {
+            return false
+        }
+        let _ = extract_detached_node(mut state, detached.id)
+        free_detached_root(mut state, detached, true)?
+        return true
+    }
+    match extract_detached_node(mut state, node_id) {
+        .Some(orphan) => {
+            free_detached_root(mut state, orphan, false)?
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn queue_free_node_by_id(mut state: Execution, handle: u64) -> bool {
+    if !state.store.object_is_valid(handle) {
+        return false
+    }
+    let _ = state.store.object_set_queued_for_deletion(handle, true)
+    let already: bool = for pending in state.pending_free {
+        if pending == handle {
+            break true
+        }
+    } else {
+        false
+    }
+    if !already {
+        state.pending_free.push(handle)
+    }
+    true
+}
+
+priv fn flush_pending_free(mut state: Execution) fails { bloodot.core.Fault } {
+    let pending: Vec<u64> = std.mem.take(mut state.pending_free)
+    for handle in pending {
+        if !state.store.object_is_valid(handle) {
+            continue
+        }
+        match state.store.object_node_id(handle) {
+            .Some(node_id) => {
+                let _ = free_node_by_id(mut state, node_id)?
+            },
+            .None => (),
+        }
+    }
+}
+
+priv fn emit_node_renamed(mut state: Execution, path: str) -> () fails { bloodot.core.Fault } {
+    if !state.loaded {
+        return
+    }
+    let handle: u64 = ensure_node_handle(mut state, path)?
+    let _ = emit_signal_on(mut state, handle, "renamed", Vec.new())?
+    let .Some(node_id) = state.store.object_node_id(handle) else {
+        return
+    }
+    let .Some(node) = find_node_anywhere(state, node_id) else {
+        return
+    }
+    let arg: bloodot.core.Variant = node_object_variant_by_id(mut state, node.id)?
+    emit_tree_signal(mut state, "node_renamed", vec_new_variant(arg))?
+    emit_tree_signal(mut state, "tree_changed", Vec.new())?
+}
+
+priv fn update_detached_subtree(
+    node: bloodot.scene.Node,
+    node_id: u64,
+    new_name: str,
+) -> Option<bloodot.scene.Node> {
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    if updated.id == node_id {
+        updated.name = new_name.clone()
+        return .Some(updated)
+    }
+    let kept: Vec<bloodot.scene.Node> = Vec.new()
+    let found: bool = false
+    for child in updated.children {
+        match update_detached_subtree(child, node_id, new_name) {
+            .Some(changed) => {
+                found = true
+                kept.push(changed)
+            },
+            .None => kept.push(child.clone()),
+        }
+    }
+    if !found {
+        return .None
+    }
+    updated.children = kept
+    .Some(updated)
+}
+
+priv fn set_detached_node_name(
+    mut state: Execution,
+    node_id: u64,
+    new_name: str,
+) -> bool fails { bloodot.core.Fault } {
+    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
+    let updated_entries: Vec<DetachedNode> = Vec.new()
+    let changed: bool = false
+    for entry in entries {
+        match update_detached_subtree(entry.node, node_id, new_name) {
+            .Some(changed_node) => {
+                changed = true
+                refresh_subtree_handle_paths(mut state, changed_node, .None)
+                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
+            },
+            .None => updated_entries.push(entry.clone()),
+        }
+    }
+    state.detached_nodes = updated_entries
+    if changed {
+        let _ = emit_node_signal_ensured(mut state, node_id, "renamed", Vec.new())?
+    }
+    changed
+}
+
+priv fn update_detached_unique(
+    node: bloodot.scene.Node,
+    node_id: u64,
+    flag: bool,
+) -> Option<bloodot.scene.Node> {
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    if updated.id == node_id {
+        updated.unique_name_in_owner = flag
+        return .Some(updated)
+    }
+    let kept: Vec<bloodot.scene.Node> = Vec.new()
+    let found: bool = false
+    for child in updated.children {
+        match update_detached_unique(child, node_id, flag) {
+            .Some(changed) => {
+                found = true
+                kept.push(changed)
+            },
+            .None => kept.push(child.clone()),
+        }
+    }
+    if !found {
+        return .None
+    }
+    updated.children = kept
+    .Some(updated)
+}
+
+priv fn set_detached_node_unique(mut state: Execution, node_id: u64, flag: bool) -> bool {
+    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
+    let updated_entries: Vec<DetachedNode> = Vec.new()
+    let changed: bool = false
+    for entry in entries {
+        match update_detached_unique(entry.node, node_id, flag) {
+            .Some(changed_node) => {
+                changed = true
+                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
+            },
+            .None => updated_entries.push(entry.clone()),
+        }
+    }
+    state.detached_nodes = updated_entries
+    changed
+}
+
+priv fn update_detached_meta(
+    node: bloodot.scene.Node,
+    node_id: u64,
+    key: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.scene.Node> {
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    if updated.id == node_id {
+        let _ = updated.set_meta(key, value)
+        return .Some(updated)
+    }
+    let kept: Vec<bloodot.scene.Node> = Vec.new()
+    let found: bool = false
+    for child in updated.children {
+        match update_detached_meta(child, node_id, key, value) {
+            .Some(changed) => {
+                found = true
+                kept.push(changed)
+            },
+            .None => kept.push(child.clone()),
+        }
+    }
+    if !found {
+        return .None
+    }
+    updated.children = kept
+    .Some(updated)
+}
+
+priv fn set_detached_node_meta(
+    mut state: Execution,
+    node_id: u64,
+    key: str,
+    value: bloodot.core.Variant,
+) -> Option<Option<bloodot.core.Variant>> {
+    let old_node: Option<bloodot.scene.Node> = find_node_anywhere(state, node_id)
+    let old_value: Option<bloodot.core.Variant> = match old_node {
+        .Some(node) => node.get_meta(key),
+        .None => .None,
+    }
+    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
+    let updated_entries: Vec<DetachedNode> = Vec.new()
+    let changed: bool = false
+    for entry in entries {
+        match update_detached_meta(entry.node, node_id, key, value) {
+            .Some(changed_node) => {
+                changed = true
+                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
+            },
+            .None => updated_entries.push(entry.clone()),
+        }
+    }
+    state.detached_nodes = updated_entries
+    if changed {
+        .Some(old_value)
+    } else {
+        .None
+    }
+}
+
+priv fn set_detached_node_group(
+    mut state: Execution,
+    node_id: u64,
+    group: str,
+    add: bool,
+) -> bool {
+    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
+    let updated_entries: Vec<DetachedNode> = Vec.new()
+    let changed: bool = false
+    for entry in entries {
+        let profile: Option<bloodot.scene.Node> = update_detached_group(
+            entry.node,
+            node_id,
+            group,
+            add,
+        )
+        match profile {
+            .Some(changed_node) => {
+                changed = true
+                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
+            },
+            .None => updated_entries.push(entry.clone()),
+        }
+    }
+    state.detached_nodes = updated_entries
+    changed
+}
+
+priv fn update_detached_group(
+    node: bloodot.scene.Node,
+    node_id: u64,
+    group: str,
+    add: bool,
+) -> Option<bloodot.scene.Node> {
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    if updated.id == node_id {
+        let already: bool = for existing in updated.groups {
+            if existing == group {
+                break true
+            }
+        } else {
+            false
+        }
+        if add {
+            if !already {
+                updated.groups.push(group.clone())
+            }
+        } else if already {
+            let kept: Vec<str> = Vec.new()
+            for existing in updated.groups {
+                if existing != group {
+                    kept.push(existing.clone())
+                }
+            }
+            updated.groups = kept
+        }
+        return .Some(updated)
+    }
+    let kept: Vec<bloodot.scene.Node> = Vec.new()
+    let found: bool = false
+    for child in updated.children {
+        match update_detached_group(child, node_id, group, add) {
+            .Some(changed) => {
+                found = true
+                kept.push(changed)
+            },
+            .None => kept.push(child.clone()),
+        }
+    }
+    if !found {
+        return .None
+    }
+    updated.children = kept
+    .Some(updated)
+}
+
+priv fn process_phase(mut state: Execution, physics: bool, delta: f64) fails { bloodot.core.Fault } {
+    let ids: Vec<u64> = state.tree.node_ids_preorder()
+    let entries: Vec<(i64, u64)> = Vec.new()
+    for id in ids {
+        let .Some(index) = node_state_index(state, id) else {
+            continue
+        }
+        let state_value: NodeState = state.node_states[index].clone()
+        let .Some(node) = state.tree.find_node_by_id(id) else {
+            continue
+        }
+        let timer_enabled: bool = node.class == "Timer"
+            && bloodot.scene.Node.timer_active_for_phase(node, physics)
+        let probe_enabled: bool = state_value.probe_label is .Some
+            && if physics { state_value.physics_processing } else { state_value.processing }
+        if !timer_enabled && !probe_enabled {
+            continue
+        }
+        let priority: i64 = if physics {
+            state_value.physics_priority
+        } else {
+            state_value.process_priority
+        }
+        let inserted: Vec<(i64, u64)> = Vec.new()
+        let placed: bool = false
+        for existing in entries {
+            if !placed && priority < existing.0 {
+                inserted.push((priority, id))
+                placed = true
+            }
+            inserted.push(existing)
+        }
+        if !placed {
+            inserted.push((priority, id))
+        }
+        entries = inserted
+    }
+    for entry in entries {
+        let node_id: u64 = entry.1
+        let .Some(current_node) = state.tree.find_node_by_id(node_id) else {
+            continue
+        }
+        if !node_can_process(state, node_id) {
+            continue
+        }
+        if current_node.class == "Timer" {
+            if !bloodot.scene.Node.timer_active_for_phase(current_node, physics) {
+                continue
+            }
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(current_node)
+            let timed_out: bool = updated.timer_advance(delta)
+            let _ = install_node_update(mut state, updated)
+            if timed_out {
+                emit_node_signal_ensured(mut state, node_id, "timeout", Vec.new())?
+            }
+            continue
+        }
+        let .Some(index) = node_state_index(state, node_id) else {
+            continue
+        }
+        let enabled: bool = if physics {
+            state.node_states[index].physics_processing
+        } else {
+            state.node_states[index].processing
+        }
+        if !enabled {
+            continue
+        }
+        emit_probe_phase(mut state, node_id, if physics { "physics_process" } else { "process" })
+    }
+}

@@ -1,0 +1,366 @@
+namespace bloodot.runtime
+
+priv const CACHE_PROJECT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Cache App\"\nrun/main_scene=\"res://main.tscn\"\n"
+
+priv const CACHE_SCENE: str = "[gd_scene format=3]\n\n[node name=\"MainRoot\" type=\"Node\"]\n"
+
+priv const CACHE_ALT_SCENE: str = "[gd_scene format=3]\n\n[node name=\"AltRoot\" type=\"Node\"]\n"
+
+priv const CACHE_RUN_TRACE: str = "{\"v\":1,\"event\":\"run_started\",\"mode\":\"headless\"}\n{\"v\":1,\"event\":\"project_loaded\",\"project\":\"Cache App\",\"main_scene\":\"res://main.tscn\"}\n{\"v\":1,\"event\":\"node_added\",\"path\":\"/root/MainRoot\",\"class\":\"Node\"}\n{\"v\":1,\"event\":\"frame_started\",\"frame\":0}\n{\"v\":1,\"event\":\"frame_finished\",\"frame\":0}\n{\"v\":1,\"event\":\"run_finished\",\"frames\":1}\n"
+
+priv const CACHE_ALT_TRACE: str = "{\"v\":1,\"event\":\"run_started\",\"mode\":\"headless\"}\n{\"v\":1,\"event\":\"project_loaded\",\"project\":\"Cache App\",\"main_scene\":\"res://alt.tscn\"}\n{\"v\":1,\"event\":\"node_added\",\"path\":\"/root/AltRoot\",\"class\":\"Node\"}\n{\"v\":1,\"event\":\"frame_started\",\"frame\":0}\n{\"v\":1,\"event\":\"frame_finished\",\"frame\":0}\n{\"v\":1,\"event\":\"run_finished\",\"frames\":1}\n"
+
+priv fn cache_setup_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project/.godot/editor")?
+    std.sys.Fs.write("/project/project.godot", std.bytes.of_str(CACHE_PROJECT))?
+    std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(CACHE_SCENE))?
+    std.sys.Fs.write("/project/alt.tscn", std.bytes.of_str(CACHE_ALT_SCENE))?
+    std.sys.Fs.write(
+        "/project/.godot/editor/project_metadata.cfg",
+        std.bytes.of_str("editor-cache-sentinel\n"),
+    )?
+}
+
+priv fn cache_assert_project() needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    assert std.sys.Fs.list("/project")?.len() == 4u64
+    assert std.sys.Fs.list("/project/.godot")?.len() == 1u64
+    assert std.sys.Fs.list("/project/.godot/editor")?.len() == 1u64
+    assert std.sys.Fs.read_text("/project/project.godot")? == CACHE_PROJECT
+    assert std.sys.Fs.read_text("/project/main.tscn")? == CACHE_SCENE
+    assert std.sys.Fs.read_text("/project/alt.tscn")? == CACHE_ALT_SCENE
+    assert std.sys.Fs.read_text("/project/.godot/editor/project_metadata.cfg")? == "editor-cache-sentinel\n"
+}
+
+priv fn cache_execute(
+    args: Vec<str>,
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = execute(args.view_of())
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (code, out, err)
+}
+
+priv fn cache_args(path: str, cache_dir: str) -> Vec<str> {
+    let args: Vec<str> = Vec.new()
+    args.push("run")
+    args.push("--headless")
+    args.push("--path")
+    args.push(path.clone())
+    args.push("--cache-dir")
+    args.push(cache_dir.clone())
+    args
+}
+
+test "run cache stores startup metadata keyed by source and is idempotent" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        let source_hash: str = run_source_hash("res://main.tscn", CACHE_PROJECT, CACHE_SCENE)
+        let entry: str = cache_entry_path("/cache", "run", source_hash)
+        assert entry == "/cache/v1/0.1.0/run-${source_hash}.json"
+        let first = cache_execute(cache_args("/project", "/cache"))?
+        assert first.0 == 0u8
+        assert first.1 == CACHE_RUN_TRACE
+        assert first.2 == ""
+        cache_assert_project()?
+        let first_text: str = std.sys.Fs.read_text(entry)?
+        assert first_text.contains("\"schema\":1")
+        assert first_text.contains("\"runtime_version\":\"0.1.0\"")
+        assert first_text.contains("\"kind\":\"run\"")
+        assert first_text.contains("\"source_hash\":\"${source_hash}\"")
+        assert first_text.contains("\"project_name\":\"Cache App\"")
+        assert first_text.contains("\"main_scene\":\"res://main.tscn\"")
+        assert first_text.contains("\"root_name\":\"MainRoot\"")
+        assert first_text.contains("\"root_class\":\"Node\"")
+        assert std.sys.Fs.list("/cache/v1/0.1.0")?.len() == 1u64
+        let second = cache_execute(cache_args("/project", "/cache"))?
+        assert second.0 == 0u8
+        assert second.1 == CACHE_RUN_TRACE
+        assert second.2 == ""
+        assert std.sys.Fs.read_text(entry)? == first_text
+        assert std.sys.Fs.list("/cache/v1/0.1.0")?.len() == 1u64
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(CACHE_ALT_SCENE))?
+        let changed = cache_execute(cache_args("/project", "/cache"))?
+        assert changed.0 == 0u8
+        assert changed.1.contains("\"main_scene\":\"res://main.tscn\"")
+        assert changed.1.contains("\"path\":\"/root/AltRoot\"")
+        let changed_hash: str = run_source_hash("res://main.tscn", CACHE_PROJECT, CACHE_ALT_SCENE)
+        assert changed_hash != source_hash
+        let changed_entry: str = cache_entry_path("/cache", "run", changed_hash)
+        assert std.sys.Fs.read_text(changed_entry)?.contains("\"root_name\":\"AltRoot\"")
+        assert std.sys.Fs.list("/cache/v1/0.1.0")?.len() == 2u64
+    }
+}
+
+test "corrupt and tampered run cache entries are removed and atomically rebuilt" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        let source_hash: str = run_source_hash("res://main.tscn", CACHE_PROJECT, CACHE_SCENE)
+        let entry: str = cache_entry_path("/cache", "run", source_hash)
+        let seeded = cache_execute(cache_args("/project", "/cache"))?
+        assert seeded.0 == 0u8
+        std.sys.Fs.write(entry, std.bytes.of_str("{\"schema\":1,"))?
+        let truncated = cache_execute(cache_args("/project", "/cache"))?
+        assert truncated.0 == 0u8
+        assert truncated.1 == CACHE_RUN_TRACE
+        assert std.sys.Fs.read_text(entry)?.contains("\"root_name\":\"MainRoot\"")
+        assert std.sys.Fs.list("/cache/v1/0.1.0")?.len() == 1u64
+        let valid: str = std.sys.Fs.read_text(entry)?
+        let tampered: str = valid.replace("\"root_name\":\"MainRoot\"", "\"root_name\":\"Tampered\"")
+        assert tampered != valid
+        std.sys.Fs.write(entry, std.bytes.of_str(tampered))?
+        let repaired = cache_execute(cache_args("/project", "/cache"))?
+        assert repaired.0 == 0u8
+        assert repaired.1 == CACHE_RUN_TRACE
+        assert std.sys.Fs.read_text(entry)?.contains("\"root_name\":\"MainRoot\"")
+        assert !std.sys.Fs.read_text(entry)?.contains("Tampered")
+        assert std.sys.Fs.list("/cache/v1/0.1.0")?.len() == 1u64
+        let stale_version: str = valid.replace("\"runtime_version\":\"0.1.0\"", "\"runtime_version\":\"0.2.0\"")
+        std.sys.Fs.write(entry, std.bytes.of_str(stale_version))?
+        let updated = cache_execute(cache_args("/project", "/cache"))?
+        assert updated.0 == 0u8
+        assert std.sys.Fs.read_text(entry)?.contains("\"runtime_version\":\"0.1.0\"")
+        cache_assert_project()?
+    }
+}
+
+test "cache directory cannot equal or live inside the project" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        let equal = cache_execute(cache_args("/project", "/project"))?
+        assert equal.0 == 2u8
+        assert equal.1 == ""
+        assert equal.2 == "bloodot: cache.dir_invalid: cache directory must not be the project directory or inside it\n"
+        let editor = cache_execute(cache_args("/project", "/project/.godot"))?
+        assert editor.0 == 2u8
+        assert editor.2 == "bloodot: cache.dir_invalid: cache directory must not be the project directory or inside it\n"
+        let nested = cache_execute(cache_args("/project", "/project/sub/cache"))?
+        assert nested.0 == 2u8
+        assert nested.2 == "bloodot: cache.dir_invalid: cache directory must not be the project directory or inside it\n"
+        cache_assert_project()?
+    }
+}
+
+test "default cache directory follows the OS cache root and explicit override works without it" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        let expected_dir: str = "/home/alice/.cache/bloodot"
+        assert default_cache_dir() == .Some(expected_dir.clone())
+        let result = cache_execute(["run", "--headless", "--path", "/project"])?
+        assert result.0 == 0u8
+        assert result.1 == CACHE_RUN_TRACE
+        let source_hash: str = run_source_hash("res://main.tscn", CACHE_PROJECT, CACHE_SCENE)
+        let entry: str = cache_entry_path(expected_dir, "run", source_hash)
+        assert std.sys.Fs.read_text(entry)?.contains("\"root_name\":\"MainRoot\"")
+        cache_assert_project()?
+    }
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        assert default_cache_dir() is .None
+        let unavailable = cache_execute(["run", "--headless", "--path", "/project"])?
+        assert unavailable.0 == 1u8
+        assert unavailable.1 == ""
+        assert unavailable.2 == "bloodot: cache.dir_unavailable: OS cache directory is unavailable; pass --cache-dir <dir>\n"
+        cache_assert_project()?
+        let explicit = cache_execute(cache_args("/project", "/cache"))?
+        assert explicit.0 == 0u8
+        assert explicit.1 == CACHE_RUN_TRACE
+        cache_assert_project()?
+    }
+}
+
+test "cache write failures report io.write_failed and leave the project untouched" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        std.sys.Fs.write("/blocked", std.bytes.of_str("not a directory\n"))?
+        let result = cache_execute(cache_args("/project", "/blocked"))?
+        assert result.0 == 1u8
+        assert result.1 == ""
+        assert result.2 == "bloodot: io.write_failed: could not write cache entry '/blocked/v1/0.1.0/run-${run_source_hash("res://main.tscn", CACHE_PROJECT, CACHE_SCENE)}.json'\n"
+        cache_assert_project()?
+    }
+}
+
+test "scenario cache entries recover and scene overrides isolate selected scenes" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        let scenario_text: str = "{\"schema\":1,\"name\":\"cache-scenario\",\"steps\":[{\"action\":\"load_main_scene\"},{\"action\":\"snapshot\",\"name\":\"root\",\"target\":\"/root/MainRoot\"}]}"
+        std.sys.Fs.write("/scenario.json", std.bytes.of_str(scenario_text))?
+        let args: Vec<str> = Vec.new()
+        args.push("scenario")
+        args.push("--headless")
+        args.push("--path")
+        args.push("/project")
+        args.push("--scenario")
+        args.push("/scenario.json")
+        args.push("--cache-dir")
+        args.push("/cache")
+        let first = cache_execute(args)?
+        assert first.0 == 0u8
+        assert first.2 == ""
+        let scenario_hash: str = scenario_source_hash("res://main.tscn", CACHE_PROJECT, scenario_text)
+        let scenario_entry: str = cache_entry_path("/cache", "scenario", scenario_hash)
+        let first_entry_text: str = std.sys.Fs.read_text(scenario_entry)?
+        assert first_entry_text.contains("\"kind\":\"scenario\"")
+        assert first_entry_text.contains("\"root_name\":\"\"")
+        assert first_entry_text.contains("\"root_class\":\"\"")
+        std.sys.Fs.write(scenario_entry, std.bytes.of_str("{broken"))?
+        let args_again: Vec<str> = args.clone()
+        let second = cache_execute(args_again)?
+        assert second.0 == 0u8
+        assert second.1 == first.1
+        assert second.2 == ""
+        assert std.sys.Fs.read_text(scenario_entry)? == first_entry_text
+        assert std.sys.Fs.list("/cache/v1/0.1.0")?.len() == 1u64
+        let override = cache_execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--scene",
+            "alt.tscn",
+            "--cache-dir",
+            "/cache-override",
+        ])?
+        assert override.0 == 0u8
+        assert override.1 == CACHE_ALT_TRACE
+        assert override.2 == ""
+        let override_hash: str = run_source_hash("res://alt.tscn", CACHE_PROJECT, CACHE_ALT_SCENE)
+        let override_entry: str = cache_entry_path("/cache-override", "run", override_hash)
+        assert std.sys.Fs.read_text(override_entry)?.contains("\"main_scene\":\"res://alt.tscn\"")
+        let scenario_override_text: str = "{\"schema\":1,\"name\":\"override-scenario\",\"steps\":[{\"action\":\"load_main_scene\"},{\"action\":\"snapshot\",\"name\":\"root\",\"target\":\"/root/AltRoot\"}]}"
+        std.sys.Fs.write("/override-scenario.json", std.bytes.of_str(scenario_override_text))?
+        let scenario_override = cache_execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/override-scenario.json",
+            "--scene",
+            "res://alt.tscn",
+            "--cache-dir",
+            "/cache-override",
+        ])?
+        assert scenario_override.0 == 0u8
+        assert scenario_override.1.contains("\"main_scene\":\"res://alt.tscn\"")
+        assert scenario_override.1.contains("\"path\":\"/root/AltRoot\"")
+        assert scenario_override.2 == ""
+        let override_scenario_hash: str = scenario_source_hash("res://alt.tscn", CACHE_PROJECT, scenario_override_text)
+        assert std.sys.Fs.read_text(cache_entry_path("/cache-override", "scenario", override_scenario_hash))?.contains("\"main_scene\":\"res://alt.tscn\"")
+        cache_assert_project()?
+    }
+}
+
+test "scene override validation and missing main scene behavior" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        let unsupported = cache_execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--scene",
+            "uid://abc",
+            "--cache-dir",
+            "/cache",
+        ])?
+        assert unsupported.0 == 3u8
+        assert unsupported.2.contains("bloodot: cli.scene_unsupported:")
+        let invalid = cache_execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--scene",
+            "res://../x.tscn",
+            "--cache-dir",
+            "/cache",
+        ])?
+        assert invalid.0 == 2u8
+        assert invalid.2.contains("bloodot: cli.scene_invalid:")
+        let missing = cache_execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--scene",
+            "missing.tscn",
+            "--cache-dir",
+            "/cache",
+        ])?
+        assert missing.0 == 1u8
+        assert missing.2 == "bloodot: scene.file_missing: main scene 'res://missing.tscn' not found\n"
+        cache_assert_project()?
+        std.sys.Fs.make_dir_all("/nomain")?
+        std.sys.Fs.write(
+            "/nomain/project.godot",
+            std.bytes.of_str("config_version=5\n[application]\nconfig/name=\"No Main\"\n"),
+        )?
+        let no_override = cache_execute(cache_args("/nomain", "/cache"))?
+        assert no_override.0 == 1u8
+        assert no_override.2 == "bloodot: project.main_scene_missing: project setting application/run/main_scene is missing\n"
+        let missing_override = cache_execute([
+            "run",
+            "--headless",
+            "--path",
+            "/nomain",
+            "--scene",
+            "alt.tscn",
+            "--cache-dir",
+            "/cache",
+        ])?
+        assert missing_override.0 == 1u8
+        assert missing_override.2 == "bloodot: scene.file_missing: main scene 'res://alt.tscn' not found\n"
+        std.sys.Fs.write("/nomain/alt.tscn", std.bytes.of_str(CACHE_ALT_SCENE))?
+        let ok = cache_execute([
+            "run",
+            "--headless",
+            "--path",
+            "/nomain",
+            "--scene",
+            "alt.tscn",
+            "--cache-dir",
+            "/cache",
+        ])?
+        assert ok.0 == 0u8
+        assert ok.1 == "{\"v\":1,\"event\":\"run_started\",\"mode\":\"headless\"}\n{\"v\":1,\"event\":\"project_loaded\",\"project\":\"No Main\",\"main_scene\":\"res://alt.tscn\"}\n{\"v\":1,\"event\":\"node_added\",\"path\":\"/root/AltRoot\",\"class\":\"Node\"}\n{\"v\":1,\"event\":\"frame_started\",\"frame\":0}\n{\"v\":1,\"event\":\"frame_finished\",\"frame\":0}\n{\"v\":1,\"event\":\"run_finished\",\"frames\":1}\n"
+        assert ok.2 == ""
+        cache_assert_project()?
+    }
+}
+
+test "distinct cache directories isolate corruption and repair" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        cache_setup_project()?
+        let first = cache_execute(cache_args("/project", "/cache-a"))?
+        assert first.0 == 0u8
+        assert first.1 == CACHE_RUN_TRACE
+        let source_hash: str = run_source_hash("res://main.tscn", CACHE_PROJECT, CACHE_SCENE)
+        let entry_a: str = cache_entry_path("/cache-a", "run", source_hash)
+        let entry_b: str = cache_entry_path("/cache-b", "run", source_hash)
+        let second = cache_execute(cache_args("/project", "/cache-b"))?
+        assert second.0 == 0u8
+        assert second.1 == CACHE_RUN_TRACE
+        let text_b: str = std.sys.Fs.read_text(entry_b)?
+        std.sys.Fs.write(entry_a, std.bytes.of_str("corrupt-only-a"))?
+        let third = cache_execute(cache_args("/project", "/cache-b"))?
+        assert third.0 == 0u8
+        assert third.1 == CACHE_RUN_TRACE
+        assert std.sys.Fs.read_text(entry_b)? == text_b
+        let repaired = cache_execute(cache_args("/project", "/cache-a"))?
+        assert repaired.0 == 0u8
+        assert repaired.1 == CACHE_RUN_TRACE
+        assert std.sys.Fs.read_text(entry_a)?.contains("\"root_name\":\"MainRoot\"")
+        cache_assert_project()?
+    }
+}

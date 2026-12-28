@@ -1,0 +1,301 @@
+namespace bloodot.conformance
+
+/// Pinned upstream Godot reference commit recorded in every golden.
+pub const GODOT_REFERENCE_COMMIT: str = "b729a56c899680fdc5093270d727c5c8f31479a9"
+pub const GODOT_REFERENCE_VERSION: str = "4.9.dev"
+pub const GODOT_ORACLE_VERSION: str = "4.9.dev.custom_build.b729a56c8"
+
+/// True when an oracle `--version` string is exactly the pinned oracle build.
+priv fn oracle_version_matches_pin(version: str) -> bool {
+    version == GODOT_ORACLE_VERSION
+}
+
+/// True when a golden records the full pinned commit, version, and matching oracle provenance.
+priv fn golden_provenance_ok(golden: std.json.Value) -> bool {
+    let godot: std.json.Value = try {
+        golden.get("godot")?
+    } catch {
+        NotFound { .. } => return false,
+    }
+    let reference_commit: Option<str> = try {
+        godot.get("reference_commit")?.as_str()
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let reference_version: Option<str> = try {
+        godot.get("reference_version")?.as_str()
+    } catch {
+        NotFound { .. } => .None,
+    }
+    let oracle_version: Option<str> = try {
+        godot.get("oracle_version")?.as_str()
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if reference_commit != .Some(GODOT_REFERENCE_COMMIT)
+        || reference_version != .Some(GODOT_REFERENCE_VERSION)
+    {
+        return false
+    }
+    match oracle_version {
+        .Some(version) => oracle_version_matches_pin(version),
+        .None => false,
+    }
+}
+
+priv const CASES_PATH: str = "conformance/cases.json"
+pub const ORACLE_DRIVER_PATH: str = "conformance/oracle/oracle_driver.gd"
+
+priv struct FixtureHash {
+    path: str,
+    blake3: str,
+}
+
+priv struct Case {
+    name: str,
+    fixture: str,
+    scenario: str,
+    golden: str,
+    scene_override: Option<str>,
+}
+
+priv struct HarnessFailure {
+    message: str,
+}
+
+priv fn blake3_hex(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = std.sys.Fs.read(path)?
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn collect_fixture_files(
+    dir: str,
+    prefix: str,
+    mut files: Vec<FixtureHash>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let relative: str = if prefix.len() == 0u64 {
+            entry.name.clone()
+        } else {
+            "${prefix}/${entry.name}"
+        }
+        let path: str = std.path.join(dir, entry.name)
+        match entry.kind {
+            .File => {
+                files.push(FixtureHash {
+                    path: relative,
+                    blake3: blake3_hex(path)?,
+                })
+            },
+            .Dir => collect_fixture_files(path, relative, mut files)?,
+            .Symlink | .Other => {}
+        }
+    }
+}
+
+priv fn fixture_hashes(dir: str) -> Vec<FixtureHash> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<FixtureHash> = Vec.new()
+    collect_fixture_files(dir, "", mut files)?
+    files
+}
+
+priv fn golden_fixture_hashes_match(golden_files: std.json.Value, expected: Vec<FixtureHash>) -> bool {
+    match golden_files {
+        .List { items } => {
+            if items.len() != expected.len() {
+                return false
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                let entry = items.get(i)
+                let entry_path: Option<str> = try {
+                    entry.get("path")?.as_str()
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                let entry_hash: Option<str> = try {
+                    entry.get("blake3")?.as_str()
+                } catch {
+                    NotFound { .. } => .None,
+                }
+                let want = expected[i]
+                if entry_path != .Some(want.path.clone()) || entry_hash != .Some(want.blake3.clone()) {
+                    return false
+                }
+                i += 1u64
+            }
+            true
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => false,
+    }
+}
+
+priv fn string_field(obj: std.json.Value, key: str) -> str fails { NotFound } {
+    let value: std.json.Value = obj.get(key)?
+    match value.as_str() {
+        .Some(text) => {
+            if text.len() == 0u64 {
+                fail NotFound {}
+            }
+            text
+        },
+        .None => fail NotFound {},
+    }
+}
+
+priv fn parse_case(value: std.json.Value) -> Case fails { NotFound } {
+    let override: Option<str> = try {
+        match value.get("scene_override")?.as_str() {
+            .Some(text) => if text.len() > 0u64 { .Some(text) } else { fail NotFound {} },
+            .None => fail NotFound {},
+        }
+    } catch {
+        NotFound { .. } => .None,
+    }
+    Case {
+        name: string_field(value, "name")?,
+        fixture: string_field(value, "fixture")?,
+        scenario: string_field(value, "scenario")?,
+        golden: string_field(value, "golden")?,
+        scene_override: override,
+    }
+}
+
+priv fn load_cases() -> Vec<Case> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, NotFound, std.Malformed } {
+    let text: str = std.sys.Fs.read_text(CASES_PATH)?
+    let root: std.json.Value = std.json.Value.parse(text)?
+    let schema_value: std.json.Value = root.get("schema")?
+    if schema_value.as_u64() != .Some(1u64) {
+        fail NotFound {}
+    }
+    let cases_value: std.json.Value = root.get("cases")?
+    let cases: Vec<Case> = Vec.new()
+    match cases_value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                cases.push(parse_case(items.get(i))?)
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail NotFound {},
+    }
+    cases
+}
+
+priv fn build_golden(
+    case: Case,
+    oracle_version: str,
+    scenario_hash: str,
+    fixture_file_hashes: Vec<FixtureHash>,
+    trace_lines: Vec<str>,
+) -> std.json.Value {
+    let scenario_keys = std.buf.new<str>()
+    let scenario_values = std.buf.new<std.json.Value>()
+    scenario_keys.push("path")
+    scenario_values.push(.Str { value: case.scenario.clone() })
+    scenario_keys.push("blake3")
+    scenario_values.push(.Str { value: scenario_hash.clone() })
+    match case.scene_override {
+        .Some(override_scene) => {
+            scenario_keys.push("scene_override")
+            scenario_values.push(.Str { value: override_scene.clone() })
+        },
+        .None => (),
+    }
+
+    let file_items = std.buf.new<std.json.Value>()
+    for file in fixture_file_hashes {
+        let file_keys = std.buf.new<str>()
+        let file_values = std.buf.new<std.json.Value>()
+        file_keys.push("path")
+        file_values.push(.Str { value: file.path })
+        file_keys.push("blake3")
+        file_values.push(.Str { value: file.blake3 })
+        file_items.push(.Object { keys: file_keys, values: file_values })
+    }
+
+    let fixture_keys = std.buf.new<str>()
+    let fixture_values = std.buf.new<std.json.Value>()
+    fixture_keys.push("path")
+    fixture_values.push(.Str { value: case.fixture.clone() })
+    fixture_keys.push("files")
+    fixture_values.push(.List { items: file_items })
+
+    let godot_keys = std.buf.new<str>()
+    let godot_values = std.buf.new<std.json.Value>()
+    godot_keys.push("reference_commit")
+    godot_values.push(.Str { value: GODOT_REFERENCE_COMMIT })
+    godot_keys.push("reference_version")
+    godot_values.push(.Str { value: GODOT_REFERENCE_VERSION })
+    godot_keys.push("oracle_version")
+    godot_values.push(.Str { value: oracle_version.clone() })
+
+    let trace_items = std.buf.new<std.json.Value>()
+    for line in trace_lines {
+        trace_items.push(.Str { value: line.clone() })
+    }
+
+    let root_keys = std.buf.new<str>()
+    let root_values = std.buf.new<std.json.Value>()
+    root_keys.push("schema")
+    root_values.push(std.json.Value.from_u64(1u64))
+    root_keys.push("scenario")
+    root_values.push(.Object { keys: scenario_keys, values: scenario_values })
+    root_keys.push("fixture")
+    root_values.push(.Object { keys: fixture_keys, values: fixture_values })
+    root_keys.push("godot")
+    root_values.push(.Object { keys: godot_keys, values: godot_values })
+    root_keys.push("trace")
+    root_values.push(.List { items: trace_items })
+    .Object { keys: root_keys, values: root_values }
+}
+
+priv fn trace_lines(golden: std.json.Value) -> Vec<str> fails { NotFound } {
+    let trace_value: std.json.Value = golden.get("trace")?
+    let lines: Vec<str> = Vec.new()
+    match trace_value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items.get(i).as_str() {
+                    .Some(line) => lines.push(line),
+                    .None => fail NotFound {},
+                }
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail NotFound {},
+    }
+    lines
+}
+
+priv fn trace_lines_text(lines: Vec<str>) -> str {
+    let out: str = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn trace_matches(golden_lines: Vec<str>, actual: str) -> bool {
+    trace_lines_text(golden_lines) == actual
+}
+
+priv fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(src)?
+    for entry in entries {
+        let from: str = std.path.join(src, entry.name)
+        let to: str = std.path.join(dst, entry.name)
+        match entry.kind {
+            .File => {
+                let _ = std.sys.Fs.copy_file(from, to)?
+            },
+            .Dir => copy_tree(from, to)?,
+            .Symlink | .Other => {}
+        }
+    }
+}

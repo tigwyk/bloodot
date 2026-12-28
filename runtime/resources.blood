@@ -1,0 +1,1130 @@
+namespace bloodot.runtime
+
+priv struct StagedProperty {
+    name: str,
+    value: bloodot.core.Variant,
+}
+
+priv struct StagedEntry {
+    handle: u64,
+    cache_key: str,
+    properties: Vec<StagedProperty>,
+    held: Vec<u64>,
+}
+
+priv struct LoadTransaction {
+    entries: Vec<StagedEntry>,
+    active: Vec<str>,
+    templates: Vec<bloodot.scene.SceneTemplateEntry>,
+}
+
+@derive(Copy)
+priv struct LoadedDocument {
+    handle: u64,
+}
+
+/// Per-run resource cache, template registry, and UID index. Cache entries are non-owning and
+/// validated against the object store; templates are immutable parsed scene data.
+pub struct ResourceLoaderState {
+    priv uid_index: Option<Vec<(str, str)>>,
+    priv cache: Vec<(str, u64)>,
+    priv templates: Vec<bloodot.scene.SceneTemplateEntry>,
+}
+
+pub fn ResourceLoaderState.new() -> ResourceLoaderState {
+    ResourceLoaderState {
+        uid_index: .None,
+        cache: Vec.new(),
+        templates: Vec.new(),
+    }
+}
+
+priv fn find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0u64 {
+        return .Some(from)
+    }
+    if from + needle.len() > hay.len() {
+        return .None
+    }
+    let i: u64 = from
+    while i + needle.len() <= hay.len() {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn header_uid_from_text(text: str) -> Option<str> {
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 || trimmed.starts_with(";") {
+            continue
+        }
+        if trimmed.starts_with("[gd_scene") || trimmed.starts_with("[gd_resource") {
+            let needle: str = "uid=\""
+            match find_substr(trimmed, needle, 0u64) {
+                .Some(pos) => {
+                    let start: u64 = pos + 5u64
+                    match find_substr(trimmed, "\"", start) {
+                        .Some(end) => {
+                            let raw: str = trimmed[start..end].clone()
+                            return bloodot.formats.canonical_uid(raw)
+                        },
+                        .None => return .None,
+                    }
+                },
+                .None => return .None,
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn optional_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let content: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .None,
+    }
+    .Some(content)
+}
+
+priv fn uid_in_index(index: view Vec<(str, str)>, uid: str) -> bool {
+    let i: u64 = 0u64
+    while i < index.len() {
+        if index[i].0 == uid {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn uid_path_lookup(index: view Vec<(str, str)>, uid: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < index.len() {
+        if index[i].0 == uid {
+            return .Some(index[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn collect_project_files(
+    project_path: str,
+    rel_dir: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let dir: str = if rel_dir.len() == 0u64 {
+        project_path.clone()
+    } else {
+        join_path(project_path, rel_dir)
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries {
+        if entry.name == ".godot" || entry.name == ".git" {
+            continue
+        }
+        let rel: str = if rel_dir.len() == 0u64 {
+            entry.name.clone()
+        } else {
+            "${rel_dir}/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => collect_project_files(project_path, rel, mut out),
+            .File => out.push(rel),
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn ensure_uid_index(mut loader: ResourceLoaderState, project_path: str) needs { std.sys.Fs } {
+    match loader.uid_index {
+        .Some(_) => return,
+        .None => (),
+    }
+    let files: Vec<str> = Vec.new()
+    collect_project_files(project_path, "", mut files)
+    files.sort()
+    let index: Vec<(str, str)> = Vec.new()
+    for rel in files {
+        if rel.ends_with(".uid") {
+            let full: str = join_path(project_path, rel)
+            match optional_read_text(full) {
+                .Some(content) => {
+                    let lines: Vec<str> = content.lines()
+                    if lines.len() > 0u64 {
+                        let raw: str = lines[0u64].trim()
+                        match bloodot.formats.canonical_uid(raw) {
+                            .Some(uid) => {
+                                if !uid_in_index(index, uid) {
+                                    let target: str = rel[..rel.len() - 4u64].clone()
+                                    index.push((uid, "res://${target}"))
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .None => (),
+            }
+        } else if rel.ends_with(".tscn") || rel.ends_with(".tres") {
+            let full: str = join_path(project_path, rel)
+            match optional_read_text(full) {
+                .Some(content) => match header_uid_from_text(content) {
+                    .Some(uid) => {
+                        if !uid_in_index(index, uid) {
+                            index.push((uid, "res://${rel}"))
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+    }
+    loader.uid_index = .Some(index)
+}
+
+priv fn res_path_from_relative(relative: str) -> Option<str> {
+    let valid: Option<str> = bloodot.formats.res_file_path("res://${relative}")
+    match valid {
+        .Some(_) => .Some("res://${relative}"),
+        .None => .None,
+    }
+}
+
+priv fn normalize_reference_path(current_res_path: str, raw_path: str) -> Option<str> {
+    if raw_path.len() == 0u64 || raw_path.contains("\\") || raw_path.starts_with("/") {
+        return .None
+    }
+    if raw_path.starts_with("res://") {
+        let relative: str = raw_path[6u64..].clone()
+        return res_path_from_relative(relative)
+    }
+    if raw_path.starts_with("uid://") {
+        return .None
+    }
+    let current_relative: str = match bloodot.formats.res_file_path(current_res_path) {
+        .Some(relative) => relative,
+        .None => return .None,
+    }
+    let current_parts: Vec<str> = current_relative.split("/")
+    let segments: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i + 1u64 < current_parts.len() {
+        segments.push(current_parts[i].clone())
+        i += 1u64
+    }
+    let ref_parts: Vec<str> = raw_path.split("/")
+    for part in ref_parts {
+        if part.len() == 0u64 {
+            return .None
+        }
+        if part == "." {
+            continue
+        }
+        if part == ".." {
+            if segments.len() == 0u64 {
+                return .None
+            }
+            segments.truncate(segments.len() - 1u64)
+            continue
+        }
+        segments.push(part.clone())
+    }
+    if segments.len() == 0u64 {
+        return .None
+    }
+    let joined: str = ""
+    let j: u64 = 0u64
+    while j < segments.len() {
+        if j > 0u64 {
+            joined.push("/")
+        }
+        joined.push(segments[j].clone())
+        j += 1u64
+    }
+    res_path_from_relative(joined)
+}
+
+priv fn resolve_ext_path(
+    loader: view ResourceLoaderState,
+    current_res_path: str,
+    uid: Option<str>,
+    declared_path: str,
+) -> Option<str> {
+    match loader.uid_index {
+        .Some(index) => match uid {
+            .Some(uid_text) => match uid_path_lookup(index, uid_text) {
+                .Some(mapped) => return .Some(mapped),
+                .None => (),
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    normalize_reference_path(current_res_path, declared_path)
+}
+
+priv fn read_resource_text(
+    project_path: str,
+    res_path: str,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(relative) => relative,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    if res_path.ends_with(".res") || res_path.ends_with(".scn") {
+        fail bloodot.core.Fault.new(
+            "resource.binary_unsupported",
+            "binary resource '$res_path' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    if !res_path.ends_with(".tres") && !res_path.ends_with(".tscn") {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource '$res_path' does not name a text .tres or .tscn file",
+            .Unsupported,
+        )
+    }
+    let full: str = join_path(project_path, relative)
+    try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
+            .Project,
+        ),
+        std.Malformed { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' is not valid UTF-8",
+            .Project,
+        ),
+    }
+}
+
+priv fn cache_lookup(loader: view ResourceLoaderState, store: view bloodot.core.ValueStore, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < loader.cache.len() {
+        if loader.cache[i].0 == key && store.object_is_valid(loader.cache[i].1) {
+            return .Some(loader.cache[i].1)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tx_entry_index(tx: view LoadTransaction, cache_key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tx.entries.len() {
+        if tx.entries[i].cache_key == cache_key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tx_active_contains(tx: view LoadTransaction, res_path: str) -> bool {
+    let i: u64 = 0u64
+    while i < tx.active.len() {
+        if tx.active[i] == res_path {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn check_expected_type(
+    store: view bloodot.core.ValueStore,
+    handle: u64,
+    expected_type: Option<str>,
+) fails { bloodot.core.Fault } {
+    let .Some(expected) = expected_type else {
+        return
+    }
+    let actual: str = match store.object_class_name(handle) {
+        .Some(name) => name,
+        .None => fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource dependency is not a valid object",
+            .Project,
+        ),
+    }
+    if !bloodot.scene.resource_class_inherits(actual, expected) {
+        fail bloodot.core.Fault.new(
+            "resource.type_mismatch",
+            "resource has class '$actual', expected '$expected'",
+            .Project,
+        )
+    }
+}
+
+priv fn parse_property_value(
+    mut store: bloodot.core.ValueStore,
+    prop: view bloodot.formats.TextProperty,
+    refs: view bloodot.formats.ResourceReferences,
+    code: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let text_value: bloodot.core.GodotString = bloodot.core.GodotString.from_str(prop.raw_value.clone())
+    try {
+        bloodot.formats.parse_variant_with_refs(mut store, text_value, refs, code)?
+    } catch {
+        bloodot.core.Fault { code: inner_code, message, .. } => fail bloodot.core.Fault.at(
+            inner_code,
+            message,
+            prop.line,
+            .Project,
+        ),
+    }
+}
+
+priv fn stage_resource_properties(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    properties: Vec<bloodot.formats.TextProperty>,
+    refs: view bloodot.formats.ResourceReferences,
+    variant_code: str,
+) -> Vec<StagedProperty> fails { bloodot.core.Fault } {
+    let staged: Vec<StagedProperty> = Vec.new()
+    for prop in properties {
+        let parsed: bloodot.core.Variant = parse_property_value(mut store, prop, refs, variant_code)?
+        match bloodot.scene.resource_check_value(mut store, class_name, prop.name, parsed) {
+            .Ok { value } => {
+                staged.push(StagedProperty { name: prop.name.clone(), value })
+            },
+            .Unknown => fail bloodot.core.Fault.at(
+                "resource.property_unsupported",
+                "property '${prop.name}' is not supported on resource class '$class_name'",
+                prop.line,
+                .Unsupported,
+            ),
+            .Invalid => fail bloodot.core.Fault.at(
+                "resource.property_invalid",
+                "property '${prop.name}' on '$class_name' has an invalid value type",
+                prop.line,
+                .Project,
+            ),
+        }
+    }
+    staged
+}
+
+priv fn ext_path_for_id(ext_paths: view Vec<(str, str)>, id: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ext_paths.len() {
+        if ext_paths[i].0 == id {
+            return .Some(ext_paths[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ext_decl_type(
+    ext_resources: view Vec<bloodot.formats.TextExtResource>,
+    id: str,
+) -> Option<str> {
+    let i: u64 = 0u64
+    while i < ext_resources.len() {
+        if ext_resources[i].id == id {
+            return .Some(ext_resources[i].type_name.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn push_unique_handle(mut out: Vec<u64>, handle: u64) {
+    let i: u64 = 0u64
+    while i < out.len() {
+        if out[i] == handle {
+            return
+        }
+        i += 1u64
+    }
+    out.push(handle)
+}
+
+priv fn collect_ref_handles(refs: view bloodot.formats.ResourceReferences) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let exts: Vec<bloodot.formats.ResourceReference> = refs.ext.clone()
+    for entry in exts {
+        push_unique_handle(mut out, entry.handle)
+    }
+    let subs: Vec<bloodot.formats.ResourceReference> = refs.sub.clone()
+    for entry in subs {
+        push_unique_handle(mut out, entry.handle)
+    }
+    out
+}
+
+priv fn merged_templates(
+    loader: view ResourceLoaderState,
+    tx: view LoadTransaction,
+) -> Vec<bloodot.scene.SceneTemplateEntry> {
+    let out: Vec<bloodot.scene.SceneTemplateEntry> = loader.templates.clone()
+    let staged: Vec<bloodot.scene.SceneTemplateEntry> = tx.templates.clone()
+    for entry in staged {
+        let replaced: bool = false
+        let i: u64 = 0u64
+        while i < out.len() {
+            if out[i].scene_path == entry.scene_path {
+                out[i].template = entry.template.clone()
+                replaced = true
+                break
+            }
+            i += 1u64
+        }
+        if !replaced {
+            out.push(entry.clone())
+        }
+    }
+    out
+}
+
+priv fn register_templates(mut loader: ResourceLoaderState, tx: view LoadTransaction) {
+    let staged: Vec<bloodot.scene.SceneTemplateEntry> = tx.templates.clone()
+    for entry in staged {
+        let replaced: bool = false
+        let i: u64 = 0u64
+        while i < loader.templates.len() {
+            if loader.templates[i].scene_path == entry.scene_path {
+                loader.templates[i].template = entry.template.clone()
+                replaced = true
+                break
+            }
+            i += 1u64
+        }
+        if !replaced {
+            loader.templates.push(entry.clone())
+        }
+    }
+}
+
+priv fn parse_connection_binds(
+    mut store: bloodot.core.ValueStore,
+    raw: Option<str>,
+    refs: view bloodot.formats.ResourceReferences,
+    line: u64,
+) -> Vec<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let out: Vec<bloodot.core.Variant> = Vec.new()
+    let .Some(raw_text) = raw else {
+        return out
+    }
+    let text: bloodot.core.GodotString = bloodot.core.GodotString.from_str(raw_text)
+    let parsed: bloodot.core.Variant = try {
+        bloodot.formats.parse_variant_with_refs(mut store, text, refs, "scene.malformed")?
+    } catch {
+        bloodot.core.Fault { code, message, .. } => fail bloodot.core.Fault.at(
+            code,
+            message,
+            line,
+            .Project,
+        ),
+    }
+    match parsed {
+        .Array { id } => {
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            for item in items {
+                out.push(item.clone())
+            }
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.at(
+                "scene.connection_invalid",
+                "connection binds must be an array",
+                line,
+                .Project,
+            ),
+    }
+    out
+}
+
+priv fn build_scene_template(
+    mut store: bloodot.core.ValueStore,
+    res_path: str,
+    document: view bloodot.formats.TextResourceDocument,
+    refs: view bloodot.formats.ResourceReferences,
+    ext_paths: view Vec<(str, str)>,
+) -> bloodot.scene.SceneTemplate fails { bloodot.core.Fault } {
+    let ext_resources: Vec<bloodot.formats.TextExtResource> = document.ext_resources.clone()
+    let nodes: Vec<bloodot.formats.TextNode> = document.nodes.clone()
+    let defs: Vec<bloodot.scene.SceneNodeDef> = Vec.new()
+    for text_node in nodes {
+        let node: bloodot.formats.TextNode = text_node.clone()
+        match node.class.clone() {
+            .Some(class_name) => {
+                if !bloodot.scene.node_class_supported(class_name) {
+                    fail bloodot.core.Fault.at(
+                        "scene.unsupported",
+                        "node class '$class_name' is not supported (expected ${bloodot.scene.node_class_expected()})",
+                        node.line,
+                        .Unsupported,
+                    )
+                }
+            },
+            .None => (),
+        }
+        let instance_path: Option<str> = match node.instance_id.clone() {
+            .Some(ext_id) => {
+                let decl_type: Option<str> = ext_decl_type(ext_resources, ext_id)
+                match decl_type {
+                    .Some(type_name) => {
+                        if type_name != "PackedScene" {
+                            fail bloodot.core.Fault.at(
+                                "scene.instance_invalid",
+                                "instance ext_resource '$ext_id' has type '$type_name' (expected PackedScene)",
+                                node.line,
+                                .Project,
+                            )
+                        }
+                    },
+                    .None => fail bloodot.core.Fault.at(
+                        "scene.instance_invalid",
+                        "instance ext_resource '$ext_id' is not declared",
+                        node.line,
+                        .Project,
+                    ),
+                }
+                match ext_path_for_id(ext_paths, ext_id) {
+                    .Some(path) => .Some(path),
+                    .None => fail bloodot.core.Fault.at(
+                        "scene.instance_invalid",
+                        "instance ext_resource '$ext_id' has no resolved scene path",
+                        node.line,
+                        .Project,
+                    ),
+                }
+            },
+            .None => .None,
+        }
+        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        let input_props: Vec<bloodot.formats.TextProperty> = node.properties.clone()
+        for prop in input_props {
+            let parsed: bloodot.core.Variant = parse_property_value(
+                mut store,
+                prop,
+                refs,
+                "scene.malformed",
+            )?
+            let check: bloodot.scene.NodeValueCheck = match node.class {
+                .Some(class_name) => bloodot.scene.node_check_class_property(
+                    class_name,
+                    prop.name,
+                    parsed,
+                ),
+                .None => {
+                    let as_node: bloodot.scene.NodeValueCheck =
+                        bloodot.scene.node_check_class_property("Node", prop.name, parsed)
+                    let as_node2d: bloodot.scene.NodeValueCheck =
+                        bloodot.scene.node_check_class_property("Node2D", prop.name, parsed)
+                    let as_timer: bloodot.scene.NodeValueCheck =
+                        bloodot.scene.node_check_class_property("Timer", prop.name, parsed)
+                    if as_node is .Ok || as_node2d is .Ok || as_timer is .Ok {
+                        .Ok
+                    } else if as_node is .Invalid || as_node2d is .Invalid || as_timer is .Invalid {
+                        .Invalid
+                    } else {
+                        .Unknown
+                    }
+                },
+            }
+            match check {
+                .Ok => {
+                    properties.push(bloodot.scene.SceneProperty {
+                        name: prop.name.clone(),
+                        value: parsed,
+                    })
+                },
+                .Unknown => fail bloodot.core.Fault.at(
+                    "scene.property_unsupported",
+                    "node property '${prop.name}' is not supported in this stage",
+                    prop.line,
+                    .Unsupported,
+                ),
+                .Invalid => fail bloodot.core.Fault.at(
+                    "scene.property_invalid",
+                    "node property '${prop.name}' has an invalid value type",
+                    prop.line,
+                    .Project,
+                ),
+            }
+        }
+        defs.push(bloodot.scene.SceneNodeDef {
+            name: node.name.clone(),
+            class: node.class.clone(),
+            parent: node.parent.clone(),
+            owner: node.owner.clone(),
+            index: node.index,
+            groups: node.groups.clone(),
+            instance_path,
+            properties,
+            line: node.line,
+        })
+    }
+    let connections: Vec<bloodot.scene.SceneConnectionDef> = Vec.new()
+    let input_connections: Vec<bloodot.formats.TextConnection> = document.connections.clone()
+    for conn in input_connections {
+        let binds: Vec<bloodot.core.Variant> = parse_connection_binds(
+            mut store,
+            conn.binds,
+            refs,
+            conn.line,
+        )?
+        connections.push(bloodot.scene.SceneConnectionDef {
+            signal: conn.signal.clone(),
+            from: conn.from.clone(),
+            to: conn.to.clone(),
+            method: conn.method.clone(),
+            flags: conn.flags,
+            binds,
+            unbinds: conn.unbinds,
+            line: conn.line,
+        })
+    }
+    bloodot.scene.SceneTemplate {
+        scene_path: res_path.clone(),
+        nodes: defs,
+        connections,
+    }
+}
+
+priv fn load_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+    use_cache: bool,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if bloodot.formats.res_file_path(res_path) is .None {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        )
+    }
+    if use_cache {
+        match cache_lookup(loader, store, res_path) {
+            .Some(handle) => {
+                check_expected_type(store, handle, expected_type)?
+                return LoadedDocument { handle }
+            },
+            .None => (),
+        }
+        match tx_entry_index(tx, res_path) {
+            .Some(index) => {
+                let handle: u64 = tx.entries[index].handle
+                check_expected_type(store, handle, expected_type)?
+                return LoadedDocument { handle }
+            },
+            .None => (),
+        }
+    }
+    if res_path.ends_with(".res") || res_path.ends_with(".scn") {
+        fail bloodot.core.Fault.new(
+            "resource.binary_unsupported",
+            "binary resource '$res_path' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    if res_path.ends_with(".uid") || (!res_path.ends_with(".tres") && !res_path.ends_with(".tscn")) {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource '$res_path' does not name a text .tres or .tscn file",
+            .Unsupported,
+        )
+    }
+    if tx_active_contains(tx, res_path) {
+        fail bloodot.core.Fault.new(
+            "resource.dependency_cycle",
+            "resource dependency cycle includes '$res_path'",
+            .Project,
+        )
+    }
+    tx.active.push(res_path.clone())
+    let text: str = read_resource_text(project_path, res_path)?
+    let scene_file: bool = res_path.ends_with(".tscn")
+    let document: bloodot.formats.TextResourceDocument = bloodot.formats.parse_text_resource(text, scene_file)?
+    let main_class: str = if scene_file {
+        "PackedScene"
+    } else {
+        document.resource_type.clone()
+    }
+    if !bloodot.scene.resource_is_supported_class(main_class) {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type '$main_class' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let ext_decls: Vec<bloodot.formats.TextExtResource> = document.ext_resources.clone()
+    for decl in ext_decls {
+        if !bloodot.scene.resource_is_supported_class(decl.type_name) {
+            fail bloodot.core.Fault.at(
+                "resource.type_unsupported",
+                "external resource type '${decl.type_name}' is not supported in this stage",
+                decl.line,
+                .Unsupported,
+            )
+        }
+    }
+    let sub_decls: Vec<bloodot.formats.TextSubResource> = document.sub_resources.clone()
+    for decl in sub_decls {
+        if !bloodot.scene.resource_is_supported_class(decl.type_name) {
+            fail bloodot.core.Fault.at(
+                "resource.type_unsupported",
+                "subresource type '${decl.type_name}' is not supported in this stage",
+                decl.line,
+                .Unsupported,
+            )
+        }
+    }
+    let refs: bloodot.formats.ResourceReferences = bloodot.formats.ResourceReferences.new()
+    let ext_paths: Vec<(str, str)> = Vec.new()
+    for decl in ext_decls {
+        let target: Option<str> = resolve_ext_path(loader, res_path, decl.uid, decl.path)
+        let .Some(target_path) = target else {
+            fail bloodot.core.Fault.at(
+                "resource.dependency_missing",
+                "external resource '${decl.path}' referenced by '$res_path' could not be resolved",
+                decl.line,
+                .Project,
+            )
+        }
+        let target_rel: str = match bloodot.formats.res_file_path(target_path) {
+            .Some(relative_path) => relative_path,
+            .None => fail bloodot.core.Fault.at(
+                "resource.dependency_missing",
+                "external resource '${decl.path}' referenced by '$res_path' has an invalid path",
+                decl.line,
+                .Project,
+            ),
+        }
+        let exists: bool = try {
+            std.sys.Fs.exists(join_path(project_path, target_rel))?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            fail bloodot.core.Fault.at(
+                "resource.dependency_missing",
+                "missing dependency '${target_path}' referenced by '$res_path'",
+                decl.line,
+                .Project,
+            )
+        }
+        let dependency: LoadedDocument = load_document(
+            mut loader,
+            mut store,
+            project_path,
+            target_path,
+            .Some(decl.type_name.clone()),
+            mut tx,
+            true,
+        )?
+        refs.add_ext(decl.id, dependency.handle)
+        ext_paths.push((decl.id.clone(), target_path.clone()))
+    }
+    let main_handle_opt: Option<u64> = bloodot.scene.resource_create(mut store, main_class)
+    let .Some(main_handle) = main_handle_opt else {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type '$main_class' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    tx.entries.push(StagedEntry {
+        handle: main_handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+    let main_entry_index: u64 = match tx_entry_index(tx, res_path) {
+        .Some(index) => index,
+        .None => fail bloodot.core.Fault.new(
+            "resource.dependency_cycle",
+            "resource transaction lost '$res_path'",
+            .Project,
+        ),
+    }
+    let sub_decls2: Vec<bloodot.formats.TextSubResource> = document.sub_resources.clone()
+    let reused_sub_ids: Vec<str> = Vec.new()
+    for sub in sub_decls2 {
+        let key: str = "${res_path}::${sub.id}"
+        match cache_lookup(loader, store, key) {
+            .Some(existing) => {
+                refs.add_sub(sub.id, existing)
+                reused_sub_ids.push(sub.id.clone())
+            },
+            .None => {
+                let created: Option<u64> = bloodot.scene.resource_create(mut store, sub.type_name)
+                let .Some(sub_handle) = created else {
+                    fail bloodot.core.Fault.at(
+                        "resource.type_unsupported",
+                        "subresource type '${sub.type_name}' is not supported in this stage",
+                        sub.line,
+                        .Unsupported,
+                    )
+                }
+                refs.add_sub(sub.id, sub_handle)
+                tx.entries.push(StagedEntry {
+                    handle: sub_handle,
+                    cache_key: key.clone(),
+                    properties: Vec.new(),
+                    held: Vec.new(),
+                })
+            },
+        }
+    }
+    for sub in sub_decls2 {
+        let reused: bool = for reused_id in reused_sub_ids {
+            if reused_id == sub.id {
+                break true
+            }
+        } else {
+            false
+        }
+        if reused {
+            continue
+        }
+        let key: str = "${res_path}::${sub.id}"
+        let idx: u64 = match tx_entry_index(tx, key) {
+            .Some(index) => index,
+            .None => fail bloodot.core.Fault.new(
+                "resource.malformed",
+                "missing staged subresource '${sub.id}'",
+                .Project,
+            ),
+        }
+        let props: Vec<StagedProperty> = stage_resource_properties(
+            mut store,
+            sub.type_name,
+            sub.properties,
+            refs,
+            "resource.malformed",
+        )?
+        tx.entries[idx].properties = props
+    }
+    if scene_file {
+        let template: bloodot.scene.SceneTemplate = build_scene_template(
+            mut store,
+            res_path,
+            document,
+            refs,
+            ext_paths,
+        )?
+        let combined: Vec<bloodot.scene.SceneTemplateEntry> = merged_templates(loader, tx)
+        bloodot.scene.scene_validate_template(template, combined)?
+        tx.templates.push(bloodot.scene.SceneTemplateEntry {
+            scene_path: res_path.clone(),
+            template: template.clone(),
+        })
+        tx.entries[main_entry_index].held = collect_ref_handles(refs)
+        tx.active.truncate(tx.active.len() - 1u64)
+        check_expected_type(store, main_handle, expected_type)?
+        return LoadedDocument { handle: main_handle }
+    }
+    let main_props: Vec<StagedProperty> = stage_resource_properties(
+        mut store,
+        main_class,
+        document.resource_properties,
+        refs,
+        "resource.malformed",
+    )?
+    tx.entries[main_entry_index].properties = main_props
+    tx.active.truncate(tx.active.len() - 1u64)
+    check_expected_type(store, main_handle, expected_type)?
+    LoadedDocument { handle: main_handle }
+}
+
+priv fn discard_transaction(mut store: bloodot.core.ValueStore, tx: view LoadTransaction) {
+    let i: u64 = 0u64
+    while i < tx.entries.len() {
+        let _ = store.object_discard(tx.entries[i].handle)
+        i += 1u64
+    }
+}
+
+priv fn apply_transaction(mut store: bloodot.core.ValueStore, tx: view LoadTransaction) {
+    let i: u64 = 0u64
+    while i < tx.entries.len() {
+        let handle: u64 = tx.entries[i].handle
+        let key: str = tx.entries[i].cache_key.clone()
+        let count: u64 = tx.entries[i].properties.len()
+        let j: u64 = 0u64
+        while j < count {
+            let name: str = tx.entries[i].properties[j].name.clone()
+            let value: bloodot.core.Variant = tx.entries[i].properties[j].value.clone()
+            let _ = bloodot.scene.resource_apply_value(mut store, handle, name, value)
+            j += 1u64
+        }
+        let separator: Option<u64> = find_substr(key, "::", 0u64)
+        match separator {
+            .Some(pos) => {
+                let unique_id: str = key[pos + 2u64..].clone()
+                let _ = bloodot.scene.resource_set_scene_unique_id(mut store, handle, unique_id)
+                let _ = bloodot.scene.resource_set_path(mut store, handle, key)
+            },
+            .None => {
+                let _ = bloodot.scene.resource_set_scene_unique_id(mut store, handle, "")
+                let _ = bloodot.scene.resource_set_path(mut store, handle, key)
+            },
+        }
+        let held: Vec<u64> = tx.entries[i].held.clone()
+        for dependency in held {
+            let _ = store.object_hold_value(handle, bloodot.core.Variant.from_object(dependency))
+        }
+        i += 1u64
+    }
+}
+
+priv fn commit_cache_entries(mut loader: ResourceLoaderState, tx: view LoadTransaction) {
+    let i: u64 = 0u64
+    while i < tx.entries.len() {
+        loader.cache.push((tx.entries[i].cache_key.clone(), tx.entries[i].handle))
+        i += 1u64
+    }
+}
+
+priv fn cleanup_transaction(mut store: bloodot.core.ValueStore, tx: view LoadTransaction) {
+    let i: u64 = 0u64
+    while i < tx.entries.len() {
+        let _ = store.object_free_if_unreferenced(tx.entries[i].handle)
+        i += 1u64
+    }
+}
+
+/// Loads one text resource, returning a handle that owns one temporary reference. Dependencies are
+/// loaded and committed atomically; failures discard every staged object and leave cache entries
+/// and existing objects untouched.
+pub fn ResourceLoaderState.load_resource(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+) -> u64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    ensure_uid_index(mut loader, project_path)
+    let tx: LoadTransaction = LoadTransaction {
+        entries: Vec.new(),
+        active: Vec.new(),
+        templates: Vec.new(),
+    }
+    let handle: u64 = try {
+        let loaded: LoadedDocument = load_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            .None,
+            mut tx,
+            true,
+        )?
+        loaded.handle
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => {
+            discard_transaction(mut store, tx)
+            fail bloodot.core.Fault { code, message, line, class }
+        },
+    }
+    apply_transaction(mut store, tx)
+    commit_cache_entries(mut loader, tx)
+    register_templates(mut loader, tx)
+    let _ = store.object_retain(handle)
+    cleanup_transaction(mut store, tx)
+    handle
+}
+
+/// Loads a text scene root node, resolving and retaining its metadata resources. Returns a node
+/// whose metadata owns its references in `store`.
+pub fn ResourceLoaderState.load_scene_node(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+) -> bloodot.scene.Node needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    ensure_uid_index(mut loader, project_path)
+    if !res_path.ends_with(".tscn") {
+        fail bloodot.core.Fault.new(
+            "scene.unsupported",
+            "scene '$res_path' must be a text .tscn file",
+            .Unsupported,
+        )
+    }
+    let tx: LoadTransaction = LoadTransaction {
+        entries: Vec.new(),
+        active: Vec.new(),
+        templates: Vec.new(),
+    }
+    let _loaded: LoadedDocument = try {
+        load_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            .None,
+            mut tx,
+            false,
+        )?
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => {
+            discard_transaction(mut store, tx)
+            fail bloodot.core.Fault { code, message, line, class }
+        },
+    }
+    apply_transaction(mut store, tx)
+    commit_cache_entries(mut loader, tx)
+    register_templates(mut loader, tx)
+    let template_opt: Option<bloodot.scene.SceneTemplate> = bloodot.scene.scene_find_template(
+        loader.templates,
+        res_path,
+    )
+    let .Some(template) = template_opt else {
+        cleanup_transaction(mut store, tx)
+        fail bloodot.core.Fault.at("scene.malformed", "scene template was not registered", 1u64, .Project)
+    }
+    let node: bloodot.scene.Node = try {
+        bloodot.scene.scene_instantiate_template(mut store, template, loader.templates)?
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => {
+            cleanup_transaction(mut store, tx)
+            fail bloodot.core.Fault { code, message, line, class }
+        },
+    }
+    cleanup_transaction(mut store, tx)
+    node
+}

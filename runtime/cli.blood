@@ -1,0 +1,348 @@
+namespace bloodot.runtime
+
+pub const USAGE: str = "bloodot - a Godot runtime in Blood\n\nusage:\n  bloodot run --headless --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]\n  bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>]\n  bloodot capabilities\n\noptions:\n  --headless           run without a display (required; display options are unsupported)\n  --path <project>     Godot project directory containing project.godot\n  --scene <path>       scene override (res://... or project-relative path)\n  --cache-dir <dir>    isolated Bloodot cache directory\n  --scenario <file>    scenario JSON file (scenario command only)\n  --fixed-fps <n>      injected fixed frame rate (positive integer, default 60)\n  --quit-after <n>     run frames before quitting (positive integer, default 1; run only)\n  --seed <u64>         deterministic random seed (unsigned 64-bit, default 0)\n  --trace <file>       write the completed trace to <file> instead of standard output\n  -h, --help           show this help\n\ncommands:\n  capabilities         print the machine-readable supported-surface report\n"
+
+priv enum Command {
+    Run {
+        project_path: str,
+        scene_override: Option<str>,
+        cache_dir: Option<str>,
+        fixed_fps: u64,
+        quit_after: u64,
+        seed: u64,
+        trace_path: Option<str>,
+    },
+    Scenario {
+        project_path: str,
+        scenario_path: str,
+        scene_override: Option<str>,
+        cache_dir: Option<str>,
+        fixed_fps: u64,
+        seed: u64,
+        trace_path: Option<str>,
+    },
+    Capabilities,
+    Help,
+}
+
+priv fn parse_decimal_u64(value: str, option: str) -> u64 fails { bloodot.core.Fault } {
+    if value.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "cli.missing_value",
+            "$option requires a non-empty value",
+            .Cli,
+        )
+    }
+    let result: u64 = 0u64
+    let i: u64 = 0u64
+    while i < value.len() {
+        let byte: u8 = value.byte(i)
+        if byte < 48u8 || byte > 57u8 {
+            fail bloodot.core.Fault.new(
+                "cli.invalid_value",
+                "$option requires a decimal integer, got '$value'",
+                .Cli,
+            )
+        }
+        let digit: u64 = (byte - 48u8).to_u64()
+        let max: u64 = std.u64.MAX
+        if result > (max - digit) / 10u64 {
+            fail bloodot.core.Fault.new(
+                "cli.invalid_value",
+                "$option value '$value' is out of range",
+                .Cli,
+            )
+        }
+        result = result * 10u64 + digit
+        i += 1u64
+    }
+    result
+}
+
+priv fn parse_positive_u64(value: str, option: str) -> u64 fails { bloodot.core.Fault } {
+    let parsed: u64 = parse_decimal_u64(value, option)?
+    if parsed == 0u64 {
+        fail bloodot.core.Fault.new(
+            "cli.invalid_value",
+            "$option must be greater than zero",
+            .Cli,
+        )
+    }
+    parsed
+}
+
+priv fn display_option_name(arg: str) -> bool {
+    if arg == "--windowed" || arg == "--fullscreen" || arg == "--maximized"
+        || arg == "--minimized" || arg == "--borderless" || arg == "--always-on-top"
+        || arg == "--transparent" || arg == "--disable-vsync" || arg == "--single-window"
+    {
+        return true
+    }
+    let prefixes: [str] = [
+        "--display-driver=",
+        "--rendering-driver=",
+        "--rendering-method=",
+        "--audio-driver=",
+        "--resolution=",
+        "--position=",
+        "--screen=",
+    ]
+    for prefix in prefixes {
+        if arg.starts_with(prefix) {
+            return true
+        }
+    }
+    arg == "--display-driver" || arg == "--rendering-driver"
+        || arg == "--rendering-method" || arg == "--audio-driver"
+        || arg == "--resolution" || arg == "--position" || arg == "--screen"
+}
+
+priv fn parse_command(args: [str]) -> Command fails { bloodot.core.Fault } {
+    if args.len() == 0 {
+        fail bloodot.core.Fault.new(
+            "cli.missing_command",
+            "missing command; expected 'run', 'scenario', or 'capabilities'",
+            .Cli,
+        )
+    }
+    let first: str = args[0]
+    if first == "-h" || first == "--help" {
+        return .Help
+    }
+    if first == "capabilities" {
+        let i: u64 = 1u64
+        while i < args.len() {
+            let arg: str = args[i]
+            if arg == "-h" || arg == "--help" {
+                return .Help
+            }
+            if arg.starts_with("-") {
+                fail bloodot.core.Fault.new("cli.unknown_option", "unsupported option '$arg'", .Cli)
+            }
+            fail bloodot.core.Fault.new("cli.unexpected_argument", "unexpected argument '$arg'", .Cli)
+        }
+        return .Capabilities
+    }
+    let is_scenario: bool = first == "scenario"
+    if first != "run" && !is_scenario {
+        fail bloodot.core.Fault.new(
+            "cli.unknown_command",
+            "unsupported command '$first'; expected 'run', 'scenario', or 'capabilities'",
+            .Cli,
+        )
+    }
+    let headless: bool = false
+    let path: Option<str> = .None
+    let scenario_path: Option<str> = .None
+    let scene_override: Option<str> = .None
+    let cache_dir: Option<str> = .None
+    let fixed_fps: u64 = 60u64
+    let quit_after: u64 = 1u64
+    let seed: u64 = 0u64
+    let trace_path: Option<str> = .None
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--headless" {
+            headless = true
+            i += 1u64
+        } else if display_option_name(arg) {
+            fail bloodot.core.Fault.new(
+                "cli.display_unsupported",
+                "display option '$arg' is not supported in this stage; Bloodot is headless-only",
+                .Unsupported,
+            )
+        } else if arg == "--path" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new(
+                    "cli.missing_value",
+                    "--path requires a value",
+                    .Cli,
+                )
+            }
+            let value: str = args[i + 1u64]
+            if value.len() == 0 {
+                fail bloodot.core.Fault.new(
+                    "cli.missing_value",
+                    "--path requires a non-empty value",
+                    .Cli,
+                )
+            }
+            path = .Some(value.clone())
+            i += 2u64
+        } else if arg.starts_with("--path=") {
+            let value: str = arg[7u64..]
+            if value.len() == 0 {
+                fail bloodot.core.Fault.new(
+                    "cli.missing_value",
+                    "--path requires a non-empty value",
+                    .Cli,
+                )
+            }
+            path = .Some(value.clone())
+            i += 1u64
+        } else if arg == "--scene" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new("cli.missing_value", "--scene requires a value", .Cli)
+            }
+            let value: str = args[i + 1u64]
+            if value.len() == 0u64 {
+                fail bloodot.core.Fault.new("cli.missing_value", "--scene requires a non-empty value", .Cli)
+            }
+            scene_override = .Some(value.clone())
+            i += 2u64
+        } else if arg.starts_with("--scene=") {
+            let value: str = arg[8u64..]
+            if value.len() == 0u64 {
+                fail bloodot.core.Fault.new("cli.missing_value", "--scene requires a non-empty value", .Cli)
+            }
+            scene_override = .Some(value.clone())
+            i += 1u64
+        } else if arg == "--cache-dir" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new("cli.missing_value", "--cache-dir requires a value", .Cli)
+            }
+            let value: str = args[i + 1u64]
+            if value.len() == 0u64 {
+                fail bloodot.core.Fault.new("cli.missing_value", "--cache-dir requires a non-empty value", .Cli)
+            }
+            cache_dir = .Some(value.clone())
+            i += 2u64
+        } else if arg.starts_with("--cache-dir=") {
+            let value: str = arg[12u64..]
+            if value.len() == 0u64 {
+                fail bloodot.core.Fault.new("cli.missing_value", "--cache-dir requires a non-empty value", .Cli)
+            }
+            cache_dir = .Some(value.clone())
+            i += 1u64
+        } else if arg == "--fixed-fps" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new("cli.missing_value", "--fixed-fps requires a value", .Cli)
+            }
+            fixed_fps = parse_positive_u64(args[i + 1u64], "--fixed-fps")?
+            i += 2u64
+        } else if arg.starts_with("--fixed-fps=") {
+            fixed_fps = parse_positive_u64(arg[12u64..], "--fixed-fps")?
+            i += 1u64
+        } else if arg == "--seed" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new("cli.missing_value", "--seed requires a value", .Cli)
+            }
+            seed = parse_decimal_u64(args[i + 1u64], "--seed")?
+            i += 2u64
+        } else if arg.starts_with("--seed=") {
+            seed = parse_decimal_u64(arg[7u64..], "--seed")?
+            i += 1u64
+        } else if arg == "--trace" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new("cli.missing_value", "--trace requires a value", .Cli)
+            }
+            let value: str = args[i + 1u64]
+            if value.len() == 0u64 {
+                fail bloodot.core.Fault.new("cli.missing_value", "--trace requires a non-empty value", .Cli)
+            }
+            trace_path = .Some(value.clone())
+            i += 2u64
+        } else if arg.starts_with("--trace=") {
+            let value: str = arg[8u64..]
+            if value.len() == 0u64 {
+                fail bloodot.core.Fault.new("cli.missing_value", "--trace requires a non-empty value", .Cli)
+            }
+            trace_path = .Some(value.clone())
+            i += 1u64
+        } else if !is_scenario && arg == "--quit-after" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new("cli.missing_value", "--quit-after requires a value", .Cli)
+            }
+            quit_after = parse_positive_u64(args[i + 1u64], "--quit-after")?
+            i += 2u64
+        } else if !is_scenario && arg.starts_with("--quit-after=") {
+            quit_after = parse_positive_u64(arg[13u64..], "--quit-after")?
+            i += 1u64
+        } else if is_scenario && arg == "--scenario" {
+            if i + 1u64 >= args.len() {
+                fail bloodot.core.Fault.new(
+                    "cli.missing_value",
+                    "--scenario requires a value",
+                    .Cli,
+                )
+            }
+            let value: str = args[i + 1u64]
+            if value.len() == 0 {
+                fail bloodot.core.Fault.new(
+                    "cli.missing_value",
+                    "--scenario requires a non-empty value",
+                    .Cli,
+                )
+            }
+            scenario_path = .Some(value.clone())
+            i += 2u64
+        } else if is_scenario && arg.starts_with("--scenario=") {
+            let value: str = arg[11u64..]
+            if value.len() == 0 {
+                fail bloodot.core.Fault.new(
+                    "cli.missing_value",
+                    "--scenario requires a non-empty value",
+                    .Cli,
+                )
+            }
+            scenario_path = .Some(value.clone())
+            i += 1u64
+        } else if arg.starts_with("-") {
+            fail bloodot.core.Fault.new(
+                "cli.unknown_option",
+                "unsupported option '$arg'",
+                .Cli,
+            )
+        } else {
+            fail bloodot.core.Fault.new(
+                "cli.unexpected_argument",
+                "unexpected argument '$arg'",
+                .Cli,
+            )
+        }
+    }
+    let .Some(project_path) = path else {
+        fail bloodot.core.Fault.new(
+            "cli.missing_path",
+            "--path <project> is required",
+            .Cli,
+        )
+    }
+    if !headless {
+        fail bloodot.core.Fault.new(
+            "cli.display_unsupported",
+            "display support is not implemented in this stage; pass --headless",
+            .Unsupported,
+        )
+    }
+    if is_scenario {
+        let .Some(scenario_file) = scenario_path else {
+            fail bloodot.core.Fault.new(
+                "cli.missing_scenario",
+                "--scenario <file> is required",
+                .Cli,
+            )
+        }
+        return .Scenario {
+            project_path,
+            scenario_path: scenario_file,
+            scene_override,
+            cache_dir,
+            fixed_fps,
+            seed,
+            trace_path,
+        }
+    }
+    .Run {
+        project_path,
+        scene_override,
+        cache_dir,
+        fixed_fps,
+        quit_after,
+        seed,
+        trace_path,
+    }
+}

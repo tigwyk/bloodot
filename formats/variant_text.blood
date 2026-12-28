@@ -1,0 +1,1698 @@
+namespace bloodot.formats
+
+
+
+// --- Shared text bloodot.core.Variant tokenizer ---
+
+/// One `ExtResource("id")` or `SubResource("id")` declaration mapped to an engine object handle.
+pub struct ResourceReference {
+    pub id: str,
+    pub handle: u64,
+}
+
+/// Resource reference tables used while parsing a `.tscn`/`.tres` property value.
+pub struct ResourceReferences {
+    pub ext: Vec<ResourceReference>,
+    pub sub: Vec<ResourceReference>,
+}
+
+pub fn ResourceReferences.new() -> ResourceReferences {
+    ResourceReferences { ext: Vec.new(), sub: Vec.new() }
+}
+
+pub fn ResourceReferences.add_ext(mut refs: ResourceReferences, id: str, handle: u64) {
+    refs.ext.push(ResourceReference { id: id.clone(), handle })
+}
+
+pub fn ResourceReferences.add_sub(mut refs: ResourceReferences, id: str, handle: u64) {
+    refs.sub.push(ResourceReference { id: id.clone(), handle })
+}
+
+priv struct Cursor {
+    text: view bloodot.core.GodotString,
+    pos: u64,
+    line: u64,
+    code: str,
+    refs: ResourceReferences,
+}
+
+priv fn cursor_new(text: view bloodot.core.GodotString, code: str) -> Cursor {
+    Cursor {
+        text,
+        pos: 0u64,
+        line: 1u64,
+        code: code.clone(),
+        refs: ResourceReferences.new(),
+    }
+}
+
+priv fn cursor_new_refs(
+    text: view bloodot.core.GodotString,
+    code: str,
+    refs: view ResourceReferences,
+) -> Cursor {
+    let ext: Vec<ResourceReference> = Vec.new()
+    for r in refs.ext {
+        ext.push(ResourceReference { id: r.id.clone(), handle: r.handle })
+    }
+    let sub: Vec<ResourceReference> = Vec.new()
+    for r in refs.sub {
+        sub.push(ResourceReference { id: r.id.clone(), handle: r.handle })
+    }
+    Cursor {
+        text,
+        pos: 0u64,
+        line: 1u64,
+        code: code.clone(),
+        refs: ResourceReferences { ext, sub },
+    }
+}
+
+priv fn cursor_error(c: view Cursor, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.at(c.code, message, c.line, .Project)
+}
+
+priv fn cursor_peek(c: view Cursor) -> Option<u32> {
+    if c.pos >= bloodot.core.GodotString.length(c.text) {
+        .None
+    } else {
+        bloodot.core.GodotString.code_at(c.text, c.pos)
+    }
+}
+
+priv fn cursor_take(mut c: Cursor) -> Option<u32> {
+    match cursor_peek(c) {
+        .None => .None,
+        .Some(code) => {
+            c.pos += 1u64
+            if code == 10u32 {
+                c.line += 1u64
+            }
+            .Some(code)
+        },
+    }
+}
+
+priv enum Token {
+    Eof,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    LParen,
+    RParen,
+    Colon,
+    Comma,
+    Period,
+    Equal,
+    Int { value: i64 },
+    Float { value: f64 },
+    Str { value: bloodot.core.GodotString },
+    Name { value: bloodot.core.StringName },
+    Ident { value: str },
+    Color { value: bloodot.core.Color },
+}
+
+priv fn is_digit(code: u32) -> bool {
+    code >= 48u32 && code <= 57u32
+}
+
+priv fn is_alpha(code: u32) -> bool {
+    (code >= 65u32 && code <= 90u32) || (code >= 97u32 && code <= 122u32) || code == 95u32
+}
+
+priv fn is_hex(code: u32) -> bool {
+    is_digit(code) || (code >= 65u32 && code <= 70u32) || (code >= 97u32 && code <= 102u32)
+}
+
+priv fn hex_value(code: u32) -> u32 {
+    if code >= 48u32 && code <= 57u32 {
+        code - 48u32
+    } else if code >= 65u32 && code <= 70u32 {
+        code - 65u32 + 10u32
+    } else {
+        code - 97u32 + 10u32
+    }
+}
+
+priv fn push_code_str(mut text: str, code: u32) {
+    if code < 128u32 {
+        text.push_byte(code.to_u8())
+    } else {
+        text.push(std.text.from_scalar(code))
+    }
+}
+
+priv fn parse_string_body(mut c: Cursor) -> bloodot.core.GodotString fails { bloodot.core.Fault } {
+    let out: bloodot.core.GodotString = bloodot.core.GodotString.empty()
+    let pending_high: u32 = 0u32
+    while true {
+        let code: u32 = match cursor_take(mut c) {
+            .Some(v) => v,
+            .None => fail cursor_error(c, "unterminated string"),
+        }
+        if code == 0u32 {
+            fail cursor_error(c, "unterminated string")
+        } else if code == 34u32 {
+            if pending_high != 0u32 {
+                fail cursor_error(c, "unpaired lead surrogate in string")
+            }
+            return out
+        } else if code == 92u32 {
+            let next: u32 = match cursor_take(mut c) {
+                .Some(v) => v,
+                .None => fail cursor_error(c, "unterminated string escape"),
+            }
+            let res: u32 = if next == 98u32 {
+                8u32
+            } else if next == 116u32 {
+                9u32
+            } else if next == 110u32 {
+                10u32
+            } else if next == 102u32 {
+                12u32
+            } else if next == 114u32 {
+                13u32
+            } else if next == 117u32 || next == 85u32 {
+                let hex_len: u64 = if next == 85u32 { 6u64 } else { 4u64 }
+                let value: u32 = 0u32
+                let i: u64 = 0u64
+                while i < hex_len {
+                    let hc: u32 = match cursor_take(mut c) {
+                        .Some(v) => v,
+                        .None => fail cursor_error(c, "unterminated string escape"),
+                    }
+                    if hc == 0u32 {
+                        fail cursor_error(c, "unterminated string escape")
+                    }
+                    if !is_hex(hc) {
+                        fail cursor_error(c, "malformed hex constant in string")
+                    }
+                    value = (value << 4u32) | hex_value(hc)
+                    i += 1u64
+                }
+                value
+            } else {
+                next
+            }
+            if res >= 0xD800u32 && res <= 0xDBFFu32 {
+                if pending_high != 0u32 {
+                    fail cursor_error(c, "unpaired lead surrogate in string")
+                }
+                pending_high = res
+            } else if res >= 0xDC00u32 && res <= 0xDFFFu32 {
+                if pending_high == 0u32 {
+                    fail cursor_error(c, "unpaired trail surrogate in string")
+                }
+                let combined: u32 = (pending_high << 10u32) + res - 0x35FDC00u32
+                pending_high = 0u32
+                bloodot.core.GodotString.push_code(mut out, combined)
+            } else {
+                if pending_high != 0u32 {
+                    fail cursor_error(c, "unpaired lead surrogate in string")
+                }
+                bloodot.core.GodotString.push_code(mut out, res)
+            }
+        } else {
+            if pending_high != 0u32 {
+                fail cursor_error(c, "unpaired lead surrogate in string")
+            }
+            bloodot.core.GodotString.push_code(mut out, code)
+        }
+    }
+    out
+}
+
+priv fn parse_number_token(mut c: Cursor, first: u32) -> Token fails { bloodot.core.Fault } {
+    let text: str = ""
+    let is_float: bool = false
+    let first_digit: u32 = if first == 45u32 {
+        text.push_byte(45u8)
+        match cursor_take(mut c) {
+            .Some(v) => v,
+            .None => fail cursor_error(c, "truncated number"),
+        }
+    } else {
+        first
+    }
+    if !is_digit(first_digit) {
+        fail cursor_error(c, "malformed number")
+    }
+    text.push_byte((first_digit & 127u32).to_u8())
+    while true {
+        match cursor_peek(c) {
+            .Some(code) => {
+                if is_digit(code) {
+                    let _ = cursor_take(mut c)
+                    text.push_byte((code & 127u32).to_u8())
+                } else {
+                    break
+                }
+            },
+            .None => break,
+        }
+    }
+    if cursor_peek(c) == .Some(46u32) {
+        let _ = cursor_take(mut c)
+        text.push_byte(46u8)
+        is_float = true
+        while true {
+            match cursor_peek(c) {
+                .Some(code) => {
+                    if is_digit(code) {
+                        let _ = cursor_take(mut c)
+                        text.push_byte((code & 127u32).to_u8())
+                    } else {
+                        break
+                    }
+                },
+                .None => break,
+            }
+        }
+    }
+    match cursor_peek(c) {
+        .Some(code) => {
+            if code == 101u32 || code == 69u32 {
+                let _ = cursor_take(mut c)
+                text.push_byte(if code == 101u32 { 101u8 } else { 69u8 })
+                is_float = true
+                match cursor_peek(c) {
+                    .Some(sign) => {
+                        if sign == 43u32 || sign == 45u32 {
+                            let _ = cursor_take(mut c)
+                            text.push_byte(if sign == 43u32 { 43u8 } else { 45u8 })
+                        }
+                    },
+                    .None => (),
+                }
+                let exp_digits: u64 = 0u64
+                while true {
+                    match cursor_peek(c) {
+                        .Some(digit) => {
+                            if is_digit(digit) {
+                                let _ = cursor_take(mut c)
+                                text.push_byte((digit & 127u32).to_u8())
+                                exp_digits += 1u64
+                            } else {
+                                break
+                            }
+                        },
+                        .None => break,
+                    }
+                }
+                if exp_digits == 0u64 {
+                    fail cursor_error(c, "truncated exponent in number")
+                }
+            }
+        },
+        .None => (),
+    }
+    let number_text: bloodot.core.GodotString = bloodot.core.GodotString.from_str(text)
+    if is_float {
+        Token.Float { value: number_text.to_float() }
+    } else {
+        Token.Int { value: number_text.to_int() }
+    }
+}
+
+priv fn parse_hex_color(mut c: Cursor) -> bloodot.core.Color fails { bloodot.core.Fault } {
+    let digits: Vec<u32> = Vec.new()
+    while true {
+        match cursor_peek(c) {
+            .Some(code) => {
+                if is_hex(code) {
+                    let _ = cursor_take(mut c)
+                    digits.push(hex_value(code))
+                } else {
+                    break
+                }
+            },
+            .None => break,
+        }
+    }
+    let count: u64 = digits.len()
+    if count != 3u64 && count != 4u64 && count != 6u64 && count != 8u64 {
+        fail cursor_error(c, "malformed hex color")
+    }
+    let r: f64 = if count <= 4u64 {
+        ((digits[0u64] << 4u32) | digits[0u64]).to_f64() / 255.0
+    } else {
+        ((digits[0u64] << 4u32) | digits[1u64]).to_f64() / 255.0
+    }
+    let g: f64 = if count <= 4u64 {
+        ((digits[1u64] << 4u32) | digits[1u64]).to_f64() / 255.0
+    } else {
+        ((digits[2u64] << 4u32) | digits[3u64]).to_f64() / 255.0
+    }
+    let b: f64 = if count <= 4u64 {
+        ((digits[2u64] << 4u32) | digits[2u64]).to_f64() / 255.0
+    } else {
+        ((digits[4u64] << 4u32) | digits[5u64]).to_f64() / 255.0
+    }
+    let a: f64 = if count == 4u64 {
+        ((digits[3u64] << 4u32) | digits[3u64]).to_f64() / 255.0
+    } else if count == 8u64 {
+        ((digits[6u64] << 4u32) | digits[7u64]).to_f64() / 255.0
+    } else {
+        1.0
+    }
+    bloodot.core.Color.new(r, g, b, a)
+}
+
+priv fn next_token(mut c: Cursor, mut store: bloodot.core.ValueStore) -> Token fails { bloodot.core.Fault } {
+    while true {
+        let code: u32 = match cursor_take(mut c) {
+            .None => return Token.Eof,
+            .Some(v) => v,
+        }
+        if code == 0u32 {
+            return Token.Eof
+        }
+        if code == 10u32 || code == 13u32 || code == 9u32 || code == 32u32 || code < 32u32 {
+            continue
+        }
+        if code == 59u32 {
+            while true {
+                match cursor_take(mut c) {
+                    .None => return Token.Eof,
+                    .Some(comment_code) => {
+                        if comment_code == 0u32 {
+                            return Token.Eof
+                        }
+                        if comment_code == 10u32 {
+                            break
+                        }
+                    },
+                }
+            }
+            continue
+        }
+        if code == 123u32 {
+            return Token.LBrace
+        } else if code == 125u32 {
+            return Token.RBrace
+        } else if code == 91u32 {
+            return Token.LBracket
+        } else if code == 93u32 {
+            return Token.RBracket
+        } else if code == 40u32 {
+            return Token.LParen
+        } else if code == 41u32 {
+            return Token.RParen
+        } else if code == 58u32 {
+            return Token.Colon
+        } else if code == 44u32 {
+            return Token.Comma
+        } else if code == 46u32 {
+            return Token.Period
+        } else if code == 61u32 {
+            return Token.Equal
+        } else if code == 35u32 {
+            return Token.Color { value: parse_hex_color(mut c)? }
+        } else if code == 34u32 {
+            let text: bloodot.core.GodotString = parse_string_body(mut c)?
+            return Token.Str { value: text }
+        } else if code == 38u32 || code == 64u32 {
+            match cursor_take(mut c) {
+                .Some(34u32) => (),
+                _ => fail cursor_error(c, "expected '\"' after string name prefix"),
+            }
+            let text: bloodot.core.GodotString = parse_string_body(mut c)?
+            let name: bloodot.core.StringName = store.intern_name(text)
+            return Token.Name { value: name }
+        } else if code == 45u32 || is_digit(code) {
+            if code == 45u32 {
+                match cursor_peek(c) {
+                    .Some(next) => {
+                        if is_digit(next) {
+                            return parse_number_token(mut c, code)?
+                        } else if is_alpha(next) {
+                            let ident: str = "-"
+                            let first_code: u32 = match cursor_take(mut c) {
+                                .Some(v) => v,
+                                .None => fail cursor_error(c, "unexpected character"),
+                            }
+                            push_code_str(mut ident, first_code)
+                            while true {
+                                match cursor_peek(c) {
+                                    .Some(ic) => {
+                                        if is_alpha(ic) || is_digit(ic) {
+                                            let _ = cursor_take(mut c)
+                                            push_code_str(mut ident, ic)
+                                        } else {
+                                            break
+                                        }
+                                    },
+                                    .None => break,
+                                }
+                            }
+                            return Token.Ident { value: ident }
+                        } else {
+                            fail cursor_error(c, "unexpected character")
+                        }
+                    },
+                    .None => fail cursor_error(c, "unexpected character"),
+                }
+            } else {
+                return parse_number_token(mut c, code)?
+            }
+        } else if is_alpha(code) {
+            let ident: str = ""
+            push_code_str(mut ident, code)
+            while true {
+                match cursor_peek(c) {
+                    .Some(ic) => {
+                        if is_alpha(ic) || is_digit(ic) {
+                            let _ = cursor_take(mut c)
+                            push_code_str(mut ident, ic)
+                        } else {
+                            break
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            return Token.Ident { value: ident }
+        } else {
+            fail cursor_error(c, "unexpected character")
+        }
+    }
+    Token.Eof
+}
+
+// --- bloodot.core.Variant construction helpers ---
+
+@derive(Copy)
+priv struct NumericArg {
+    int_value: i64,
+    float_value: f64,
+    is_int: bool,
+}
+
+priv fn numeric_from_token(tok: Token) -> Option<NumericArg> {
+    match tok {
+        .Int { value } => .Some(NumericArg { int_value: value, float_value: value.to_f64(), is_int: true }),
+        .Float { value } => .Some(NumericArg { int_value: bloodot.core.GodotString.float_to_i64(value), float_value: value, is_int: false }),
+        .Ident { value } => {
+            if value == "inf" {
+                .Some(NumericArg { int_value: 0i64, float_value: std.f64.INFINITY, is_int: false })
+            } else if value == "-inf" || value == "inf_neg" {
+                .Some(NumericArg { int_value: 0i64, float_value: std.f64.NEG_INFINITY, is_int: false })
+            } else if value == "nan" {
+                .Some(NumericArg { int_value: 0i64, float_value: std.f64.NAN, is_int: false })
+            } else {
+                .None
+            }
+        },
+        .Eof | .LBrace | .RBrace | .LBracket | .RBracket | .LParen | .RParen | .Colon
+            | .Comma | .Period | .Equal | .Str { .. } | .Name { .. } | .Color { .. } => .None,
+    }
+}
+
+priv fn numeric_to_i64(arg: view NumericArg) -> i64 {
+    if arg.is_int {
+        arg.int_value
+    } else {
+        bloodot.core.GodotString.float_to_i64(arg.float_value)
+    }
+}
+
+priv fn parse_paren_numbers(mut c: Cursor, mut store: bloodot.core.ValueStore) -> Vec<NumericArg> fails { bloodot.core.Fault } {
+    let open: Token = next_token(mut c, mut store)?
+    match open {
+        .LParen => (),
+        _ => fail cursor_error(c, "expected '(' in constructor"),
+    }
+    let args: Vec<NumericArg> = Vec.new()
+    let first: Token = next_token(mut c, mut store)?
+    match first {
+        .RParen => return args,
+        .Comma => fail cursor_error(c, "unexpected ',' in constructor"),
+        _ => {
+            match numeric_from_token(first) {
+                .Some(arg) => args.push(arg),
+                .None => fail cursor_error(c, "expected number in constructor"),
+            }
+        },
+    }
+    while true {
+        let sep: Token = next_token(mut c, mut store)?
+        match sep {
+            .RParen => break,
+            .Comma => {
+                let next: Token = next_token(mut c, mut store)?
+                match next {
+                    .RParen => fail cursor_error(c, "expected number after ',' in constructor"),
+                    _ => match numeric_from_token(next) {
+                        .Some(arg) => args.push(arg),
+                        .None => fail cursor_error(c, "expected number in constructor"),
+                    },
+                }
+            },
+            _ => fail cursor_error(c, "expected ',' or ')' in constructor"),
+        }
+    }
+    args
+}
+
+priv fn parse_container_type(tok: Token, code: str) -> bloodot.core.ContainerType fails { bloodot.core.Fault } {
+    match tok {
+        .Ident { value } => {
+            let name: bloodot.core.GodotString = bloodot.core.GodotString.from_str(value)
+            match bloodot.core.VariantType.from_name(name) {
+                .Some(kind) => bloodot.core.ContainerType.of(kind),
+                .None => bloodot.core.ContainerType.object(name),
+            }
+        },
+        _ => fail bloodot.core.Fault.new(code, "expected type identifier", .Project),
+    }
+}
+
+fn default_container_type() -> bloodot.core.ContainerType {
+    bloodot.core.ContainerType.untyped()
+}
+
+priv fn parse_typed_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let lb: Token = next_token(mut c, mut store)?
+    match lb {
+        .LBracket => (),
+        _ => fail cursor_error(c, "expected '[' after Array"),
+    }
+    let type_tok: Token = next_token(mut c, mut store)?
+    let element_type: bloodot.core.ContainerType = parse_container_type(type_tok, c.code)?
+    let rb: Token = next_token(mut c, mut store)?
+    match rb {
+        .RBracket => (),
+        _ => fail cursor_error(c, "expected ']' after Array element type"),
+    }
+    let lp: Token = next_token(mut c, mut store)?
+    match lp {
+        .LParen => (),
+        _ => fail cursor_error(c, "expected '(' in typed Array initializer"),
+    }
+    let lbracket: Token = next_token(mut c, mut store)?
+    match lbracket {
+        .LBracket => (),
+        _ => fail cursor_error(c, "expected '[' in typed Array initializer"),
+    }
+    let items: Vec<bloodot.core.Variant> = parse_array_entries(mut c, mut store)?
+    let rp: Token = next_token(mut c, mut store)?
+    match rp {
+        .RParen => (),
+        _ => fail cursor_error(c, "expected ')' after typed Array initializer"),
+    }
+    let result: bloodot.core.Variant = store.array_new_typed(element_type)
+    match result {
+        .Array { id } => {
+            let _ = store.array_assign(id, move items)
+        },
+        _ => (),
+    }
+    result
+}
+
+priv fn parse_typed_dictionary(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let lb: Token = next_token(mut c, mut store)?
+    match lb {
+        .LBracket => (),
+        _ => fail cursor_error(c, "expected '[' after Dictionary"),
+    }
+    let key_tok: Token = next_token(mut c, mut store)?
+    let key_type: bloodot.core.ContainerType = parse_container_type(key_tok, c.code)?
+    let comma: Token = next_token(mut c, mut store)?
+    match comma {
+        .Comma => (),
+        _ => fail cursor_error(c, "expected ',' between Dictionary key and value types"),
+    }
+    let value_tok: Token = next_token(mut c, mut store)?
+    let value_type: bloodot.core.ContainerType = parse_container_type(value_tok, c.code)?
+    let rb: Token = next_token(mut c, mut store)?
+    match rb {
+        .RBracket => (),
+        _ => fail cursor_error(c, "expected ']' after Dictionary types"),
+    }
+    let lp: Token = next_token(mut c, mut store)?
+    match lp {
+        .LParen => (),
+        _ => fail cursor_error(c, "expected '(' in typed Dictionary initializer"),
+    }
+    let lbrace: Token = next_token(mut c, mut store)?
+    match lbrace {
+        .LBrace => (),
+        _ => fail cursor_error(c, "expected '{' in typed Dictionary initializer"),
+    }
+    let entries: Vec<bloodot.core.DictEntry> = parse_dictionary_entries(mut c, mut store)?
+    let rp: Token = next_token(mut c, mut store)?
+    match rp {
+        .RParen => (),
+        _ => fail cursor_error(c, "expected ')' after typed Dictionary initializer"),
+    }
+
+    // Typed initializers are all-or-nothing: any failed conversion leaves an empty typed
+    // container, matching Array::assign/Dictionary::assign in Godot's parser.
+    let converted: Vec<bloodot.core.DictEntry> = Vec.new()
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key: bloodot.core.Variant = entries[i].key.clone()
+        let value: bloodot.core.Variant = entries[i].value.clone()
+        match bloodot.core.variant_convert_strict(mut store, key, key_type) {
+            .Some(ck) => match bloodot.core.variant_convert_strict(mut store, value, value_type) {
+                .Some(cv) => converted.push(bloodot.core.DictEntry { key: ck, value: cv }),
+                .None => {
+                    ok = false
+                    break
+                },
+            },
+            .None => {
+                ok = false
+                break
+            },
+        }
+        i += 1u64
+    }
+    let result: bloodot.core.Variant = store.dict_new_typed(key_type, value_type)
+    if ok {
+        match result {
+            .Dictionary { id } => {
+                let _ = store.dict_assign(id, move converted)
+            },
+            _ => (),
+        }
+    }
+    result
+}
+
+priv fn parse_packed_byte_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let open: Token = next_token(mut c, mut store)?
+    match open {
+        .LParen => (),
+        _ => fail cursor_error(c, "expected '(' in PackedByteArray"),
+    }
+    let first: Token = next_token(mut c, mut store)?
+    match first {
+        .RParen => return store.packed_byte_new(Vec.new()),
+        .Str { value: encoded } => {
+            let bytes: Vec<u8> = decode_base64(encoded, c.code)?
+            let close: Token = next_token(mut c, mut store)?
+            match close {
+                .RParen => (),
+                _ => fail cursor_error(c, "expected ')' after PackedByteArray base64 string"),
+            }
+            return store.packed_byte_new(move bytes)
+        },
+        _ => (),
+    }
+    let bytes: Vec<u8> = Vec.new()
+    match numeric_from_token(first) {
+        .Some(arg) => bytes.push(wrap_byte(numeric_to_i64(arg))),
+        .None => fail cursor_error(c, "expected number or base64 string in PackedByteArray"),
+    }
+    while true {
+        let sep: Token = next_token(mut c, mut store)?
+        match sep {
+            .RParen => break,
+            .Comma => {
+                let next: Token = next_token(mut c, mut store)?
+                match next {
+                    .RParen => fail cursor_error(c, "expected number after ',' in PackedByteArray"),
+                    _ => match numeric_from_token(next) {
+                        .Some(arg) => bytes.push(wrap_byte(numeric_to_i64(arg))),
+                        .None => fail cursor_error(c, "expected number in PackedByteArray"),
+                    },
+                }
+            },
+            _ => fail cursor_error(c, "expected ',' or ')' in PackedByteArray"),
+        }
+    }
+    store.packed_byte_new(move bytes)
+}
+
+priv fn wrap_byte(number: i64) -> u8 {
+    let value: i64 = number % 256i64
+    if value < 0i64 {
+        (value + 256i64).to_u8()
+    } else {
+        value.to_u8()
+    }
+}
+
+priv fn base64_value(code: u32) -> Option<u32> {
+    if code >= 65u32 && code <= 90u32 {
+        .Some(code - 65u32)
+    } else if code >= 97u32 && code <= 122u32 {
+        .Some(code - 97u32 + 26u32)
+    } else if code >= 48u32 && code <= 57u32 {
+        .Some(code - 48u32 + 52u32)
+    } else if code == 43u32 {
+        .Some(62u32)
+    } else if code == 47u32 {
+        .Some(63u32)
+    } else {
+        .None
+    }
+}
+
+priv fn decode_base64(text: bloodot.core.GodotString, code: str) -> Vec<u8> fails { bloodot.core.Fault } {
+    let len: u64 = bloodot.core.GodotString.length(text)
+    if len % 4u64 != 0u64 {
+        fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project)
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < len {
+        let c0: u32 = match bloodot.core.GodotString.code_at(text, i) {
+            .Some(v) => v,
+            .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+        }
+        let c1: u32 = match bloodot.core.GodotString.code_at(text, i + 1u64) {
+            .Some(v) => v,
+            .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+        }
+        let c2: u32 = match bloodot.core.GodotString.code_at(text, i + 2u64) {
+            .Some(v) => v,
+            .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+        }
+        let c3: u32 = match bloodot.core.GodotString.code_at(text, i + 3u64) {
+            .Some(v) => v,
+            .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+        }
+        let v0: u32 = match base64_value(c0) {
+            .Some(v) => v,
+            .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+        }
+        let v1: u32 = match base64_value(c1) {
+            .Some(v) => v,
+            .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+        }
+        let last: bool = i + 4u64 == len
+        if c2 == 61u32 && c3 == 61u32 && last {
+            out.push(((v0 << 2u32) | (v1 >> 4u32)).to_u8())
+        } else if c2 == 61u32 {
+            fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project)
+        } else if c3 == 61u32 && last {
+            let v2: u32 = match base64_value(c2) {
+                .Some(v) => v,
+                .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+            }
+            out.push(((v0 << 2u32) | (v1 >> 4u32)).to_u8())
+            out.push((((v1 & 15u32) << 4u32) | (v2 >> 2u32)).to_u8())
+        } else if c2 == 61u32 || c3 == 61u32 {
+            fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project)
+        } else {
+            let v2: u32 = match base64_value(c2) {
+                .Some(v) => v,
+                .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+            }
+            let v3: u32 = match base64_value(c3) {
+                .Some(v) => v,
+                .None => fail bloodot.core.Fault.new(code, "invalid base64-encoded string", .Project),
+            }
+            out.push(((v0 << 2u32) | (v1 >> 4u32)).to_u8())
+            out.push((((v1 & 15u32) << 4u32) | (v2 >> 2u32)).to_u8())
+            out.push((((v2 & 3u32) << 6u32) | v3).to_u8())
+        }
+        i += 4u64
+    }
+    out
+}
+
+priv fn parse_packed_int32_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<i32> = Vec.new()
+    for arg in args {
+        values.push(numeric_to_i64(arg).to_i32())
+    }
+    store.packed_int32_new(move values)
+}
+
+priv fn parse_packed_int64_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<i64> = Vec.new()
+    for arg in args {
+        values.push(numeric_to_i64(arg))
+    }
+    store.packed_int64_new(move values)
+}
+
+priv fn parse_packed_float32_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<f32> = Vec.new()
+    for arg in args {
+        values.push(arg.float_value.to_f32())
+    }
+    store.packed_float32_new(move values)
+}
+
+priv fn parse_packed_float64_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<f64> = Vec.new()
+    for arg in args {
+        values.push(arg.float_value)
+    }
+    store.packed_float64_new(move values)
+}
+
+priv fn parse_packed_string_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let open: Token = next_token(mut c, mut store)?
+    match open {
+        .LParen => (),
+        _ => fail cursor_error(c, "expected '(' in PackedStringArray"),
+    }
+    let values: Vec<bloodot.core.GodotString> = Vec.new()
+    let first: bool = true
+    while true {
+        let tok: Token = next_token(mut c, mut store)?
+        if first {
+            match tok {
+                .RParen => break,
+                .Str { value } => {
+                    values.push(value)
+                    first = false
+                },
+                _ => fail cursor_error(c, "expected string in PackedStringArray"),
+            }
+        } else {
+            match tok {
+                .RParen => break,
+                .Comma => (),
+                _ => fail cursor_error(c, "expected ',' or ')' in PackedStringArray"),
+            }
+            let next: Token = next_token(mut c, mut store)?
+            match next {
+                .RParen => break,
+                .Str { value } => values.push(value),
+                _ => fail cursor_error(c, "expected string in PackedStringArray"),
+            }
+        }
+    }
+    store.packed_string_new(move values)
+}
+
+priv fn quantize_f32(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+priv fn parse_vector2(args: view Vec<NumericArg>, offset: u64) -> bloodot.core.Vector2 {
+    bloodot.core.Vector2.new(
+        quantize_f32(args[offset].float_value),
+        quantize_f32(args[offset + 1u64].float_value),
+    )
+}
+
+priv fn parse_vector3(args: view Vec<NumericArg>, offset: u64) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(
+        quantize_f32(args[offset].float_value),
+        quantize_f32(args[offset + 1u64].float_value),
+        quantize_f32(args[offset + 2u64].float_value),
+    )
+}
+
+priv fn parse_vector4(args: view Vec<NumericArg>, offset: u64) -> bloodot.core.Vector4 {
+    bloodot.core.Vector4.new(
+        quantize_f32(args[offset].float_value),
+        quantize_f32(args[offset + 1u64].float_value),
+        quantize_f32(args[offset + 2u64].float_value),
+        quantize_f32(args[offset + 3u64].float_value),
+    )
+}
+
+priv fn parse_color4(args: view Vec<NumericArg>, offset: u64) -> bloodot.core.Color {
+    bloodot.core.Color.new(
+        quantize_f32(args[offset].float_value),
+        quantize_f32(args[offset + 1u64].float_value),
+        quantize_f32(args[offset + 2u64].float_value),
+        quantize_f32(args[offset + 3u64].float_value),
+    )
+}
+
+priv fn parse_packed_vector2_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<bloodot.core.Vector2> = Vec.new()
+    let count: u64 = args.len() / 2u64
+    let i: u64 = 0u64
+    while i < count {
+        values.push(parse_vector2(args, i * 2u64))
+        i += 1u64
+    }
+    store.packed_vector2_new(move values)
+}
+
+priv fn parse_packed_vector3_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<bloodot.core.Vector3> = Vec.new()
+    let count: u64 = args.len() / 3u64
+    let i: u64 = 0u64
+    while i < count {
+        values.push(parse_vector3(args, i * 3u64))
+        i += 1u64
+    }
+    store.packed_vector3_new(move values)
+}
+
+priv fn parse_packed_vector4_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<bloodot.core.Vector4> = Vec.new()
+    let count: u64 = args.len() / 4u64
+    let i: u64 = 0u64
+    while i < count {
+        values.push(parse_vector4(args, i * 4u64))
+        i += 1u64
+    }
+    store.packed_vector4_new(move values)
+}
+
+priv fn parse_packed_color_array(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+    let values: Vec<bloodot.core.Color> = Vec.new()
+    let count: u64 = args.len() / 4u64
+    let i: u64 = 0u64
+    while i < count {
+        values.push(parse_color4(args, i * 4u64))
+        i += 1u64
+    }
+    store.packed_color_new(move values)
+}
+
+priv fn parse_node_path_constructor(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let open: Token = next_token(mut c, mut store)?
+    match open {
+        .LParen => (),
+        _ => fail cursor_error(c, "expected '(' after bloodot.core.NodePath"),
+    }
+    let text: bloodot.core.GodotString = match next_token(mut c, mut store)? {
+        .Str { value } => value,
+        _ => fail cursor_error(c, "expected string as argument for bloodot.core.NodePath()"),
+    }
+    let close: Token = next_token(mut c, mut store)?
+    match close {
+        .RParen => (),
+        _ => fail cursor_error(c, "expected ')' after bloodot.core.NodePath argument"),
+    }
+    bloodot.core.Variant.from_node_path(bloodot.core.NodePath.from_string(text))
+}
+
+priv fn parse_identifier_value(mut c: Cursor, mut store: bloodot.core.ValueStore, id: str) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if id == "true" {
+        return bloodot.core.Variant.from_bool(true)
+    }
+    if id == "false" {
+        return bloodot.core.Variant.from_bool(false)
+    }
+    if id == "null" || id == "nil" {
+        return bloodot.core.Variant.nil()
+    }
+    if id == "inf" {
+        return bloodot.core.Variant.from_float(std.f64.INFINITY)
+    }
+    if id == "-inf" || id == "inf_neg" {
+        return bloodot.core.Variant.from_float(std.f64.NEG_INFINITY)
+    }
+    if id == "nan" {
+        return bloodot.core.Variant.from_float(std.f64.NAN)
+    }
+    if id == "Vector2" {
+        let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+        if args.len() != 2u64 {
+            fail cursor_error(c, "expected 2 arguments for bloodot.core.Vector2")
+        }
+        return bloodot.core.Variant.Vector2 { value: parse_vector2(args, 0u64) }
+    }
+    if id == "Vector2i" {
+        let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+        if args.len() != 2u64 {
+            fail cursor_error(c, "expected 2 arguments for Vector2i")
+        }
+        return bloodot.core.Variant.Vector2i { value: bloodot.core.Vector2i.new(numeric_to_i64(args[0u64]).to_i32(), numeric_to_i64(args[1u64]).to_i32()) }
+    }
+    if id == "Vector3" {
+        let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+        if args.len() != 3u64 {
+            fail cursor_error(c, "expected 3 arguments for bloodot.core.Vector3")
+        }
+        return bloodot.core.Variant.Vector3 { value: parse_vector3(args, 0u64) }
+    }
+    if id == "Vector3i" {
+        let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+        if args.len() != 3u64 {
+            fail cursor_error(c, "expected 3 arguments for Vector3i")
+        }
+        return bloodot.core.Variant.Vector3i { value: bloodot.core.Vector3i.new(numeric_to_i64(args[0u64]).to_i32(), numeric_to_i64(args[1u64]).to_i32(), numeric_to_i64(args[2u64]).to_i32()) }
+    }
+    if id == "Vector4" {
+        let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+        if args.len() != 4u64 {
+            fail cursor_error(c, "expected 4 arguments for bloodot.core.Vector4")
+        }
+        return bloodot.core.Variant.Vector4 { value: parse_vector4(args, 0u64) }
+    }
+    if id == "Vector4i" {
+        let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+        if args.len() != 4u64 {
+            fail cursor_error(c, "expected 4 arguments for Vector4i")
+        }
+        return bloodot.core.Variant.Vector4i { value: bloodot.core.Vector4i.new(numeric_to_i64(args[0u64]).to_i32(), numeric_to_i64(args[1u64]).to_i32(), numeric_to_i64(args[2u64]).to_i32(), numeric_to_i64(args[3u64]).to_i32()) }
+    }
+    if id == "Color" {
+        let args: Vec<NumericArg> = parse_paren_numbers(mut c, mut store)?
+        if args.len() != 4u64 {
+            fail cursor_error(c, "expected 4 arguments for bloodot.core.Color")
+        }
+        return bloodot.core.Variant.Color { value: parse_color4(args, 0u64) }
+    }
+    if id == "NodePath" {
+        return parse_node_path_constructor(mut c, mut store)?
+    }
+    if id == "Array" {
+        return parse_typed_array(mut c, mut store)?
+    }
+    if id == "Dictionary" {
+        return parse_typed_dictionary(mut c, mut store)?
+    }
+    if id == "PackedByteArray" || id == "PoolByteArray" || id == "ByteArray" {
+        return parse_packed_byte_array(mut c, mut store)?
+    }
+    if id == "PackedInt32Array" || id == "PackedIntArray" || id == "PoolIntArray" || id == "IntArray" {
+        return parse_packed_int32_array(mut c, mut store)?
+    }
+    if id == "PackedInt64Array" {
+        return parse_packed_int64_array(mut c, mut store)?
+    }
+    if id == "PackedFloat32Array" || id == "PackedRealArray" || id == "PoolRealArray" || id == "FloatArray" {
+        return parse_packed_float32_array(mut c, mut store)?
+    }
+    if id == "PackedFloat64Array" {
+        return parse_packed_float64_array(mut c, mut store)?
+    }
+    if id == "PackedStringArray" || id == "PoolStringArray" || id == "StringArray" {
+        return parse_packed_string_array(mut c, mut store)?
+    }
+    if id == "PackedVector2Array" || id == "PoolVector2Array" || id == "Vector2Array" {
+        return parse_packed_vector2_array(mut c, mut store)?
+    }
+    if id == "PackedVector3Array" || id == "PoolVector3Array" || id == "Vector3Array" {
+        return parse_packed_vector3_array(mut c, mut store)?
+    }
+    if id == "PackedVector4Array" || id == "PoolVector4Array" || id == "Vector4Array" {
+        return parse_packed_vector4_array(mut c, mut store)?
+    }
+    if id == "PackedColorArray" || id == "PoolColorArray" || id == "ColorArray" {
+        return parse_packed_color_array(mut c, mut store)?
+    }
+    if id == "ExtResource" || id == "SubResource" {
+        return parse_resource_reference(mut c, mut store, id == "ExtResource")?
+    }
+    fail cursor_error(c, "unexpected identifier '${id}'")
+}
+
+priv fn parse_resource_reference(
+    mut c: Cursor,
+    mut store: bloodot.core.ValueStore,
+    ext: bool,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let kind: str = if ext { "ExtResource" } else { "SubResource" }
+    match next_token(mut c, mut store)? {
+        .LParen => (),
+        _ => fail cursor_error(c, "expected '(' after $kind"),
+    }
+    let ref_id: str = match next_token(mut c, mut store)? {
+        .Str { value } => bloodot.core.GodotString.to_str_lossy(value),
+        .Int { value } => "${value}",
+        _ => fail cursor_error(c, "expected string or integer id in $kind()"),
+    }
+    match next_token(mut c, mut store)? {
+        .RParen => (),
+        _ => fail cursor_error(c, "expected ')' after $kind id"),
+    }
+    let ext_refs: view Vec<ResourceReference> = c.refs.ext
+    let sub_refs: view Vec<ResourceReference> = c.refs.sub
+    if ext {
+        let i: u64 = 0u64
+        while i < ext_refs.len() {
+            if ext_refs[i].id == ref_id {
+                return bloodot.core.Variant.from_object(ext_refs[i].handle)
+            }
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < sub_refs.len() {
+            if sub_refs[i].id == ref_id {
+                return bloodot.core.Variant.from_object(sub_refs[i].handle)
+            }
+            i += 1u64
+        }
+    }
+    fail cursor_error(c, "unknown $kind id '$ref_id'")
+}
+
+priv fn parse_array_entries(mut c: Cursor, mut store: bloodot.core.ValueStore) -> Vec<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let items: Vec<bloodot.core.Variant> = Vec.new()
+    while true {
+        let tok: Token = next_token(mut c, mut store)?
+        match tok {
+            .RBracket => return items,
+            .Comma => fail cursor_error(c, "expected value before ','"),
+            _ => {
+                let value: bloodot.core.Variant = parse_value_from_token(mut c, mut store, tok)?
+                items.push(value)
+            },
+        }
+        let sep: Token = next_token(mut c, mut store)?
+        match sep {
+            .Comma => (),
+            .RBracket => return items,
+            _ => fail cursor_error(c, "expected ',' or ']' in array"),
+        }
+    }
+    items
+}
+
+priv fn parse_dictionary_entries(mut c: Cursor, mut store: bloodot.core.ValueStore) -> Vec<bloodot.core.DictEntry> fails { bloodot.core.Fault } {
+    let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+    while true {
+        let tok: Token = next_token(mut c, mut store)?
+        match tok {
+            .RBrace => return entries,
+            .Comma => fail cursor_error(c, "expected key before ','"),
+            _ => {
+                let key: bloodot.core.Variant = parse_value_from_token(mut c, mut store, tok)?
+                let colon: Token = next_token(mut c, mut store)?
+                match colon {
+                    .Colon => (),
+                    _ => fail cursor_error(c, "expected ':' after dictionary key"),
+                }
+                let vtok: Token = next_token(mut c, mut store)?
+                let value: bloodot.core.Variant = parse_value_from_token(mut c, mut store, vtok)?
+                let found: Option<u64> = find_dict_key(entries, key, store)
+                match found {
+                    .Some(index) => entries[index].value = value,
+                    .None => entries.push(bloodot.core.DictEntry { key, value }),
+                }
+            },
+        }
+        let sep: Token = next_token(mut c, mut store)?
+        match sep {
+            .Comma => (),
+            .RBrace => return entries,
+            _ => fail cursor_error(c, "expected ',' or '}' in dictionary"),
+        }
+    }
+    entries
+}
+
+priv fn find_dict_key(entries: view Vec<bloodot.core.DictEntry>, key: bloodot.core.Variant, store: view bloodot.core.ValueStore) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if bloodot.core.dict_key_matches(entries[i].key, key, store) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_value_from_token(mut c: Cursor, mut store: bloodot.core.ValueStore, tok: Token) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match tok {
+        .LBrace => {
+            let entries: Vec<bloodot.core.DictEntry> = parse_dictionary_entries(mut c, mut store)?
+            store.dict_new(move entries)
+        },
+        .LBracket => {
+            let items: Vec<bloodot.core.Variant> = parse_array_entries(mut c, mut store)?
+            store.array_new(move items)
+        },
+        .Int { value } => bloodot.core.Variant.from_int(value),
+        .Float { value } => bloodot.core.Variant.from_float(value),
+        .Str { value } => bloodot.core.Variant.from_string(value),
+        .Name { value } => bloodot.core.Variant.from_string_name(value),
+        .Color { value } => bloodot.core.Variant.Color { value },
+        .Ident { value } => parse_identifier_value(mut c, mut store, value)?,
+        .Eof => fail cursor_error(c, "expected value, got end of input"),
+        .RBrace | .RBracket | .RParen | .Colon | .Comma | .Period | .Equal | .LParen => {
+            fail cursor_error(c, "expected value")
+        },
+    }
+}
+
+priv fn parse_value(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let tok: Token = next_token(mut c, mut store)?
+    parse_value_from_token(mut c, mut store, tok)?
+}
+
+/// Parses one Godot text bloodot.core.Variant value. Trailing tokens are rejected, so callers get a clean
+/// `variant.malformed` diagnostic instead of partial acceptance.
+pub fn parse_variant(mut store: bloodot.core.ValueStore, text: view bloodot.core.GodotString) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let c: Cursor = cursor_new(text, "variant.malformed")
+    let value: bloodot.core.Variant = parse_value(mut c, mut store)?
+    let tok: Token = next_token(mut c, mut store)?
+    match tok {
+        .Eof => value,
+        _ => fail cursor_error(c, "unexpected trailing content after value"),
+    }
+}
+
+/// Parses one Godot text Variant value with `ExtResource`/`SubResource` lookup tables.
+pub fn parse_variant_with_refs(
+    mut store: bloodot.core.ValueStore,
+    text: view bloodot.core.GodotString,
+    refs: view ResourceReferences,
+    code: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let c: Cursor = cursor_new_refs(text, code, refs)
+    let value: bloodot.core.Variant = parse_value(mut c, mut store)?
+    let tok: Token = next_token(mut c, mut store)?
+    match tok {
+        .Eof => value,
+        _ => fail cursor_error(c, "unexpected trailing content after value"),
+    }
+}
+
+// --- ConfigFile ---
+
+priv struct CfgEntry {
+    key: bloodot.core.GodotString,
+    value: bloodot.core.Variant,
+}
+
+priv struct CfgSection {
+    name: bloodot.core.GodotString,
+    entries: Vec<CfgEntry>,
+}
+
+/// Parsed Godot `ConfigFile` data. Sections and keys keep insertion order; top-level keys use
+/// the empty section name and are inserted first, matching Godot's section ordering.
+pub struct ConfigFile {
+    priv sections: Vec<CfgSection>,
+}
+
+pub fn ConfigFile.new() -> ConfigFile {
+    ConfigFile { sections: Vec.new() }
+}
+
+fn godot_string_trim(text: bloodot.core.GodotString) -> bloodot.core.GodotString {
+    let len: u64 = bloodot.core.GodotString.length(text)
+    let start: u64 = 0u64
+    while start < len {
+        match bloodot.core.GodotString.code_at(text, start) {
+            .Some(code) => {
+                if code <= 32u32 {
+                    start += 1u64
+                } else {
+                    break
+                }
+            },
+            .None => break,
+        }
+    }
+    let end: u64 = len
+    while end > start {
+        match bloodot.core.GodotString.code_at(text, end - 1u64) {
+            .Some(code) => {
+                if code <= 32u32 {
+                    end -= 1u64
+                } else {
+                    break
+                }
+            },
+            .None => break,
+        }
+    }
+    bloodot.core.GodotString.slice(text, start, end)
+}
+
+fn godot_string_replace(text: bloodot.core.GodotString, pattern: str, replacement: str) -> bloodot.core.GodotString {
+    let units: Vec<u32> = Vec.new()
+    let len: u64 = bloodot.core.GodotString.length(text)
+    let pattern_units: Vec<u32> = Vec.new()
+    for code in pattern.chars() {
+        let unit: u32 = code
+        pattern_units.push(unit)
+    }
+    let replacement_units: Vec<u32> = Vec.new()
+    for code in replacement.chars() {
+        let unit: u32 = code
+        replacement_units.push(unit)
+    }
+    let i: u64 = 0u64
+    while i < len {
+        let matched: bool = i + pattern_units.len() <= len
+        if matched {
+            let j: u64 = 0u64
+            while j < pattern_units.len() {
+                if bloodot.core.GodotString.code_at(text, i + j) != .Some(pattern_units[j]) {
+                    matched = false
+                    break
+                }
+                j += 1u64
+            }
+        }
+        if matched {
+            for unit in replacement_units {
+                units.push(unit)
+            }
+            i += pattern_units.len()
+        } else {
+            match bloodot.core.GodotString.code_at(text, i) {
+                .Some(unit) => units.push(unit),
+                .None => (),
+            }
+            i += 1u64
+        }
+    }
+    bloodot.core.GodotString.from_units(move units)
+}
+
+priv fn read_section_name(mut c: Cursor) -> bloodot.core.GodotString fails { bloodot.core.Fault } {
+    let raw: bloodot.core.GodotString = bloodot.core.GodotString.empty()
+    let escaping: bool = false
+    while true {
+        let code: u32 = match cursor_take(mut c) {
+            .None => fail cursor_error(c, "unterminated section header"),
+            .Some(v) => v,
+        }
+        if code == 0u32 {
+            fail cursor_error(c, "unterminated section header")
+        }
+        if code == 93u32 && !escaping {
+            break
+        }
+        if code == 92u32 {
+            escaping = true
+        } else if code == 93u32 {
+            escaping = false
+        } else {
+            escaping = false
+        }
+        bloodot.core.GodotString.push_code(mut raw, code)
+    }
+    let trimmed: bloodot.core.GodotString = godot_string_trim(raw)
+    godot_string_replace(trimmed, "\\]", "]")
+}
+
+priv fn skip_config_space(mut c: Cursor) {
+    while true {
+        match cursor_peek(c) {
+            .Some(code) => {
+                if code == 10u32 || code == 13u32 || code == 9u32 || code == 32u32 || code < 32u32 {
+                    let _ = cursor_take(mut c)
+                } else if code == 59u32 {
+                    let _ = cursor_take(mut c)
+                    while true {
+                        match cursor_take(mut c) {
+                            .None => return,
+                            .Some(v) => {
+                                if v == 0u32 || v == 10u32 {
+                                    break
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    break
+                }
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn config_section_index(sections: view Vec<CfgSection>, name: bloodot.core.GodotString) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sections.len() {
+        if bloodot.core.GodotString.equals(sections[i].name, name) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn config_entry_index(entries: view Vec<CfgEntry>, key: bloodot.core.GodotString) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if bloodot.core.GodotString.equals(entries[i].key, key) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn config_set_value(
+    mut sections: Vec<CfgSection>,
+    section: bloodot.core.GodotString,
+    key: bloodot.core.GodotString,
+    value: bloodot.core.Variant,
+) {
+    if bloodot.core.Variant.type_of(value) == .Nil {
+        match config_section_index(sections, section) {
+            .None => (),
+            .Some(section_idx) => {
+                let entries: Vec<CfgEntry> = sections[section_idx].entries.clone()
+                let kept: Vec<CfgEntry> = Vec.new()
+                for entry in entries {
+                    if !bloodot.core.GodotString.equals(entry.key, key) {
+                        kept.push(entry.clone())
+                    }
+                }
+                sections[section_idx].entries = kept
+                if sections[section_idx].entries.len() == 0u64 {
+                    let rebuilt: Vec<CfgSection> = Vec.new()
+                    let i: u64 = 0u64
+                    while i < sections.len() {
+                        if i != section_idx {
+                            rebuilt.push(sections[i].clone())
+                        }
+                        i += 1u64
+                    }
+                    sections = rebuilt
+                }
+            },
+        }
+        return
+    }
+    let idx: u64 = match config_section_index(sections, section) {
+        .Some(i) => i,
+        .None => {
+            let new_section: CfgSection = CfgSection { name: section.clone(), entries: Vec.new() }
+            if bloodot.core.GodotString.is_empty(section) {
+                let rebuilt: Vec<CfgSection> = Vec.new()
+                rebuilt.push(new_section)
+                for existing in sections {
+                    rebuilt.push(existing.clone())
+                }
+                sections = rebuilt
+                0u64
+            } else {
+                sections.push(new_section)
+                sections.len() - 1u64
+            }
+        },
+    }
+    let entries: Vec<CfgEntry> = sections[idx].entries.clone()
+    match config_entry_index(entries, key) {
+        .Some(entry_idx) => {
+            sections[idx].entries[entry_idx].value = value.clone()
+        },
+        .None => sections[idx].entries.push(CfgEntry { key: key.clone(), value: value.clone() }),
+    }
+}
+
+priv fn read_config_key(mut c: Cursor, mut store: bloodot.core.ValueStore) -> bloodot.core.GodotString fails { bloodot.core.Fault } {
+    match cursor_peek(c) {
+        .Some(34u32) => {
+            let _ = cursor_take(mut c)
+            return parse_string_body(mut c)?
+        },
+        _ => (),
+    }
+    let key: bloodot.core.GodotString = bloodot.core.GodotString.empty()
+    while true {
+        match cursor_peek(c) {
+            .None => fail cursor_error(c, "expected '=' after key"),
+            .Some(code) => {
+                if code == 0u32 {
+                    fail cursor_error(c, "expected '=' after key")
+                } else if code == 61u32 {
+                    break
+                } else if code == 10u32 || code == 13u32 {
+                    fail cursor_error(c, "expected '=' after key")
+                } else if code == 59u32 {
+                    fail cursor_error(c, "expected '=' after key")
+                } else if code <= 32u32 {
+                    let _ = cursor_take(mut c)
+                } else {
+                    let _ = cursor_take(mut c)
+                    bloodot.core.GodotString.push_code(mut key, code)
+                }
+            },
+        }
+    }
+    if bloodot.core.GodotString.is_empty(key) {
+        fail cursor_error(c, "missing key before '='")
+    }
+    key
+}
+
+pub fn ConfigFile.parse(mut cf: ConfigFile, mut store: bloodot.core.ValueStore, text: view bloodot.core.GodotString) -> () fails { bloodot.core.Fault } {
+    let c: Cursor = cursor_new(text, "config.malformed")
+    let sections: Vec<CfgSection> = Vec.new()
+    let section: bloodot.core.GodotString = bloodot.core.GodotString.empty()
+    while true {
+        skip_config_space(mut c)
+        let code_opt: Option<u32> = cursor_peek(c)
+        match code_opt {
+            .None => break,
+            .Some(code) => {
+                if code == 0u32 {
+                    break
+                }
+                if code == 91u32 {
+                    let _ = cursor_take(mut c)
+                    section = read_section_name(mut c)?
+                    continue
+                }
+            },
+        }
+        let key: bloodot.core.GodotString = read_config_key(mut c, mut store)?
+        // The '=' right after the key (or after horizontal whitespace).
+        while true {
+            match cursor_peek(c) {
+                .Some(code) => {
+                    if code == 32u32 || code == 9u32 || code == 13u32 {
+                        let _ = cursor_take(mut c)
+                    } else {
+                        break
+                    }
+                },
+                .None => break,
+            }
+        }
+        match cursor_peek(c) {
+            .Some(eq) => {
+                if eq != 61u32 {
+                    fail cursor_error(c, "expected '=' after key")
+                }
+                let _ = cursor_take(mut c)
+            },
+            .None => fail cursor_error(c, "expected '=' after key"),
+        }
+        let value: bloodot.core.Variant = parse_value(mut c, mut store)?
+        config_set_value(mut sections, section, key, value)
+        // A ConfigFile assignment ends at the line break or a trailing comment.
+        let ended: bool = false
+        while true {
+            match cursor_peek(c) {
+                .None => {
+                    ended = true
+                    break
+                },
+                .Some(code) => {
+                    if code == 0u32 {
+                        ended = true
+                        break
+                    } else if code == 32u32 || code == 9u32 || code == 13u32 {
+                        let _ = cursor_take(mut c)
+                    } else if code == 59u32 {
+                        let _ = cursor_take(mut c)
+                        while true {
+                            match cursor_take(mut c) {
+                                .None => break,
+                                .Some(comment_code) => {
+                                    if comment_code == 0u32 || comment_code == 10u32 {
+                                        break
+                                    }
+                                },
+                            }
+                        }
+                        ended = true
+                        break
+                    } else if code == 10u32 {
+                        let _ = cursor_take(mut c)
+                        ended = true
+                        break
+                    } else {
+                        fail cursor_error(c, "unexpected trailing content after value")
+                    }
+                },
+            }
+        }
+        if ended {
+            continue
+        }
+    }
+    cf.sections = sections
+}
+
+pub fn ConfigFile.get_value(
+    cf: view ConfigFile,
+    section: view bloodot.core.GodotString,
+    key: view bloodot.core.GodotString,
+    default: bloodot.core.Variant,
+) -> bloodot.core.Variant {
+    let section_owned: bloodot.core.GodotString = section.to_owned()
+    match config_section_index(cf.sections, section_owned) {
+        .None => default.clone(),
+        .Some(section_idx) => {
+            let key_owned: bloodot.core.GodotString = key.to_owned()
+            let entries: Vec<CfgEntry> = cf.sections[section_idx].entries.clone()
+            match config_entry_index(entries, key_owned) {
+                .None => default.clone(),
+                .Some(entry_idx) => entries[entry_idx].value.clone(),
+            }
+        },
+    }
+}
+
+pub fn ConfigFile.has_section(cf: view ConfigFile, section: view bloodot.core.GodotString) -> bool {
+    let section_owned: bloodot.core.GodotString = section.to_owned()
+    match config_section_index(cf.sections, section_owned) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn ConfigFile.has_section_key(cf: view ConfigFile, section: view bloodot.core.GodotString, key: view bloodot.core.GodotString) -> bool {
+    let section_owned: bloodot.core.GodotString = section.to_owned()
+    match config_section_index(cf.sections, section_owned) {
+        .None => false,
+        .Some(section_idx) => {
+            let key_owned: bloodot.core.GodotString = key.to_owned()
+            let entries: Vec<CfgEntry> = cf.sections[section_idx].entries.clone()
+            match config_entry_index(entries, key_owned) {
+                .Some(_) => true,
+                .None => false,
+            }
+        },
+    }
+}
+
+pub fn ConfigFile.get_sections(cf: view ConfigFile, mut store: bloodot.core.ValueStore) -> bloodot.core.Variant {
+    let names: Vec<bloodot.core.GodotString> = Vec.new()
+    let i: u64 = 0u64
+    while i < cf.sections.len() {
+        names.push(cf.sections[i].name.clone())
+        i += 1u64
+    }
+    store.packed_string_new(move names)
+}
+
+pub fn ConfigFile.get_section_keys(
+    cf: view ConfigFile,
+    mut store: bloodot.core.ValueStore,
+    section: view bloodot.core.GodotString,
+) -> bloodot.core.Variant {
+    let names: Vec<bloodot.core.GodotString> = Vec.new()
+    let section_owned: bloodot.core.GodotString = section.to_owned()
+    match config_section_index(cf.sections, section_owned) {
+        .None => (),
+        .Some(section_idx) => {
+            let entries: Vec<CfgEntry> = cf.sections[section_idx].entries.clone()
+            for entry in entries {
+                names.push(entry.key.clone())
+            }
+        },
+    }
+    store.packed_string_new(move names)
+}

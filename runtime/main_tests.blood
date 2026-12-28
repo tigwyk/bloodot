@@ -1,0 +1,335 @@
+namespace bloodot.runtime
+
+priv const PROJECT_TEXT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Bloodot Hello\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"4.9\", \"GL Compatibility\")\n"
+
+priv const SCENE_TEXT: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n"
+
+priv const EXPECTED_TRACE: str = "{\"v\":1,\"event\":\"run_started\",\"mode\":\"headless\"}\n{\"v\":1,\"event\":\"project_loaded\",\"project\":\"Bloodot Hello\",\"main_scene\":\"res://main.tscn\"}\n{\"v\":1,\"event\":\"node_added\",\"path\":\"/root/Main\",\"class\":\"Node\"}\n{\"v\":1,\"event\":\"frame_started\",\"frame\":0}\n{\"v\":1,\"event\":\"frame_finished\",\"frame\":0}\n{\"v\":1,\"event\":\"run_finished\",\"frames\":1}\n"
+
+test "headless run loads a fixture, emits the trace, and leaves the project unchanged" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(PROJECT_TEXT))?
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(SCENE_TEXT))?
+        let project_before: str = std.sys.Fs.read_text("/project/project.godot")?
+        let scene_before: str = std.sys.Fs.read_text("/project/main.tscn")?
+        let code: u8 = execute(["run", "--headless", "--path", "/project"])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == EXPECTED_TRACE
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.read_text("/project/project.godot")? == project_before
+        assert std.sys.Fs.read_text("/project/main.tscn")? == scene_before
+        assert std.sys.Fs.list("/project")?.len() == 2u64
+    }
+}
+
+test "missing project settings report a clear diagnostic and exit 1" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let code: u8 = execute(["run", "--headless", "--path", "/missing"])
+        assert code == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: project.settings_missing: project.godot not found in '/missing'\n"
+    }
+}
+
+test "missing main scene file reports scene.file_missing and exits 1" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(PROJECT_TEXT))?
+        let code: u8 = execute(["run", "--headless", "--path", "/project"])
+        assert code == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: scene.file_missing: main scene 'res://main.tscn' not found\n"
+    }
+}
+
+test "malformed scene data and unsupported classes exit with distinct statuses" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/bad")?
+        std.sys.Fs.write("/bad/project.godot", std.bytes.of_str(PROJECT_TEXT))?
+        std.sys.Fs.write("/bad/main.tscn", std.bytes.of_str("[gd_scene format=3]\n[node name=\"Main\"]\n"))?
+        let malformed: u8 = execute(["run", "--headless", "--path", "/bad"])
+        assert malformed == 1u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: scene.malformed: root node requires a type or instance attribute (line 2)\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("/bad/main.tscn", std.bytes.of_str("[gd_scene format=3]\n[node name=\"Main\" type=\"Sprite2D\"]\n"))?
+        let unsupported: u8 = execute(["run", "--headless", "--path", "/bad"])
+        assert unsupported == 3u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: scene.unsupported: node class 'Sprite2D' is not supported (expected Node, Node2D, or Timer) (line 2)\n"
+    }
+}
+
+test "command-line failures exit 2 and help exits cleanly" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let bad: u8 = execute(["run", "--headless", "--path", "/project", "--nope"])
+        assert bad == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.unknown_option: unsupported option '--nope'\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let help: u8 = execute(["--help"])
+        assert help == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == USAGE
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+priv fn main_setup_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project")?
+    std.sys.Fs.write("/project/project.godot", std.bytes.of_str(PROJECT_TEXT))?
+    std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(SCENE_TEXT))?
+}
+
+priv fn main_clear_capture() needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+}
+
+test "run options control quit frames, injected services, and trace file output" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        main_setup_project()?
+        main_clear_capture()
+        let first: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--fixed-fps",
+            "30",
+            "--quit-after",
+            "3",
+            "--seed",
+            "42",
+            "--trace",
+            "/trace-one.jsonl",
+        ])
+        assert first == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let trace_one: str = std.sys.Fs.read_text("/trace-one.jsonl")?
+        assert trace_one.contains("{\"v\":1,\"event\":\"frame_started\",\"frame\":0}\n")
+        assert trace_one.contains("{\"v\":1,\"event\":\"frame_started\",\"frame\":1}\n")
+        assert trace_one.contains("{\"v\":1,\"event\":\"frame_started\",\"frame\":2}\n")
+        assert trace_one.contains("{\"v\":1,\"event\":\"run_finished\",\"frames\":3}\n")
+        assert !trace_one.contains("{\"v\":1,\"event\":\"frame_started\",\"frame\":3}")
+        assert std.sys.Fs.list("/project")?.len() == 2u64
+
+        main_clear_capture()
+        let second: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--fixed-fps",
+            "30",
+            "--quit-after",
+            "3",
+            "--seed",
+            "42",
+            "--trace",
+            "/trace-two.jsonl",
+        ])
+        assert second == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.read_text("/trace-two.jsonl")? == trace_one
+    }
+}
+
+test "trace paths inside the project are rejected and write failures exit 1" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        main_setup_project()?
+        main_clear_capture()
+        let inside: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--trace",
+            "/project/trace.jsonl",
+        ])
+        assert inside == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.trace_invalid: --trace path must not be the project directory or inside it\n"
+        assert std.sys.Fs.list("/project")?.len() == 2u64
+
+        main_clear_capture()
+        let scheme: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--trace=res://trace.jsonl",
+        ])
+        assert scheme == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.trace_invalid: --trace path must be a filesystem path outside the project\n"
+
+        main_clear_capture()
+        let user_scheme: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--trace",
+            "user://trace.jsonl",
+        ])
+        assert user_scheme == 2u8
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.trace_invalid: --trace path must be a filesystem path outside the project\n"
+
+        main_clear_capture()
+        let unwritable: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--trace",
+            "/missing-dir/trace.jsonl",
+        ])
+        assert unwritable == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: io.write_failed: could not write trace file '/missing-dir/trace.jsonl'\n"
+    }
+}
+
+test "windowed and display options fail explicitly without emitting a trace" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        main_setup_project()?
+        main_clear_capture()
+        let windowed: u8 = execute([
+            "run",
+            "--windowed",
+            "--headless",
+            "--path",
+            "/project",
+            "--trace",
+            "/windowed-trace.jsonl",
+        ])
+        assert windowed == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.display_unsupported: display option '--windowed' is not supported in this stage; Bloodot is headless-only\n"
+        let unwritten: bool = try {
+            let _ = std.sys.Fs.read_text("/windowed-trace.jsonl")?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.Malformed { .. } => false,
+        }
+        assert unwritten
+
+        main_clear_capture()
+        let display: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/project",
+            "--resolution=1280x720",
+        ])
+        assert display == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.display_unsupported: display option '--resolution=1280x720' is not supported in this stage; Bloodot is headless-only\n"
+
+        main_clear_capture()
+        let missing: u8 = execute(["run", "--path", "/project"])
+        assert missing == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.display_unsupported: display support is not implemented in this stage; pass --headless\n"
+    }
+}
+
+priv const FIXED_FPS_PROJECT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Bloodot Fixed\"\nrun/main_scene=\"res://main.tscn\"\n"
+
+priv const FIXED_FPS_SCENE: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Timer\"]\nwait_time = 0.1\nautostart = true\n"
+
+priv const FIXED_FPS_SCENARIO: str = """
+{
+  "schema": 1,
+  "name": "fixed-fps",
+  "steps": [
+    {"action": "advance_frames", "count": 0},
+    {"action": "load_scene", "scene": "res://main.tscn"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "get_property", "target": "/root/Main", "property": "time_left", "into": "left"},
+    {"action": "snapshot", "name": "time-left", "from_var": "left"}
+  ]
+}
+"""
+
+test "fixed-fps drives timer frame deltas and repeated runs are byte-identical" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/fixed")?
+        std.sys.Fs.write("/fixed/project.godot", std.bytes.of_str(FIXED_FPS_PROJECT))?
+        std.sys.Fs.write("/fixed/main.tscn", std.bytes.of_str(FIXED_FPS_SCENE))?
+        std.sys.Fs.write("/fixed-scenario.json", std.bytes.of_str(FIXED_FPS_SCENARIO))?
+
+        main_clear_capture()
+        let first: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/fixed",
+            "--scenario",
+            "/fixed-scenario.json",
+            "--fixed-fps",
+            "30",
+            "--seed",
+            "7",
+        ])
+        assert first == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let thirty: str = std.sys.Stdio.Capture.stdout_text()?
+        assert thirty.contains("\"name\":\"time-left\",\"value\":0.06666666666666668}")
+
+        main_clear_capture()
+        let repeat: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/fixed",
+            "--scenario",
+            "/fixed-scenario.json",
+            "--fixed-fps=30",
+            "--seed=7",
+        ])
+        assert repeat == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == thirty
+
+        main_clear_capture()
+        let sixty: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/fixed",
+            "--scenario",
+            "/fixed-scenario.json",
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "7",
+        ])
+        assert sixty == 0u8
+        let sixty_text: str = std.sys.Stdio.Capture.stdout_text()?
+        assert sixty_text.contains("\"name\":\"time-left\",\"value\":0.083333333333333343}")
+        assert sixty_text != thirty
+    }
+}
+
+test "runtime services inject fixed frame delta and deterministic seeded randomness" {
+    let a: RuntimeServices = RuntimeServices.new(30u64, 42u64)
+    let b: RuntimeServices = RuntimeServices.new(30u64, 42u64)
+    let c: RuntimeServices = RuntimeServices.new(60u64, 43u64)
+    assert a.fixed_fps() == 30u64
+    assert a.frame_delta() == 1.0 / 30.0
+    assert c.fixed_fps() == 60u64
+    assert c.frame_delta() == 1.0 / 60.0
+    let a_first: u64 = a.next_u64()
+    let b_first: u64 = b.next_u64()
+    let c_first: u64 = c.next_u64()
+    assert a_first == b_first
+    assert a_first != c_first
+    let a_second: u64 = a.next_u64()
+    let b_second: u64 = b.next_u64()
+    assert a_second == b_second
+    assert a_second != a_first
+}

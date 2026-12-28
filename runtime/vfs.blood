@@ -1,0 +1,469 @@
+namespace bloodot.runtime
+
+/// Joins a base path and child using Godot's `String::path_join` rule: a trailing slash on the
+/// base or a leading slash on the child prevents a second separator.
+pub fn join_path(base: str, child: str) -> str {
+    if base.len() == 0u64 {
+        return child.clone()
+    }
+    if base.ends_with("/") || child.starts_with("/") {
+        return "${base}${child}"
+    }
+    "${base}/${child}"
+}
+
+pub fn trim_trailing_slash(path: str) -> str {
+    let end: u64 = path.len()
+    let i: u64 = end
+    while i > 1u64 && path.byte(i - 1u64) == 47u8 {
+        i -= 1u64
+    }
+    if i == end {
+        return path.clone()
+    }
+    path[..i].clone()
+}
+
+fn path_is_absolute(path: str) -> bool {
+    path.len() > 0u64 && path.byte(0u64) == 47u8
+}
+
+/// Lexical POSIX normalization used for comparing paths before directories exist.
+fn lexical_normalize(path: str) -> str {
+    let absolute: bool = path_is_absolute(path)
+    let parts: Vec<str> = Vec.new()
+    for part in path.split("/") {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        if part == ".." {
+            if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                let _ = parts.try_pop()
+            } else if !absolute {
+                parts.push("..")
+            }
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    let out: str = if absolute { "/" } else { "" }
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 || (absolute && i > 0u64) {
+            out.push("/")
+        }
+        out.push(parts[i])
+        i += 1u64
+    }
+    if out.len() == 0u64 {
+        return "."
+    }
+    out
+}
+
+/// Returns an absolute normalized path for containment checks, resolving symlinks when possible.
+pub fn canonical_path(path: str) -> str needs { std.sys.Fs } {
+    let cleaned: str = trim_trailing_slash(path)
+    let candidate: str = if path_is_absolute(cleaned) {
+        cleaned
+    } else {
+        let cwd: str = try {
+            std.sys.Fs.resolve(".")?
+        } catch {
+            std.sys.IoError { .. } => ".",
+        }
+        join_path(cwd, cleaned)
+    }
+    let lexical: str = lexical_normalize(candidate)
+    try {
+        trim_trailing_slash(std.sys.Fs.resolve(lexical)?)
+    } catch {
+        std.sys.IoError { .. } => lexical,
+    }
+}
+
+/// Returns the OS data root that Godot uses for `user://` (XDG_DATA_HOME on Linux, Application
+/// Support on macOS).
+pub fn os_data_root() -> str needs { std.sys.Env } {
+    if std.os.macos() {
+        match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => return join_path(home, "Library/Application Support"),
+            .None => return ".",
+        }
+    }
+    if std.os.linux() {
+        match std.sys.Env.var_non_empty("XDG_DATA_HOME") {
+            .Some(xdg) => {
+                if path_is_absolute(xdg) {
+                    return trim_trailing_slash(xdg)
+                }
+            },
+            .None => {},
+        }
+        match std.sys.Env.var_non_empty("HOME") {
+            .Some(home) => return join_path(home, ".local/share"),
+            .None => {
+                match std.sys.Env.var_non_empty("XDG_CONFIG_HOME") {
+                    .Some(xdg) => {
+                        if path_is_absolute(xdg) {
+                            return trim_trailing_slash(xdg)
+                        }
+                    },
+                    .None => {},
+                }
+                match std.sys.Env.var_non_empty("HOME") {
+                    .Some(home) => return join_path(home, ".config"),
+                    .None => return ".",
+                }
+            },
+        }
+    }
+    "."
+}
+
+/// The engine directory name inside the OS data root (`Godot` on macOS, `godot` elsewhere).
+pub fn engine_dir_name() -> str {
+    if std.os.macos() {
+        return "Godot"
+    }
+    "godot"
+}
+
+priv fn godot_units(g: view bloodot.core.GodotString) -> Vec<u32> {
+    let units: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    let len: u64 = bloodot.core.GodotString.length(g)
+    while i < len {
+        match bloodot.core.GodotString.code_at(g, i) {
+            .Some(code) => units.push(code),
+            .None => (),
+        }
+        i += 1u64
+    }
+    units
+}
+
+priv fn godot_strip_edges(g: view bloodot.core.GodotString) -> bloodot.core.GodotString {
+    let len: u64 = bloodot.core.GodotString.length(g)
+    let start: u64 = 0u64
+    while start < len {
+        match bloodot.core.GodotString.code_at(g, start) {
+            .Some(code) => if code <= 32u32 { start += 1u64 } else { break },
+            .None => break,
+        }
+    }
+    let end: u64 = len
+    while end > start {
+        match bloodot.core.GodotString.code_at(g, end - 1u64) {
+            .Some(code) => if code <= 32u32 { end -= 1u64 } else { break },
+            .None => break,
+        }
+    }
+    bloodot.core.GodotString.substr(g, start.to_i64(), (end - start).to_i64())
+}
+
+priv fn godot_replace_char(
+    g: view bloodot.core.GodotString,
+    from: u32,
+    to: u32,
+) -> bloodot.core.GodotString {
+    let units: Vec<u32> = Vec.new()
+    for code in godot_units(g) {
+        if code == from {
+            units.push(to)
+        } else {
+            units.push(code)
+        }
+    }
+    bloodot.core.GodotString.from_units(move units)
+}
+
+priv fn godot_replace_pair(
+    g: view bloodot.core.GodotString,
+    first: u32,
+    second: u32,
+    replacement: u32,
+) -> bloodot.core.GodotString {
+    let out: Vec<u32> = Vec.new()
+    let len: u64 = bloodot.core.GodotString.length(g)
+    let i: u64 = 0u64
+    while i < len {
+        let code_a: u32 = match bloodot.core.GodotString.code_at(g, i) {
+            .Some(code) => code,
+            .None => 0u32,
+        }
+        if i + 1u64 < len && code_a == first {
+            let code_b: u32 = match bloodot.core.GodotString.code_at(g, i + 1u64) {
+                .Some(code) => code,
+                .None => 0u32,
+            }
+            if code_b == second {
+                out.push(replacement)
+                i += 2u64
+                continue
+            }
+        }
+        out.push(code_a)
+        i += 1u64
+    }
+    bloodot.core.GodotString.from_units(move out)
+}
+
+priv fn godot_rstrip_periods(g: view bloodot.core.GodotString) -> bloodot.core.GodotString {
+    let end: u64 = bloodot.core.GodotString.length(g)
+    let i: u64 = end
+    while i > 0u64 {
+        match bloodot.core.GodotString.code_at(g, i - 1u64) {
+            .Some(code) => if code == 46u32 { i -= 1u64 } else { break },
+            .None => break,
+        }
+    }
+    bloodot.core.GodotString.substr(g, 0i64, i.to_i64())
+}
+
+priv fn is_invalid_dir_code(code: u32) -> bool {
+    code == 58u32 || code == 42u32 || code == 63u32 || code == 34u32
+        || code == 60u32 || code == 62u32 || code == 124u32
+}
+
+priv fn replace_invalid_dir_codes(g: view bloodot.core.GodotString, include_separators: bool) -> bloodot.core.GodotString {
+    let units: Vec<u32> = Vec.new()
+    for code in godot_units(g) {
+        let invalid: bool = is_invalid_dir_code(code)
+            || (include_separators && (code == 47u32 || code == 92u32))
+        if invalid {
+            units.push(45u32)
+        } else {
+            units.push(code)
+        }
+    }
+    bloodot.core.GodotString.from_units(move units)
+}
+
+/// Godot's `OS.get_safe_dir_name`: trims edges, maps invalid filename characters to `-`, and
+/// optionally allows relative path segments while neutralizing `..`.
+pub fn safe_dir_name(raw: view bloodot.core.GodotString, allow_paths: bool) -> bloodot.core.GodotString {
+    let name: bloodot.core.GodotString = if allow_paths {
+        let slashes: bloodot.core.GodotString = godot_replace_char(raw, 92u32, 47u32)
+        let collapsed: bloodot.core.GodotString = godot_replace_pair(slashes, 47u32, 47u32, 47u32)
+        godot_strip_edges(collapsed)
+    } else {
+        let stripped: bloodot.core.GodotString = godot_strip_edges(raw)
+        if bloodot.core.GodotString.equals(stripped, bloodot.core.GodotString.from_str(".")) {
+            bloodot.core.GodotString.from_str("dot")
+        } else if bloodot.core.GodotString.equals(stripped, bloodot.core.GodotString.from_str("..")) {
+            bloodot.core.GodotString.from_str("twodots")
+        } else {
+            stripped
+        }
+    }
+    let invalid_replaced: bloodot.core.GodotString = replace_invalid_dir_codes(name, !allow_paths)
+    let dots_replaced: bloodot.core.GodotString = if allow_paths {
+        godot_replace_pair(invalid_replaced, 46u32, 46u32, 45u32)
+    } else {
+        invalid_replaced
+    }
+    godot_rstrip_periods(dots_replaced)
+}
+
+/// Computes the Godot-compatible per-project `user://` directory for parsed project settings.
+pub fn user_data_dir(settings: view bloodot.formats.ProjectSettings) -> str needs { std.sys.Env } {
+    let data: str = os_data_root()
+    let raw_name: bloodot.core.GodotString = bloodot.core.GodotString.from_str(settings.project_name)
+    let appname: bloodot.core.GodotString = safe_dir_name(raw_name, false)
+    if bloodot.core.GodotString.length(appname) > 0u64 {
+        let app_text: str = bloodot.core.GodotString.to_str_lossy(appname)
+        if settings.use_custom_user_dir {
+            let raw_custom: bloodot.core.GodotString = bloodot.core.GodotString.from_str(
+                settings.custom_user_dir_name,
+            )
+            let custom: bloodot.core.GodotString = safe_dir_name(raw_custom, true)
+            let chosen: str = if bloodot.core.GodotString.length(custom) == 0u64 {
+                app_text
+            } else {
+                bloodot.core.GodotString.to_str_lossy(custom)
+            }
+            return join_path(data, chosen)
+        }
+        let app_root: str = join_path(data, engine_dir_name())
+        let userdata: str = join_path(app_root, "app_userdata")
+        return join_path(userdata, app_text)
+    }
+    let app_root: str = join_path(data, engine_dir_name())
+    let userdata: str = join_path(app_root, "app_userdata")
+    join_path(userdata, "[unnamed project]")
+}
+
+priv enum VfsPath {
+    Project { relative: str },
+    User { relative: str },
+}
+
+priv fn validate_vfs_relative(path: str, what: str) -> str fails { bloodot.core.Fault } {
+    if path.len() == 0u64 {
+        return ""
+    }
+    if path.byte(0u64) == 47u8 || path.ends_with("/") || path.contains("\\") {
+        fail bloodot.core.Fault.new(
+            "path.invalid",
+            "$what path must be a relative path without backslashes",
+            .Project,
+        )
+    }
+    for part in path.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            fail bloodot.core.Fault.new(
+                "path.invalid",
+                "$what path must not contain empty, '.' or '..' segments",
+                .Project,
+            )
+        }
+    }
+    path.clone()
+}
+
+priv fn parse_vfs_path(path: str) -> VfsPath fails { bloodot.core.Fault } {
+    if path.starts_with("res://") {
+        let relative: str = path[6u64..].clone()
+        return .Project { relative: validate_vfs_relative(relative, "res")? }
+    }
+    if path.starts_with("user://") {
+        let relative: str = path[7u64..].clone()
+        return .User { relative: validate_vfs_relative(relative, "user")? }
+    }
+    fail bloodot.core.Fault.new(
+        "path.unsupported",
+        "path '$path' must start with res:// or user://",
+        .Unsupported,
+    )
+}
+
+priv fn resolved_project_root(project_path: str) -> str needs { std.sys.Fs } {
+    let cleaned: str = trim_trailing_slash(project_path)
+    try {
+        trim_trailing_slash(std.sys.Fs.resolve(cleaned)?)
+    } catch {
+        std.sys.IoError { .. } => if cleaned.len() == 0u64 { "." } else { cleaned },
+    }
+}
+
+/// Resolves a `res://` or `user://` path to a host filesystem path.
+pub fn globalize_vfs_path(
+    project_path: str,
+    settings: view bloodot.formats.ProjectSettings,
+    path: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
+    match parse_vfs_path(path)? {
+        .Project { relative } => {
+            if relative.len() == 0u64 {
+                resolved_project_root(project_path)
+            } else {
+                join_path(resolved_project_root(project_path), relative)
+            }
+        },
+        .User { relative } => {
+            if relative.len() == 0u64 {
+                user_data_dir(settings)
+            } else {
+                join_path(user_data_dir(settings), relative)
+            }
+        },
+    }
+}
+
+priv fn strip_display_prefix(path: str, prefix: str, token: str) -> str {
+    if path == prefix {
+        return token.clone()
+    }
+    if path.starts_with("${prefix}/") {
+        let rest: str = path[prefix.len() + 1u64..].clone()
+        return "${token}/${rest}"
+    }
+    path.clone()
+}
+
+/// Resolves a `res://` or `user://` path and normalizes host-specific roots for trace output.
+pub fn display_vfs_path(
+    project_path: str,
+    settings: view bloodot.formats.ProjectSettings,
+    path: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
+    let actual: str = globalize_vfs_path(project_path, settings, path)?
+    match parse_vfs_path(path)? {
+        .Project { .. } => {
+            let root: str = resolved_project_root(project_path)
+            strip_display_prefix(actual, root, "<project>")
+        },
+        .User { .. } => {
+            let data: str = trim_trailing_slash(os_data_root())
+            let normalized: str = strip_display_prefix(actual, data, "<data>")
+            let engine_prefix: str = "<data>/${engine_dir_name()}"
+            if normalized == engine_prefix {
+                return "<data>/<engine>"
+            }
+            if normalized.starts_with("${engine_prefix}/") {
+                let rest: str = normalized[engine_prefix.len() + 1u64..].clone()
+                return "<data>/<engine>/${rest}"
+            }
+            normalized
+        },
+    }
+}
+
+/// Validates and normalizes a `--scene` override to a `res://` path.
+pub fn normalize_scene_override(value: str) -> str fails { bloodot.core.Fault } {
+    if value.starts_with("res://") {
+        match bloodot.formats.res_file_path(value) {
+            .Some(relative) => return "res://${relative}",
+            .None => fail bloodot.core.Fault.new(
+                "cli.scene_invalid",
+                "scene override '$value' must name a file under res:// without '.' or '..' segments",
+                .Cli,
+            ),
+        }
+    }
+    if value.contains("://") {
+        fail bloodot.core.Fault.new(
+            "cli.scene_unsupported",
+            "scene override '$value' uses an unsupported path scheme",
+            .Unsupported,
+        )
+    }
+    if value.len() == 0u64 || value.starts_with("/") || value.contains("\\") {
+        fail bloodot.core.Fault.new(
+            "cli.scene_invalid",
+            "scene override '$value' must be a res:// or project-relative path",
+            .Cli,
+        )
+    }
+    for part in value.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            fail bloodot.core.Fault.new(
+                "cli.scene_invalid",
+                "scene override '$value' must not contain empty, '.' or '..' segments",
+                .Cli,
+            )
+        }
+    }
+    "res://${value}"
+}
+
+/// Selects the effective main scene: explicit `--scene` override or the project setting.
+pub fn effective_main_scene(
+    settings: view bloodot.formats.ProjectSettings,
+    override: Option<str>,
+) -> str fails { bloodot.core.Fault } {
+    match override {
+        .Some(value) => normalize_scene_override(value)?,
+        .None => {
+            if settings.main_scene.len() == 0u64 {
+                fail bloodot.core.Fault.new(
+                    "project.main_scene_missing",
+                    "project setting application/run/main_scene is missing",
+                    .Project,
+                )
+            }
+            settings.main_scene.clone()
+        },
+    }
+}

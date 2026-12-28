@@ -1,0 +1,267 @@
+namespace bloodot.formats
+
+/// A parsed `key="value"` or `key=value` token in a section header.
+priv struct Attr {
+    key: str,
+    value: str,
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len() && is_space(s.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn find_byte(s: str, needle: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Parses a section header line `[...]` and returns its trimmed inner text.
+priv fn parse_section_line(line: str, line_no: u64, code: str) -> str fails { bloodot.core.Fault } {
+    if line.len() < 2u64 || line.byte(0) != 91u8 || line.byte(line.len() - 1u64) != 93u8 {
+        fail bloodot.core.Fault.at(code, "section header must start with '[' and end with ']'", line_no, .Project)
+    }
+    let inner: str = line[1u64..line.len() - 1u64].trim()
+    if inner.len() == 0 {
+        fail bloodot.core.Fault.at(code, "empty section header", line_no, .Project)
+    }
+    inner
+}
+
+/// Splits a section's inner text into its leading keyword and the remaining attribute text.
+priv fn head_word(inner: str, line_no: u64, code: str) -> (str, str) fails { bloodot.core.Fault } {
+    let i: u64 = 0
+    while i < inner.len() && !is_space(inner.byte(i)) {
+        i += 1
+    }
+    if i == 0 {
+        fail bloodot.core.Fault.at(code, "missing section keyword", line_no, .Project)
+    }
+    let head: str = inner[..i].clone()
+    let rest: str = inner[i..].trim()
+    (head, rest)
+}
+
+/// Decodes one double-quoted Godot string, rejecting unterminated strings, unescaped inner
+/// quotes, and unknown escapes.
+priv fn unescape_quoted(raw: str, line_no: u64, code: str, what: str) -> str fails { bloodot.core.Fault } {
+    if raw.len() < 2u64 || raw.byte(0) != 34u8 || raw.byte(raw.len() - 1u64) != 34u8 {
+        fail bloodot.core.Fault.at(code, "$what must be a double-quoted string", line_no, .Project)
+    }
+    let end: u64 = raw.len() - 1u64
+    let out: str = ""
+    let start: u64 = 1u64
+    let i: u64 = 1u64
+    while i < end {
+        let b: u8 = raw.byte(i)
+        if b == 92u8 {
+            if start < i {
+                out.push(raw[start..i])
+            }
+            i += 1
+            if i >= end {
+                fail bloodot.core.Fault.at(code, "unterminated escape in $what", line_no, .Project)
+            }
+            let esc: u8 = raw.byte(i)
+            if esc == 34u8 {
+                out.push("\"")
+            } else if esc == 92u8 {
+                out.push("\\")
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+            } else if esc == 110u8 {
+                out.push("\n")
+            } else if esc == 114u8 {
+                out.push("\r")
+            } else if esc == 116u8 {
+                out.push("\t")
+            } else if esc == 117u8 || esc == 85u8 {
+                let count: u64 = if esc == 117u8 { 4u64 } else { 6u64 }
+                let scalar: u32 = 0u32
+                let j: u64 = 0u64
+                while j < count {
+                    i += 1
+                    if i >= end {
+                        fail bloodot.core.Fault.at(code, "truncated unicode escape in $what", line_no, .Project)
+                    }
+                    let digit_byte: u8 = raw.byte(i)
+                    let digit: u32 = if digit_byte >= 48u8 && digit_byte <= 57u8 {
+                        (digit_byte - 48u8).to_u32()
+                    } else if digit_byte >= 65u8 && digit_byte <= 70u8 {
+                        (digit_byte - 65u8).to_u32() + 10u32
+                    } else if digit_byte >= 97u8 && digit_byte <= 102u8 {
+                        (digit_byte - 97u8).to_u32() + 10u32
+                    } else {
+                        fail bloodot.core.Fault.at(code, "invalid unicode escape in $what", line_no, .Project)
+                    }
+                    scalar = scalar * 16u32 + digit
+                    j += 1u64
+                }
+                if scalar > 0x10FFFFu32 || (scalar >= 0xD800u32 && scalar <= 0xDFFFu32) {
+                    fail bloodot.core.Fault.at(code, "invalid unicode scalar in $what", line_no, .Project)
+                }
+                push_code_str(mut out, scalar)
+            } else {
+                fail bloodot.core.Fault.at(code, "unsupported escape sequence in $what", line_no, .Project)
+            }
+            i += 1
+            start = i
+        } else if b == 34u8 {
+            fail bloodot.core.Fault.at(code, "unescaped quote inside $what", line_no, .Project)
+        } else {
+            i += 1
+        }
+    }
+    if start < end {
+        out.push(raw[start..end])
+    }
+    out
+}
+
+/// Parses one quoted value after trimming surrounding whitespace.
+priv fn parse_quoted_value(raw: str, line_no: u64, code: str, what: str) -> str fails { bloodot.core.Fault } {
+    unescape_quoted(raw.trim(), line_no, code, what)?
+}
+
+/// Parses header attributes `key="value"` / `key=value`, rejecting duplicates and malformed tokens.
+priv fn parse_attrs(rest: str, line_no: u64, code: str, what: str) -> Vec<Attr> fails { bloodot.core.Fault } {
+    let attrs: Vec<Attr> = Vec.new()
+    let i: u64 = 0
+    while true {
+        i = skip_spaces(rest, i)
+        if i >= rest.len() {
+            break
+        }
+        let key_start: u64 = i
+        while i < rest.len() && !is_space(rest.byte(i)) && rest.byte(i) != 61u8 {
+            i += 1
+        }
+        if i == key_start {
+            fail bloodot.core.Fault.at(code, "missing attribute name in $what", line_no, .Project)
+        }
+        let key: str = rest[key_start..i].clone()
+        i = skip_spaces(rest, i)
+        if i >= rest.len() || rest.byte(i) != 61u8 {
+            fail bloodot.core.Fault.at(code, "expected '=' after attribute '$key' in $what", line_no, .Project)
+        }
+        i += 1
+        i = skip_spaces(rest, i)
+        if i >= rest.len() {
+            fail bloodot.core.Fault.at(code, "missing value for attribute '$key' in $what", line_no, .Project)
+        }
+        let value: str = if rest.byte(i) == 34u8 {
+            let value_start: u64 = i
+            i += 1
+            let escaped: bool = false
+            let closed: bool = false
+            while i < rest.len() {
+                let b: u8 = rest.byte(i)
+                if escaped {
+                    escaped = false
+                } else if b == 92u8 {
+                    escaped = true
+                } else if b == 34u8 {
+                    i += 1
+                    closed = true
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail bloodot.core.Fault.at(code, "unterminated quoted value for attribute '$key' in $what", line_no, .Project)
+            }
+            unescape_quoted(rest[value_start..i], line_no, code, "attribute '$key' in $what")?
+        } else {
+            let value_start: u64 = i
+            let depth: i64 = 0i64
+            let in_string: bool = false
+            let escaped: bool = false
+            while i < rest.len() {
+                let b: u8 = rest.byte(i)
+                if in_string {
+                    if escaped {
+                        escaped = false
+                    } else if b == 92u8 {
+                        escaped = true
+                    } else if b == 34u8 {
+                        in_string = false
+                    }
+                } else if b == 34u8 {
+                    in_string = true
+                } else if b == 40u8 || b == 91u8 || b == 123u8 {
+                    depth += 1i64
+                } else if b == 41u8 || b == 93u8 || b == 125u8 {
+                    if depth == 0i64 {
+                        break
+                    }
+                    depth -= 1i64
+                } else if depth == 0i64 && is_space(b) {
+                    break
+                }
+                i += 1
+            }
+            if i == value_start {
+                fail bloodot.core.Fault.at(code, "missing value for attribute '$key' in $what", line_no, .Project)
+            }
+            if depth != 0i64 || in_string {
+                fail bloodot.core.Fault.at(code, "unterminated attribute value for '$key' in $what", line_no, .Project)
+            }
+            rest[value_start..i].clone()
+        }
+        for existing in attrs {
+            if existing.key == key {
+                fail bloodot.core.Fault.at(code, "duplicate attribute '$key' in $what", line_no, .Project)
+            }
+        }
+        attrs.push(Attr { key, value })
+    }
+    attrs
+}
+
+/// Whether a ConfigFile value has balanced quotes and brackets on the accumulated text.
+priv fn value_balanced(s: str) -> bool {
+    let depth: i64 = 0i64
+    let in_string: bool = false
+    let escaped: bool = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_string = false
+            }
+        } else if b == 34u8 {
+            in_string = true
+        } else if b == 40u8 || b == 91u8 || b == 123u8 {
+            depth += 1i64
+        } else if b == 41u8 || b == 93u8 || b == 125u8 {
+            depth -= 1i64
+            if depth < 0i64 {
+                return false
+            }
+        } else if b == 59u8 {
+            break
+        }
+        i += 1
+    }
+    depth == 0i64 && !in_string
+}

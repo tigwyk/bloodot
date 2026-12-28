@@ -1,0 +1,244 @@
+namespace bloodot.runtime
+
+priv fn read_text(path: str, missing_code: str, missing_message: str) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail bloodot.core.Fault.new(missing_code, missing_message, .Project)
+            }
+            fail bloodot.core.Fault.new("io.read_failed", "could not read '$path'", .Project)
+        },
+        std.Malformed { .. } => fail bloodot.core.Fault.new("io.read_failed", "'$path' is not valid UTF-8", .Project),
+    }
+}
+
+priv fn validate_trace_path(path: str, project_path: str) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if path.starts_with("res://") || path.starts_with("user://") {
+        fail bloodot.core.Fault.new(
+            "cli.trace_invalid",
+            "--trace path must be a filesystem path outside the project",
+            .Cli,
+        )
+    }
+    let trace_canonical: str = canonical_path(path)
+    let project_canonical: str = canonical_path(project_path)
+    if trace_canonical == project_canonical
+        || trace_canonical.starts_with("${project_canonical}/")
+    {
+        fail bloodot.core.Fault.new(
+            "cli.trace_invalid",
+            "--trace path must not be the project directory or inside it",
+            .Cli,
+        )
+    }
+    path.clone()
+}
+
+priv fn write_trace_output(
+    trace: str,
+    trace_path: Option<str>,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
+    match trace_path {
+        .Some(path) => {
+            try {
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(trace))?
+            } catch {
+                std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                    "io.write_failed",
+                    "could not write trace file '$path'",
+                    .Project,
+                ),
+            }
+        },
+        .None => write_out(trace)?,
+    }
+}
+
+priv fn write_out(text: str) needs { std.sys.Stdio } fails { bloodot.core.Fault } {
+    try {
+        std.sys.Stdio.write_out(text)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "io.write_failed",
+            "could not write to standard output",
+            .Project,
+        ),
+    }
+}
+
+priv fn build_run_startup(
+    scene_text: str,
+    settings: view bloodot.formats.ProjectSettings,
+    selected_scene: str,
+    cache_dir: str,
+    source_hash: str,
+) -> StartupCache needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let document: bloodot.formats.SceneDocument = bloodot.formats.parse_scene(scene_text)?
+    let info = StartupCache {
+        project_name: settings.project_name.clone(),
+        main_scene: selected_scene.clone(),
+        root_name: document.root_name,
+        root_class: document.root_class,
+    }
+    store_startup_cache(cache_dir, "run", source_hash, info)?
+    info
+}
+
+priv fn run_project(
+    project_path: str,
+    scene_override: Option<str>,
+    cache_dir_opt: Option<str>,
+    fixed_fps: u64,
+    quit_after: u64,
+    seed: u64,
+    trace_path: Option<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
+    let validated_trace: Option<str> = match trace_path {
+        .Some(path) => .Some(validate_trace_path(path, project_path)?),
+        .None => .None,
+    }
+    let services: RuntimeServices = RuntimeServices.new(fixed_fps, seed)
+    let _ = services.fixed_fps()
+    let _ = services.next_u64()
+    let settings_path: str = join_path(project_path, "project.godot")
+    let settings_text: str = read_text(
+        settings_path,
+        "project.settings_missing",
+        "project.godot not found in '$project_path'",
+    )?
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let settings: bloodot.formats.ProjectSettings = bloodot.formats.parse_project(mut store, settings_text)?
+    let selected_scene: str = effective_main_scene(settings, scene_override)?
+    let relative: str = match bloodot.formats.res_file_path(selected_scene) {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "project.malformed",
+            "selected scene '${selected_scene}' must name a file under res://",
+            .Project,
+        ),
+    }
+    let scene_path: str = join_path(project_path, relative)
+    let scene_text: str = read_text(
+        scene_path,
+        "scene.file_missing",
+        "main scene '${selected_scene}' not found",
+    )?
+    let cache_dir: str = resolve_cache_dir(cache_dir_opt, project_path)?
+    let loaded_node: bloodot.scene.Node = {
+        let loader: ResourceLoaderState = ResourceLoaderState.new()
+        loader.load_scene_node(mut store, project_path, selected_scene)?
+    }
+    let source_hash: str = run_source_hash(selected_scene, settings_text, scene_text)
+    let startup: StartupCache = match load_startup_cache(
+        cache_dir,
+        "run",
+        true,
+        source_hash,
+        selected_scene,
+    ) {
+        .Some(cached) => if cached.project_name == settings.project_name {
+            cached
+        } else {
+            build_run_startup(scene_text, settings, selected_scene, cache_dir, source_hash)?
+        },
+        .None => build_run_startup(scene_text, settings, selected_scene, cache_dir, source_hash)?,
+    }
+    let tree: bloodot.scene.SceneTree = bloodot.scene.SceneTree.new(move loaded_node)
+    let root_path: str = tree.start()
+    let trace: str = ""
+    trace.push(run_started())
+    trace.push("\n")
+    trace.push(project_loaded(startup.project_name, startup.main_scene))
+    trace.push("\n")
+    trace.push(node_added(root_path, tree.root_class()))
+    trace.push("\n")
+    let f: u64 = 0u64
+    while f < quit_after {
+        let frame: u64 = tree.current_frame()
+        trace.push(frame_started(frame))
+        trace.push("\n")
+        let advanced: u64 = tree.advance_frame()
+        trace.push(frame_finished(advanced))
+        trace.push("\n")
+        f += 1u64
+    }
+    trace.push(run_finished(tree.current_frame()))
+    trace.push("\n")
+    write_trace_output(trace, validated_trace)?
+}
+
+priv fn run_command(
+    args: [str],
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
+    let command: Command = parse_command(args)?
+    match command {
+        Command.Help => write_out(USAGE)?
+        Command.Run {
+            project_path,
+            scene_override,
+            cache_dir,
+            fixed_fps,
+            quit_after,
+            seed,
+            trace_path,
+        } => {
+            run_project(
+                project_path,
+                scene_override,
+                cache_dir,
+                fixed_fps,
+                quit_after,
+                seed,
+                trace_path,
+            )?
+        },
+        Command.Scenario {
+            project_path,
+            scenario_path,
+            scene_override,
+            cache_dir,
+            fixed_fps,
+            seed,
+            trace_path,
+        } => {
+            run_scenario_command(
+                project_path,
+                scenario_path,
+                scene_override,
+                cache_dir,
+                fixed_fps,
+                seed,
+                trace_path,
+            )?
+        },
+        Command.Capabilities => {
+            let report: str = bloodot.core.capability_report()
+            write_out("${report}\n")?
+        },
+    }
+}
+
+priv fn execute(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    try {
+        run_command(args)?
+        0u8
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => {
+            let where: str = match line {
+                .Some(n) => " (line ${n})",
+                .None => "",
+            }
+            std.sys.Stdio.eprintln("bloodot: $code: $message$where")
+            bloodot.core.ExitClass.exit_code(class)
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        run_cli(args.view_of())
+    }
+}

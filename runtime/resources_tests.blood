@@ -1,0 +1,1022 @@
+namespace bloodot.runtime
+
+priv const RES_TEST_PROJECT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Bloodot Resources Test\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"4.9\", \"GL Compatibility\")\n"
+
+priv const RES_TEST_SCENE: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n"
+
+priv fn res_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+priv fn res_setup_base() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/project")?
+    res_write("/project/project.godot", RES_TEST_PROJECT)?
+    res_write("/project/main.tscn", RES_TEST_SCENE)?
+}
+
+priv fn res_object_id(value: Option<bloodot.core.Variant>) -> u64 {
+    let .Some(v) = value else {
+        return 0u64
+    }
+    let .Object { id } = v else {
+        return 0u64
+    }
+    id
+}
+
+priv fn res_meta_id(store: view bloodot.core.ValueStore, handle: u64, key: str) -> u64 {
+    res_object_id(store.object_get_meta(handle, key))
+}
+
+priv fn res_scene_fault(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    path: str,
+) -> (str, bloodot.core.ExitClass, Option<u64>) needs { std.sys.Fs } {
+    let outcome: (str, bloodot.core.ExitClass, Option<u64>) = try {
+        let _ = loader.load_scene_node(mut store, "/project", path)?
+        ("none", .Project, .None)
+    } catch {
+        bloodot.core.Fault { code, class, line, .. } => (code, class, line),
+    }
+    outcome
+}
+
+priv fn res_node_meta_id(node: view bloodot.scene.Node, key: str) -> u64 {
+    res_object_id(node.get_meta(key))
+}
+
+priv fn res_node_meta_string(node: view bloodot.scene.Node, key: str) -> str {
+    match node.get_meta(key) {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        _ => "",
+    }
+}
+
+priv fn res_release_node_tree(
+    mut store: bloodot.core.ValueStore,
+    node: view bloodot.scene.Node,
+) {
+    let tree: bloodot.scene.SceneTree = bloodot.scene.SceneTree.new(
+        bloodot.scene.Node.duplicate(node),
+    )
+    let entries: Vec<bloodot.scene.NodeMetadata> = tree.root_meta_entries()
+    for entry in entries {
+        store.release_value_objects(entry.value)
+    }
+    let binds: Vec<bloodot.core.Variant> = tree.root_connection_binds()
+    for bind in binds {
+        store.release_value_objects(bind)
+    }
+}
+
+priv fn res_fault(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    path: str,
+) -> (str, bloodot.core.ExitClass, Option<u64>) needs { std.sys.Fs } {
+    let outcome: (str, bloodot.core.ExitClass, Option<u64>) = try {
+        let _ = loader.load_resource(mut store, "/project", path)?
+        ("none", .Project, .None)
+    } catch {
+        bloodot.core.Fault { code, class, line, .. } => (code, class, line),
+    }
+    outcome
+}
+
+priv fn res_run_cli(
+    args: [str],
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = execute(args)
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (code, out, err)
+}
+
+test "loader resolves UID headers, sidecars, fallbacks, and relative paths read-only" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        std.sys.Fs.make_dir_all("/project/nested")?
+        std.sys.Fs.make_dir_all("/project/.godot/editor")?
+        res_write(
+            "/project/gradient.tres",
+            "[gd_resource type=\"Gradient\" format=3 uid=\"uid://chead\"]\n[resource]\nresource_name = \"Head \\u2713\"\nmetadata/dotted.key = \"dot value\"\noffsets = PackedFloat32Array(-1.0, 0.001, 1000000.0)\ncolors = [Color(1.0, 0.5, 0.25, 0.125), Color(0.0, 0.0, 0.0, 1.0)]\ninterpolation_mode = -7\n",
+        )?
+        res_write(
+            "/project/side.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"Sidecar Resource\"\n",
+        )?
+        res_write("/project/side.tres.uid", "uid://cside\n")?
+        res_write(
+            "/project/fallback.tres",
+            "[gd_resource type=\"Resource\" format=3]\n[resource]\nresource_name = \"Fallback\"\n",
+        )?
+        res_write(
+            "/project/nested/relative.tres",
+            "[gd_resource type=\"Resource\" format=3]\n[ext_resource type=\"Gradient\" path=\"../gradient.tres\" id=\"1\"]\n[resource]\nmetadata/head = ExtResource(\"1\")\n",
+        )?
+        res_write(
+            "/project/bundle.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"Gradient\" path=\"res://wrong-path.tres\" uid=\"uid://cside\" id=\"1\"]\n[ext_resource type=\"Resource\" path=\"res://fallback.tres\" uid=\"uid://unknownuid\" id=\"2\"]\n[resource]\nresource_name = \"Bundle\"\nmetadata/ext = ExtResource(\"1\")\nmetadata/fallback = ExtResource(\"2\")\n",
+        )?
+        res_write(
+            "/project/.godot/uid_cache.bin",
+            "uid://chead res://wrong-gradient.tres\n",
+        )?
+        res_write(
+            "/project/.godot/editor/project_metadata.cfg",
+            "editor-cache-sentinel\n",
+        )?
+        let project_before: str = std.sys.Fs.read_text("/project/project.godot")?
+        let gradient_before: str = std.sys.Fs.read_text("/project/gradient.tres")?
+        let bundle_before: str = std.sys.Fs.read_text("/project/bundle.tres")?
+        let uid_file_before: str = std.sys.Fs.read_text("/project/side.tres.uid")?
+        let editor_cache_before: str = std.sys.Fs.read_text("/project/.godot/uid_cache.bin")?
+        let root_count_before: u64 = std.sys.Fs.list("/project")?.len()
+        let nested_count_before: u64 = std.sys.Fs.list("/project/nested")?.len()
+        let godot_count_before: u64 = std.sys.Fs.list("/project/.godot")?.len()
+        let editor_count_before: u64 = std.sys.Fs.list("/project/.godot/editor")?.len()
+
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new()
+        let bundle: u64 = loader.load_resource(mut store, "/project", "res://bundle.tres")?
+        assert store.object_reference_count(bundle) == .Some(1u64)
+        assert bloodot.scene.resource_path_text(store, bundle) == "res://bundle.tres"
+        assert bloodot.scene.resource_name_text(store, bundle) == "Bundle"
+        let ext_id: u64 = res_meta_id(store, bundle, "ext")
+        let fallback_id: u64 = res_meta_id(store, bundle, "fallback")
+        assert store.object_is_valid(ext_id)
+        assert store.object_is_valid(fallback_id)
+        assert bloodot.scene.resource_path_text(store, ext_id) == "res://side.tres"
+        assert bloodot.scene.resource_name_text(store, ext_id) == "Sidecar Resource"
+        assert bloodot.scene.resource_path_text(store, fallback_id) == "res://fallback.tres"
+        assert bloodot.scene.resource_name_text(store, fallback_id) == "Fallback"
+        assert store.object_reference_count(ext_id) == .Some(1u64)
+        assert store.object_reference_count(fallback_id) == .Some(1u64)
+
+        let relative: u64 = loader.load_resource(mut store, "/project", "res://nested/relative.tres")?
+        let head_id: u64 = res_meta_id(store, relative, "head")
+        assert store.object_is_valid(head_id)
+        assert bloodot.scene.resource_path_text(store, head_id) == "res://gradient.tres"
+        assert bloodot.scene.resource_name_text(store, head_id) == "Head ✓"
+        match store.object_get_meta(head_id, "dotted.key") {
+            .Some(.String { value }) => assert bloodot.core.GodotString.equals(value, bloodot.core.GodotString.from_str("dot value")),
+            _ => assert false,
+        }
+        match store.object_get_property(head_id, "offsets") {
+            .Some(.PackedFloat32Array { id }) => {
+                let offsets: Vec<f32> = store.packed_float32_items(id)
+                assert offsets.len() == 3u64
+                assert offsets[0u64] < 0.0f32
+                assert offsets[2u64] > 900000.0f32
+            },
+            _ => assert false,
+        }
+        match store.object_get_property(head_id, "colors") {
+            .Some(.PackedColorArray { id }) => {
+                let colors: Vec<bloodot.core.Color> = store.packed_color_items(id)
+                assert colors.len() == 2u64
+                assert colors[0u64].a == 0.125f64
+            },
+            _ => assert false,
+        }
+        match store.object_get_property(head_id, "interpolation_mode") {
+            .Some(.Int { value }) => assert value == -7i64,
+            _ => assert false,
+        }
+
+        let loaded_side: u64 = loader.load_resource(mut store, "/project", "res://side.tres")?
+        assert loaded_side == ext_id
+        assert store.object_reference_count(ext_id) == .Some(2u64)
+        assert !store.object_release(loaded_side)
+        assert store.object_reference_count(ext_id) == .Some(1u64)
+        let loaded_gradient: u64 = loader.load_resource(mut store, "/project", "res://gradient.tres")?
+        assert loaded_gradient == head_id
+        assert store.object_reference_count(head_id) == .Some(2u64)
+        assert !store.object_release(loaded_gradient)
+        assert store.object_reference_count(head_id) == .Some(1u64)
+
+        let weak_id: u64 = store.object_new_weakref(ext_id)
+        match store.object_weak_get_ref(weak_id) {
+            .Object { id } => assert id == ext_id,
+            _ => assert false,
+        }
+        assert store.object_release(bundle)
+        assert !store.object_is_valid(ext_id)
+        assert !store.object_is_valid(fallback_id)
+        match store.object_weak_get_ref(weak_id) {
+            .Null => (),
+            _ => assert false,
+        }
+        let side_again: u64 = loader.load_resource(mut store, "/project", "res://side.tres")?
+        assert side_again != ext_id
+        assert store.object_is_valid(side_again)
+        assert bloodot.scene.resource_path_text(store, side_again) == "res://side.tres"
+        assert store.object_release(side_again)
+        assert store.object_reference_count(head_id) == .Some(1u64)
+        assert store.object_release(relative)
+        assert !store.object_is_valid(head_id)
+
+        assert std.sys.Fs.list("/project")?.len() == root_count_before
+        assert std.sys.Fs.list("/project/nested")?.len() == nested_count_before
+        assert std.sys.Fs.list("/project/.godot")?.len() == godot_count_before
+        assert std.sys.Fs.list("/project/.godot/editor")?.len() == editor_count_before
+        assert std.sys.Fs.read_text("/project/project.godot")? == project_before
+        assert std.sys.Fs.read_text("/project/gradient.tres")? == gradient_before
+        assert std.sys.Fs.read_text("/project/bundle.tres")? == bundle_before
+        assert std.sys.Fs.read_text("/project/side.tres.uid")? == uid_file_before
+        assert std.sys.Fs.read_text("/project/.godot/uid_cache.bin")? == editor_cache_before
+        assert std.sys.Fs.exists("/project/.godot/editor/project_metadata.cfg")?
+    }
+}
+
+test "resource loading failures are transactional and preserve cache and refcounts" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/good.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"Good\"\n",
+        )?
+        res_write(
+            "/project/side.tres",
+            "[gd_resource type=\"Resource\" format=3]\n[resource]\nresource_name = \"Side\"\n",
+        )?
+        let bad_bundle: str = "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"Resource\" path=\"res://side.tres\" id=\"1\"]\n[resource]\nmetadata/ext = ExtResource(\"1\")\noffsets = \"bad\"\n"
+        res_write("/project/bad_bundle.tres", bad_bundle)?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new()
+        let good: u64 = loader.load_resource(mut store, "/project", "res://good.tres")?
+        let side: u64 = loader.load_resource(mut store, "/project", "res://side.tres")?
+        assert store.object_reference_count(good) == .Some(1u64)
+        assert store.object_reference_count(side) == .Some(1u64)
+        let failure = res_fault(mut loader, mut store, "res://bad_bundle.tres")
+        assert failure.0 == "resource.property_invalid"
+        assert failure.1 is .Project
+        assert failure.2 == .Some(5u64)
+        assert store.object_is_valid(good)
+        assert store.object_reference_count(good) == .Some(1u64)
+        assert store.object_is_valid(side)
+        assert store.object_reference_count(side) == .Some(1u64)
+        let still_bad = res_fault(mut loader, mut store, "res://bad_bundle.tres")
+        assert still_bad.0 == "resource.property_invalid"
+        res_write(
+            "/project/bad_bundle.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"Resource\" path=\"res://side.tres\" id=\"1\"]\n[resource]\nmetadata/ext = ExtResource(\"1\")\noffsets = PackedFloat32Array(0.0, 1.0)\n",
+        )?
+        let bundle: u64 = loader.load_resource(mut store, "/project", "res://bad_bundle.tres")?
+        assert bloodot.scene.resource_is_built_in(store, bundle) == false
+        let ext_id: u64 = res_meta_id(store, bundle, "ext")
+        assert ext_id == side
+        assert store.object_reference_count(side) == .Some(2u64)
+        assert store.object_release(bundle)
+        assert store.object_reference_count(side) == .Some(1u64)
+        assert store.object_release(side)
+        assert store.object_release(good)
+    }
+}
+
+test "loader reports stable diagnostics for unsupported, missing, cyclic, and malformed resources" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/gradient.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"G\"\n",
+        )?
+        res_write(
+            "/project/unknown.tres",
+            "[gd_resource type=\"Texture2D\" format=3]\n[resource]\n",
+        )?
+        res_write(
+            "/project/sub_unknown.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[sub_resource type=\"Mesh\" id=\"s\"]\n[resource]\n",
+        )?
+        res_write(
+            "/project/ext_unknown.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"Mesh\" path=\"res://gradient.tres\" id=\"1\"]\n[resource]\n",
+        )?
+        res_write("/project/binary.res", "not really binary")?
+        res_write("/project/binary.scn", "not really binary")?
+        res_write("/project/readme.txt", "text")?
+        res_write(
+            "/project/missing_dep.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"Gradient\" path=\"res://missing.tres\" id=\"1\"]\n[resource]\n",
+        )?
+        res_write(
+            "/project/cycle_a.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"Gradient\" path=\"res://cycle_a.tres\" id=\"1\"]\n[resource]\nmetadata/ext = ExtResource(\"1\")\n",
+        )?
+        res_write(
+            "/project/mismatch.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"PackedScene\" path=\"res://gradient.tres\" id=\"1\"]\n[resource]\nmetadata/ext = ExtResource(\"1\")\n",
+        )?
+        res_write(
+            "/project/new_format.tres",
+            "[gd_resource type=\"Gradient\" format=5]\n[resource]\n",
+        )?
+        res_write(
+            "/project/malformed.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = @\n",
+        )?
+        res_write(
+            "/project/invalid_prop.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = 7\n",
+        )?
+        res_write(
+            "/project/unknown_prop.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nbogus = 1\n",
+        )?
+        res_write(
+            "/project/missing_ref.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nmetadata/ext = ExtResource(\"nope\")\n",
+        )?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new()
+
+        let unknown = res_fault(mut loader, mut store, "res://unknown.tres")
+        assert unknown.0 == "resource.type_unsupported" && unknown.1 is .Unsupported
+        assert unknown.2 is .None
+        let sub_unknown = res_fault(mut loader, mut store, "res://sub_unknown.tres")
+        assert sub_unknown.0 == "resource.type_unsupported" && sub_unknown.1 is .Unsupported
+        assert sub_unknown.2 == .Some(2u64)
+        let ext_unknown = res_fault(mut loader, mut store, "res://ext_unknown.tres")
+        assert ext_unknown.0 == "resource.type_unsupported" && ext_unknown.1 is .Unsupported
+        assert ext_unknown.2 == .Some(2u64)
+        let binary_res = res_fault(mut loader, mut store, "res://binary.res")
+        assert binary_res.0 == "resource.binary_unsupported" && binary_res.1 is .Unsupported
+        let binary_scn = res_fault(mut loader, mut store, "res://binary.scn")
+        assert binary_scn.0 == "resource.binary_unsupported" && binary_scn.1 is .Unsupported
+        let wrong_ext = res_fault(mut loader, mut store, "res://readme.txt")
+        assert wrong_ext.0 == "resource.type_unsupported" && wrong_ext.1 is .Unsupported
+        let missing = res_fault(mut loader, mut store, "res://missing.tres")
+        assert missing.0 == "resource.file_missing" && missing.1 is .Project
+        let bad_path = res_fault(mut loader, mut store, "res://../escape.tres")
+        assert bad_path.0 == "resource.path_invalid" && bad_path.1 is .Project
+        let missing_dep = res_fault(mut loader, mut store, "res://missing_dep.tres")
+        assert missing_dep.0 == "resource.dependency_missing" && missing_dep.1 is .Project
+        assert missing_dep.2 == .Some(2u64)
+        let cycle = res_fault(mut loader, mut store, "res://cycle_a.tres")
+        assert cycle.0 == "resource.dependency_cycle" && cycle.1 is .Project
+        let mismatch = res_fault(mut loader, mut store, "res://mismatch.tres")
+        assert mismatch.0 == "resource.type_mismatch" && mismatch.1 is .Project
+        let newer = res_fault(mut loader, mut store, "res://new_format.tres")
+        assert newer.0 == "resource.format_unsupported" && newer.1 is .Unsupported
+        assert newer.2 == .Some(1u64)
+        let malformed = res_fault(mut loader, mut store, "res://malformed.tres")
+        assert malformed.0 == "resource.malformed" && malformed.1 is .Project
+        assert malformed.2 == .Some(3u64)
+        let invalid_prop = res_fault(mut loader, mut store, "res://invalid_prop.tres")
+        assert invalid_prop.0 == "resource.property_invalid" && invalid_prop.1 is .Project
+        assert invalid_prop.2 == .Some(3u64)
+        let unknown_prop = res_fault(mut loader, mut store, "res://unknown_prop.tres")
+        assert unknown_prop.0 == "resource.property_unsupported" && unknown_prop.1 is .Unsupported
+        assert unknown_prop.2 == .Some(3u64)
+        let missing_ref = res_fault(mut loader, mut store, "res://missing_ref.tres")
+        assert missing_ref.0 == "resource.malformed" && missing_ref.1 is .Project
+        assert missing_ref.2 == .Some(3u64)
+        let scene_bad: (str, bloodot.core.ExitClass) = try {
+            let _ = loader.load_scene_node(mut store, "/project", "res://gradient.tres")?
+            ("none", .Project)
+        } catch {
+            bloodot.core.Fault { code, class, .. } => (code, class),
+        }
+        assert scene_bad.0 == "scene.unsupported"
+        assert scene_bad.1 is .Unsupported
+    }
+}
+
+test "resource cache identity, weakrefs, duplicate metadata, and node metadata lifetimes" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/gradient.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"Gradient G\"\nmetadata/note = \"keep\"\n",
+        )?
+        res_write(
+            "/project/side.tres",
+            "[gd_resource type=\"Resource\" format=3]\n[resource]\nresource_name = \"Side S\"\n",
+        )?
+        res_write(
+            "/project/node_meta.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"Gradient\" path=\"res://gradient.tres\" id=\"1\"]\n[sub_resource type=\"Gradient\" id=\"Sub\"]\n[node name=\"Main\" type=\"Node\"]\nmetadata/ext = ExtResource(\"1\")\nmetadata/sub = SubResource(\"Sub\")\nmetadata/label = \"node\"\n",
+        )?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new()
+        let first: u64 = loader.load_resource(mut store, "/project", "res://gradient.tres")?
+        let second: u64 = loader.load_resource(mut store, "/project", "res://gradient.tres")?
+        assert first == second
+        assert store.object_reference_count(first) == .Some(2u64)
+        assert !store.object_release(first)
+        assert store.object_reference_count(first) == .Some(1u64)
+        let side: u64 = loader.load_resource(mut store, "/project", "res://side.tres")?
+        assert store.object_reference_count(side) == .Some(1u64)
+        assert bloodot.scene.resource_apply_value(
+            mut store,
+            first,
+            "metadata/ext",
+            bloodot.core.Variant.from_object(side),
+        )
+        assert store.object_reference_count(side) == .Some(2u64)
+        let copy_opt: Option<u64> = bloodot.scene.resource_duplicate(mut store, first)
+        let .Some(copy) = copy_opt else {
+            assert false
+            return
+        }
+        assert copy != first
+        assert store.object_reference_count(copy) == .Some(0u64)
+        assert store.object_retain(copy)
+        assert store.object_reference_count(copy) == .Some(1u64)
+        assert bloodot.scene.resource_name_text(store, copy) == "Gradient G"
+        assert bloodot.scene.resource_path_text(store, copy) == ""
+        assert bloodot.scene.resource_is_built_in(store, copy)
+        assert bloodot.scene.resource_get_meta(store, copy, "note") is .Some(_)
+        assert res_meta_id(store, copy, "ext") == side
+        assert store.object_reference_count(side) == .Some(3u64)
+        assert store.object_release(copy)
+        assert !store.object_is_valid(copy)
+        assert store.object_reference_count(side) == .Some(2u64)
+        let weak: u64 = store.object_new_weakref(first)
+        match store.object_weak_get_ref(weak) {
+            .Object { id } => assert id == first,
+            _ => assert false,
+        }
+        assert store.object_release(first)
+        assert !store.object_is_valid(first)
+        match store.object_weak_get_ref(weak) {
+            .Null => (),
+            _ => assert false,
+        }
+        assert store.object_reference_count(side) == .Some(1u64)
+        let reloaded: u64 = loader.load_resource(mut store, "/project", "res://gradient.tres")?
+        assert reloaded != first
+        assert store.object_is_valid(reloaded)
+        assert store.object_reference_count(reloaded) == .Some(1u64)
+        let node: bloodot.scene.Node = loader.load_scene_node(mut store, "/project", "res://node_meta.tscn")?
+        assert node.name == "Main"
+        let ext_id: u64 = res_object_id(node.get_meta("ext"))
+        assert ext_id == reloaded
+        assert store.object_reference_count(reloaded) == .Some(2u64)
+        let sub_id: u64 = res_object_id(node.get_meta("sub"))
+        assert store.object_is_valid(sub_id)
+        assert bloodot.scene.resource_path_text(store, sub_id) == "res://node_meta.tscn::Sub"
+        assert bloodot.scene.resource_is_built_in(store, sub_id)
+        assert store.object_reference_count(sub_id) == .Some(1u64)
+        let entries: Vec<bloodot.scene.NodeMetadata> = node.meta_entries()
+        for entry in entries {
+            store.release_value_objects(entry.value)
+        }
+        assert store.object_reference_count(reloaded) == .Some(1u64)
+        assert !store.object_is_valid(sub_id)
+        assert store.object_release(reloaded)
+        assert store.object_release(side)
+    }
+}
+
+test "CLI reports resource, feature tag, and config diagnostics with stable statuses" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/project.godot",
+            "config_version=6\n[application]\nconfig/name=\"Bad\"\nrun/main_scene=\"res://main.tscn\"\n",
+        )?
+        let newer_config = res_run_cli(["run", "--headless", "--path", "/project"])?
+        assert newer_config.0 == 3u8
+        assert newer_config.1 == ""
+        assert newer_config.2 == "bloodot: project.config_unsupported: unsupported project config_version '6' (expected 5)\n"
+        res_write(
+            "/project/project.godot",
+            "config_version=5\n[application]\nconfig/name=\"Bad\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"4.10\")\n",
+        )?
+        let newer_feature = res_run_cli(["run", "--headless", "--path", "/project"])?
+        assert newer_feature.0 == 3u8
+        assert newer_feature.1 == ""
+        assert newer_feature.2 == "bloodot: project.feature_unsupported: project feature tag '4.10' is newer than the supported 4.9 feature level\n"
+        res_write(
+            "/project/project.godot",
+            "config_version=5\n[application]\nconfig/name=\"Bad\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"Forward Plus\")\n",
+        )?
+        let renderer = res_run_cli(["run", "--headless", "--path", "/project"])?
+        assert renderer.0 == 3u8
+        assert renderer.2 == "bloodot: project.feature_unsupported: unsupported project feature tag 'Forward Plus'\n"
+        res_write(
+            "/project/project.godot",
+            "config_version=5\n[application]\nconfig/name=\"Bad\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"4.x\")\n",
+        )?
+        let malformed_feature = res_run_cli(["run", "--headless", "--path", "/project"])?
+        assert malformed_feature.0 == 3u8
+        assert malformed_feature.2 == "bloodot: project.feature_unsupported: unsupported project feature tag '4.x'\n"
+        res_write(
+            "/project/project.godot",
+            "config_version=5\n[application]\nconfig/name=\"Bad\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=7\n",
+        )?
+        let wrong_feature = res_run_cli(["run", "--headless", "--path", "/project"])?
+        assert wrong_feature.0 == 1u8
+        assert wrong_feature.2 == "bloodot: project.setting_invalid: project setting 'application/config/features' must be a PackedStringArray\n"
+        res_write("/project/project.godot", RES_TEST_PROJECT)?
+
+        res_write(
+            "/scenario.json",
+            "{\"schema\":1,\"name\":\"diag\",\"steps\":[{\"action\":\"load_resource\",\"path\":\"res://binary.res\",\"into\":\"r\"}]}",
+        )?
+        res_write("/project/binary.res", "binary")?
+        let binary = res_run_cli([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])?
+        assert binary.0 == 3u8
+        assert binary.1 == ""
+        assert binary.2 == "bloodot: resource.binary_unsupported: binary resource 'res://binary.res' is not supported in this stage\n"
+
+        res_write(
+            "/scenario.json",
+            "{\"schema\":1,\"name\":\"diag\",\"steps\":[{\"action\":\"load_resource\",\"path\":\"res://unknown.tres\",\"into\":\"r\"}]}",
+        )?
+        res_write(
+            "/project/unknown.tres",
+            "[gd_resource type=\"Texture2D\" format=3]\n[resource]\n",
+        )?
+        let unknown = res_run_cli([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])?
+        assert unknown.0 == 3u8
+        assert unknown.1 == ""
+        assert unknown.2 == "bloodot: resource.type_unsupported: resource type 'Texture2D' is not supported in this stage\n"
+
+        res_write(
+            "/scenario.json",
+            "{\"schema\":1,\"name\":\"diag\",\"steps\":[{\"action\":\"load_resource\",\"path\":\"res://new_format.tres\",\"into\":\"r\"}]}",
+        )?
+        res_write(
+            "/project/new_format.tres",
+            "[gd_resource type=\"Gradient\" format=5]\n[resource]\n",
+        )?
+        let new_format = res_run_cli([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])?
+        assert new_format.0 == 3u8
+        assert new_format.1 == ""
+        assert new_format.2 == "bloodot: resource.format_unsupported: gd_resource format '5' is not supported (expected 3 or 4) (line 1)\n"
+
+        res_write(
+            "/scenario.json",
+            "{\"schema\":1,\"name\":\"diag\",\"steps\":[{\"action\":\"load_resource\",\"path\":\"res://missing_dep.tres\",\"into\":\"r\"}]}",
+        )?
+        res_write(
+            "/project/missing_dep.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[ext_resource type=\"Gradient\" path=\"res://missing.tres\" id=\"1\"]\n[resource]\n",
+        )?
+        let missing_dep = res_run_cli([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])?
+        assert missing_dep.0 == 1u8
+        assert missing_dep.1 == ""
+        assert missing_dep.2 == "bloodot: resource.dependency_missing: missing dependency 'res://missing.tres' referenced by 'res://missing_dep.tres' (line 2)\n"
+
+        res_write(
+            "/scenario.json",
+            "{\"schema\":1,\"name\":\"diag\",\"steps\":[{\"action\":\"load_resource\",\"path\":\"res://invalid_prop.tres\",\"into\":\"r\"}]}",
+        )?
+        res_write(
+            "/project/invalid_prop.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = 7\n",
+        )?
+        let invalid_prop = res_run_cli([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])?
+        assert invalid_prop.0 == 1u8
+        assert invalid_prop.1 == ""
+        assert invalid_prop.2 == "bloodot: resource.property_invalid: property 'resource_name' on 'Gradient' has an invalid value type (line 3)\n"
+    }
+}
+
+test "CLI resource scenario uses weakrefs and never writes the project or creates .godot" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/gradient.tres",
+            "[gd_resource type=\"Gradient\" format=3 uid=\"uid://chead\"]\n[resource]\nresource_name = \"Scenario Gradient\"\n",
+        )?
+        res_write(
+            "/scenario.json",
+            "{\"schema\":1,\"name\":\"cli-resource\",\"steps\":[{\"action\":\"load_resource\",\"path\":\"res://gradient.tres\",\"into\":\"g\"},{\"action\":\"weakref\",\"from_var\":\"g\",\"into\":\"w\"},{\"action\":\"is_instance_valid\",\"from_var\":\"g\",\"into\":\"valid\"},{\"action\":\"call\",\"target_var\":\"w\",\"method\":\"get_ref\",\"into\":\"ref\"},{\"action\":\"snapshot\",\"name\":\"g\",\"from_var\":\"g\"},{\"action\":\"snapshot\",\"name\":\"ref\",\"from_var\":\"ref\"},{\"action\":\"snapshot\",\"name\":\"valid\",\"from_var\":\"valid\"}]}",
+        )?
+        let project_before: str = std.sys.Fs.read_text("/project/project.godot")?
+        let gradient_before: str = std.sys.Fs.read_text("/project/gradient.tres")?
+        let root_count_before: u64 = std.sys.Fs.list("/project")?.len()
+        let result = res_run_cli([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--cache-dir",
+            "/cache",
+        ])?
+        assert result.0 == 0u8
+        assert result.2 == ""
+        assert result.1.contains("\"event\":\"snapshot\",\"name\":\"g\",\"value\":{\"object\":\"Gradient\"}")
+        assert result.1.contains("\"event\":\"snapshot\",\"name\":\"ref\",\"value\":{\"object\":\"Gradient\"}")
+        assert result.1.contains("\"event\":\"snapshot\",\"name\":\"valid\",\"value\":true")
+        assert result.1.contains("\"event\":\"run_finished\",\"frames\":0")
+        assert std.sys.Fs.list("/project")?.len() == root_count_before
+        assert !std.sys.Fs.exists("/project/.godot")?
+        assert std.sys.Fs.read_text("/project/project.godot")? == project_before
+        assert std.sys.Fs.read_text("/project/gradient.tres")? == gradient_before
+    }
+}
+
+test "CLI scenario fires stored scene connections through signal dispatch" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/main.tscn",
+            "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n\n[connection signal=\"renamed\" from=\".\" to=\".\" method=\"set\" binds=[\"metadata/stored\", \"renamed_ok\"]]\n",
+        )?
+        res_write(
+            "/scenario.json",
+            "{\"schema\":1,\"name\":\"stored\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"set_property\",\"target\":\"/root/Main\",\"property\":\"name\",\"value\":\"Renamed\"},{\"action\":\"get_property\",\"target\":\"/root/Renamed\",\"property\":\"metadata/stored\",\"into\":\"v\"},{\"action\":\"snapshot\",\"name\":\"stored\",\"from_var\":\"v\"}]}",
+        )?
+        let result = res_run_cli([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--cache-dir",
+            "/cache",
+        ])?
+        assert result.0 == 0u8
+        assert result.2 == ""
+        assert result.1.contains("\"event\":\"snapshot\",\"name\":\"stored\",\"value\":\"renamed_ok\"}")
+    }
+}
+
+test "loader composes nested scenes with overrides, connections, and isolated resources" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/shared.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"Shared Ext\"\n",
+        )?
+        res_write(
+            "/project/sub.tscn",
+            "[gd_scene format=3]\n\n[sub_resource type=\"Gradient\" id=\"GradSubLocal\"]\nresource_name = \"Sub Local\"\nresource_local_to_scene = true\n\n[sub_resource type=\"Gradient\" id=\"GradSubShared\"]\nresource_name = \"Sub Shared\"\n\n[node name=\"SubRoot\" type=\"Node\" groups=[\"subgroup\"]]\nmetadata/local = SubResource(\"GradSubLocal\")\nmetadata/shared = SubResource(\"GradSubShared\")\nunique_name_in_owner = true\n\n[node name=\"Inner\" type=\"Node\" parent=\".\" groups=[\"inner-group\"]]\nmetadata/note = \"base-inner\"\nmetadata/local = SubResource(\"GradSubLocal\")\nunique_name_in_owner = true\n\n[connection signal=\"ready\" from=\".\" to=\"Inner\" method=\"on_sub\"]\n",
+        )?
+        res_write(
+            "/project/main.tscn",
+            "[gd_scene format=3]\n\n[ext_resource type=\"PackedScene\" path=\"res://sub.tscn\" id=\"1_sub\"]\n[ext_resource type=\"Gradient\" path=\"res://shared.tres\" id=\"2_shared\"]\n[sub_resource type=\"Gradient\" id=\"GradMainShared\"]\nresource_name = \"Main Shared\"\n\n[node name=\"Main\" type=\"Node\"]\nmetadata/shared = SubResource(\"GradMainShared\")\nmetadata/ext = ExtResource(\"2_shared\")\n\n[node name=\"Child\" type=\"Node\" parent=\".\" groups=[\"alpha\", \"beta\"]]\nunique_name_in_owner = true\nmetadata/shared = SubResource(\"GradMainShared\")\nmetadata/ext = ExtResource(\"2_shared\")\n\n[node name=\"SubA\" parent=\".\" instance=ExtResource(\"1_sub\") groups=[\"instance-group\"]]\nmetadata/note = \"override-a-root\"\nunique_name_in_owner = true\n\n[node name=\"Inner\" parent=\"SubA\" index=\"0\"]\nmetadata/note = \"override-a-inner\"\n\n[node name=\"Extra\" type=\"Node\" parent=\"SubA\"]\nmetadata/extra = true\n\n[node name=\"SubB\" parent=\".\" instance=ExtResource(\"1_sub\")]\nunique_name_in_owner = true\n\n[node name=\"Head\" type=\"Node\" parent=\".\" index=\"0\"]\nmetadata/marker = \"head\"\n\n[connection signal=\"ready\" from=\".\" to=\"Child\" method=\"get_name\"]\n[connection signal=\"ready\" from=\"Child\" to=\".\" method=\"get_name\" flags=4 binds=[1, \"x\"] unbinds=2]\n",
+        )?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new()
+        let first: bloodot.scene.Node = loader.load_scene_node(
+            mut store,
+            "/project",
+            "res://main.tscn",
+        )?
+        let tree: bloodot.scene.SceneTree = bloodot.scene.SceneTree.new(
+            bloodot.scene.Node.duplicate(first),
+        )
+        let .Some(child) = tree.find_node("/root/Main/Child") else {
+            assert false
+            return
+        }
+        let .Some(suba) = tree.find_node("/root/Main/SubA") else {
+            assert false
+            return
+        }
+        let .Some(subb) = tree.find_node("/root/Main/SubB") else {
+            assert false
+            return
+        }
+        let .Some(inner_a) = tree.find_node("/root/Main/SubA/Inner") else {
+            assert false
+            return
+        }
+        let .Some(inner_b) = tree.find_node("/root/Main/SubB/Inner") else {
+            assert false
+            return
+        }
+        let .Some(extra) = tree.find_node("/root/Main/SubA/Extra") else {
+            assert false
+            return
+        }
+        assert first.children[0u64].name == "Head"
+        assert first.children[1u64].name == "Child"
+        assert first.children[2u64].name == "SubA"
+        assert first.children[3u64].name == "SubB"
+        assert suba.owner == .Some(first.id)
+        assert inner_a.owner == .Some(suba.id)
+        assert inner_b.owner == .Some(subb.id)
+        assert extra.owner == .Some(first.id)
+        assert child.unique_name_in_owner
+        assert suba.unique_name_in_owner
+        assert inner_a.unique_name_in_owner
+        assert suba.scene_file_path == "res://sub.tscn"
+        assert inner_a.scene_file_path == ""
+        assert extra.scene_file_path == ""
+        assert tree.resolve_path("/root/Main", "%Child") == .Some("/root/Main/Child")
+        assert tree.resolve_path("/root/Main/SubA", "%Inner") == .Some("/root/Main/SubA/Inner")
+        assert tree.resolve_path("/root/Main", "%Inner") is .None
+        let found_alpha: bool = false
+        for group in child.groups {
+            if group == "alpha" {
+                found_alpha = true
+            }
+        }
+        assert found_alpha
+        let found_outer: bool = false
+        for group in suba.groups {
+            if group == "instance-group" {
+                found_outer = true
+            }
+        }
+        assert found_outer
+        assert res_node_meta_string(inner_a, "note") == "override-a-inner"
+        assert res_node_meta_string(inner_b, "note") == "base-inner"
+
+        assert first.connections.len() == 1u64
+        let root_conn = first.connections[0u64]
+        assert root_conn.signal == "ready"
+        assert root_conn.method == "get_name"
+        assert root_conn.target_id == child.id
+        assert root_conn.flags == 34i64
+        assert root_conn.binds.len() == 0u64
+        assert child.connections.len() == 1u64
+        let child_conn = child.connections[0u64]
+        assert child_conn.target_id == first.id
+        assert child_conn.flags == 38i64
+        assert child_conn.unbinds == 2u64
+        assert child_conn.binds.len() == 2u64
+        match child_conn.binds[0u64] {
+            .Int { value } => assert value == 1i64,
+            _ => assert false,
+        }
+        match child_conn.binds[1u64] {
+            .String { value } => assert bloodot.core.GodotString.to_str_lossy(value) == "x",
+            _ => assert false,
+        }
+        assert suba.connections.len() == 1u64
+        let suba_conn = suba.connections[0u64]
+        assert suba_conn.method == "on_sub"
+        assert suba_conn.target_id == inner_a.id
+        assert suba_conn.flags == 34i64
+
+        let main_shared: u64 = res_node_meta_id(first, "shared")
+        let child_shared: u64 = res_node_meta_id(child, "shared")
+        let suba_shared: u64 = res_node_meta_id(suba, "shared")
+        let subb_shared: u64 = res_node_meta_id(subb, "shared")
+        let main_ext: u64 = res_node_meta_id(first, "ext")
+        let child_ext: u64 = res_node_meta_id(child, "ext")
+        let suba_local: u64 = res_node_meta_id(suba, "local")
+        let suba_inner_local: u64 = res_node_meta_id(inner_a, "local")
+        let subb_local: u64 = res_node_meta_id(subb, "local")
+        let subb_inner_local: u64 = res_node_meta_id(inner_b, "local")
+        assert main_shared != 0u64 && main_shared == child_shared
+        assert main_ext != 0u64 && main_ext == child_ext
+        assert suba_shared != 0u64 && suba_shared == subb_shared
+        assert suba_shared != main_shared
+        assert bloodot.scene.resource_path_text(store, main_shared) == "res://main.tscn::GradMainShared"
+        assert bloodot.scene.resource_path_text(store, suba_shared) == "res://sub.tscn::GradSubShared"
+        assert bloodot.scene.resource_path_text(store, main_ext) == "res://shared.tres"
+        assert bloodot.scene.resource_name_text(store, main_ext) == "Shared Ext"
+        assert suba_local != 0u64 && suba_local == suba_inner_local
+        assert subb_local != 0u64 && subb_local == subb_inner_local
+        assert suba_local != subb_local
+        assert suba_local != suba_shared
+        assert bloodot.scene.resource_name_text(store, suba_local) == "Sub Local"
+        assert bloodot.scene.resource_path_text(store, suba_local) == ""
+        assert bloodot.scene.resource_is_built_in(store, suba_local)
+        assert bloodot.scene.resource_apply_value(
+            mut store,
+            suba_local,
+            "resource_name",
+            bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str("SubA Local Renamed")),
+        )
+        assert bloodot.scene.resource_name_text(store, suba_inner_local) == "SubA Local Renamed"
+        assert bloodot.scene.resource_name_text(store, subb_local) == "Sub Local"
+
+        let second: bloodot.scene.Node = loader.load_scene_node(
+            mut store,
+            "/project",
+            "res://main.tscn",
+        )?
+        let tree2: bloodot.scene.SceneTree = bloodot.scene.SceneTree.new(
+            bloodot.scene.Node.duplicate(second),
+        )
+        let .Some(suba2) = tree2.find_node("/root/Main/SubA") else {
+            assert false
+            return
+        }
+        let .Some(inner_b2) = tree2.find_node("/root/Main/SubB/Inner") else {
+            assert false
+            return
+        }
+        let main_shared2: u64 = res_node_meta_id(second, "shared")
+        let suba_shared2: u64 = res_node_meta_id(suba2, "shared")
+        let suba_local2: u64 = res_node_meta_id(suba2, "local")
+        assert main_shared2 == main_shared
+        assert suba_shared2 == suba_shared
+        assert suba_local2 != 0u64 && suba_local2 != suba_local
+        assert bloodot.scene.resource_name_text(store, suba_local2) == "Sub Local"
+        assert res_node_meta_string(inner_b2, "note") == "base-inner"
+        let .Some(inner_a2) = tree2.find_node("/root/Main/SubA/Inner") else {
+            assert false
+            return
+        }
+        assert res_node_meta_string(inner_a2, "note") == "override-a-inner"
+
+        res_release_node_tree(mut store, first)
+        res_release_node_tree(mut store, second)
+        assert !store.object_is_valid(suba_local)
+        assert !store.object_is_valid(suba_local2)
+        assert !store.object_is_valid(main_shared)
+        assert !store.object_is_valid(suba_shared)
+        assert !store.object_is_valid(main_ext)
+    }
+}
+
+test "scene loader rejects invalid references with explicit diagnostics and leaves prior state intact" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        res_setup_base()?
+        res_write(
+            "/project/good.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"Good\"\n",
+        )?
+        res_write(
+            "/project/shared.tres",
+            "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"Shared\"\n",
+        )?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new()
+        let good: u64 = loader.load_resource(mut store, "/project", "res://good.tres")?
+        let good_rc: u64 = match store.object_reference_count(good) {
+            .Some(value) => value,
+            .None => 99u64,
+        }
+        assert good_rc == 1u64
+
+        res_write(
+            "/project/bad_parent.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n[node name=\"Child\" type=\"Node\" parent=\"Missing\"]\n",
+        )?
+        let bad_parent = res_scene_fault(mut loader, mut store, "res://bad_parent.tscn")
+        assert bad_parent.0 == "scene.node_parent_missing"
+        assert bad_parent.1 is .Project
+        assert bad_parent.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_override.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n[node name=\"Ghost\" parent=\".\"]\n",
+        )?
+        let bad_override = res_scene_fault(mut loader, mut store, "res://bad_override.tscn")
+        assert bad_override.0 == "scene.node_path_missing"
+        assert bad_override.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_owner.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n[node name=\"Child\" type=\"Node\" parent=\".\" owner=\"Ghost\"]\n",
+        )?
+        let bad_owner = res_scene_fault(mut loader, mut store, "res://bad_owner.tscn")
+        assert bad_owner.0 == "scene.owner_path_invalid"
+        assert bad_owner.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_target.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n[connection signal=\"ready\" from=\".\" to=\"Missing\" method=\"run\"]\n",
+        )?
+        let bad_target = res_scene_fault(mut loader, mut store, "res://bad_target.tscn")
+        assert bad_target.0 == "scene.connection_target_missing"
+        assert bad_target.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_source.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n[connection signal=\"ready\" from=\"Missing\" to=\".\" method=\"run\"]\n",
+        )?
+        let bad_source = res_scene_fault(mut loader, mut store, "res://bad_source.tscn")
+        assert bad_source.0 == "scene.node_path_missing"
+        assert bad_source.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_class.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\n[node name=\"Bad\" type=\"Sprite2D\" parent=\".\"]\n",
+        )?
+        let bad_class = res_scene_fault(mut loader, mut store, "res://bad_class.tscn")
+        assert bad_class.0 == "scene.unsupported"
+        assert bad_class.1 is .Unsupported
+        assert bad_class.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_property.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\nmissing_prop = 1\n",
+        )?
+        let bad_property = res_scene_fault(mut loader, mut store, "res://bad_property.tscn")
+        assert bad_property.0 == "scene.property_unsupported"
+        assert bad_property.1 is .Unsupported
+        assert bad_property.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_value.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\nunique_name_in_owner = 7\n",
+        )?
+        let bad_value = res_scene_fault(mut loader, mut store, "res://bad_value.tscn")
+        assert bad_value.0 == "scene.property_invalid"
+        assert bad_value.1 is .Project
+        assert bad_value.2 == .Some(3u64)
+
+        res_write(
+            "/project/bad_ref.tscn",
+            "[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\nmetadata/x = @\n",
+        )?
+        let bad_ref = res_scene_fault(mut loader, mut store, "res://bad_ref.tscn")
+        assert bad_ref.0 == "scene.malformed"
+        assert bad_ref.2 == .Some(3u64)
+
+        res_write(
+            "/project/missing_scene.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"PackedScene\" path=\"res://missing.tscn\" id=\"1\"]\n[node name=\"Main\" type=\"Node\"]\n[node name=\"Sub\" parent=\".\" instance=ExtResource(\"1\")]\n",
+        )?
+        let missing_scene = res_scene_fault(mut loader, mut store, "res://missing_scene.tscn")
+        assert missing_scene.0 == "resource.dependency_missing"
+        assert missing_scene.2 == .Some(2u64)
+
+        res_write(
+            "/project/bad_sub_type.tscn",
+            "[gd_scene format=3]\n[sub_resource type=\"Mesh\" id=\"m\"]\n[node name=\"Main\" type=\"Node\"]\n",
+        )?
+        let bad_sub_type = res_scene_fault(mut loader, mut store, "res://bad_sub_type.tscn")
+        assert bad_sub_type.0 == "resource.type_unsupported"
+        assert bad_sub_type.1 is .Unsupported
+        assert bad_sub_type.2 == .Some(2u64)
+
+        res_write(
+            "/project/bad_instance.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"Gradient\" path=\"res://good.tres\" id=\"1\"]\n[node name=\"Main\" type=\"Node\"]\n[node name=\"Sub\" parent=\".\" instance=ExtResource(\"1\")]\n",
+        )?
+        let bad_instance = res_scene_fault(mut loader, mut store, "res://bad_instance.tscn")
+        assert bad_instance.0 == "scene.instance_invalid"
+        assert bad_instance.2 == .Some(4u64)
+
+        res_write(
+            "/project/transactional.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"Gradient\" path=\"res://good.tres\" id=\"1\"]\n[node name=\"Main\" type=\"Node\"]\nmetadata/ext = ExtResource(\"1\")\n[connection signal=\"ready\" from=\".\" to=\"Missing\" method=\"run\"]\n",
+        )?
+        assert store.object_reference_count(good) == .Some(good_rc)
+        let transactional = res_scene_fault(mut loader, mut store, "res://transactional.tscn")
+        assert transactional.0 == "scene.connection_target_missing"
+        assert transactional.2 == .Some(5u64)
+        assert store.object_is_valid(good)
+        assert store.object_reference_count(good) == .Some(good_rc)
+
+        res_write(
+            "/project/transactional.tscn",
+            "[gd_scene format=3]\n[ext_resource type=\"Gradient\" path=\"res://good.tres\" id=\"1\"]\n[node name=\"Main\" type=\"Node\"]\nmetadata/ext = ExtResource(\"1\")\n",
+        )?
+        let fixed: bloodot.scene.Node = loader.load_scene_node(
+            mut store,
+            "/project",
+            "res://transactional.tscn",
+        )?
+        let fixed_ext: u64 = res_node_meta_id(fixed, "ext")
+        assert fixed_ext == good
+        assert store.object_reference_count(good) == .Some(good_rc + 1u64)
+        res_release_node_tree(mut store, fixed)
+        assert store.object_reference_count(good) == .Some(good_rc)
+        assert store.object_release(good)
+    }
+}

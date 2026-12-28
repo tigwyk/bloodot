@@ -1,0 +1,818 @@
+# Bloodot
+
+A Godot runtime in Blood. It loads a Godot project's settings and main composed text scene,
+instantiates nested/instanced `PackedScene` trees with subresources, overrides, owners, groups,
+unique names, and stored connections, starts a `SceneTree` with Godot-ordered enter/ready/exit/
+free lifecycles, process modes, pause state, priorities, and idle/physics frame phases, advances
+deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes and
+`Node2D`/`CanvasItem` state without drawing, and emits a versioned newline-delimited JSON trace.
+Godot value semantics are implemented over an explicit engine
+store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
+typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
+and a public `ConfigFile` text parsing and value access API. Project settings come from Godot
+`project.godot` ConfigFile semantics; `res://` and `user://` paths resolve with Godot's rules, and
+startup metadata is cached in an isolated content-addressed cache directory. Text `.tscn` and
+`.tres` documents load through a transactional resource loader with header and sidecar UIDs,
+path fallbacks, shared resource identity, and observable `RefCounted`/`WeakRef` lifetime.
+Signals cover user declarations, connection flags, bound `Callable` arguments, emission order,
+automatic disconnect on receiver free, and stored `.tscn` connections; Node lifecycle signals,
+SceneTree frame signals, `free`/`queue_free`, deferred calls, and frame flush points follow
+Godot's object lifetime and processing order.
+Generated `ClassDB` descriptors cover the pinned engine classes, reflection exposes property
+defaults/conversion, methods, and `Callable` dispatch for the supported surface, and
+`bloodot capabilities` prints the machine-readable supported/unsupported surface report. The
+primary test seam is declarative scenarios executed by both Bloodot and a GDScript oracle
+driver, compared against checked-in goldens with recorded provenance.
+
+## Pinned baselines
+
+- **Blood toolchain:** `0.0.23`, pinned in `workspace.blood`; reference checkout commit
+  `015cec89e8eb3684cdd9a42a863fb1b3dbbdc6d9`.
+- **Godot reference:** 4.9 development checkout commit
+  `b729a56c899680fdc5093270d727c5c8f31479a9`.
+- **License and provenance:** MIT project license in `LICENSE`, Godot Engine MIT attribution
+  in `THIRD_PARTY_NOTICES.md`, and the checked-in origin/digest manifest
+  `metadata/provenance_manifest.json`.
+
+## Build and run
+
+```sh
+blood check
+blood test
+blood lint
+blood build bloodot.runtime.main -o ./bloodot
+./bloodot run --headless --path fixtures/hello
+./bloodot scenario --headless --path fixtures/hello \
+  --scenario conformance/scenarios/walking-skeleton.json
+./bloodot capabilities
+./bloodot run --headless --path fixtures/settings \
+  --scene res://scenes/alt.tscn --cache-dir /tmp/bloodot-cache \
+  --fixed-fps 30 --quit-after 4 --seed 42 --trace /tmp/trace.jsonl
+./bloodot scenario --headless --path fixtures/timers \
+  --scenario conformance/scenarios/timer-behavior.json --fixed-fps 60 --seed 0
+```
+
+`fixtures/hello` is the minimal walking-skeleton fixture: a `project.godot` selecting
+`res://main.tscn` and a text scene with one `Node` named `Main`.
+
+`fixtures/settings` is the project-settings/override fixture, with `scenes/main.tscn`,
+`scenes/alt.tscn`, and a `notes.txt` under `res://`; `fixtures/settings-custom` covers
+`config/custom_user_dir_name`.
+
+`fixtures/resources` exercises text resource loading: header UIDs (`gradient.tres`,
+`ext.tres`), a sidecar UID (`ext.tres.uid`), path fallback for an unknown UID, subresources and
+external references (`bundle.tres`), relative external paths (`nested/relative.tres`), and a
+scene root with resource metadata (`node_bundle.tscn`). `fixtures/composition` supplies nested
+instanced scenes (`shared.tres`, `sub.tscn`, `main.tscn`) for composition overrides, owners,
+groups, unique names, and connections. `fixtures/scene-tree` supplies a nested Node fixture with
+stored lifecycle signal loggers for enter/ready/exit/reparent/queue-free probing.
+`fixtures/timers` supplies a Timer fixture with autostart, one-shot, paused, physics-callback,
+and manual timers plus stored `timeout` loggers. `fixtures/node2d` supplies nested `Node2D` and
+`Node` nodes with transform, skew, visibility, modulate, z-order, top-level, and stored
+`visibility_changed`/`hidden` loggers.
+
+`blood test` is offline: it runs the checked-in golden comparison without a Godot binary or
+network access.
+
+## Tier-one verification
+
+Tier-one targets are macOS arm64 (`macos-arm64`) and Linux x64 (`linux-x64`) using the pinned
+Blood `0.0.23` toolchain from `workspace.blood`. The release gate on either target is:
+
+```sh
+blood check
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+blood build --release bloodot.runtime.main -o ./bloodot
+blood build --release bloodot.conformance.main -o ./bloodot-conformance
+./bloodot-conformance --verify-release ./bloodot
+```
+
+The gate is exercised on macOS arm64 and Linux x64 (Ubuntu 24.04) with Blood `0.0.23`;
+Linux builds use Clang 16 or newer. Release binaries link only the platform C runtime (macOS
+`libSystem`, Linux `libc`); no upstream Godot C++ is linked.
+
+`blood test` is the offline conformance gate: it verifies every supported-surface manifest
+class/member/builtin/format/flag has existing scenario or metadata evidence, every checked-in
+golden is registered in `conformance/cases.json` and carries the pinned Godot commit/version
+and matching oracle version, recomputes scenario and fixture BLAKE3 hashes, compares Bloodot's
+trace byte-for-byte with each golden, and requires every fixture to remain unchanged after a
+run. The same assertions fail if an evidence file is missing or outside
+`conformance/scenarios/`, `conformance/goldens/`, or `metadata/`, or if a golden lacks the
+pinned upstream provenance.
+
+`--verify-release` additionally runs every conformance scenario through the given release
+binary headlessly against the original fixture with isolated cache and trace paths, compares
+its trace byte-for-byte with the golden, requires exit status 0 with empty stdout/stderr, and
+requires every fixture's file hashes to be unchanged. It also probes the documented failure
+exit statuses (missing project = 1, unknown option = 2, display option = 3) and checks that the
+checked-in provenance manifest is current. No upstream Godot C++ is linked into either
+binary; the Godot oracle is only launched by the explicit oracle jobs below.
+
+## Package boundaries
+
+- `bloodot.core` — pure shared engine values and explicit engine state: failure classifications,
+  UTF-32 `GodotString`, the interned `StringName` table, `NodePath`, math structs, the closed
+  `Variant` sum, `ContainerType`, handle-backed `ValueStore` containers (`Array`, `Dictionary`,
+  all `Packed*Array` types), `Callable` slots, generated `ClassDB` descriptors, and conversions,
+  equality, and ordering. Generated surface metadata and the embedded capability report stay
+  pure and self-contained. No capabilities, no FFI.
+- `bloodot.formats` — pure readers and codecs for `project.godot`, text `.tscn`/`.tres`
+  documents, Godot text Variant syntax with `ExtResource`/`SubResource` references, UID
+  canonicalization, `ConfigFile` (`parse`, `get_value`, `get_sections`, `has_section`,
+  `has_section_key`, `get_section_keys`), and `ProjectSettings` parsing and lookup. No
+  capabilities, no FFI.
+- `bloodot.scene` — pure node model with ids, owners, groups, unique-name flags, scene file
+  paths, stored connections, recursion/path lookup and mutation helpers, a minimal `SceneTree`,
+  `Node` state, `Timer` processing helpers, `CanvasItem`/`Node2D` visibility and f32 transform
+  math, `PackedScene` template validation/instantiation (nested instances, overrides, ownership,
+  localized resources), and the supported `Resource`/`Gradient`/`PackedScene` classes,
+  properties, defaults, reflection conversions, packed copy-on-get/copy-on-set boundaries, and
+  shallow duplication. No capabilities, no FFI.
+- `bloodot.runtime` — the `bloodot` executable, host filesystem and standard-stream access,
+  command parsing, scenario execution, object-handle and `Callable` dispatch, reflection
+  methods, transactional resource loading and UID resolution, VFS/user-data derivation, cache
+  management, injected fixed-clock/seeded-random services, capability output, and trace output.
+  Filesystem and environment access are confined here; it has no process capability and no FFI.
+- `bloodot.conformance` — test-only golden harness and the explicit oracle verification,
+  regeneration, release verification, provenance, and metadata generation commands. Its `caps`
+  include `.Process`; oracle-only driving code (`conformance/oracle/oracle_driver.gd`) and
+  checked-in metadata generators live here, outside the runtime packages, and normal tests never
+  start a child process.
+
+## Command line
+
+```text
+bloodot run --headless --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
+bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>]
+bloodot capabilities
+```
+
+- `--path <project>` or `--path=<project>` is required by `run` and `scenario` and names the
+  directory containing `project.godot`.
+- `--scenario <file>` or `--scenario=<file>` is required by the `scenario` command and rejected
+  by `run`.
+- `--scene <path>` or `--scene=<path>` overrides the effective main scene accepted by
+  `application/run/main_scene`. It accepts `res://...` or a project-relative path, is normalized
+  to `res://...`, and may be used when the project has no main scene setting. Other schemes fail
+  with `cli.scene_unsupported`; malformed, absolute, backslash, empty, `.` or `..` segments fail
+  with `cli.scene_invalid`.
+- `--cache-dir <dir>` or `--cache-dir=<dir>` selects the isolated Bloodot cache directory. It
+  must not equal the project directory or resolve inside it (`cache.dir_invalid`). Without it,
+  the cache defaults to `<OS cache root>/bloodot`; an unavailable OS cache directory reports
+  `cache.dir_unavailable` instead of writing into the project.
+- `--headless` is required in Stage 1. A run without it reports that display support is not yet
+  implemented instead of silently running headless.
+- Display/window options (`--windowed`, `--fullscreen`, `--maximized`, `--minimized`,
+  `--borderless`, `--always-on-top`, `--transparent`, `--disable-vsync`, `--single-window`,
+  `--display-driver`, `--rendering-driver`, `--rendering-method`, `--audio-driver`,
+  `--resolution`, `--position`, `--screen`, including `=value` forms) fail immediately with
+  `cli.display_unsupported` (exit 3) before reading the project or emitting a trace; Stage 1 is
+  explicitly headless-only.
+- `--fixed-fps <n>` or `--fixed-fps=<n>` injects the fixed frame rate used by scenario frame
+  deltas (`1 / fixed_fps` seconds); default `60`. The value must be a positive decimal integer;
+  zero, non-decimal, negative, or out-of-range values report `cli.invalid_value` (exit 2).
+- `--quit-after <frames>` or `--quit-after=<frames>` sets how many frames `run` advances before
+  quitting; default `1`, positive decimal integer, `run` only (the `scenario` command rejects it
+  as `cli.unknown_option`). The trace ends with `run_finished` carrying the advanced frame count.
+- `--seed <u64>` or `--seed=<u64>` seeds the injected deterministic SplitMix64 random stream;
+  default `0`, unsigned 64-bit decimal integer. No wall-clock or OS entropy is read.
+- `--trace <file>` or `--trace=<file>` writes the completed trace atomically to `<file>` and
+  leaves standard output empty. The path must be a filesystem path outside the project; `res://`
+  and `user://` paths and paths equal to or inside the project report `cli.trace_invalid`
+  (exit 2), and write failures report `io.write_failed` (exit 1). The trace file is only written
+  after the run succeeds, so failed runs leave no partial trace.
+- `-h` / `--help` prints usage and exits 0.
+- `capabilities` prints the self-contained machine-readable supported-surface JSON report
+  (supported classes/members with evidence, unsupported classes and direct members, formats,
+  flags, pinned commit/version, and ClassDB/manifest hashes) and requires no project flags.
+- Unknown commands, unknown options, extra arguments, and missing option values are usage errors.
+
+### Exit status
+
+| Status | Meaning | Examples |
+| --- | --- | --- |
+| `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
+| `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); I/O failure |
+| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache directory inside the project, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
+| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, `wait_signal`, `wait_timer` |
+
+## Diagnostics
+
+Diagnostics are written to stderr as `bloodot: <code>: <message>` with ` (line N)` when a source
+line applies. Stable codes in Stage 1:
+
+- `cli.missing_command`, `cli.unknown_command`, `cli.unknown_option`, `cli.missing_value`,
+  `cli.missing_path`, `cli.missing_scenario`, `cli.unexpected_argument`,
+  `cli.invalid_value`, `cli.trace_invalid`, `cli.display_unsupported`, `cli.scene_invalid`,
+  `cli.scene_unsupported`
+- `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
+  `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
+  `project.setting_unsupported`
+- `path.invalid`, `path.unsupported`
+- `cache.dir_invalid`, `cache.dir_unavailable`
+- `scene.file_missing`, `scene.malformed`, `scene.unsupported`, `scene.property_unsupported`,
+  `scene.property_invalid`, `scene.node_parent_missing`, `scene.node_path_missing`,
+  `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`
+- `resource.path_invalid`, `resource.file_missing`, `resource.malformed`, `resource.unsupported`,
+  `resource.format_unsupported`, `resource.binary_unsupported`, `resource.type_unsupported`,
+  `resource.type_mismatch`, `resource.dependency_missing`, `resource.dependency_cycle`,
+  `resource.property_invalid`, `resource.property_unsupported`
+- `scenario.file_missing`, `scenario.malformed`, `scenario.schema_unsupported`,
+  `scenario.action_unknown`, `scenario.variable_missing`, `scenario.target_not_found`,
+  `scenario.property_unsupported`, `scenario.method_unsupported`, `scenario.argument_invalid`,
+  `scenario.class_unsupported`, `scenario.signal_unsupported`, `scenario.timer_unsupported`,
+  `scenario.tree_invalid`
+- `config.malformed`, `variant.malformed`, `container.type_mismatch`,
+  `container.index_out_of_range`, `variant.type_unsupported`
+- `io.read_failed`, `io.write_failed`
+
+Failures never emit a success trace or report success. The runtime reads project files and
+writes only its isolated cache directory; it never writes to the project directory, Godot's
+editor cache, or user data.
+
+## Project settings, VFS, and user data
+
+- `project.godot` is parsed with `ConfigFile` syntax and must contain an integer top-level
+  `config_version=5`; other versions report `project.config_unsupported` (exit 3), and malformed
+  ConfigFile text reports `project.malformed` (exit 1) with line information where available.
+  Settings values are typed: `application/config/name` and `custom_user_dir_name` must be
+  strings, `use_custom_user_dir` must be a bool, and `run/main_scene` must be a `res://` file
+  path (UID main scenes report `project.setting_unsupported`). Unknown settings remain available
+  through lookup.
+- Lookup uses full slash-separated keys (`ProjectSettings.get_setting` and
+  `has_setting`). Top-level `config_version` is excluded, so looking it up returns the caller's
+  default. Built-in defaults are returned when a setting is absent: name `""`, features an empty
+  `PackedStringArray`, custom-user flags false and `""`, and main scene `""`. A missing main scene
+  setting is allowed at parse time; selection fails later with `project.main_scene_missing`
+  unless `--scene` is supplied.
+- `res://` maps to a read-only view of the project root. Valid relative paths contain no empty,
+  `.` or `..` segments and no backslashes.
+- `user://` maps to the Godot-compatible per-project user directory. On macOS the data root is
+  `$HOME/Library/Application Support` with engine directory `Godot`; on Linux it is an absolute
+  `$XDG_DATA_HOME`, else `$HOME/.local/share` (falling back to absolute
+  `$XDG_CONFIG_HOME`/`$HOME/.config` when the home root is unavailable), with engine directory
+  `godot`. By default the directory is `<data>/<engine>/app_userdata/<safe project name>`.
+  When `use_custom_user_dir` is true and the project name is non-empty, a non-empty safe
+  `custom_user_dir_name` is used directly as `<data>/<safe custom name>`; an empty custom name
+  falls back to the safe project name, and an empty project name uses
+  `<data>/<engine>/app_userdata/[unnamed project]`.
+- Safe names implement Godot's `OS.get_safe_dir_name` rules: strip edge whitespace, replace
+  `: * ? " < > |` (and `/ \` unless paths are allowed) with `-`, map `.` to `dot` and `..` to
+  `twodots` for plain names, collapse `//`, replace `..` with `-` and normalize backslashes for
+  path-capable custom names, and trim trailing periods.
+- Scenario trace paths never leak host roots: `resolve_path` returns `<project>/...`,
+  `<data>/<engine>/...` (with the engine segment normalized), or `<data>/<custom>/...`. Invalid
+  `res://`/`user://` relative paths report `path.invalid`; other schemes report
+  `path.unsupported`.
+- `application/config/features` must be a `PackedStringArray` (`project.setting_invalid`
+  otherwise). Version tags up to the `4.9` feature level and `"GL Compatibility"` are accepted;
+  newer versions (`"4.10"`, `"5.0"`), malformed version tags, and unknown renderer tags report
+  `project.feature_unsupported` (exit 3).
+
+## Text scenes, resources, and UIDs
+
+- `.tres` documents use `[gd_resource type="..." format=3|4]` (format 3 and 4 are accepted;
+  other versions report `resource.format_unsupported`). The resource type must be non-empty and
+  supported: `Resource`, `Gradient`, or `PackedScene`. Header `uid="..."` values are
+  canonicalized with Godot's historical base-34 UID encoding (including the `z`/`9` digit
+  overlap); malformed UID text is ignored as absent for fallback purposes.
+- `.tscn` documents use `[gd_scene format=3|4]`, a root `[node name="..." type="Node"]` section,
+  optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
+  sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
+  `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, and `Timer`.
+  Supported node properties include the base `Node` properties (`metadata/*`,
+  `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
+  `process_priority`, `process_physics_priority`), `CanvasItem` visibility/modulate/ordering
+  properties, the `Node2D` position/rotation/rotation_degrees/scale/skew and global transform
+  properties, and the `Timer` wait_time/autostart/one_shot/paused/process_callback/
+  ignore_time_scale properties. Numeric and vector node values are quantized to Godot's f32
+  `real_t` precision. Nested scenes
+  instantiate with local property/metadata/name overrides, default ownership (outer root for
+  top-level nodes, nested root for inner nodes), explicit owner validation, group unions,
+  first-wins owner-scoped unique names, instantiation order/index moves, and `scene_file_path`
+  set only on scene/instance roots. A loaded scene produces a `PackedScene` resource that holds
+  its dependency handles; `load_scene_node` validates the whole template before committing and
+  returns the composed tree with retained metadata/bind resources. Invalid parent/override/owner
+  paths, unknown/unsupported node properties or classes, invalid instance references, and missing
+  connection endpoints fail explicitly (`scene.node_parent_missing`, `scene.node_path_missing`,
+  `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`,
+  `scene.property_unsupported`, `scene.property_invalid`, `scene.unsupported`, `scene.malformed`)
+  without producing a partial tree. Stored connections attach to the source node with their
+  effective flags (`2 | declared | 32`), target node id, signal, method, binds, and unbinds.
+- Document sections: `ext_resource` declarations (`id`, `type`, `path`, optional `uid`) must
+  precede `sub_resource`, `resource`/`node`, and `connection` sections; `sub_resource`
+  declarations (`id`, `type`) must precede `resource`/`node` and connections; the `resource`
+  section takes no attributes; a root node requires `name` and either `type` or `instance`;
+  non-root nodes require `parent` and either `type`, `instance`, or neither (override);
+  connections require `signal`, `from`, `to`, and `method` and accept `flags`, bracketed `binds`,
+  and `unbinds`; property assignments inside connections are rejected. Property assignments
+  accept quoted/escaped keys and dotted names, preserve comments and blank lines, and support
+  multi-line bracketed values. Attribute strings decode `\b`, `\f`, `\n`, `\r`, `\t`, `\"`,
+  `\\`, `\uXXXX`, and `\UXXXXXX` escapes with scalar validation; Variant strings additionally
+  support surrogate pairs. `ExtResource("id"|int)` and `SubResource(...)` references resolve
+  against the document's declarations; unknown or malformed references report
+  `resource.malformed`/`scene.malformed`.
+- Supported resource properties and defaults: `resource_local_to_scene` (`false`),
+  `resource_path` (`""`), `resource_name` (`""`), and `resource_scene_unique_id` (`""`);
+  `Gradient` adds `offsets` (`[0.0, 1.0]`), `colors` (black, white), `interpolation_mode` (`0`),
+  and `interpolation_color_space` (`0`). Assignments validate and convert values into the
+  property's Godot type (including `StringName` to string, `PackedFloat64Array`/numeric arrays
+  to `PackedFloat32Array`, and `Color` arrays to `PackedColorArray`). Unknown properties report
+  `resource.property_unsupported`; invalid value types report `resource.property_invalid`.
+  `metadata/*` accepts arbitrary Variant values and preserves dotted metadata keys.
+- UID resolution builds an in-memory index per loader run by scanning project files in sorted
+  order while skipping `.godot` and `.git`. Each `<file>.uid` sidecar contributes its first line;
+  each `.tres`/`.tscn` contributes a header `uid="..."`. An external resource's declared `uid`
+  wins over its declared `path` when indexed; unknown or invalid UIDs fall back to the declared
+  path, and relative paths resolve against the referring resource's directory. The loader is
+  read-only against `res://`: it creates no files, does not modify `.godot`, never reads Godot's
+  editor UID cache, and stores the UID index only in memory for that run.
+- Resource loading is transactional. Dependencies, subresources, and properties are parsed and
+  staged before any cache entry or existing object is changed; a failure discards all staged
+  objects and leaves cached resources, existing objects, and reference counts untouched.
+  Successful loads commit cache entries (non-owning) and apply properties atomically. Loaded
+  resources are shared by cache key (`res://path` or `res://path::sub_id`), cache lookups ignore
+  handles to freed objects, and `load_resource` returns a handle holding one temporary reference.
+- `RefCounted` objects use explicit retain/release counts; storing an object in a property,
+  metadata value, array, or dictionary retains it, overwriting releases it, and freeing an object
+  releases its owned references recursively. `WeakRef` does not retain its target and returns
+  null after the target is freed; `is_instance_valid` observes stale handles as false.
+  `Resource.duplicate()` is shallow: it copies regular properties and metadata into a new
+  built-in resource with empty `resource_path` and `resource_scene_unique_id`; `is_built_in()`
+  is true for empty paths and subresource paths containing `::`.
+- Packed-array properties use copy-on-get and copy-on-set boundaries: `resource_get_property`,
+  `Object.get`, and `Gradient.get_offsets`/`get_colors` return independent copies, so mutating a
+  returned `Packed*Array` does not change the resource until it is assigned back; assigning a
+  packed array stores a copy, so later mutation of the source value does not change the resource.
+  `Array` and `Dictionary` handles keep their shared/aliasing semantics.
+- Reflection through `Object.get`/`set` uses Godot-style conversions for supported properties:
+  truthiness for `bool`, numeric parsing/truncation for `int`, stringification and
+  `StringName`/`NodePath` conversion for `String`, array/packed conversion for
+  `PackedFloat32Array`/`PackedColorArray`, and empty packed arrays when a scalar is assigned to
+  a packed property. Unknown properties report `scenario.property_unsupported`; invalid
+  arguments report `scenario.argument_invalid`.
+
+## Cache
+
+- Bloodot caches parsed startup metadata in an isolated directory and never writes to the
+  project tree or Godot's `.godot` editor cache. The default is `<OS cache root>/bloodot`
+  (`std.sys.cache_dir()`, POSIX `$XDG_CACHE_HOME` or `$HOME/.cache`); `--cache-dir` overrides it
+  and is rejected if it equals or lies inside the project. The resource UID index is derived in
+  memory on each run and is not persisted; only startup metadata is written to this cache.
+- Entries live at `<cache>/v1/<bloodot-version>/<kind>-<source-hash>.json`, where `kind` is `run`
+  or `scenario` and the BLAKE3 source hash covers the selected main scene path, `project.godot`
+  text, and the loaded scene or scenario text (length-prefixed). The JSON envelope carries
+  `schema`, `runtime_version`, `kind`, `source_hash`, `payload_digest`, and `payload` (`run`
+  caches project name, main scene, root node name/class; `scenario` caches project name and main
+  scene with empty root fields). Validation checks every field, the payload digest, the expected
+  main scene, and required root metadata.
+- Missing or invalid entries are rebuilt from source. Writes use a temporary sibling file and
+  atomic rename; corrupt, truncated, tampered, or version-mismatched entries are discarded and
+  rebuilt on the next run. Cache reads/writes add no trace events, repeated runs are idempotent,
+  and runs with distinct cache directories are isolated.
+
+## Scenario schema v1
+
+A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`, and array
+`steps`. Each step is an object with a string `action`. Unknown actions are rejected with
+`scenario.action_unknown`; any other schema version is rejected with
+`scenario.schema_unsupported`.
+
+| Action | Fields | Behavior |
+| --- | --- | --- |
+| `load_scene` | `scene` (`res://...`) | Loads a composed text scene, attaches stored connections, emits enter/ready lifecycle signals for the subtree, emits `node_added` for each node in the new tree, and starts it |
+| `load_main_scene` | none | Loads the effective main scene (project setting or `--scene` override) with the same stored-connection/lifecycle/node_added ordering as `load_scene`; missing selection fails with `project.main_scene_missing` |
+| `load_resource` | `path` (`res://...`), optional `into` | Loads a `.tres`/`.tscn` resource through the transactional loader, stores an object handle, with no trace event |
+| `weakref` | `from` or `from_var`, optional `into` | Creates a `WeakRef` targeting an object value, with no trace event; non-object input fails with `scenario.argument_invalid` |
+| `is_instance_valid` | `from`/`from_var` or `value`/`value_var`, optional `into` | Stores whether an object handle is still valid (false for non-objects), with no trace event |
+| `class_exists` | `class`, optional `into` | Queries the generated `ClassDB` descriptors and stores a `bool`, with no trace event |
+| `class_parent` | `class`, optional `into` | Stores the direct parent class as a `StringName` (empty for `Object`), with no trace event; unknown classes fail with `scenario.class_unsupported` |
+| `class_property_default` | `class`, `property`, optional `into` | Stores the generated ClassDB property default (`null` when absent), with no trace event; unknown classes fail with `scenario.class_unsupported` |
+| `callable` | `target_var`, `method`, optional `into` | Creates a `Callable` bound to an object variable and method `StringName`, with no trace event; non-object targets fail with `scenario.argument_invalid` |
+| `probe` | `parent`, `name`, optional `label`, optional `into`, optional `process`/`physics_process` bools (default `true`), optional `process_mode`/`process_priority`/`physics_priority` ints | Creates an instrumented child Node and emits `probe` events for `parented`, `enter_tree`, `post_enter_tree`, `ready`, `exit_tree`, `process`, `physics_process`, `unparented`, and `predelete` in Godot order |
+| `watch_signal` | `target` or `target_var`, `signal`, `name` | Connects an internal trace recorder to a signal; each emission emits `signal_emitted` with `name` as its label; missing targets/signals fail with `scenario.target_not_found`/`scenario.argument_invalid` |
+| `project_setting` | `key`, optional `into` | Looks up a full `project.godot` setting with built-in defaults and stores the Godot `Variant`; unknown keys return the null default |
+| `resolve_path` | `path` (`res://...` or `user://...`), optional `into` | Stores the trace-safe resolved path token (`<project>/...`, `<data>/<engine>/...`, `<data>/...`); invalid or unsupported paths fail with `path.invalid`/`path.unsupported` |
+| `advance_frames` | `count` (non-negative integer) | Per frame: emits `frame_started`; idle phase emits `process_frame`, flushes deferred calls, runs active `Timer` callbacks and processing probes in priority order with delta `1 / fixed_fps`, flushes deferred calls, flushes pending frees; physics phase emits `physics_frame`, runs active physics `Timer` callbacks and probes in priority order, flushes deferred calls and pending frees; emits `frame_finished`; advances the tree frame count |
+| `get_property` | `target` or `target_var`, `property`, optional `into` | Reads a property, emits `property_read`, optionally stores the value |
+| `set_property` | `target` or `target_var`, `property`, `value` or `value_var` | Writes a property, emits `property_written` |
+| `call` | `target` or `target_var`, `method`, optional `args`, optional `into` | Calls a supported method, emits `method_called`, optionally stores the result |
+| `alias` | `from`, `into` | Copies a variable handle; aliased containers share storage, with no trace event |
+| `set_var` | `name`, `value` or `value_var` | Stores a literal or variable value locally, with no trace event |
+| `snapshot` | `name`, `from_var` or `target` | Emits `snapshot` with the normalized value or node reference |
+| `expect_diagnostic` | `code` | Must immediately follow a failing step; matching code emits `diagnostic` and succeeds |
+| `wait_signal` | `signal` | Recognized in schema; fails with `scenario.signal_unsupported` until implemented |
+| `wait_timer` | `seconds` | Recognized in schema; fails with `scenario.timer_unsupported` until implemented |
+| `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, and detached `"Node"`, `"Node2D"`, and `"Timer"` objects; other classes fail with `scenario.class_unsupported` |
+| `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
+| `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
+| `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
+
+Value conventions:
+
+- `target` is a node path such as `/root/Main`; `target_var` names a scenario variable holding a
+  value. `args` elements and `value` fields may be inline JSON literals or variable references of
+  the form `{"$$var":"name"}`; `*_var` fields are the equivalent named form.
+- Scenario locals hold Godot values only; JSON literals become Godot `Variant` values (JSON
+  arrays and dictionaries become untyped Godot containers, and integers and floats stay
+  distinct). Blood's own strings and containers are never exposed as scenario values.
+- `resolve_path` snapshots are plain strings with host roots normalized: `res://` paths render
+  under `<project>/...`; default `user://` paths render under
+  `<data>/<engine>/app_userdata/...` with the engine segment normalized, and custom user
+  directories render under `<data>/<custom>/...`.
+- Assignment, aliasing, and returned containers share storage in the explicit `ValueStore`;
+  `duplicate()` allocates independent storage. Typed containers validate writes through Godot
+  strict conversion and reject incompatible writes with `container.type_mismatch`; invalid
+  indices fail with `container.index_out_of_range`.
+- Supported node properties: `name` (read returns `StringName`; writes require a non-empty
+  `String` and rename the node and update paths), `unique_name_in_owner`, `scene_file_path`,
+  `owner` (read returns the owner node or null), `process_mode` (0 inherit, 1 pausable, 2 when
+  paused, 3 always, 4 disabled), `process_priority`, `process_physics_priority`, and
+  `metadata/<key>` (read returns the value or null; writes retain the new value and release the
+  old one).
+- Supported node methods: `get_path` (returns `NodePath`), `get_name` (returns `StringName`),
+  `get_class` (returns `String`), `get_scene_file_path`, `get_node`, `get_node_or_null`,
+  `has_node` (`.`/`..` and `%Unique` paths), `get_parent`, `get_owner`, `set_owner`,
+  `get_child_count`, `get_child`, `get_children` (typed `Array[Node]`), `get_index`, `get_groups`
+  (typed `Array[StringName]`), `is_in_group`, `add_to_group`, `remove_from_group`,
+  `add_child(child[, force_readable_name])`, `remove_child(child)`, `reparent(new_parent[,
+  keep_global_transform])`, `get_tree`, `is_inside_tree`, `is_node_ready`, `can_process`,
+  `set_process`/`is_processing`, `set_physics_process`/`is_physics_processing`,
+  `set_process_mode`/`get_process_mode`, `set_process_priority`/`get_process_priority`,
+  `set_physics_process_priority`/`get_physics_process_priority`, `get_meta(key)`,
+  `set_meta(key, value)`, `has_meta(key)`, `get_meta_list` (returns a typed `Array[StringName]`),
+  `queue_free`, and `is_queued_for_deletion`. Node signal methods come from `Object`:
+  `add_user_signal`, `remove_user_signal`, `has_signal`, `has_user_signal`, `connect`,
+  `disconnect`, `is_connected`, `has_connections`, `emit_signal`, and `call_deferred`. Node
+  built-in signals `tree_entered`, `ready`, `tree_exiting`, `tree_exited`,
+  `child_entered_tree`, `child_exiting_tree`, `child_order_changed`, and `renamed` emit in
+  Godot's enter/ready/exit/unparent/rename order, including detached children and stored `.tscn`
+  connections.
+- `CanvasItem`/`Node2D` transform and state properties round-trip through reflection and
+  snapshots without drawing: `visible`, `modulate`, `self_modulate`, `show_behind_parent`,
+  `top_level`, `clip_children`, `oversampling_with_scale`, `light_mask`, `visibility_layer`,
+  `z_index`, `z_as_relative`, `y_sort_enabled`, `texture_filter`, `texture_repeat`,
+  `use_parent_material`, plus `position`, `rotation`, `rotation_degrees`, `scale`, `skew`, and
+  the derived `global_position`, `global_rotation`, `global_rotation_degrees`, `global_scale`,
+  and `global_skew`. Transform math follows Godot's f32 `Transform2D` operations (including
+  affine inverse, scale/skew extraction, length normalization, rotation/scale/skew setters,
+  near-zero scale clamping to `CMP_EPSILON`, and f32 trig rounded from accurate f64 kernels);
+  `top_level` bypasses the parent transform; `global_*` setters convert through the parent's
+  inverse transform. Visibility follows Godot's `CanvasItem`: `is_visible_in_tree` walks the
+  immediate CanvasItem parent chain, setter/method changes emit `visibility_changed` and, when
+  hiding a previously visible node, `hidden`, and propagate to direct CanvasItem children;
+  entering the tree emits `visibility_changed` for visible-in-tree nodes before `tree_entered`.
+  Ordering properties are stored and reflected without changing tree child order.
+- Supported `CanvasItem`/`Node2D` methods: `show`, `hide`, `set_visible`, `is_visible`,
+  `is_visible_in_tree`, `set_modulate`/`get_modulate`, `set_self_modulate`/`get_self_modulate`,
+  `set_draw_behind_parent`/`is_draw_behind_parent_enabled`,
+  `set_as_top_level`/`is_set_as_top_level`, `set_clip_children_mode`/`get_clip_children_mode`,
+  `set_oversampling_with_scale`/`get_oversampling_with_scale`, `set_light_mask`/`get_light_mask`,
+  `set_visibility_layer`/`get_visibility_layer`, `get_visibility_layer_bit`/
+  `set_visibility_layer_bit`, `set_z_index`/`get_z_index`, `set_z_as_relative`/`is_z_relative`,
+  `set_y_sort_enabled`/`is_y_sort_enabled`, `set_texture_filter`/`get_texture_filter`,
+  `set_texture_repeat`/`get_texture_repeat`, `set_use_parent_material`/
+  `get_use_parent_material`, and `Node2D` `get_position`/`set_position`,
+  `get_rotation`/`set_rotation`, `get_rotation_degrees`/`set_rotation_degrees`,
+  `get_scale`/`set_scale`, `get_skew`/`set_skew`, all five `get_global_*`/`set_global_*`
+  pairs, `translate`, `global_translate`, `rotate`, `apply_scale`, `move_local_x`,
+  `move_local_y`, `to_local`, and `to_global`.
+- `Timer` state and behavior match Godot: properties `wait_time` (default 1.0),
+  `autostart`, `one_shot`, `paused`, `process_callback` (`0` physics, `1` idle, default idle),
+  `ignore_time_scale`, and read-only `time_left`; methods `start([time_sec])`, `stop`,
+  `get_wait_time`/`set_wait_time` (non-positive set values are ignored), `has_autostart`/
+  `set_autostart`, `is_one_shot`/`set_one_shot`, `is_paused`/`set_paused`,
+  `is_ignoring_time_scale`/`set_ignore_time_scale`, `get_timer_process_callback`/
+  `set_timer_process_callback`, `is_stopped`, and `get_time_left` (clamps non-positive values to
+  zero). Autostart starts the timer once when the node first becomes ready and consumes the
+  autostart flag; `stop` clears autostart and resets `time_left` to `-1`; `start` outside the
+  tree is ignored; calling `start` inside the tree resets `time_left` to `wait_time` (using a
+  positive argument as the new wait time). Active timers run in their callback phase in process
+  priority/preorder order with the injected fixed frame delta, subtract delta, and emit
+  `timeout` when `time_left < 0`: repeating timers add `wait_time` and continue, one-shot timers
+  stop. Tree pause and per-node process modes are honored through `can_process`; paused timers
+  do not advance. `timeout` and visibility signals use the standard signal delivery/connection
+  path, including stored `.tscn` connections.
+- Node add/remove/reparent/free ordering follows Godot: adding enters the subtree forward,
+  emits `tree_entered`/`node_added`/`child_entered_tree`, propagates ready only on first ready
+  (post-enter notifications and `ready` signal), then `tree_changed` and parent
+  `child_order_changed`; removing emits reverse `exit_tree`, `tree_exiting`, `node_removed`,
+  parent `child_exiting_tree`, unparent, `tree_changed`, `child_order_changed`, then reverse
+  `tree_exited`; freeing emits `predelete` before unparenting (and for detached children emits
+  `unparented` plus parent `child_order_changed`). Detached node handles stay valid and bound to
+  stable node ids: `get_path` returns an empty `NodePath`, `get_index` returns `-1`,
+  `get_tree`/`get_parent` return null, `is_inside_tree` is false, and `is_node_ready` keeps its
+  last state. Duplicate child names auto-rename with `@<Class>@<N>`. Invalid adds/removes/
+  reparents fail with `scenario.tree_invalid` without mutating the tree; wrong argument types
+  fail with `scenario.argument_invalid`.
+- `SceneTree` handles come from `Node.get_tree()` while inside the tree (otherwise null): the
+  `paused` property and `set_pause`/`is_paused` methods control pause, `get_frame` returns the
+  current 1-based frame, `get_node_count` counts in-tree nodes plus the virtual root Window, and
+  `process_frame`/`physics_frame` signals emit at the start of the idle and physics phases in
+  oracle order. Process priority sorts ascending with ties broken by tree pre-order; process
+  modes resolve recursively with inherited root nodes defaulting to pausable, and `can_process`
+  is false outside the tree.
+- Inherited `Object` reflection is also available on node targets: `is_class`, `has_method`,
+  `get`/`set` for the node properties, `call`, `callv`, and `free`; in-tree node values render as
+  `{"ref":"/root/..."}` and handles stay bound across renames, detaches, and reparents (detached
+  nodes render as `{"object":"Node"}`). Freed node handles become tombstones: `is_instance_valid`
+  is false, `WeakRef.get_ref` returns null, and callables targeting them are invalid.
+- Supported resource properties: `resource_local_to_scene`, `resource_path`, `resource_name`,
+  `resource_scene_unique_id`, `metadata/<key>`, and for `Gradient` `offsets`, `colors`,
+  `interpolation_mode`, and `interpolation_color_space`; loading validates resource property
+  types, while reflection writes convert with Godot-style rules. Supported object/resource
+  methods: `Object.get_class`, `is_class`, `has_method`, `get`, `set`, `call`, `callv`,
+  `call_deferred`, `get_meta`, `set_meta`, `has_meta`, `get_meta_list`, `get_reference_count`,
+  `reference`, `init_ref`, `unreference`, `free`, `is_queued_for_deletion`, `add_user_signal`,
+  `remove_user_signal`, `has_signal`, `has_user_signal`, `connect`, `disconnect`,
+  `is_connected`, `has_connections`, and `emit_signal`; `Resource.get_path`, `get_name`,
+  `set_path`, `set_name`, `is_built_in`, `is_local_to_scene`, `set_local_to_scene`,
+  `get_scene_unique_id`, shallow `duplicate([false])` (deep `true` is unsupported), and
+  `emit_changed` (emits the `changed` signal); `Gradient.get_offsets`, `set_offsets`,
+  `get_colors`, `set_colors`, `get_interpolation_mode`, `set_interpolation_mode`,
+  `get_interpolation_color_space`, and `set_interpolation_color_space`; `WeakRef.get_ref()`
+  returns the target object or null when freed. Signal connections compare callables by base
+  object and method, so bound variants match duplicates and disconnects; `CONNECT_DEFERRED` (1),
+  `CONNECT_ONE_SHOT` (4), and `CONNECT_REFERENCE_COUNTED` (8) are honored, and signals emit in
+  connection order with one-shot entries removed before dispatch. Emitting a signal with no
+  signal slot (built-in signal without live connections) returns `2` (`ERR_UNAVAILABLE`).
+- `Callable` methods: `call(args...)`, `callv(array)`, `call_deferred(args...)`,
+  `get_method()` (returns a `StringName`), `get_object()` (returns the target object or null),
+  `is_valid()` (target alive and method known to ClassDB), `bind(args...)`, `bindv(array)`,
+  `unbind(count)`, `get_bound_arguments()`, `get_bound_arguments_count()`,
+  `get_unbound_arguments_count()`, `is_null()`, `is_custom()`, and `is_standard()`. Binds append
+  to the call argument list and unbinds consume raw arguments from the end, matching Godot's
+  nested bind/unbind normalization. Unsupported methods fail with
+  `scenario.method_unsupported`; unsupported properties/classes fail with
+  `scenario.property_unsupported`/`scenario.class_unsupported` rather than silently succeeding.
+  `Object.call`/`callv` and `Callable.call`/`callv` enforce the same supported-surface allowlist
+  before dispatch. `queue_free` marks a node queued and frees it at the idle-phase delete flush
+  (after idle process callbacks, before the physics phase); `free` removes the node subtree
+  immediately. Deferred calls and deferred signal connections queued before a frame flush after
+  the idle `process_frame` signal and before idle process callbacks; deferred calls queued from
+  the `physics_frame` signal or physics callbacks flush after physics process callbacks.
+  Deferred calls queued while flushing run in the same flush.
+- `ConfigFile` object methods: `parse(text)` (atomic; malformed input fails with
+  `config.malformed`), `get_value(section, key[, default])`, `get_sections()`,
+  `has_section(section)`, `has_section_key(section, key)`, and `get_section_keys(section)`.
+  Sections and keys preserve insertion order, top-level values live in section `""`, and a
+  `null` assignment erases the key and removes the section if it becomes empty.
+- `String` methods: `length`, `unicode_at`, `char_at`, `substr`, `to_int`, `to_float`,
+  `to_utf8_buffer`, `is_empty`, `begins_with`, `ends_with`, `contains`.
+- `StringName` methods: `length`, `is_empty`.
+- `NodePath` methods: `get_name_count`, `get_name`, `get_subname_count`, `get_subname`,
+  `is_absolute`, `is_empty`, `get_concatenated_names`, `get_concatenated_subnames`,
+  `get_as_property_path`.
+- Container methods: Array `append`, `get`, `set`, `size`, `is_empty`, `duplicate`, `clear`,
+  `is_typed`, `is_same_typed`, `get_typed_builtin`, `get_typed_class_name`; Dictionary `get`,
+  `has`, `set`, `size`, `is_empty`, `duplicate`, `clear`, typed-metadata and same-type methods;
+  every `Packed*Array` supports `size`, `is_empty`, `get`, `set`, `append`, `duplicate`, `clear`,
+  plus PackedByteArray `get_string_from_utf8`.
+- `expect_diagnostic` requires the immediately previous step to fail with the named code. An
+  unexpected failure propagates with its normal exit status and diagnostic and emits no trace;
+  an `expect_diagnostic` without a failing predecessor is `scenario.malformed`.
+
+## Trace schema v1
+
+The trace is written to stdout, one JSON object per line, with trailing newlines. Every line
+carries `"v":1` and an `"event"` field. Field order is fixed per event. Object references are
+normalized to node paths or scenario-local labels: in-tree node snapshots render as
+`{"ref":"/root/Main"}`, detached nodes as `{"object":"Node"}`, and method targets render as
+`/root/Main` or `$variable`. Raw pointers, allocation addresses, absolute host paths, and
+generation counters never appear.
+
+| Event | Fields |
+| --- | --- |
+| `run_started` | `mode` (`"headless"`) |
+| `project_loaded` | `project` (project name, `""` if unset), `main_scene` (effective `res://...` main scene, including a `--scene` override) |
+| `node_added` | `path` (`/root/<root node name>`), `class` (`"Node"`, `"Node2D"`, or `"Timer"`) |
+| `frame_started` | `frame` (0-based) |
+| `frame_finished` | `frame` (same index as its start) |
+| `property_read` | `target`, `property`, `value` (normalized value) |
+| `property_written` | `target`, `property`, `value` (normalized value) |
+| `method_called` | `target`, `method`, `args` (normalized array), `value` (normalized result) |
+| `snapshot` | `name`, `value` (normalized value or node reference) |
+| `signal_emitted` | `name` (label passed to `watch_signal`) |
+| `probe` | `frame`, `label`, `phase` (`parented`, `enter_tree`, `post_enter_tree`, `ready`, `exit_tree`, `process`, `physics_process`, `unparented`, `predelete`) |
+| `diagnostic` | `code` (expected diagnostic code) |
+| `run_finished` | `frames` (number of advanced frames) |
+
+Normalized values are canonical JSON preserving insertion order. Scalars are `null`, booleans,
+integers, finite numbers, and escaped JSON strings; non-finite floats render as
+`{"float":"inf"}`, `{"float":"-inf"}`, or `{"float":"nan"}`, and finite integral floats in the
+safe integer range render as integers. Finite non-integral floats are rendered deterministically
+as fixed-point JSON numbers rounded to at most 18 decimal places (ties to even, trailing zeros
+trimmed while keeping one fractional digit), matching the oracle's normalized output for f32
+and f64 values. Godot-specific values use wrapper objects: `StringName`
+as `{"string_name":"..."}`, `NodePath` as `{"node_path":"..."}`, vectors and colors as
+`{"vector2":[x,y]}`-style arrays, typed arrays as
+`{"typed_array":{"type":"...","value":[...]}}`, typed dictionaries as
+`{"typed_dictionary":{"key_type":"...","value_type":"...","entries":[[k,v],...]}}`, dictionaries
+with non-string keys as `{"dictionary":[[k,v],...]}`, packed arrays as
+`{"packed_byte_array":[...]}` and sibling `packed_*_array` shapes, and objects as
+`{"object":"<Class>"}` (for example `ConfigFile`, `Resource`, `Gradient`, `PackedScene`, or
+`WeakRef`), while references to freed objects and tombstones render as `null`. Untyped arrays
+and string-keyed dictionaries use plain JSON arrays and objects in insertion order. `run` emits
+one `frame_started`/`frame_finished` pair per `--quit-after` frame and ends with `run_finished`
+carrying the advanced frame count; `scenario` emits its step events between `project_loaded` and
+`run_finished`. With `--trace <file>` the same trace is written atomically to `<file>` after
+success and stdout stays empty; failed runs emit no success trace.
+
+Fixture output:
+
+```json
+{"v":1,"event":"run_started","mode":"headless"}
+{"v":1,"event":"project_loaded","project":"Bloodot Hello","main_scene":"res://main.tscn"}
+{"v":1,"event":"node_added","path":"/root/Main","class":"Node"}
+{"v":1,"event":"frame_started","frame":0}
+{"v":1,"event":"frame_finished","frame":0}
+{"v":1,"event":"run_finished","frames":1}
+```
+
+JSON strings escape quotes, backslashes, and control characters; UTF-8 passes through unchanged.
+
+## Conformance harness and goldens
+
+- `conformance/cases.json` registers each scenario, its fixture project, and its golden path.
+- `conformance/scenarios/walking-skeleton.json` is the Stage 1 scenario: load `res://main.tscn`,
+  advance one frame, read `name`, call `get_path` and `get_name`, and snapshot the node and local
+  values.
+- `fixtures/values` supplies `project.godot`, a minimal `main.tscn`, `containers.cfg`,
+  `malformed.cfg`, and `gradient.tres`. The value scenarios are `container-semantics.json`
+  (shared Array, Dictionary, and PackedByteArray storage, independent `duplicate()`, typed
+  container writes, and Gradient packed copy-on-get/copy-on-set),
+  `string-name-path.json` (UTF-32 strings, StringName interning/equality, NodePath segments),
+  `numeric-conversions.json` (conversion boundaries, strict numeric acceptance, equality/order),
+  `malformed-diagnostics.json` (malformed ConfigFile and text Variant diagnostics), and
+  `classdb-reflection.json` (ClassDB existence/parent/default queries, reflection conversions,
+  `Object.get`/`set`/`call`/`callv`, `Callable` dispatch, and unsupported-surface diagnostics).
+- `fixtures/settings` and `fixtures/settings-custom` cover project setting lookup, built-in
+  defaults, safe project-name and custom-user-dir derivation, `<project>`/`<data>` path
+  normalization, and main-scene overrides. The scenarios are `project-settings.json`,
+  `custom-user-dir.json`, and `scene-override.json` (which records its `scene_override` in the
+  golden provenance and runs both engines with the override).
+- `fixtures/resources` covers `.tres`/`.tscn` loading, subresources, external resources, header
+  and sidecar UIDs, path fallback, relative dependencies, node metadata, property mutation and
+  duplication, and resource lifetime. The scenarios are `resources-load.json`,
+  `resource-lifetime.json`, `resources-node.json`, and `resource-properties.json`.
+- `fixtures/composition` covers nested/instanced text scenes, subresources and overrides, owner
+  rules, groups, unique names, `%Unique`/relative/`..` lookups, instantiation order, shared/local
+  resource identity, mutation isolation, rename path updates, and reload reset/identity. The
+  scenario is `scene-composition.json`.
+- `fixtures/signals` covers user signals, connection flags, bound `Callable` arguments, emission
+  order, mutation during emission, one-shot and deferred connections, receiver `free`/
+  `queue_free`, weak references, stale callable invalidation, deferred call flush points, nested
+  deferred calls, and stored `.tscn` connections with binds/unbinds/flags. The scenarios are
+  `signal-delivery.json`, `lifetime-free.json`, `deferred-calls.json`, and
+  `stored-connections.json`.
+- `fixtures/scene-tree` covers SceneTree lifecycle and processing. The scenarios are
+  `scene-tree-lifecycle.json` (stored lifecycle signals logged through groups across load,
+  detach/readd, rename, reparent, `queue_free`, and `free`), `scene-tree-probes.json`
+  (probe lifecycle phases interleaved with watched Node signals and frame processing/freeing),
+  `scene-tree-processing.json` (process modes, inherited modes, pause, priorities, processing
+  flags, SceneTree properties/methods/frame signals), `scene-tree-frames.json` (deferred flush
+  points from before-frame/process_frame/physics_frame callbacks and `queue_free` delete timing),
+  and `scene-tree-errors.json` (invalid add/remove/reparent operations produce
+  `scenario.tree_invalid`/`scenario.argument_invalid` without corrupting the tree).
+- `fixtures/timers` covers `Timer` behavior; the scenarios are `timer-behavior.json` (autostart,
+  one-shot, wait time, pause, idle/physics callback modes, manual start/stop, timeout signal
+  timing and frame order, time_left snapshots, process modes and tree pause) and
+  `timer-modes.json` (detached Timer property/method round-trips, paused/resumed behavior,
+  callback switching, `ignore_time_scale` property state, timeout signal connections, and
+  timer/dispatch ordering).
+- `fixtures/node2d` covers `Node2D`/`CanvasItem` state without drawing; the scenario
+  `node2d-state.json` exercises nested transforms, global transform extraction/setters,
+  `translate`/`global_translate`/`rotate`/`apply_scale`/`move_local_x`/`move_local_y`,
+  `to_local`/`to_global`, visibility propagation and `visibility_changed`/`hidden` signals,
+  `top_level`, modulate/self-modulate, z-order/ordering properties, reflection get/set,
+  methods, and tree child ordering. Repeated runs of lifecycle, processing, timer, and Node2D
+  scenarios (with explicit `--fixed-fps` and `--seed`) are checked for byte-identical traces.
+- `conformance/oracle/oracle_driver.gd` is the GDScript oracle driver. It uses only public Godot
+  APIs, extends `SceneTree`, writes the same normalized JSONL trace to an output file, and lives
+  outside the Blood runtime packages. Regeneration runs the oracle with `--fixed-fps 60` so
+  exactly one physics tick occurs per scenario frame; probe and `watch_signal` instrumentation
+  emit `probe` and `signal_emitted` events at real engine lifecycle/phase points. The driver's
+  JSON writer normalizes finite non-integral floats identically to Bloodot (fixed 18-decimal
+  rounding with trailing-zero trimming).
+- `conformance/goldens/*.json` record the scenario path and BLAKE3, the fixture path and per-file
+  BLAKE3 hashes, the pinned Godot reference commit/version, the oracle binary version, and the
+  expected trace lines. The offline test recomputes all hashes, requires the golden set to match
+  `conformance/cases.json`, checks the pinned upstream commit/version and oracle version, and
+  compares the trace byte-for-byte, so tampering with or removing provenance from a golden
+  fails comparison.
+- `conformance/cases.json` entries may carry an optional `scene_override`, recorded in the
+  golden's `scenario` object as `scene_override`; regeneration passes it to the oracle driver as
+  `--scene-override` and tests pass it to Bloodot as `--scene`.
+- The fixture directory is never mutated by the oracle: regeneration copies the fixture into a
+  temporary directory before running Godot.
+
+Golden regeneration and live oracle verification are explicit and require a Godot oracle
+binary. Run from the repository root:
+
+```sh
+blood build bloodot.conformance.main -o ./bloodot-conformance
+./bloodot-conformance --oracle /path/to/Godot
+./bloodot-conformance --oracle /path/to/Godot --verify
+./bloodot-conformance --verify-release ./bloodot
+```
+
+Both oracle commands require a binary whose `--version` matches the pinned Godot
+`4.9.dev` commit `b729a56c8...`; a mismatched oracle exits 1 before writing goldens or
+claiming verification. Regeneration rewrites every golden in `conformance/cases.json`
+deterministically and refreshes `metadata/provenance_manifest.json`. With `--verify`, the
+harness runs each scenario through the oracle on a temporary copy of its fixture and through
+Bloodot against the original fixture with isolated cache and trace paths, then requires the
+oracle version to match the golden, the oracle trace to match the checked-in golden, Bloodot's
+trace to match the oracle, and each fixture's file hashes to be unchanged. A mismatch exits 1
+with a case-specific diagnostic; success prints one `ok <case>` line per case and a summary
+such as `verified 26 conformance cases against oracle 4.9.dev.custom_build.b729a56c8`.
+Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
+require `.Process`; release verification is the offline `--verify-release` command above.
+
+## ClassDB descriptors, provenance, and supported surface
+
+- `metadata/godot_classdb_api.json` is the checked-in deterministic ClassDB API dump generated
+  from the pinned template-debug binary with `conformance/oracle/dump_classdb.gd` using public
+  `ClassDB` APIs (the template binary has no `--dump-extension-api`). It records the pinned
+  commit/version and sorted class descriptors: inheritance, instantiable flag, methods with
+  arguments/defaults/flags/return types, properties with getters/setters/defaults, signals,
+  enums, and constants.
+- `metadata/godot_classdb_provenance.json` records the source path, BLAKE3, commit, version, and
+  class count. `core/classdb_generated.blood` embeds the same descriptors and provenance
+  constants; `bloodot-conformance --generate-classdb` regenerates it deterministically from the
+  API dump and refreshes `metadata/provenance_manifest.json` when using the default paths.
+- `metadata/supported_surface.json` is the checked-in supported-surface manifest. It links each
+  supported class and member to conformance or metadata evidence and records supported
+  built-ins (`Callable`), formats, and flags (`headless`, `timers`, `node2d-state`,
+  `deterministic-runs`, and the earlier surface flags). Supported classes include `Object`,
+  `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
+  `CanvasItem`, `Node2D`, `Timer`, and `SceneTree`.
+  `core/surface_generated.blood` embeds the self-contained capability report;
+  `bloodot-conformance --generate-surface` regenerates it from the manifest and API dump.
+  `bloodot capabilities` prints that report without reading host metadata files.
+- Unsupported classes (everything in ClassDB not claimed by the manifest) and unsupported
+  direct members of supported classes (including signals and methods like
+  `Gradient.add_point` or `Resource.changed`) are listed in the capability report. Runtime
+  loading of an unsupported resource class, scenario `instantiate` of an unsupported class,
+  calls to unsupported methods, and reflection access to unsupported properties fail with
+  stable `resource.type_unsupported`, `scenario.class_unsupported`,
+  `scenario.method_unsupported`, or `scenario.property_unsupported` diagnostics.
+
+## Licensing, provenance, and rollback
+
+- `LICENSE` is the MIT license for Bloodot. `THIRD_PARTY_NOTICES.md` records the Godot Engine
+  MIT copyright and license for the pinned reference baseline and identifies the derived
+  reference data: `metadata/godot_classdb_api.json`,
+  `metadata/godot_classdb_provenance.json`, and `conformance/goldens/*.json`. Fixtures under
+  `fixtures/` are original Bloodot projects; no upstream fixture files are copied.
+- `metadata/provenance_manifest.json` records the project license, upstream repository,
+  reference commit/version, oracle version, and an entry for every fixture file and derived
+  reference artifact with its origin, upstream commit/version where derived, generator, license,
+  and BLAKE3 digest. Regenerate it after fixture, golden, or derived metadata changes with:
+  ```sh
+  ./bloodot-conformance --generate-provenance
+  ```
+  `blood test` and `--verify-release` fail if the checked-in manifest is stale or a digest,
+  origin, license, or upstream field is missing or mismatched.
+- Rollback path: fixture projects are standard Godot text projects and are never modified by
+  Bloodot or the oracle (oracle runs use temporary fixture copies). Run the same project
+  unchanged with the pinned upstream Godot binary:
+  ```sh
+  /path/to/pinned-godot --headless --path fixtures/hello --quit-after 1
+  ```
+  Normal fixture runs only read `project.godot`, `.tscn`, and `.tres` files and write their
+  isolated cache and requested trace output outside the project tree.
+
+## Formats accepted in Stage 1
+
+- `project.godot`: ConfigFile syntax with a required top-level integer `config_version=5` and
+  typed application settings (`config/name`, `config/features`, `config/use_custom_user_dir`,
+  `config/custom_user_dir_name`, `run/main_scene`). Unrelated sections and values are accessible
+  through lookup, including multi-line bracketed values. The `res://` main scene path must stay
+  relative to the project (no empty, `.`, or `..` segments, and no backslashes); UID main scenes
+  are reported as unsupported.
+- Text `.tscn` and `.tres`: `[gd_scene format=3|4 ...]` or
+  `[gd_resource type="..." format=3|4]` headers (with optional canonical `uid`), `ext_resource`
+  and `sub_resource` declarations, one root `[node name="..." type="Node"]` for scenes or one
+  `[resource]` section for resources, quoted/escaped/dotted property names, comments and blank
+  lines, and multi-line property values. Resource classes are `Resource`, `Gradient`, and
+  `PackedScene`; the loader resolves UIDs (header and `.uid` sidecar) with path fallback and
+  relative dependency paths, validates dependencies, types, cycles, and properties atomically,
+  and never writes to the project.
+- Text UID canonicalization and `ExtResource`/`SubResource` Variant references are exposed by
+  `bloodot.formats` (`canonical_uid`, `uid_is_valid`, `parse_variant_with_refs`).
+- Godot text Variant values (`parse_variant`): `;` comments, `null`/`nil`, booleans, ints and
+  floats including `inf`/`-inf`/`nan`, escaped strings with `\uXXXX`/`\UXXXXXX` and surrogate
+  pairs, `&"..."`/`@"..."` names, `NodePath(...)`, `Vector2`/`2i`/`3`/`3i`/`4`/`4i`,
+  `Color(...)`/`#hex`, untyped and typed `Array`/`Dictionary` forms, all `Packed*Array` types
+  (including `Pool*`/`ByteArray` aliases), and strict base64 packed byte arrays. Malformed or
+  trailing input reports `variant.malformed` instead of trapping.
+- `ConfigFile` text (`ConfigFile.parse`): sections, quoted/escaped keys and sections, `=`
+  assignments, trailing comments, top-level section `""`, insertion-ordered sections and keys,
+  null value erasure, and atomic parse failure with `config.malformed`.
+
+Binary `.res`/`.scn` resources, imported assets, additional node or resource classes, node
+properties outside the supported `Node`/`CanvasItem`/`Node2D`/`Timer` sets, deep resource
+duplication, and scripts are rejected with explicit diagnostics until later stages.

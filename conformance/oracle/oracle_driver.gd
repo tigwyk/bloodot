@@ -1,0 +1,2838 @@
+extends SceneTree
+
+# Godot-side oracle driver for Bloodot scenario conformance.
+# It executes the same scenario vocabulary using public Godot APIs and writes a JSONL trace
+# with the same field order and normalization as the Blood runtime.
+
+const SCHEMA_VERSION := 1
+
+var _steps: Array = []
+var _step_index := 0
+var _pending_frames := 0
+var _frames := 0
+var _vars := {}
+var _trace_lines: Array[String] = []
+var _out_path := ""
+var _root_node: Node = null
+var _started := false
+var _finished := false
+var _effective_main_scene := ""
+var _watch_sinks: Array = []
+
+
+class WatchSink extends RefCounted:
+	var driver
+	var label: String
+
+	func record(_a = null, _b = null, _c = null, _d = null) -> void:
+		driver._record_watched_signal(label)
+
+
+class ProbeNode extends Node:
+	var driver
+	var label: String
+
+	func _notification(what: int) -> void:
+		if what == NOTIFICATION_PARENTED:
+			driver._record_probe(label, "parented")
+		elif what == NOTIFICATION_POST_ENTER_TREE:
+			driver._record_probe(label, "post_enter_tree")
+		elif what == NOTIFICATION_UNPARENTED:
+			driver._record_probe(label, "unparented")
+		elif what == NOTIFICATION_PREDELETE:
+			driver._record_probe(label, "predelete")
+
+	func _enter_tree() -> void:
+		driver._record_probe(label, "enter_tree")
+
+	func _ready() -> void:
+		driver._record_probe(label, "ready")
+
+	func _exit_tree() -> void:
+		driver._record_probe(label, "exit_tree")
+
+	func _process(_delta: float) -> void:
+		driver._record_probe(label, "process")
+
+	func _physics_process(_delta: float) -> void:
+		driver._record_probe(label, "physics_process")
+
+
+func _record_watched_signal(label: String) -> void:
+	_trace_lines.append('{"v":1,"event":"signal_emitted","name":' + _js(label) + "}")
+
+
+func _record_probe(label: String, phase: String) -> void:
+	_trace_lines.append(
+		'{"v":1,"event":"probe","frame":' + str(_frames)
+		+ ',"label":' + _js(label)
+		+ ',"phase":' + _js(phase) + "}"
+	)
+
+
+func _initialize() -> void:
+	var scenario_path := ""
+	_out_path = ""
+	_effective_main_scene = ""
+	var args := OS.get_cmdline_user_args()
+	var i := 0
+	while i < args.size():
+		var arg := args[i]
+		if arg == "--scenario" and i + 1 < args.size():
+			scenario_path = args[i + 1]
+			i += 2
+		elif arg == "--out" and i + 1 < args.size():
+			_out_path = args[i + 1]
+			i += 2
+		elif arg == "--scene-override" and i + 1 < args.size():
+			_effective_main_scene = args[i + 1]
+			i += 2
+		else:
+			i += 1
+	if scenario_path == "":
+		_startup_fail("scenario.malformed", "oracle driver requires --scenario <file>", 2)
+		return
+	if _out_path == "":
+		_startup_fail("scenario.malformed", "oracle driver requires --out <file>", 2)
+		return
+	var file := FileAccess.open(scenario_path, FileAccess.READ)
+	if file == null:
+		_startup_fail("scenario.file_missing", "scenario file '" + scenario_path + "' not found", 1)
+		return
+	var text := file.get_as_text()
+	file.close()
+	var parsed = JSON.parse_string(text)
+	if typeof(parsed) != TYPE_DICTIONARY:
+		_startup_fail("scenario.malformed", "scenario is not a JSON object", 2)
+		return
+	var raw_schema = parsed.get("schema")
+	if typeof(raw_schema) != TYPE_INT and typeof(raw_schema) != TYPE_FLOAT:
+		_startup_fail("scenario.malformed", "scenario field 'schema' must be an integer", 2)
+		return
+	if int(raw_schema) != SCHEMA_VERSION:
+		_startup_fail("scenario.schema_unsupported", "unsupported scenario schema " + str(int(raw_schema)), 3)
+		return
+	if typeof(parsed.get("name")) != TYPE_STRING or str(parsed.get("name")) == "":
+		_startup_fail("scenario.malformed", "scenario requires field 'name'", 2)
+		return
+	var raw_steps = parsed.get("steps")
+	if typeof(raw_steps) != TYPE_ARRAY:
+		_startup_fail("scenario.malformed", "scenario field 'steps' must be an array", 2)
+		return
+	_steps = raw_steps
+	_trace_lines.append('{"v":1,"event":"run_started","mode":"headless"}')
+	var project_name := str(ProjectSettings.get_setting("application/config/name", ""))
+	var main_scene := str(ProjectSettings.get_setting("application/run/main_scene", ""))
+	if _effective_main_scene == "":
+		_effective_main_scene = main_scene
+	else:
+		main_scene = _effective_main_scene
+	_trace_lines.append(
+		'{"v":1,"event":"project_loaded","project":'
+		+ _js(project_name)
+		+ ',"main_scene":'
+		+ _js(main_scene)
+		+ "}"
+	)
+	_register_project_uids()
+
+
+func _process(_delta: float) -> bool:
+	if _finished:
+		return true
+	if not _started:
+		_started = true
+		_run_until_block()
+		return _finished
+	if _pending_frames > 0:
+		_trace_lines.append('{"v":1,"event":"frame_finished","frame":' + str(_frames) + "}")
+		_frames += 1
+		_pending_frames -= 1
+		if _pending_frames > 0:
+			_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
+			return false
+		_run_until_block()
+		return _finished
+	_run_until_block()
+	return _finished
+
+
+func _run_until_block() -> void:
+	while _step_index < _steps.size():
+		var step = _steps[_step_index]
+		if typeof(step) != TYPE_DICTIONARY:
+			_fatal("scenario.malformed", "each scenario step must be a JSON object", 2)
+			return
+		var action = _string_or_empty(step.get("action"))
+		if action == "":
+			_fatal("scenario.malformed", "step requires field 'action'", 2)
+			return
+		if action == "advance_frames":
+			if not _is_integer(step.get("count")):
+				_fatal("scenario.malformed", "advance_frames field 'count' must be a non-negative integer", 2)
+				return
+			var count := int(step.get("count"))
+			if count < 0:
+				_fatal("scenario.malformed", "advance_frames field 'count' must be a non-negative integer", 2)
+				return
+			_step_index += 1
+			if count > 0:
+				_pending_frames = count
+				_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
+				return
+			continue
+		var err = _execute_step(step, action)
+		if err != null:
+			var next_index := _step_index + 1
+			if next_index < _steps.size() and typeof(_steps[next_index]) == TYPE_DICTIONARY:
+				var next_step = _steps[next_index]
+				if _string_or_empty(next_step.get("action")) == "expect_diagnostic":
+					if _string_or_empty(next_step.get("code")) == err["code"]:
+						_trace_lines.append(
+							'{"v":1,"event":"diagnostic","code":' + _js(err["code"]) + "}"
+						)
+						_step_index += 2
+						continue
+			_fatal(err["code"], err["message"], _exit_code_for(err["code"]))
+			return
+		_step_index += 1
+	_finish_run()
+
+
+func _execute_step(step: Dictionary, action: String):
+	if action == "load_scene":
+		var scene = step.get("scene")
+		if typeof(scene) != TYPE_STRING or str(scene) == "":
+			return _err("scenario.malformed", "load_scene requires field 'scene'")
+		return _step_load_scene(str(scene))
+	if action == "get_property":
+		var prop = step.get("property")
+		if typeof(prop) != TYPE_STRING or str(prop) == "":
+			return _err("scenario.malformed", "get_property requires field 'property'")
+		var target = _parse_target(step, action)
+		if target == null:
+			return _err("scenario.malformed", "get_property requires 'target' or 'target_var'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "get_property field 'into' must be a string")
+		return _step_get_property(target, str(prop), into)
+	if action == "set_property":
+		var prop = step.get("property")
+		if typeof(prop) != TYPE_STRING or str(prop) == "":
+			return _err("scenario.malformed", "set_property requires field 'property'")
+		var target = _parse_target(step, action)
+		if target == null:
+			return _err("scenario.malformed", "set_property requires 'target' or 'target_var'")
+		var expr = _parse_value_expr(step, action)
+		if expr == null:
+			return _err("scenario.malformed", "set_property requires 'value' or 'value_var'")
+		return _step_set_property(target, str(prop), expr)
+	if action == "call":
+		var method = step.get("method")
+		if typeof(method) != TYPE_STRING or str(method) == "":
+			return _err("scenario.malformed", "call requires field 'method'")
+		var target = _parse_target(step, action)
+		if target == null:
+			return _err("scenario.malformed", "call requires 'target' or 'target_var'")
+		var args = _parse_args(step, action)
+		if args == null:
+			return _err("scenario.malformed", "call field 'args' must be an array")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "call field 'into' must be a string")
+		return _step_call(target, str(method), args, into)
+	if action == "alias":
+		var from = step.get("from")
+		var into = step.get("into")
+		if typeof(from) != TYPE_STRING or str(from) == "" or typeof(into) != TYPE_STRING or str(into) == "":
+			return _err("scenario.malformed", "alias requires string fields 'from' and 'into'")
+		if not _vars.has(str(from)):
+			return _err("scenario.variable_missing", "scenario variable '" + str(from) + "' is not defined")
+		_vars[str(into)] = _vars[str(from)]
+		return null
+	if action == "set_var":
+		var name = step.get("name")
+		if typeof(name) != TYPE_STRING or str(name) == "":
+			return _err("scenario.malformed", "set_var requires field 'name'")
+		var expr = _parse_value_expr(step, action)
+		if expr == null:
+			return _err("scenario.malformed", "set_var requires 'value' or 'value_var'")
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		_vars[str(name)] = evaluated["value"]
+		return null
+	if action == "snapshot":
+		var name = step.get("name")
+		if typeof(name) != TYPE_STRING or str(name) == "":
+			return _err("scenario.malformed", "snapshot requires field 'name'")
+		return _step_snapshot(str(name), step)
+	if action == "watch_signal":
+		return _step_watch_signal(step)
+	if action == "probe":
+		return _step_probe(step)
+	if action == "expect_diagnostic":
+		return _err("scenario.malformed", "expect_diagnostic must immediately follow a failing step")
+	if action == "wait_signal":
+		var sig = step.get("signal")
+		if typeof(sig) != TYPE_STRING or str(sig) == "":
+			return _err("scenario.malformed", "wait_signal requires field 'signal'")
+		return _err("scenario.signal_unsupported", "wait_signal is not supported in this stage")
+	if action == "wait_timer":
+		var seconds = step.get("seconds")
+		if not _is_number(seconds):
+			return _err("scenario.malformed", "wait_timer field 'seconds' must be a number")
+		return _err("scenario.timer_unsupported", "wait_timer is not supported in this stage")
+	if action == "instantiate":
+		var class_value = step.get("class")
+		if typeof(class_value) != TYPE_STRING or str(class_value) == "":
+			return _err("scenario.malformed", "instantiate requires field 'class'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "instantiate field 'into' must be a string")
+		var cls_name := str(class_value)
+		if cls_name == "ConfigFile":
+			if into != null:
+				_vars[str(into)] = ConfigFile.new()
+			return null
+		if cls_name == "Gradient":
+			if into != null:
+				_vars[str(into)] = Gradient.new()
+			return null
+		if cls_name == "Resource":
+			if into != null:
+				_vars[str(into)] = Resource.new()
+			return null
+		if cls_name == "PackedScene":
+			if into != null:
+				_vars[str(into)] = PackedScene.new()
+			return null
+		if cls_name == "WeakRef":
+			if into != null:
+				_vars[str(into)] = WeakRef.new()
+			return null
+		if cls_name == "Node":
+			if into != null:
+				_vars[str(into)] = Node.new()
+			return null
+		if cls_name == "Node2D":
+			if into != null:
+				_vars[str(into)] = Node2D.new()
+			return null
+		if cls_name == "Timer":
+			if into != null:
+				_vars[str(into)] = Timer.new()
+			return null
+		return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
+	if action == "read_text":
+		var path = step.get("path")
+		if typeof(path) != TYPE_STRING or str(path) == "":
+			return _err("scenario.malformed", "read_text requires field 'path'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "read_text field 'into' must be a string")
+		var path_text := str(path)
+		if not _valid_res_path(path_text):
+			return _err("scenario.malformed", "file '" + path_text + "' must name a file under res://")
+		var file := FileAccess.open(path_text, FileAccess.READ)
+		if file == null:
+			return _err("scenario.file_missing", "file '" + path_text + "' not found")
+		var text := file.get_as_text()
+		file.close()
+		if into != null:
+			_vars[str(into)] = text
+		return null
+	if action == "parse_variant":
+		var expr = _parse_named_expr(step, "text", action)
+		if expr == null:
+			return _err("scenario.malformed", "parse_variant requires 'text' or 'text_var'")
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw = evaluated["value"]
+		if typeof(raw) != TYPE_STRING:
+			return _err("scenario.argument_invalid", "parse_variant requires a string value")
+		var text := str(raw)
+		var parsed = str_to_var(text)
+		var trimmed := text.strip_edges()
+		if parsed == null and trimmed != "null" and trimmed != "nil":
+			return _err("variant.malformed", "malformed text Variant")
+		if step.has("into"):
+			var into = _optional_string(step.get("into"))
+			if into == null:
+				return _err("scenario.malformed", "parse_variant field 'into' must be a string")
+			_vars[str(into)] = parsed
+		return null
+	if action == "compare":
+		var op_value = step.get("op")
+		if typeof(op_value) != TYPE_STRING or str(op_value) == "":
+			return _err("scenario.malformed", "compare requires field 'op'")
+		var op := str(op_value)
+		if op != "eq" and op != "ne" and op != "lt" and op != "le" and op != "gt" and op != "ge":
+			return _err("scenario.malformed", "compare field 'op' must be one of eq, ne, lt, le, gt, ge")
+		var left_expr = _parse_named_expr(step, "left", action)
+		if left_expr == null:
+			return _err("scenario.malformed", "compare requires 'left' or 'left_var'")
+		var right_expr = _parse_named_expr(step, "right", action)
+		if right_expr == null:
+			return _err("scenario.malformed", "compare requires 'right' or 'right_var'")
+		var left_eval = _eval_expr(left_expr)
+		if left_eval == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var right_eval = _eval_expr(right_expr)
+		if right_eval == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var compared = _compare_values(left_eval["value"], right_eval["value"], op)
+		if compared.has("error"):
+			return compared["error"]
+		if step.has("into"):
+			var into = _optional_string(step.get("into"))
+			if into == null:
+				return _err("scenario.malformed", "compare field 'into' must be a string")
+			_vars[str(into)] = compared["value"]
+		return null
+	if action == "convert":
+		var expr = _parse_value_expr(step, action)
+		if expr == null:
+			return _err("scenario.malformed", "convert requires 'value' or 'value_var'")
+		var to_value = step.get("to")
+		if typeof(to_value) != TYPE_STRING or str(to_value) == "":
+			return _err("scenario.malformed", "convert requires field 'to'")
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var target_type = _target_type(str(to_value))
+		if target_type == null:
+			return _err("variant.type_unsupported", "conversion target '" + str(to_value) + "' is not supported")
+		var converted = type_convert(evaluated["value"], int(target_type))
+		if step.has("into"):
+			var into = _optional_string(step.get("into"))
+			if into == null:
+				return _err("scenario.malformed", "convert field 'into' must be a string")
+			_vars[str(into)] = converted
+		return null
+	if action == "load_main_scene":
+		if _effective_main_scene == "":
+			return _err("project.main_scene_missing", "project setting application/run/main_scene is missing")
+		return _step_load_scene(_effective_main_scene)
+	if action == "project_setting":
+		var key_value = step.get("key")
+		if typeof(key_value) != TYPE_STRING or str(key_value) == "":
+			return _err("scenario.malformed", "project_setting requires field 'key'")
+		var key := str(key_value)
+		if step.has("into"):
+			var into = _optional_string(step.get("into"))
+			if into == null:
+				return _err("scenario.malformed", "project_setting field 'into' must be a string")
+			_vars[str(into)] = ProjectSettings.get_setting(key, null)
+		return null
+	if action == "resolve_path":
+		var path_value = step.get("path")
+		if typeof(path_value) != TYPE_STRING or str(path_value) == "":
+			return _err("scenario.malformed", "resolve_path requires field 'path'")
+		var resolved = _resolve_vfs_display(str(path_value))
+		if resolved.has("error"):
+			return resolved["error"]
+		if step.has("into"):
+			var into = _optional_string(step.get("into"))
+			if into == null:
+				return _err("scenario.malformed", "resolve_path field 'into' must be a string")
+			_vars[str(into)] = resolved["value"]
+		return null
+	if action == "load_resource":
+		var path_value = step.get("path")
+		if typeof(path_value) != TYPE_STRING or str(path_value) == "":
+			return _err("scenario.malformed", "load_resource requires field 'path'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "load_resource field 'into' must be a string")
+		return _step_load_resource(str(path_value), into)
+	if action == "weakref":
+		var expr = _parse_named_expr(step, "from", action)
+		if expr == null:
+			return _err("scenario.malformed", "weakref requires 'from' or 'from_var'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "weakref field 'into' must be a string")
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw = evaluated["value"]
+		if typeof(raw) != TYPE_OBJECT:
+			return _err("scenario.argument_invalid", "weakref requires an object value")
+		var ref = weakref(raw)
+		if into != null:
+			_vars[str(into)] = ref
+		return null
+	if action == "is_instance_valid":
+		var expr = _parse_from_or_value_expr(step, action)
+		if expr == null:
+			return _err("scenario.malformed", "is_instance_valid requires 'from', 'from_var', 'value', or 'value_var'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "is_instance_valid field 'into' must be a string")
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var valid := is_instance_valid(evaluated["value"])
+		if into != null:
+			_vars[str(into)] = valid
+		return null
+	if action == "class_exists":
+		var class_value = step.get("class")
+		if typeof(class_value) != TYPE_STRING or str(class_value) == "":
+			return _err("scenario.malformed", "class_exists requires field 'class'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "class_exists field 'into' must be a string")
+		if into != null:
+			_vars[str(into)] = ClassDB.class_exists(str(class_value))
+		return null
+	if action == "class_parent":
+		var class_value = step.get("class")
+		if typeof(class_value) != TYPE_STRING or str(class_value) == "":
+			return _err("scenario.malformed", "class_parent requires field 'class'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "class_parent field 'into' must be a string")
+		var cls_name := str(class_value)
+		if not ClassDB.class_exists(cls_name):
+			return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
+		if into != null:
+			_vars[str(into)] = ClassDB.get_parent_class(cls_name)
+		return null
+	if action == "class_property_default":
+		var class_value = step.get("class")
+		if typeof(class_value) != TYPE_STRING or str(class_value) == "":
+			return _err("scenario.malformed", "class_property_default requires field 'class'")
+		var prop_value = step.get("property")
+		if typeof(prop_value) != TYPE_STRING or str(prop_value) == "":
+			return _err("scenario.malformed", "class_property_default requires field 'property'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "class_property_default field 'into' must be a string")
+		var cls_name := str(class_value)
+		if not ClassDB.class_exists(cls_name):
+			return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
+		if into != null:
+			_vars[str(into)] = ClassDB.class_get_property_default_value(cls_name, str(prop_value))
+		return null
+	if action == "callable":
+		var target_var = step.get("target_var")
+		if typeof(target_var) != TYPE_STRING or str(target_var) == "":
+			return _err("scenario.malformed", "callable requires field 'target_var'")
+		var method_value = step.get("method")
+		if typeof(method_value) != TYPE_STRING or str(method_value) == "":
+			return _err("scenario.malformed", "callable requires field 'method'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "callable field 'into' must be a string")
+		var target_name := str(target_var)
+		if not _vars.has(target_name):
+			return _err("scenario.variable_missing", "scenario variable '" + target_name + "' is not defined")
+		var raw = _vars[target_name]
+		if typeof(raw) != TYPE_OBJECT:
+			return _err("scenario.argument_invalid", "callable target '" + target_name + "' must be an object")
+		if not is_instance_valid(raw):
+			return _err("scenario.target_invalid", "scenario object is no longer valid")
+		if into != null:
+			_vars[str(into)] = Callable(raw, str(method_value))
+		return null
+	return _err("scenario.action_unknown", "unknown scenario action '" + action + "'")
+
+
+func _trim_slashes(path: String) -> String:
+	var out := path
+	while out.length() > 1 and out.ends_with("/"):
+		out = out.substr(0, out.length() - 1)
+	return out
+
+
+func _os_data_root() -> String:
+	var home := OS.get_environment("HOME")
+	if OS.get_name() == "macOS":
+		if home != "":
+			return _trim_slashes(home + "/Library/Application Support")
+		return "."
+	var xdg_data := OS.get_environment("XDG_DATA_HOME")
+	if xdg_data != "" and xdg_data.begins_with("/"):
+		return _trim_slashes(xdg_data)
+	if home != "":
+		return _trim_slashes(home + "/.local/share")
+	var xdg_config := OS.get_environment("XDG_CONFIG_HOME")
+	if xdg_config != "" and xdg_config.begins_with("/"):
+		return _trim_slashes(xdg_config)
+	if home != "":
+		return _trim_slashes(home + "/.config")
+	return "."
+
+
+func _valid_vfs_relative(relative: String, allow_root: bool) -> bool:
+	if relative == "":
+		return allow_root
+	if relative.begins_with("/") or relative.ends_with("/") or relative.contains("\\"):
+		return false
+	for part in relative.split("/"):
+		if part == "" or part == "." or part == "..":
+			return false
+	return true
+
+
+func _replace_prefix(path: String, prefix: String, token: String) -> String:
+	if path == prefix:
+		return token
+	if path.begins_with(prefix + "/"):
+		return token + "/" + path.substr(prefix.length() + 1)
+	return path
+
+
+func _resolve_vfs_display(path: String):
+	if path.begins_with("res://"):
+		var relative := path.substr(6)
+		if not _valid_vfs_relative(relative, true):
+			return {"error": _err("path.invalid", "res path must be a relative path without backslashes")}
+		var actual := _trim_slashes(str(ProjectSettings.globalize_path(path)))
+		var root := _trim_slashes(str(ProjectSettings.globalize_path("res://")))
+		return {"value": _replace_prefix(actual, root, "<project>")}
+	if path.begins_with("user://"):
+		var relative := path.substr(7)
+		if not _valid_vfs_relative(relative, true):
+			return {"error": _err("path.invalid", "user path must be a relative path without backslashes")}
+		var actual := _trim_slashes(str(ProjectSettings.globalize_path(path)))
+		var data := _trim_slashes(_os_data_root())
+		var normalized := _replace_prefix(actual, data, "<data>")
+		var engine := "Godot" if OS.get_name() == "macOS" else "godot"
+		var engine_prefix := "<data>/" + engine
+		if normalized == engine_prefix:
+			return {"value": "<data>/<engine>"}
+		if normalized.begins_with(engine_prefix + "/"):
+			return {"value": "<data>/<engine>/" + normalized.substr(engine_prefix.length() + 1)}
+		return {"value": normalized}
+	return {"error": _err("path.unsupported", "path '" + path + "' must start with res:// or user://")}
+
+
+func _target_type(name: String):
+	if name == "Nil" or name == "Variant":
+		return TYPE_NIL
+	if name == "bool" or name == "Bool":
+		return TYPE_BOOL
+	if name == "int" or name == "Int":
+		return TYPE_INT
+	if name == "float" or name == "Float":
+		return TYPE_FLOAT
+	if name == "String":
+		return TYPE_STRING
+	if name == "StringName":
+		return TYPE_STRING_NAME
+	if name == "NodePath":
+		return TYPE_NODE_PATH
+	return null
+
+
+func _valid_res_path(path: String) -> bool:
+	if not path.begins_with("res://"):
+		return false
+	var relative := path.substr(6)
+	if relative == "" or relative.begins_with("/") or relative.ends_with("/") or relative.contains("\\"):
+		return false
+	for part in relative.split("/"):
+		if part == "" or part == "." or part == "..":
+			return false
+	return true
+
+
+func _step_load_scene(scene: String):
+	if not _valid_res_path(scene):
+		return _err("scenario.malformed", "scene '" + scene + "' must name a file under res://")
+	var packed = load(scene)
+	if packed == null or not (packed is PackedScene):
+		return _err("scene.file_missing", "scene '" + scene + "' not found")
+	var instance = packed.instantiate()
+	if instance == null or not (instance is Node):
+		return _err("scene.malformed", "scene root must be a Node")
+	if _root_node != null:
+		root.remove_child(_root_node)
+		_root_node.free()
+	_root_node = instance
+	root.add_child(_root_node)
+	_emit_node_added(_root_node)
+	return null
+
+
+func _step_watch_signal(step: Dictionary):
+	var target = _parse_target(step, "watch_signal")
+	if target == null:
+		return _err("scenario.malformed", "watch_signal requires 'target' or 'target_var'")
+	var sig_value = step.get("signal")
+	if typeof(sig_value) != TYPE_STRING or str(sig_value) == "":
+		return _err("scenario.malformed", "watch_signal requires field 'signal'")
+	var label_value = step.get("name")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "watch_signal requires field 'name'")
+	var target_obj
+	if target["kind"] == "node":
+		var node = _find_node(str(target["path"]))
+		if node == null:
+			return _err("scenario.target_not_found", "node target '" + str(target["path"]) + "' was not found")
+		target_obj = node
+	else:
+		var var_name := str(target["name"])
+		if not _vars.has(var_name):
+			return _err("scenario.variable_missing", "scenario variable '" + var_name + "' is not defined")
+		var raw_target = _vars[var_name]
+		if typeof(raw_target) != TYPE_OBJECT:
+			return _err("scenario.argument_invalid", "watch_signal target variable '" + var_name + "' must be an object")
+		if not is_instance_valid(raw_target):
+			return _err("scenario.target_invalid", "scenario object is no longer valid")
+		target_obj = raw_target
+	var sig := str(sig_value)
+	if not target_obj.has_signal(sig):
+		return _err("scenario.argument_invalid", "object has no signal '" + sig + "'")
+	var sink = WatchSink.new()
+	sink.driver = self
+	sink.label = str(label_value)
+	_watch_sinks.append(sink)
+	var code = target_obj.connect(sig, Callable(sink, "record"), 0)
+	if code != OK:
+		return _err("scenario.argument_invalid", "could not watch signal '" + sig + "'")
+	return null
+
+
+func _optional_field_int(step: Dictionary, field: String):
+	if not step.has(field):
+		return {"ok": true, "value": null}
+	var raw = step.get(field)
+	if not _is_integer(raw):
+		return {"ok": false}
+	return {"ok": true, "value": int(raw)}
+
+
+func _step_probe(step: Dictionary):
+	var parent_value = step.get("parent")
+	if typeof(parent_value) != TYPE_STRING or str(parent_value) == "":
+		return _err("scenario.malformed", "probe requires field 'parent'")
+	var name_value = step.get("name")
+	if typeof(name_value) != TYPE_STRING or str(name_value) == "":
+		return _err("scenario.malformed", "probe requires field 'name'")
+	var label := str(name_value)
+	if step.has("label"):
+		if typeof(step.get("label")) != TYPE_STRING:
+			return _err("scenario.malformed", "probe field 'label' must be a string")
+		label = str(step.get("label"))
+	var into = null
+	if step.has("into"):
+		if typeof(step.get("into")) != TYPE_STRING:
+			return _err("scenario.malformed", "probe field 'into' must be a string")
+		into = str(step.get("into"))
+	var process_flag := true
+	if step.has("process"):
+		if typeof(step.get("process")) != TYPE_BOOL:
+			return _err("scenario.malformed", "probe field 'process' must be a bool")
+		process_flag = bool(step.get("process"))
+	var physics_flag := true
+	if step.has("physics_process"):
+		if typeof(step.get("physics_process")) != TYPE_BOOL:
+			return _err("scenario.malformed", "probe field 'physics_process' must be a bool")
+		physics_flag = bool(step.get("physics_process"))
+	var mode_field = _optional_field_int(step, "process_mode")
+	if not mode_field["ok"]:
+		return _err("scenario.malformed", "probe field 'process_mode' must be an integer")
+	var prio_field = _optional_field_int(step, "process_priority")
+	if not prio_field["ok"]:
+		return _err("scenario.malformed", "probe field 'process_priority' must be an integer")
+	var pprio_field = _optional_field_int(step, "physics_priority")
+	if not pprio_field["ok"]:
+		return _err("scenario.malformed", "probe field 'physics_priority' must be an integer")
+	var parent = _find_node(str(parent_value))
+	if parent == null:
+		return _err("scenario.target_not_found", "node target '" + str(parent_value) + "' was not found")
+	var probe = ProbeNode.new()
+	probe.driver = self
+	probe.label = label
+	probe.name = str(name_value)
+	if mode_field["value"] != null:
+		var mode_value := int(mode_field["value"])
+		if mode_value < 0 or mode_value > 4:
+			return _err("scenario.argument_invalid", "process mode must be between 0 and 4")
+		probe.set_process_mode(mode_value)
+	if prio_field["value"] != null:
+		probe.set_process_priority(int(prio_field["value"]))
+	if pprio_field["value"] != null:
+		probe.set_physics_process_priority(int(pprio_field["value"]))
+	parent.add_child(probe)
+	probe.set_process(process_flag)
+	probe.set_physics_process(physics_flag)
+	if into != null:
+		_vars[into] = probe
+	return null
+
+
+func _emit_node_added(node: Node) -> void:
+	_trace_lines.append(
+		'{"v":1,"event":"node_added","path":'
+		+ _js(str(node.get_path()))
+		+ ',"class":'
+		+ _js(node.get_class())
+		+ "}"
+	)
+	for child in node.get_children():
+		_emit_node_added(child)
+
+
+func _node2d_property_kind(prop: String) -> String:
+	if prop in ["visible", "show_behind_parent", "top_level", "z_as_relative", "y_sort_enabled", "use_parent_material"]:
+		return "bool"
+	if prop in ["modulate", "self_modulate"]:
+		return "color"
+	if prop in ["position", "scale", "global_position", "global_scale"]:
+		return "vector2"
+	if prop in ["rotation", "rotation_degrees", "skew", "global_rotation", "global_rotation_degrees", "global_skew"]:
+		return "float"
+	if prop in ["clip_children", "oversampling_with_scale", "light_mask", "visibility_layer", "z_index", "texture_filter", "texture_repeat"]:
+		return "int"
+	return ""
+
+
+func _timer_property_kind(prop: String) -> String:
+	if prop in ["autostart", "ignore_time_scale", "one_shot", "paused"]:
+		return "bool"
+	if prop == "process_callback":
+		return "int"
+	if prop == "wait_time":
+		return "float"
+	return ""
+
+
+func _node_property_read(node, prop: String):
+	if prop == "name" or prop == "unique_name_in_owner" or prop == "scene_file_path":
+		return {"value": node.get(prop)}
+	if prop == "owner":
+		return {"value": node.get_owner()}
+	if prop == "process_mode" or prop == "process_priority" or prop == "process_physics_priority":
+		return {"value": int(node.get(prop))}
+	if prop.begins_with("metadata/"):
+		if prop.length() <= 9:
+			return {"error": _err("scenario.property_unsupported", "metadata property name must not be empty")}
+		return {"value": node.get(prop)}
+	var cls_name := str(node.get_class())
+	if cls_name == "Node2D" and _node2d_property_kind(prop) != "":
+		return {"value": node.get(prop)}
+	if cls_name == "Timer" and (prop == "time_left" or _timer_property_kind(prop) != ""):
+		return {"value": node.get(prop)}
+	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
+
+
+func _node_property_write(node, prop: String, raw):
+	if prop == "name":
+		if typeof(raw) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "property 'name' requires a string value")}
+		if str(raw) == "":
+			return {"error": _err("scenario.argument_invalid", "property 'name' must not be empty")}
+		node.set(prop, raw)
+		return {"value": raw}
+	if prop == "unique_name_in_owner":
+		if typeof(raw) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "property 'unique_name_in_owner' requires a bool value")}
+		node.set(prop, raw)
+		return {"value": node.get(prop)}
+	if prop == "process_mode":
+		if typeof(raw) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "property 'process_mode' must be an integer")}
+		if int(raw) < 0 or int(raw) > 4:
+			return {"error": _err("scenario.argument_invalid", "property 'process_mode' must be between 0 and 4")}
+		node.set(prop, int(raw))
+		return {"value": int(node.get(prop))}
+	if prop == "process_priority" or prop == "process_physics_priority":
+		if typeof(raw) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "property '" + prop + "' must be an integer")}
+		node.set(prop, int(raw))
+		return {"value": int(node.get(prop))}
+	if prop.begins_with("metadata/"):
+		var key := prop.substr(9)
+		if key == "":
+			return {"error": _err("scenario.argument_invalid", "metadata property name must not be empty")}
+		node.set_meta(key, raw)
+		return {"value": node.get_meta(key)}
+	var cls_name := str(node.get_class())
+	var kind := ""
+	if cls_name == "Node2D":
+		kind = _node2d_property_kind(prop)
+	elif cls_name == "Timer":
+		kind = _timer_property_kind(prop)
+	if kind != "":
+		if kind == "bool":
+			if typeof(raw) != TYPE_BOOL:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "int":
+			if typeof(raw) != TYPE_INT:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "float":
+			if typeof(raw) != TYPE_INT and typeof(raw) != TYPE_FLOAT:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, float(raw))
+		elif kind == "vector2":
+			if typeof(raw) != TYPE_VECTOR2:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "color":
+			if typeof(raw) != TYPE_COLOR:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		return {"value": node.get(prop)}
+	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
+
+
+func _step_get_property(target: Dictionary, prop: String, into):
+	if target["kind"] == "node":
+		var node = _find_node(target["path"])
+		if node == null:
+			return _err("scenario.target_not_found", "node target '" + target["path"] + "' was not found")
+		var read = _node_property_read(node, prop)
+		if read.has("error"):
+			return read["error"]
+		var raw = read["value"]
+		var value = _norm(raw)
+		if into != null:
+			_vars[str(into)] = raw
+		_trace_lines.append(
+			'{"v":1,"event":"property_read","target":'
+			+ _js(target["path"])
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(value)
+			+ "}"
+		)
+		return null
+	var name := str(target["name"])
+	if not _vars.has(name):
+		return _err("scenario.variable_missing", "scenario variable '" + name + "' is not defined")
+	var target_value = _vars[name]
+	if typeof(target_value) != TYPE_OBJECT:
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
+	if not is_instance_valid(target_value):
+		return _err("scenario.target_invalid", "scenario object is no longer valid")
+	if target_value is Node:
+		var read = _node_property_read(target_value, prop)
+		if read.has("error"):
+			return read["error"]
+		var node_raw = read["value"]
+		if into != null:
+			_vars[str(into)] = node_raw
+		_trace_lines.append(
+			'{"v":1,"event":"property_read","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(node_raw))
+			+ "}"
+		)
+		return null
+	if target_value is SceneTree:
+		if prop != "paused":
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on SceneTree")
+		var tree_raw = target_value.paused
+		if into != null:
+			_vars[str(into)] = tree_raw
+		_trace_lines.append(
+			'{"v":1,"event":"property_read","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(tree_raw))
+			+ "}"
+		)
+		return null
+	if not (target_value is Resource):
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
+	var cls_name := str(target_value.get_class())
+	if cls_name != "Resource" and cls_name != "Gradient" and cls_name != "PackedScene":
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
+	if not _resource_property_allowed(cls_name, prop):
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
+	var raw = target_value.get(prop)
+	if into != null:
+		_vars[str(into)] = raw
+	_trace_lines.append(
+		'{"v":1,"event":"property_read","target":'
+		+ _js("$" + name)
+		+ ',"property":'
+		+ _js(prop)
+		+ ',"value":'
+		+ _js(_norm(raw))
+		+ "}"
+	)
+	return null
+
+
+func _resource_property_allowed(cls_name: String, prop: String) -> bool:
+	if prop.begins_with("metadata/"):
+		return prop.length() > 9
+	if prop == "resource_local_to_scene" or prop == "resource_path" \
+			or prop == "resource_name" or prop == "resource_scene_unique_id":
+		return true
+	if cls_name == "Gradient":
+		return prop == "interpolation_mode" or prop == "interpolation_color_space" \
+			or prop == "offsets" or prop == "colors"
+	return false
+
+
+func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
+	if target["kind"] == "node":
+		var node = _find_node(target["path"])
+		if node == null:
+			return _err("scenario.target_not_found", "node target '" + target["path"] + "' was not found")
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw = evaluated["value"]
+		var written = _node_property_write(node, prop, raw)
+		if written.has("error"):
+			return written["error"]
+		_trace_lines.append(
+			'{"v":1,"event":"property_written","target":'
+			+ _js(target["path"])
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(written["value"]))
+			+ "}"
+		)
+		return null
+	var name := str(target["name"])
+	if not _vars.has(name):
+		return _err("scenario.variable_missing", "scenario variable '" + name + "' is not defined")
+	var target_value = _vars[name]
+	if typeof(target_value) != TYPE_OBJECT:
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
+	if not is_instance_valid(target_value):
+		return _err("scenario.target_invalid", "scenario object is no longer valid")
+	if target_value is Node:
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw = evaluated["value"]
+		var written = _node_property_write(target_value, prop, raw)
+		if written.has("error"):
+			return written["error"]
+		_trace_lines.append(
+			'{"v":1,"event":"property_written","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(written["value"]))
+			+ "}"
+		)
+		return null
+	if target_value is SceneTree:
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw = evaluated["value"]
+		if prop != "paused":
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on SceneTree")
+		if typeof(raw) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "property 'paused' requires a bool value")
+		target_value.paused = bool(raw)
+		_trace_lines.append(
+			'{"v":1,"event":"property_written","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(target_value.paused))
+			+ "}"
+		)
+		return null
+	if not (target_value is Resource):
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
+	var cls_name := str(target_value.get_class())
+	if cls_name != "Resource" and cls_name != "Gradient" and cls_name != "PackedScene":
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
+	if not _resource_property_allowed(cls_name, prop):
+		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
+	var evaluated = _eval_expr(expr)
+	if evaluated == null:
+		return _err("scenario.variable_missing", "scenario variable is not defined")
+	var raw = evaluated["value"]
+	target_value.set(prop, raw)
+	var stored = target_value.get(prop)
+	_trace_lines.append(
+		'{"v":1,"event":"property_written","target":'
+		+ _js("$" + name)
+		+ ',"property":'
+		+ _js(prop)
+		+ ',"value":'
+		+ _js(_norm(stored))
+		+ "}"
+	)
+	return null
+
+
+func _step_call(target: Dictionary, method: String, exprs: Array, into):
+	if target["kind"] == "node":
+		var node = _find_node(target["path"])
+		if node == null:
+			return _err("scenario.target_not_found", "node target '" + target["path"] + "' was not found")
+		var args = _eval_exprs(exprs)
+		if args == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var node_call = _node_call(node, method, args)
+		if node_call.has("error"):
+			return node_call["error"]
+		var result = node_call["value"]
+		if into != null:
+			_vars[str(into)] = result
+		_emit_method_event(target["path"], method, args, result)
+		return null
+	var name = target["name"]
+	if not _vars.has(name):
+		return _err("scenario.variable_missing", "scenario variable '" + name + "' is not defined")
+	var args = _eval_exprs(exprs)
+	if args == null:
+		return _err("scenario.variable_missing", "scenario variable is not defined")
+	var call_result
+	if typeof(_vars[name]) == TYPE_OBJECT:
+		call_result = _object_var_call(name, method, args)
+	else:
+		var target_value = _vars[name]
+		call_result = _container_call(target_value, method, args)
+	if call_result.has("error"):
+		return call_result["error"]
+	var result = call_result["value"]
+	if into != null:
+		_vars[str(into)] = result
+	_emit_method_event("$" + name, method, args, result)
+	return null
+
+
+func _node_class_method_error(cls_name: String, method: String, args: Array):
+	var no_args := [
+		"show", "hide", "is_visible", "is_visible_in_tree",
+		"get_modulate", "get_self_modulate", "is_draw_behind_parent_enabled",
+		"is_set_as_top_level", "get_clip_children_mode", "get_oversampling_with_scale",
+		"get_light_mask", "get_visibility_layer", "get_z_index", "is_z_relative",
+		"is_y_sort_enabled", "get_texture_filter", "get_texture_repeat",
+		"get_use_parent_material", "get_position", "get_rotation",
+		"get_rotation_degrees", "get_scale", "get_skew", "get_global_position",
+		"get_global_rotation", "get_global_rotation_degrees", "get_global_scale",
+		"get_global_skew", "stop", "get_wait_time", "is_one_shot", "has_autostart",
+		"is_paused", "is_ignoring_time_scale", "is_stopped", "get_time_left",
+		"get_timer_process_callback",
+	]
+	var one_bool := [
+		"set_visible", "set_draw_behind_parent", "set_as_top_level",
+		"set_z_as_relative", "set_y_sort_enabled", "set_use_parent_material",
+		"set_paused", "set_one_shot", "set_autostart", "set_ignore_time_scale",
+	]
+	var one_int := [
+		"set_z_index", "set_light_mask", "set_visibility_layer",
+		"set_clip_children_mode", "set_oversampling_with_scale",
+		"set_texture_filter", "set_texture_repeat", "set_timer_process_callback",
+	]
+	var one_float := [
+		"set_rotation", "set_rotation_degrees", "set_skew",
+		"set_global_rotation", "set_global_rotation_degrees", "set_global_skew",
+		"rotate", "set_wait_time",
+	]
+	var one_color := ["set_modulate", "set_self_modulate"]
+	var one_vector2 := [
+		"set_position", "set_scale", "set_global_position", "set_global_scale",
+		"translate", "global_translate", "apply_scale", "to_local", "to_global",
+	]
+	if method in no_args:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method in one_bool:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a bool")
+		return null
+	if method in one_int:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be an integer")
+		return null
+	if method in one_float:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a number")
+		return null
+	if method in one_color:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a Color")
+		return null
+	if method in one_vector2:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a Vector2")
+		return null
+	if method == "get_visibility_layer_bit":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be an integer")
+		return null
+	if method == "set_visibility_layer_bit":
+		if args.size() != 2:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires two arguments")
+		if typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be an integer")
+		if typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 1 must be a bool")
+		return null
+	if method == "start":
+		if args.size() > 1:
+			return _err("scenario.argument_invalid", "Timer.start accepts at most one argument")
+		if args.size() == 1 and typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "Timer.start argument 0 must be a number")
+		return null
+	if method == "move_local_x" or method == "move_local_y":
+		if args.size() < 1 or args.size() > 2:
+			return _err("scenario.argument_invalid", "Node2D." + method + " requires one or two arguments")
+		if typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "Node2D." + method + " argument 0 must be a number")
+		if args.size() == 2 and typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "Node2D." + method + " argument 1 must be a bool")
+		return null
+	if cls_name == "Node2D":
+		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
+	if cls_name == "Timer":
+		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
+	return null
+
+
+func _node_class_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Node2D":
+		return method in [
+			"show", "hide", "is_visible", "is_visible_in_tree", "set_visible",
+			"get_modulate", "set_modulate", "get_self_modulate", "set_self_modulate",
+			"is_draw_behind_parent_enabled", "set_draw_behind_parent",
+			"is_set_as_top_level", "set_as_top_level", "get_clip_children_mode",
+			"set_clip_children_mode", "get_oversampling_with_scale",
+			"set_oversampling_with_scale", "get_light_mask", "set_light_mask",
+			"get_visibility_layer", "set_visibility_layer", "get_visibility_layer_bit",
+			"set_visibility_layer_bit", "get_z_index", "set_z_index", "is_z_relative",
+			"set_z_as_relative", "is_y_sort_enabled", "set_y_sort_enabled",
+			"get_texture_filter", "set_texture_filter", "get_texture_repeat",
+			"set_texture_repeat", "get_use_parent_material", "set_use_parent_material",
+			"set_position", "get_position", "set_rotation", "get_rotation",
+			"set_rotation_degrees", "get_rotation_degrees", "set_scale", "get_scale",
+			"set_skew", "get_skew", "set_global_position", "get_global_position",
+			"set_global_rotation", "get_global_rotation", "set_global_rotation_degrees",
+			"get_global_rotation_degrees", "set_global_scale", "get_global_scale",
+			"set_global_skew", "get_global_skew", "translate", "global_translate",
+			"rotate", "apply_scale", "move_local_x", "move_local_y", "to_local",
+			"to_global",
+		]
+	if cls_name == "Timer":
+		return method in [
+			"start", "stop", "get_wait_time", "set_wait_time", "is_one_shot",
+			"set_one_shot", "has_autostart", "set_autostart", "is_paused",
+			"set_paused", "is_ignoring_time_scale", "set_ignore_time_scale",
+			"is_stopped", "get_time_left", "get_timer_process_callback",
+			"set_timer_process_callback",
+		]
+	return false
+
+
+func _node_class_call(node, method: String, args: Array):
+	var cls_name := str(node.get_class())
+	if not _node_class_method_supported(cls_name, method):
+		return null
+	var arg_error = _node_class_method_error(cls_name, method, args)
+	if arg_error != null:
+		return {"error": arg_error}
+	var call_args := args.duplicate()
+	if method in [
+		"set_rotation", "set_rotation_degrees", "set_skew", "set_global_rotation",
+		"set_global_rotation_degrees", "set_global_skew", "rotate", "set_wait_time",
+	]:
+		call_args[0] = float(args[0])
+	elif method == "start" and call_args.size() == 1:
+		call_args[0] = float(args[0])
+	elif method == "move_local_x" or method == "move_local_y":
+		call_args[0] = float(args[0])
+	return {"value": node.callv(method, call_args)}
+
+
+func _node_call(node, method: String, args: Array):
+	if method == "get_path" or method == "get_name" or method == "get_class":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")}
+		return {"value": node.call(method)}
+	if method == "get_meta" or method == "has_meta":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", method + " requires one argument")}
+		if method == "get_meta":
+			return {"value": node.get_meta(str(args[0]))}
+		return {"value": node.has_meta(str(args[0]))}
+	if method == "get_meta_list":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_meta_list takes no arguments")}
+		return {"value": node.get_meta_list()}
+	if method == "is_class":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.is_class requires one argument")}
+		return {"value": node.is_class(str(args[0]))}
+	if method == "has_method":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.has_method requires one argument")}
+		return {"value": node.has_method(str(args[0]))}
+	if method == "get":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.get requires one argument")}
+		var read = _node_property_read(node, str(args[0]))
+		if read.has("error"):
+			return read
+		return {"value": read["value"]}
+	if method == "set":
+		if args.size() != 2 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.set requires two arguments")}
+		var written = _node_property_write(node, str(args[0]), args[1])
+		if written.has("error"):
+			return written
+		return {"value": null}
+	if method == "set_name":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Node.set_name requires one argument")}
+		if str(args[0]) == "":
+			return {"error": _err("scenario.argument_invalid", "property 'name' must not be empty")}
+		node.set_name(StringName(str(args[0])))
+		return {"value": null}
+	if method == "get_scene_file_path":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_scene_file_path takes no arguments")}
+		return {"value": node.get_scene_file_path()}
+	if method == "set_meta":
+		if args.size() != 2 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Node.set_meta requires two arguments")}
+		if str(args[0]) == "":
+			return {"error": _err("scenario.argument_invalid", "metadata key must not be empty")}
+		node.set_meta(str(args[0]), args[1])
+		return {"value": null}
+	if method == "add_user_signal":
+		if args.size() != 1 and args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Object.add_user_signal requires one or two arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Object.add_user_signal requires one or two arguments")}
+		if args.size() == 2 and typeof(args[1]) != TYPE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "Object.add_user_signal arguments must be an Array")}
+		if args.size() == 2:
+			node.add_user_signal(StringName(str(args[0])), args[1])
+		else:
+			node.add_user_signal(StringName(str(args[0])))
+		return {"value": null}
+	if method == "remove_user_signal":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.remove_user_signal requires one argument")}
+		node.remove_user_signal(StringName(str(args[0])))
+		return {"value": null}
+	if method == "has_user_signal":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.has_user_signal requires one argument")}
+		return {"value": node.has_user_signal(StringName(str(args[0])))}
+	if method == "has_signal":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.has_signal requires one argument")}
+		return {"value": node.has_signal(StringName(str(args[0])))}
+	if method == "has_connections":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.has_connections requires one argument")}
+		return {"value": node.has_connections(StringName(str(args[0])))}
+	if method == "connect":
+		if args.size() != 2 and args.size() != 3:
+			return {"error": _err("scenario.argument_invalid", "Object.connect requires two or three arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Object.connect requires a signal name")}
+		if typeof(args[1]) != TYPE_CALLABLE:
+			return {"error": _err("scenario.argument_invalid", "Object.connect requires a Callable argument")}
+		var flags := 0
+		if args.size() == 3:
+			if typeof(args[2]) != TYPE_INT:
+				return {"error": _err("scenario.argument_invalid", "Object.connect flags must be an integer")}
+			flags = int(args[2])
+		return {"value": int(node.connect(StringName(str(args[0])), args[1], flags))}
+	if method == "disconnect":
+		if args.size() != 2 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.disconnect requires two arguments")}
+		if typeof(args[1]) != TYPE_CALLABLE:
+			return {"error": _err("scenario.argument_invalid", "Object.disconnect requires a Callable argument")}
+		node.disconnect(StringName(str(args[0])), args[1])
+		return {"value": null}
+	if method == "is_connected":
+		if args.size() != 2 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.is_connected requires two arguments")}
+		if typeof(args[1]) != TYPE_CALLABLE:
+			return {"error": _err("scenario.argument_invalid", "Object.is_connected requires a Callable argument")}
+		return {"value": node.is_connected(StringName(str(args[0])), args[1])}
+	if method == "emit_signal":
+		if args.size() < 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.emit_signal requires a signal name")}
+		return _emit_signal_dynamic(node, args)
+	if method == "call_deferred":
+		if args.size() < 1 or typeof(args[0]) != TYPE_STRING or str(args[0]) == "":
+			return {"error": _err("scenario.argument_invalid", "Object.call_deferred requires a method name")}
+		Callable(node, str(args[0])).bindv(args.slice(1)).call_deferred()
+		return {"value": null}
+	if method == "is_queued_for_deletion":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Object.is_queued_for_deletion takes no arguments")}
+		return {"value": node.is_queued_for_deletion()}
+	if method == "queue_free":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.queue_free takes no arguments")}
+		node.queue_free()
+		return {"value": null}
+	if method == "free":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Object.free takes no arguments")}
+		node.free()
+		return {"value": null}
+	if method == "get_tree":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_tree takes no arguments")}
+		return {"value": node.get_tree()}
+	if method == "is_inside_tree":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.is_inside_tree takes no arguments")}
+		return {"value": node.is_inside_tree()}
+	if method == "is_node_ready":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.is_node_ready takes no arguments")}
+		return {"value": node.is_node_ready()}
+	if method == "can_process":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.can_process takes no arguments")}
+		return {"value": node.can_process()}
+	if method == "set_process":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "Node.set_process requires one argument")}
+		node.set_process(bool(args[0]))
+		return {"value": null}
+	if method == "is_processing":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.is_processing takes no arguments")}
+		return {"value": node.is_processing()}
+	if method == "set_physics_process":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "Node.set_physics_process requires one argument")}
+		node.set_physics_process(bool(args[0]))
+		return {"value": null}
+	if method == "is_physics_processing":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.is_physics_processing takes no arguments")}
+		return {"value": node.is_physics_processing()}
+	if method == "set_process_mode":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Node.set_process_mode requires one argument")}
+		var mode := int(args[0])
+		if mode < 0 or mode > 4:
+			return {"error": _err("scenario.argument_invalid", "process mode must be between 0 and 4")}
+		node.set_process_mode(mode)
+		return {"value": null}
+	if method == "get_process_mode":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_process_mode takes no arguments")}
+		return {"value": int(node.get_process_mode())}
+	if method == "set_process_priority":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Node.set_process_priority requires one argument")}
+		node.set_process_priority(int(args[0]))
+		return {"value": null}
+	if method == "get_process_priority":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_process_priority takes no arguments")}
+		return {"value": int(node.get_process_priority())}
+	if method == "set_physics_process_priority":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Node.set_physics_process_priority requires one argument")}
+		node.set_physics_process_priority(int(args[0]))
+		return {"value": null}
+	if method == "get_physics_process_priority":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_physics_process_priority takes no arguments")}
+		return {"value": int(node.get_physics_process_priority())}
+	if method == "add_child":
+		if args.size() != 1 and args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Node.add_child requires one or two arguments")}
+		if typeof(args[0]) != TYPE_OBJECT or not (args[0] is Node) or not is_instance_valid(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Node.add_child argument 0 must be a Node")}
+		if args.size() == 2 and typeof(args[1]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "Node.add_child argument 1 must be a bool")}
+		var child = args[0]
+		if not node.is_inside_tree():
+			return {"error": _err("scenario.tree_invalid", "parent is not in the scene tree")}
+		if child == node:
+			return {"error": _err("scenario.tree_invalid", "a node cannot be added as its own child")}
+		if child.get_parent() != null:
+			return {"error": _err("scenario.tree_invalid", "node already has a parent")}
+		if args.size() == 2:
+			node.add_child(child, bool(args[1]))
+		else:
+			node.add_child(child)
+		return {"value": null}
+	if method == "remove_child":
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", "Node.remove_child requires one argument")}
+		if typeof(args[0]) != TYPE_OBJECT or not (args[0] is Node) or not is_instance_valid(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Node.remove_child argument 0 must be a Node")}
+		var child = args[0]
+		if child.get_parent() != node:
+			return {"error": _err("scenario.tree_invalid", "node is not a child of this parent")}
+		node.remove_child(child)
+		return {"value": null}
+	if method == "reparent":
+		if args.size() != 1 and args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Node.reparent requires one or two arguments")}
+		if typeof(args[0]) != TYPE_OBJECT or not (args[0] is Node) or not is_instance_valid(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Node.reparent argument 0 must be a Node")}
+		if args.size() == 2 and typeof(args[1]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "Node.reparent argument 1 must be a bool")}
+		var new_parent = args[0]
+		if not node.is_inside_tree():
+			return {"error": _err("scenario.tree_invalid", "node is not in the scene tree")}
+		if node == new_parent:
+			return {"error": _err("scenario.tree_invalid", "a node cannot be reparented to itself")}
+		if node == _root_node:
+			return {"error": _err("scenario.tree_invalid", "the scene tree root cannot be reparented")}
+		if not new_parent.is_inside_tree():
+			return {"error": _err("scenario.tree_invalid", "new parent is not in the scene tree")}
+		if node.is_ancestor_of(new_parent):
+			return {"error": _err("scenario.tree_invalid", "a node cannot be reparented below its own descendant")}
+		if args.size() == 2:
+			node.reparent(new_parent, bool(args[1]))
+		else:
+			node.reparent(new_parent)
+		return {"value": null}
+	if method == "get_node" or method == "get_node_or_null" or method == "has_node":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME and typeof(args[0]) != TYPE_NODE_PATH):
+			return {"error": _err("scenario.argument_invalid", "Node." + method + " requires one argument")}
+		var raw_path := str(args[0])
+		var np := NodePath(raw_path)
+		if method == "has_node":
+			return {"value": node.has_node(np)}
+		if method == "get_node_or_null":
+			return {"value": node.get_node_or_null(np)}
+		if not node.has_node(np):
+			return {"error": _err("scenario.target_not_found", "node path '" + raw_path + "' was not found")}
+		return {"value": node.get_node(np)}
+	if method == "get_parent":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_parent takes no arguments")}
+		return {"value": node.get_parent()}
+	if method == "get_owner":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_owner takes no arguments")}
+		return {"value": node.get_owner()}
+	if method == "set_owner":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Node)):
+			return {"error": _err("scenario.argument_invalid", "Node.set_owner argument must be a Node or null")}
+		if args[0] != null and not is_instance_valid(args[0]):
+			return {"error": _err("scenario.target_invalid", "scenario object is no longer valid")}
+		if args[0] != null:
+			node.set_owner(args[0])
+		else:
+			node.set_owner(null)
+		return {"value": null}
+	if method == "get_child_count":
+		if args.size() > 1 or (args.size() == 1 and typeof(args[0]) != TYPE_BOOL):
+			return {"error": _err("scenario.argument_invalid", "Node.get_child_count accepts at most one argument")}
+		var include_internal := bool(args[0]) if args.size() == 1 else false
+		return {"value": node.get_child_count(include_internal)}
+	if method == "get_child":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return {"error": _err("scenario.argument_invalid", "Node.get_child requires one argument")}
+		var child_index: int = int(args[0])
+		var child_count: int = int(node.get_child_count())
+		var normalized: int = child_count + child_index if child_index < 0 else child_index
+		if normalized < 0 or normalized >= child_count:
+			return {"error": _err("scenario.argument_invalid", "child index " + str(child_index) + " is out of range")}
+		return {"value": node.get_child(child_index)}
+	if method == "get_children":
+		if args.size() > 1 or (args.size() == 1 and typeof(args[0]) != TYPE_BOOL):
+			return {"error": _err("scenario.argument_invalid", "Node.get_children accepts at most one argument")}
+		var include_internal := bool(args[0]) if args.size() == 1 else false
+		return {"value": node.get_children(include_internal)}
+	if method == "get_index":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_index takes no arguments")}
+		return {"value": node.get_index()}
+	if method == "get_groups":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_groups takes no arguments")}
+		return {"value": node.get_groups()}
+	if method == "is_in_group":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Node.is_in_group requires one argument")}
+		return {"value": node.is_in_group(StringName(str(args[0])))}
+	if method == "add_to_group":
+		if args.size() != 1 and args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Node.add_to_group requires one or two arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Node.add_to_group requires one or two arguments")}
+		if str(args[0]) == "":
+			return {"error": _err("scenario.argument_invalid", "group name must not be empty")}
+		var persistent := false
+		if args.size() == 2:
+			if typeof(args[1]) != TYPE_BOOL:
+				return {"error": _err("scenario.argument_invalid", "Node.add_to_group argument 1 must be a bool")}
+			persistent = bool(args[1])
+		node.add_to_group(StringName(str(args[0])), persistent)
+		return {"value": null}
+	if method == "remove_from_group":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Node.remove_from_group requires one argument")}
+		node.remove_from_group(StringName(str(args[0])))
+		return {"value": null}
+	if method == "call":
+		if args.size() < 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Node.call requires a method name")}
+		return _node_call(node, str(args[0]), args.slice(1))
+	if method == "callv":
+		if args.size() != 2 or typeof(args[0]) != TYPE_STRING or typeof(args[1]) != TYPE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "Node.callv requires two arguments")}
+		return _node_call(node, str(args[0]), args[1])
+	var class_call = _node_class_call(node, method, args)
+	if class_call != null:
+		return class_call
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")}
+
+
+func _emit_signal_dynamic(target, args: Array):
+	var sig := StringName(str(args[0]))
+	var rest := args.slice(1)
+	match rest.size():
+		0:
+			return {"value": int(target.emit_signal(sig))}
+		1:
+			return {"value": int(target.emit_signal(sig, rest[0]))}
+		2:
+			return {"value": int(target.emit_signal(sig, rest[0], rest[1]))}
+		3:
+			return {"value": int(target.emit_signal(sig, rest[0], rest[1], rest[2]))}
+		_:
+			return {"error": _err("scenario.argument_invalid", "emit_signal supports at most three arguments")}
+
+
+func _emit_method_event(display_target: String, method: String, args: Array, result) -> void:
+	_trace_lines.append(
+		'{"v":1,"event":"method_called","target":'
+		+ _js(display_target)
+		+ ',"method":'
+		+ _js(method)
+		+ ',"args":'
+		+ _js(_norm(args))
+		+ ',"value":'
+		+ _js(_norm(result))
+		+ "}"
+	)
+
+
+func _parse_from_or_value_expr(step: Dictionary, action: String):
+	if step.has("from") or step.has("from_var"):
+		return _parse_named_expr(step, "from", action)
+	return _parse_named_expr(step, "value", action)
+
+
+func _object_var_call(name: String, method: String, args: Array):
+	var target = _vars[name]
+	_vars.erase(name)
+	if not is_instance_valid(target):
+		_vars[name] = target
+		return {"error": _err("scenario.target_invalid", "scenario object is no longer valid")}
+	if target is Node:
+		var node_call = _node_call(target, method, args)
+		_vars[name] = target
+		return node_call
+	var arg_error = _object_method_args_ok(target, method, args)
+	if arg_error != null:
+		_vars[name] = target
+		return arg_error
+	if method == "emit_signal":
+		var emit_result = _emit_signal_dynamic(target, args)
+		_vars[name] = target
+		return emit_result
+	var result
+	if target is ConfigFile and not _object_generic_method(method):
+		var config_call = _call_config_file(target, method, args)
+		_vars[name] = target
+		return config_call
+	if method == "duplicate" and args.size() == 1 and bool(args[0]):
+		_vars[name] = target
+		return {"error": _err("scenario.method_unsupported", "deep duplicate is not supported in this stage")}
+	if method == "duplicate" and args.size() == 0:
+		result = target.call("duplicate")
+	else:
+		result = target.callv(method, args)
+	_vars[name] = target
+	return {"value": result}
+
+
+func _object_generic_method(method: String) -> bool:
+	return method == "get_class" or method == "get_meta" or method == "set_meta" \
+		or method == "has_meta" or method == "get_meta_list" \
+		or method == "get_reference_count" or method == "reference" \
+		or method == "unreference" or method == "init_ref" \
+		or method == "is_class" or method == "has_method" \
+		or method == "get" or method == "set" \
+		or method == "call" or method == "callv" \
+		or method == "add_user_signal" or method == "remove_user_signal" \
+		or method == "has_signal" or method == "has_user_signal" \
+		or method == "has_connections" or method == "connect" \
+		or method == "disconnect" or method == "is_connected" \
+		or method == "emit_signal" or method == "call_deferred" \
+		or method == "is_queued_for_deletion" or method == "free"
+
+
+func _reflection_property_allowed(target, prop: String) -> bool:
+	if prop.begins_with("metadata/"):
+		return prop.length() > 9
+	if target is SceneTree:
+		return prop == "paused"
+	if not (target is Resource):
+		return false
+	var cls_name := str(target.get_class())
+	if cls_name != "Resource" and cls_name != "Gradient" and cls_name != "PackedScene":
+		return false
+	return _resource_property_allowed(cls_name, prop)
+
+
+func _gradient_only_method(method: String) -> bool:
+	return method == "get_offsets" or method == "set_offsets" \
+		or method == "get_colors" or method == "set_colors" \
+		or method == "get_interpolation_mode" or method == "set_interpolation_mode" \
+		or method == "get_interpolation_color_space" or method == "set_interpolation_color_space"
+
+
+func _scene_tree_only_method(method: String) -> bool:
+	return method == "set_pause" or method == "is_paused" \
+		or method == "get_frame" or method == "get_node_count"
+
+
+func _object_method_args_ok(target, method: String, args: Array):
+	var generic := _object_generic_method(method)
+	var resource_only := method == "get_path" or method == "get_name" \
+		or method == "is_built_in" or method == "is_local_to_scene" \
+		or method == "get_scene_unique_id" or method == "duplicate" \
+		or method == "emit_changed" or method == "set_name" \
+		or method == "set_path" or method == "set_local_to_scene"
+	var gradient_only := _gradient_only_method(method)
+	var weak_only := method == "get_ref"
+	if generic:
+		pass
+	elif target is SceneTree and _scene_tree_only_method(method):
+		pass
+	elif gradient_only:
+		if not (target is Gradient):
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
+	elif target is ConfigFile:
+		pass
+	elif target is WeakRef and weak_only:
+		pass
+	elif target is Resource and resource_only:
+		pass
+	else:
+		return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
+	if generic and method == "get":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.get requires one argument")}
+		if not _reflection_property_allowed(target, str(args[0])):
+			return {"error": _err("scenario.property_unsupported", "property '" + str(args[0]) + "' is not supported on this object")}
+	elif generic and method == "set":
+		if args.size() != 2 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.set requires two arguments")}
+		if not _reflection_property_allowed(target, str(args[0])):
+			return {"error": _err("scenario.property_unsupported", "property '" + str(args[0]) + "' is not supported on this object")}
+	elif generic and method == "is_class":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.is_class requires one argument")}
+	elif generic and method == "has_method":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.has_method requires one argument")}
+	elif generic and method == "call":
+		if args.size() < 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "Object.call requires a method name")}
+		var nested_error = _object_method_args_ok(target, str(args[0]), args.slice(1))
+		if nested_error != null:
+			return nested_error
+	elif generic and method == "callv":
+		if args.size() != 2 or typeof(args[0]) != TYPE_STRING or typeof(args[1]) != TYPE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "Object.callv requires two arguments")}
+		var nested_error = _object_method_args_ok(target, str(args[0]), args[1])
+		if nested_error != null:
+			return nested_error
+	if method == "get_meta" or method == "has_meta":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", method + " requires one string argument")}
+		if method == "get_meta" and str(args[0]) == "":
+			return {"error": _err("scenario.argument_invalid", "metadata key must not be empty")}
+	elif method == "set_meta":
+		if args.size() != 2 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "set_meta requires a string key and a value")}
+		if str(args[0]) == "":
+			return {"error": _err("scenario.argument_invalid", "metadata key must not be empty")}
+	elif method == "get_class" or method == "get_meta_list" \
+			or method == "get_reference_count" or method == "reference" \
+			or method == "unreference" or method == "init_ref" \
+			or method == "get_ref" or method == "get_path" \
+			or method == "get_name" or method == "is_built_in" \
+			or method == "is_local_to_scene" or method == "get_scene_unique_id" \
+			or method == "emit_changed":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", method + " takes no arguments")}
+	elif method == "duplicate":
+		if args.size() > 1:
+			return {"error": _err("scenario.argument_invalid", "duplicate accepts at most one argument")}
+		if args.size() == 1 and typeof(args[0]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "duplicate argument must be a bool")}
+	elif gradient_only:
+		if method == "get_offsets" or method == "get_colors" \
+				or method == "get_interpolation_mode" or method == "get_interpolation_color_space":
+			if args.size() != 0:
+				return {"error": _err("scenario.argument_invalid", method + " takes no arguments")}
+		else:
+			if args.size() != 1:
+				return {"error": _err("scenario.argument_invalid", method + " requires one argument")}
+	elif method == "set_name" or method == "set_path" or method == "set_local_to_scene":
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", method + " requires one argument")}
+	elif method == "add_user_signal":
+		if args.size() != 1 and args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Object.add_user_signal requires one or two arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Object.add_user_signal requires a signal name")}
+		if args.size() == 2 and typeof(args[1]) != TYPE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "Object.add_user_signal arguments must be an Array")}
+	elif method == "remove_user_signal" or method == "has_user_signal" \
+			or method == "has_signal" or method == "has_connections":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", method + " requires one argument")}
+	elif method == "connect":
+		if args.size() != 2 and args.size() != 3:
+			return {"error": _err("scenario.argument_invalid", "Object.connect requires two or three arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Object.connect requires a signal name")}
+		if typeof(args[1]) != TYPE_CALLABLE:
+			return {"error": _err("scenario.argument_invalid", "Object.connect requires a Callable argument")}
+		if args.size() == 3 and typeof(args[2]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "Object.connect flags must be an integer")}
+	elif method == "disconnect" or method == "is_connected":
+		if args.size() != 2 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", method + " requires two arguments")}
+		if typeof(args[1]) != TYPE_CALLABLE:
+			return {"error": _err("scenario.argument_invalid", method + " requires a Callable argument")}
+	elif method == "emit_signal":
+		if args.size() < 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Object.emit_signal requires a signal name")}
+	elif method == "call_deferred":
+		if args.size() < 1 or typeof(args[0]) != TYPE_STRING or str(args[0]) == "":
+			return {"error": _err("scenario.argument_invalid", "Object.call_deferred requires a method name")}
+	elif method == "is_queued_for_deletion" or method == "free":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", method + " takes no arguments")}
+	return null
+
+
+func _call_callable(target: Callable, method: String, args: Array):
+	if method == "is_valid":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.is_valid takes no arguments")}
+		return {"value": target.is_valid()}
+	if method == "get_method":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.get_method takes no arguments")}
+		return {"value": target.get_method()}
+	if method == "get_object":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.get_object takes no arguments")}
+		return {"value": target.get_object()}
+	if method == "bind":
+		return {"value": target.bindv(args)}
+	if method == "bindv":
+		if args.size() != 1 or typeof(args[0]) != TYPE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "Callable.bindv requires an Array argument")}
+		return {"value": target.bindv(args[0])}
+	if method == "unbind":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "Callable.unbind requires one argument")}
+		if int(args[0]) <= 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.unbind argcount must be positive")}
+		return {"value": target.unbind(int(args[0]))}
+	if method == "get_bound_arguments":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.get_bound_arguments takes no arguments")}
+		return {"value": target.get_bound_arguments()}
+	if method == "get_bound_arguments_count":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.get_bound_arguments_count takes no arguments")}
+		return {"value": target.get_bound_arguments_count()}
+	if method == "get_unbound_arguments_count":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.get_unbound_arguments_count takes no arguments")}
+		return {"value": target.get_unbound_arguments_count()}
+	if method == "is_null":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.is_null takes no arguments")}
+		return {"value": target.is_null()}
+	if method == "is_custom":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.is_custom takes no arguments")}
+		return {"value": target.is_custom()}
+	if method == "is_standard":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Callable.is_standard takes no arguments")}
+		return {"value": target.is_standard()}
+	if method == "call_deferred":
+		target.bindv(args).call_deferred()
+		return {"value": null}
+	if method == "call":
+		return _invoke_callable(target, args)
+	if method == "callv":
+		if args.size() != 1 or typeof(args[0]) != TYPE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "Callable.callv requires an Array argument")}
+		return _invoke_callable(target, args[0])
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on Callable")}
+
+
+func _invoke_callable(target: Callable, args: Array):
+	var obj = target.get_object()
+	if not is_instance_valid(obj):
+		return {"error": _err("scenario.target_invalid", "scenario callable target is no longer valid")}
+	var bound: Array = target.get_bound_arguments()
+	var unbound: int = target.get_unbound_arguments_count()
+	if args.size() < unbound:
+		return {"error": _err("scenario.argument_invalid", "callable has too few arguments for its unbind count")}
+	var combined := []
+	combined.append_array(args.slice(0, args.size() - unbound))
+	combined.append_array(bound)
+	var underlying := str(target.get_method())
+	if obj is Node:
+		return _node_call(obj, underlying, combined)
+	var arg_error = _object_method_args_ok(obj, underlying, combined)
+	if arg_error != null:
+		return arg_error
+	if underlying == "emit_signal":
+		return _emit_signal_dynamic(obj, combined)
+	return {"value": target.callv(combined)}
+
+
+func _step_load_resource(path: String, into):
+	if not _valid_res_path(path):
+		return _err("scenario.malformed", "resource '" + path + "' must name a file under res://")
+	if path.ends_with(".res") or path.ends_with(".scn"):
+		return _err("resource.binary_unsupported", "binary resource '" + path + "' is not supported in this stage")
+	if not path.ends_with(".tres") and not path.ends_with(".tscn"):
+		return _err("resource.type_unsupported", "resource '" + path + "' does not name a text .tres or .tscn file")
+	if not FileAccess.file_exists(path):
+		return _err("resource.file_missing", "resource '" + path + "' was not found or could not be read")
+	var resource = load(path)
+	if resource == null or not (resource is Resource):
+		return _err("resource.malformed", "resource '" + path + "' could not be loaded")
+	if into != null:
+		_vars[str(into)] = resource
+	return null
+
+
+func _container_call(target_value, method: String, args: Array):
+	var target_type = typeof(target_value)
+	if target_type == TYPE_OBJECT and target_value is ConfigFile:
+		return _call_config_file(target_value, method, args)
+	if target_type == TYPE_CALLABLE:
+		return _call_callable(target_value, method, args)
+	if target_type == TYPE_STRING:
+		return _call_string(target_value, method, args)
+	if target_type == TYPE_STRING_NAME:
+		return _call_string_name(target_value, method, args)
+	if target_type == TYPE_NODE_PATH:
+		return _call_node_path(target_value, method, args)
+	if target_type == TYPE_ARRAY:
+		return _call_array(target_value, method, args)
+	if target_type == TYPE_DICTIONARY:
+		return _call_dictionary(target_value, method, args)
+	if target_type == TYPE_PACKED_BYTE_ARRAY or target_type == TYPE_PACKED_INT32_ARRAY \
+			or target_type == TYPE_PACKED_INT64_ARRAY or target_type == TYPE_PACKED_FLOAT32_ARRAY \
+			or target_type == TYPE_PACKED_FLOAT64_ARRAY or target_type == TYPE_PACKED_STRING_ARRAY \
+			or target_type == TYPE_PACKED_VECTOR2_ARRAY or target_type == TYPE_PACKED_VECTOR3_ARRAY \
+			or target_type == TYPE_PACKED_VECTOR4_ARRAY or target_type == TYPE_PACKED_COLOR_ARRAY:
+		return _call_packed(target_value, target_type, method, args)
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this scenario value")}
+
+
+func _strict_accepts(value, builtin_type: int, class_type_name: String) -> bool:
+	if builtin_type == TYPE_NIL:
+		return true
+	var vt = typeof(value)
+	if vt == builtin_type:
+		return true
+	if builtin_type == TYPE_BOOL:
+		return vt == TYPE_INT or vt == TYPE_FLOAT
+	if builtin_type == TYPE_INT:
+		return vt == TYPE_BOOL or vt == TYPE_FLOAT
+	if builtin_type == TYPE_FLOAT:
+		return vt == TYPE_BOOL or vt == TYPE_INT
+	if builtin_type == TYPE_STRING:
+		return vt == TYPE_STRING_NAME or vt == TYPE_NODE_PATH
+	if builtin_type == TYPE_STRING_NAME or builtin_type == TYPE_NODE_PATH:
+		return vt == TYPE_STRING
+	if builtin_type == TYPE_COLOR:
+		return vt == TYPE_STRING or vt == TYPE_INT
+	if builtin_type == TYPE_OBJECT:
+		return value == null or vt == TYPE_OBJECT
+	return false
+
+
+func _array_accepts(target_value: Array, value) -> bool:
+	if not target_value.is_typed():
+		return true
+	return _strict_accepts(value, target_value.get_typed_builtin(), str(target_value.get_typed_class_name()))
+
+
+func _dictionary_accepts(target_value: Dictionary, key, value) -> bool:
+	if target_value.is_typed_key():
+		if not _strict_accepts(key, target_value.get_typed_key_builtin(), str(target_value.get_typed_key_class_name())):
+			return false
+	if target_value.is_typed_value():
+		if not _strict_accepts(value, target_value.get_typed_value_builtin(), str(target_value.get_typed_value_class_name())):
+			return false
+	return true
+
+
+func _call_array(target_value: Array, method: String, args: Array):
+	if method == "append":
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", "Array.append requires one argument")}
+		if not _array_accepts(target_value, args[0]):
+			return {"error": _err("container.type_mismatch", "cannot convert value into typed Array")}
+		target_value.append(args[0])
+		return {"value": null}
+	if method == "set":
+		if args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Array.set requires two arguments")}
+		if not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Array.set argument 0 must be an integer")}
+		var index := int(args[0])
+		if index < 0 or index >= target_value.size():
+			return {"error": _err("container.index_out_of_range", "Array index is out of range")}
+		if not _array_accepts(target_value, args[1]):
+			return {"error": _err("container.type_mismatch", "cannot convert value into typed Array")}
+		target_value.set(index, args[1])
+		return {"value": null}
+	if method == "get":
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", "Array.get requires one argument")}
+		if not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Array.get argument 0 must be an integer")}
+		var index := int(args[0])
+		if index < 0 or index >= target_value.size():
+			return {"error": _err("container.index_out_of_range", "Array index is out of range")}
+		return {"value": target_value.get(index)}
+	if method == "size":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Array.size takes no arguments")}
+		return {"value": target_value.size()}
+	if method == "is_empty":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Array.is_empty takes no arguments")}
+		return {"value": target_value.is_empty()}
+	if method == "duplicate":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Array.duplicate takes no arguments")}
+		return {"value": target_value.duplicate()}
+	if method == "clear":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Array.clear takes no arguments")}
+		target_value.clear()
+		return {"value": null}
+	if method == "is_typed":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Array.is_typed takes no arguments")}
+		return {"value": target_value.is_typed()}
+	if method == "is_same_typed":
+		if args.size() != 1 or typeof(args[0]) != TYPE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "Array.is_same_typed argument must be an Array")}
+		return {"value": target_value.is_same_typed(args[0])}
+	if method == "get_typed_builtin":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Array.get_typed_builtin takes no arguments")}
+		return {"value": target_value.get_typed_builtin()}
+	if method == "get_typed_class_name":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Array.get_typed_class_name takes no arguments")}
+		return {"value": target_value.get_typed_class_name()}
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on Array")}
+
+
+func _call_dictionary(target_value: Dictionary, method: String, args: Array):
+	if method == "get":
+		if args.size() != 1 and args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.get requires one or two arguments")}
+		if args.size() == 2:
+			return {"value": target_value.get(args[0], args[1])}
+		return {"value": target_value.get(args[0])}
+	if method == "has":
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.has requires one argument")}
+		return {"value": target_value.has(args[0])}
+	if method == "set":
+		if args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.set requires two arguments")}
+		if not _dictionary_accepts(target_value, args[0], args[1]):
+			return {"error": _err("container.type_mismatch", "cannot convert value into typed Dictionary")}
+		target_value[args[0]] = args[1]
+		return {"value": null}
+	if method == "size":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.size takes no arguments")}
+		return {"value": target_value.size()}
+	if method == "is_empty":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.is_empty takes no arguments")}
+		return {"value": target_value.is_empty()}
+	if method == "duplicate":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.duplicate takes no arguments")}
+		return {"value": target_value.duplicate()}
+	if method == "clear":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.clear takes no arguments")}
+		target_value.clear()
+		return {"value": null}
+	if method == "is_typed":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.is_typed takes no arguments")}
+		return {"value": target_value.is_typed()}
+	if method == "is_typed_key":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.is_typed_key takes no arguments")}
+		return {"value": target_value.is_typed_key()}
+	if method == "is_typed_value":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.is_typed_value takes no arguments")}
+		return {"value": target_value.is_typed_value()}
+	if method == "get_typed_key_builtin":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.get_typed_key_builtin takes no arguments")}
+		return {"value": target_value.get_typed_key_builtin()}
+	if method == "get_typed_value_builtin":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.get_typed_value_builtin takes no arguments")}
+		return {"value": target_value.get_typed_value_builtin()}
+	if method == "get_typed_key_class_name":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.get_typed_key_class_name takes no arguments")}
+		return {"value": target_value.get_typed_key_class_name()}
+	if method == "get_typed_value_class_name":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.get_typed_value_class_name takes no arguments")}
+		return {"value": target_value.get_typed_value_class_name()}
+	if method == "is_same_typed":
+		if args.size() != 1 or typeof(args[0]) != TYPE_DICTIONARY:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.is_same_typed argument must be a Dictionary")}
+		return {"value": target_value.is_same_typed(args[0])}
+	if method == "is_same_typed_key":
+		if args.size() != 1 or typeof(args[0]) != TYPE_DICTIONARY:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.is_same_typed_key argument must be a Dictionary")}
+		return {"value": target_value.is_same_typed_key(args[0])}
+	if method == "is_same_typed_value":
+		if args.size() != 1 or typeof(args[0]) != TYPE_DICTIONARY:
+			return {"error": _err("scenario.argument_invalid", "Dictionary.is_same_typed_value argument must be a Dictionary")}
+		return {"value": target_value.is_same_typed_value(args[0])}
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on Dictionary")}
+
+
+func _call_packed(target_value, target_type: int, method: String, args: Array):
+	if method == "size":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Packed array size takes no arguments")}
+		return {"value": target_value.size()}
+	if method == "is_empty":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Packed array is_empty takes no arguments")}
+		return {"value": target_value.is_empty()}
+	if method == "get":
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", "Packed array get requires one argument")}
+		if not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Packed array get argument must be an integer")}
+		var index := int(args[0])
+		if index < 0 or index >= target_value.size():
+			return {"error": _err("container.index_out_of_range", "Packed array index is out of range")}
+		return {"value": target_value[index]}
+	if method == "set":
+		if args.size() != 2:
+			return {"error": _err("scenario.argument_invalid", "Packed array set requires two arguments")}
+		if not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "Packed array set index must be an integer")}
+		var index := int(args[0])
+		if index < 0 or index >= target_value.size():
+			return {"error": _err("container.index_out_of_range", "Packed array index is out of range")}
+		target_value[index] = args[1]
+		return {"value": null}
+	if method == "append":
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", "Packed array append requires one argument")}
+		target_value.append(args[0])
+		return {"value": null}
+	if method == "duplicate":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Packed array duplicate takes no arguments")}
+		return {"value": target_value.duplicate()}
+	if method == "clear":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Packed array clear takes no arguments")}
+		target_value.clear()
+		return {"value": null}
+	if method == "get_string_from_utf8" and target_type == TYPE_PACKED_BYTE_ARRAY:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "PackedByteArray.get_string_from_utf8 takes no arguments")}
+		return {"value": target_value.get_string_from_utf8()}
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this packed array")}
+
+
+func _call_config_file(cfg: ConfigFile, method: String, args: Array):
+	if method == "parse":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "ConfigFile.parse requires one string argument")}
+		var err := cfg.parse(str(args[0]))
+		if err != OK:
+			return {"error": _err("config.malformed", "ConfigFile.parse failed")}
+		return {"value": 0}
+	if method == "get_value":
+		if args.size() != 2 and args.size() != 3:
+			return {"error": _err("scenario.argument_invalid", "ConfigFile.get_value requires two or three arguments")}
+		if typeof(args[0]) != TYPE_STRING or typeof(args[1]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "ConfigFile.get_value arguments must be strings")}
+		if args.size() == 3:
+			return {"value": cfg.get_value(str(args[0]), str(args[1]), args[2])}
+		return {"value": cfg.get_value(str(args[0]), str(args[1]))}
+	if method == "get_sections":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "ConfigFile.get_sections takes no arguments")}
+		return {"value": cfg.get_sections()}
+	if method == "has_section":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "ConfigFile.has_section requires one string argument")}
+		return {"value": cfg.has_section(str(args[0]))}
+	if method == "has_section_key":
+		if args.size() != 2 or typeof(args[0]) != TYPE_STRING or typeof(args[1]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "ConfigFile.has_section_key requires two string arguments")}
+		return {"value": cfg.has_section_key(str(args[0]), str(args[1]))}
+	if method == "get_section_keys":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "ConfigFile.get_section_keys requires one string argument")}
+		return {"value": cfg.get_section_keys(str(args[0]))}
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on ConfigFile")}
+
+
+func _call_string(value: String, method: String, args: Array):
+	if method == "length":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "String.length takes no arguments")}
+		return {"value": value.length()}
+	if method == "is_empty":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "String.is_empty takes no arguments")}
+		return {"value": value.is_empty()}
+	if method == "unicode_at":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "String.unicode_at requires one integer argument")}
+		var index := int(args[0])
+		if index < 0 or index >= value.length():
+			return {"value": 0}
+		return {"value": value.unicode_at(index)}
+	if method == "char_at":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "String.char_at requires one integer argument")}
+		var index := int(args[0])
+		var length := value.length()
+		if index < 0:
+			index = length + index
+		if index < 0 or index >= length:
+			return {"error": _err("container.index_out_of_range", "String index is out of range")}
+		return {"value": value[index]}
+	if method == "substr":
+		if args.size() != 2 or not _is_integer(args[0]) or not _is_integer(args[1]):
+			return {"error": _err("scenario.argument_invalid", "String.substr requires two integer arguments")}
+		return {"value": value.substr(int(args[0]), int(args[1]))}
+	if method == "to_int":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "String.to_int takes no arguments")}
+		return {"value": value.to_int()}
+	if method == "to_float":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "String.to_float takes no arguments")}
+		return {"value": value.to_float()}
+	if method == "to_utf8_buffer":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "String.to_utf8_buffer takes no arguments")}
+		return {"value": value.to_utf8_buffer()}
+	if method == "begins_with" or method == "ends_with" or method == "contains":
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return {"error": _err("scenario.argument_invalid", "String." + method + " requires one string argument")}
+		if method == "begins_with":
+			return {"value": value.begins_with(str(args[0]))}
+		if method == "ends_with":
+			return {"value": value.ends_with(str(args[0]))}
+		return {"value": value.contains(str(args[0]))}
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on String")}
+
+
+func _call_string_name(value: StringName, method: String, args: Array):
+	if method == "is_empty":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "StringName.is_empty takes no arguments")}
+		return {"value": value.is_empty()}
+	if method == "length":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "StringName.length takes no arguments")}
+		return {"value": value.length()}
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on StringName")}
+
+
+func _call_node_path(value: NodePath, method: String, args: Array):
+	if method == "get_name_count":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "NodePath.get_name_count takes no arguments")}
+		return {"value": value.get_name_count()}
+	if method == "get_subname_count":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "NodePath.get_subname_count takes no arguments")}
+		return {"value": value.get_subname_count()}
+	if method == "get_name":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "NodePath.get_name requires one integer argument")}
+		var index := int(args[0])
+		if index < 0 or index >= value.get_name_count():
+			return {"value": &""}
+		return {"value": value.get_name(index)}
+	if method == "get_subname":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return {"error": _err("scenario.argument_invalid", "NodePath.get_subname requires one integer argument")}
+		var index := int(args[0])
+		if index < 0 or index >= value.get_subname_count():
+			return {"value": &""}
+		return {"value": value.get_subname(index)}
+	if method == "is_absolute":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "NodePath.is_absolute takes no arguments")}
+		return {"value": value.is_absolute()}
+	if method == "is_empty":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "NodePath.is_empty takes no arguments")}
+		return {"value": value.is_empty()}
+	if method == "get_concatenated_names":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "NodePath.get_concatenated_names takes no arguments")}
+		if value.is_empty():
+			return {"value": &""}
+		return {"value": value.get_concatenated_names()}
+	if method == "get_concatenated_subnames":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "NodePath.get_concatenated_subnames takes no arguments")}
+		if value.is_empty():
+			return {"value": &""}
+		return {"value": value.get_concatenated_subnames()}
+	if method == "get_as_property_path":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "NodePath.get_as_property_path takes no arguments")}
+		return {"value": value.get_as_property_path()}
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on NodePath")}
+
+
+func _step_snapshot(name: String, step: Dictionary):
+	var has_from = step.has("from_var")
+	var has_target = step.has("target")
+	if has_from == has_target:
+		return _err("scenario.malformed", "snapshot requires exactly one of 'from_var' or 'target'")
+	var value
+	if has_from:
+		if typeof(step.get("from_var")) != TYPE_STRING or str(step.get("from_var")) == "":
+			return _err("scenario.malformed", "snapshot field 'from_var' must be a string")
+		var var_name = str(step.get("from_var"))
+		if not _vars.has(var_name):
+			return _err("scenario.variable_missing", "scenario variable '" + var_name + "' is not defined")
+		value = _norm(_vars[var_name])
+	else:
+		if typeof(step.get("target")) != TYPE_STRING or str(step.get("target")) == "":
+			return _err("scenario.malformed", "snapshot field 'target' must be a string")
+		var path = str(step.get("target"))
+		var node = _find_node(path)
+		if node == null:
+			return _err("scenario.target_not_found", "node target '" + path + "' was not found")
+		value = {"ref": str(node.get_path())}
+	_trace_lines.append(
+		'{"v":1,"event":"snapshot","name":' + _js(name) + ',"value":' + _js(value) + "}"
+	)
+	return null
+
+
+func _parse_target(step: Dictionary, action: String):
+	var has_target = step.has("target")
+	var has_var = step.has("target_var")
+	if has_target == has_var:
+		return null
+	if has_target:
+		if typeof(step.get("target")) != TYPE_STRING or str(step.get("target")) == "":
+			return null
+		return {"kind": "node", "path": str(step.get("target"))}
+	if typeof(step.get("target_var")) != TYPE_STRING or str(step.get("target_var")) == "":
+		return null
+	return {"kind": "var", "name": str(step.get("target_var"))}
+
+
+func _parse_expr_value(raw):
+	if typeof(raw) == TYPE_DICTIONARY and raw.size() == 1 and raw.has("$$var"):
+		if typeof(raw["$$var"]) != TYPE_STRING or str(raw["$$var"]) == "":
+			return null
+		return {"kind": "variable", "name": str(raw["$$var"])}
+	return {"kind": "literal", "raw": raw}
+
+
+func _parse_value_expr(step: Dictionary, _action: String):
+	var has_value = step.has("value")
+	var has_var = step.has("value_var")
+	if has_value == has_var:
+		return null
+	if has_value:
+		return _parse_expr_value(step.get("value"))
+	if typeof(step.get("value_var")) != TYPE_STRING or str(step.get("value_var")) == "":
+		return null
+	return {"kind": "variable", "name": str(step.get("value_var"))}
+
+
+func _parse_named_expr(step: Dictionary, field: String, _action: String):
+	var var_field: String = field + "_var"
+	var has_value = step.has(field)
+	var has_var = step.has(var_field)
+	if has_value == has_var:
+		return null
+	if has_value:
+		return _parse_expr_value(step.get(field))
+	if typeof(step.get(var_field)) != TYPE_STRING or str(step.get(var_field)) == "":
+		return null
+	return {"kind": "variable", "name": str(step.get(var_field))}
+
+
+func _parse_args(step: Dictionary, _action: String):
+	if not step.has("args"):
+		return []
+	var raw = step.get("args")
+	if typeof(raw) != TYPE_ARRAY:
+		return null
+	var args := []
+	for item in raw:
+		if typeof(item) == TYPE_DICTIONARY and item.size() == 1 and item.has("$$var"):
+			if typeof(item["$$var"]) != TYPE_STRING or str(item["$$var"]) == "":
+				return null
+			args.append({"kind": "variable", "name": str(item["$$var"])})
+		elif typeof(item) == TYPE_DICTIONARY and item.size() == 1 and item.has("$var"):
+			if typeof(item["$var"]) != TYPE_STRING or str(item["$var"]) == "":
+				return null
+			args.append({"kind": "variable", "name": str(item["$var"])})
+		else:
+			var expr = _parse_expr_value(item)
+			if expr == null:
+				return null
+			args.append(expr)
+	return args
+
+
+func _eval_expr(expr: Dictionary):
+	if expr["kind"] == "literal":
+		return {"value": _norm_tree(expr["raw"])}
+	var name = expr["name"]
+	if not _vars.has(name):
+		return null
+	return {"value": _vars[name]}
+
+
+func _eval_exprs(exprs: Array):
+	var values := []
+	for expr in exprs:
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return null
+		values.append(evaluated["value"])
+	return values
+
+
+func _find_node(path: String):
+	if not path.begins_with("/"):
+		return null
+	return root.get_node_or_null(NodePath(path))
+
+
+func _norm_tree(value):
+	var t = typeof(value)
+	if t == TYPE_ARRAY:
+		var out := []
+		for item in value:
+			out.append(_norm_tree(item))
+		return out
+	if t == TYPE_DICTIONARY:
+		var out := {}
+		for key in value.keys():
+			out[key] = _norm_tree(value[key])
+		return out
+	return _norm(value)
+
+
+func _norm_float(value: float):
+	if is_nan(value):
+		return {"float": "nan"}
+	if is_inf(value):
+		return {"float": "inf" if value > 0.0 else "-inf"}
+	if value == floor(value) and value >= -9007199254740991.0 and value <= 9007199254740991.0:
+		return int(value)
+	return value
+
+
+func _container_type_name(builtin: int, class_type_name: String) -> String:
+	if builtin == TYPE_OBJECT and class_type_name != "":
+		return "Object:" + class_type_name
+	return type_string(builtin)
+
+
+func _norm_packed(value, key: String):
+	var items := []
+	for item in value:
+		items.append(_norm(item))
+	return {key: items}
+
+
+func _norm(value):
+	if value == null:
+		return null
+	var t = typeof(value)
+	if t == TYPE_FLOAT:
+		return _norm_float(value)
+	if t == TYPE_STRING_NAME:
+		return {"string_name": str(value)}
+	if t == TYPE_NODE_PATH:
+		return {"node_path": str(value)}
+	if t == TYPE_ARRAY:
+		if value.is_typed():
+			var items := []
+			for item in value:
+				items.append(_norm(item))
+			return {
+				"typed_array": {
+					"type": _container_type_name(value.get_typed_builtin(), str(value.get_typed_class_name())),
+					"value": items,
+				}
+			}
+		var out := []
+		for item in value:
+			out.append(_norm(item))
+		return out
+	if t == TYPE_DICTIONARY:
+		if value.is_typed():
+			var entries := []
+			for key in value.keys():
+				entries.append([_norm(key), _norm(value[key])])
+			return {
+				"typed_dictionary": {
+					"key_type": _container_type_name(value.get_typed_key_builtin(), str(value.get_typed_key_class_name())),
+					"value_type": _container_type_name(value.get_typed_value_builtin(), str(value.get_typed_value_class_name())),
+					"entries": entries,
+				}
+			}
+		var all_string_keys := true
+		for key in value.keys():
+			var kt = typeof(key)
+			if kt != TYPE_STRING and kt != TYPE_STRING_NAME:
+				all_string_keys = false
+		if all_string_keys:
+			var out := {}
+			for key in value.keys():
+				out[str(key)] = _norm(value[key])
+			return out
+		var entries := []
+		for key in value.keys():
+			entries.append([_norm(key), _norm(value[key])])
+		return {"dictionary": entries}
+	if t == TYPE_PACKED_BYTE_ARRAY:
+		return _norm_packed(value, "packed_byte_array")
+	if t == TYPE_PACKED_INT32_ARRAY:
+		return _norm_packed(value, "packed_int32_array")
+	if t == TYPE_PACKED_INT64_ARRAY:
+		return _norm_packed(value, "packed_int64_array")
+	if t == TYPE_PACKED_FLOAT32_ARRAY:
+		return _norm_packed(value, "packed_float32_array")
+	if t == TYPE_PACKED_FLOAT64_ARRAY:
+		return _norm_packed(value, "packed_float64_array")
+	if t == TYPE_PACKED_STRING_ARRAY:
+		return _norm_packed(value, "packed_string_array")
+	if t == TYPE_PACKED_VECTOR2_ARRAY:
+		return _norm_packed(value, "packed_vector2_array")
+	if t == TYPE_PACKED_VECTOR3_ARRAY:
+		return _norm_packed(value, "packed_vector3_array")
+	if t == TYPE_PACKED_VECTOR4_ARRAY:
+		return _norm_packed(value, "packed_vector4_array")
+	if t == TYPE_PACKED_COLOR_ARRAY:
+		return _norm_packed(value, "packed_color_array")
+	if t == TYPE_VECTOR2:
+		return {"vector2": [_norm_float(value.x), _norm_float(value.y)]}
+	if t == TYPE_VECTOR2I:
+		return {"vector2i": [value.x, value.y]}
+	if t == TYPE_VECTOR3:
+		return {"vector3": [_norm_float(value.x), _norm_float(value.y), _norm_float(value.z)]}
+	if t == TYPE_VECTOR3I:
+		return {"vector3i": [value.x, value.y, value.z]}
+	if t == TYPE_VECTOR4:
+		return {"vector4": [_norm_float(value.x), _norm_float(value.y), _norm_float(value.z), _norm_float(value.w)]}
+	if t == TYPE_VECTOR4I:
+		return {"vector4i": [value.x, value.y, value.z, value.w]}
+	if t == TYPE_COLOR:
+		return {"color": [_norm_float(value.r), _norm_float(value.g), _norm_float(value.b), _norm_float(value.a)]}
+	if t == TYPE_OBJECT:
+		if value is Node:
+			if value.is_inside_tree():
+				return {"ref": str(value.get_path())}
+			return {"object": str(value.get_class())}
+		if value is ConfigFile:
+			return {"object": "ConfigFile"}
+		return {"object": str(value.get_class())}
+	if t == TYPE_CALLABLE:
+		return {"callable": {"method": str(value.get_method()), "valid": value.is_valid()}}
+	return value
+
+
+func _js(value) -> String:
+	match typeof(value):
+		TYPE_NIL:
+			return "null"
+		TYPE_BOOL:
+			return "true" if value else "false"
+		TYPE_INT:
+			return str(value)
+		TYPE_FLOAT:
+			if is_nan(value):
+				return "null"
+			if value == floor(value) and value >= -9007199254740991.0 and value <= 9007199254740991.0:
+				return str(int(value))
+			return String.num(value, 18)
+		TYPE_STRING, TYPE_STRING_NAME, TYPE_NODE_PATH:
+			return JSON.stringify(str(value), "", false, true)
+		TYPE_ARRAY:
+			var parts := PackedStringArray()
+			for item in value:
+				parts.append(_js(item))
+			return "[" + ",".join(parts) + "]"
+		TYPE_DICTIONARY:
+			var parts := PackedStringArray()
+			for key in value.keys():
+				parts.append(JSON.stringify(str(key), "", false, true) + ":" + _js(value[key]))
+			return "{" + ",".join(parts) + "}"
+	return JSON.stringify(value, "", false, true)
+
+
+func _is_numeric_type(t: int) -> bool:
+	return t == TYPE_INT or t == TYPE_FLOAT
+
+
+func _is_stringish_type(t: int) -> bool:
+	return t == TYPE_STRING or t == TYPE_STRING_NAME
+
+
+func _loose_equal(a, b) -> bool:
+	var ta = typeof(a)
+	var tb = typeof(b)
+	if ta == tb:
+		return a == b
+	if _is_numeric_type(ta) and _is_numeric_type(tb):
+		return float(a) == float(b)
+	if _is_stringish_type(ta) and _is_stringish_type(tb):
+		return str(a) == str(b)
+	return false
+
+
+func _compare_values(a, b, op: String):
+	var ta = typeof(a)
+	var tb = typeof(b)
+	if op == "eq" or op == "ne":
+		var compatible: bool = ta == tb or (_is_numeric_type(ta) and _is_numeric_type(tb)) \
+			or (_is_stringish_type(ta) and _is_stringish_type(tb))
+		if not compatible:
+			return {"error": _err("scenario.argument_invalid", "values of incompatible types cannot be compared with '" + op + "'")}
+		var equal: bool
+		if ta == TYPE_FLOAT and tb == TYPE_FLOAT and is_nan(a):
+			equal = false
+		elif _is_stringish_type(ta) and _is_stringish_type(tb):
+			equal = str(a) == str(b)
+		elif _is_numeric_type(ta) and _is_numeric_type(tb) and ta != tb:
+			equal = float(a) == float(b)
+		else:
+			equal = a == b
+		return {"value": equal if op == "eq" else not equal}
+	var orderable: bool = (_is_numeric_type(ta) and _is_numeric_type(tb)) \
+		or (_is_stringish_type(ta) and _is_stringish_type(tb))
+	if not orderable:
+		return {"error": _err("scenario.argument_invalid", "values of incompatible types cannot be ordered")}
+	var cmp := 0
+	if _is_numeric_type(ta) and _is_numeric_type(tb):
+		if ta == TYPE_INT and tb == TYPE_INT:
+			if int(a) < int(b):
+				cmp = -1
+			elif int(a) > int(b):
+				cmp = 1
+		else:
+			var fa = float(a)
+			var fb = float(b)
+			if is_nan(fa) or is_nan(fb):
+				return {"error": _err("scenario.argument_invalid", "values cannot be ordered")}
+			if fa < fb:
+				cmp = -1
+			elif fa > fb:
+				cmp = 1
+	else:
+		var sa = str(a)
+		var sb = str(b)
+		if sa < sb:
+			cmp = -1
+		elif sa > sb:
+			cmp = 1
+	if op == "lt":
+		return {"value": cmp < 0}
+	if op == "le":
+		return {"value": cmp <= 0}
+	if op == "gt":
+		return {"value": cmp > 0}
+	return {"value": cmp >= 0}
+
+
+func _collect_project_files(dir_path: String, rel_dir: String, out: Array) -> void:
+	for d in DirAccess.get_directories_at(dir_path):
+		if d == ".godot" or d == ".git":
+			continue
+		var child_rel := d if rel_dir == "" else rel_dir + "/" + d
+		_collect_project_files(dir_path.path_join(d), child_rel, out)
+	for f in DirAccess.get_files_at(dir_path):
+		var file_rel := f if rel_dir == "" else rel_dir + "/" + f
+		out.append(file_rel)
+
+
+func _header_uid_from_text(text: String) -> String:
+	for line in text.split("\n"):
+		var trimmed := line.strip_edges()
+		if trimmed == "" or trimmed.begins_with(";"):
+			continue
+		if trimmed.begins_with("[gd_scene") or trimmed.begins_with("[gd_resource"):
+			var idx := trimmed.find("uid=\"")
+			if idx < 0:
+				return ""
+			var start := idx + 5
+			var end := trimmed.find("\"", start)
+			if end < 0:
+				return ""
+			return trimmed.substr(start, end - start)
+		return ""
+	return ""
+
+
+func _register_project_uids() -> void:
+	var paths: Array = []
+	_collect_project_files("res://", "", paths)
+	paths.sort()
+	for rel in paths:
+		var rel_text := str(rel)
+		var path := "res://" + rel_text
+		if rel_text.ends_with(".uid"):
+			var file := FileAccess.open(path, FileAccess.READ)
+			if file == null:
+				continue
+			var line := file.get_line().strip_edges()
+			file.close()
+			var id := ResourceUID.text_to_id(line)
+			if id != -1 and not ResourceUID.has_id(id):
+				ResourceUID.add_id(id, path.substr(0, path.length() - 4))
+		elif rel_text.ends_with(".tscn") or rel_text.ends_with(".tres"):
+			var file := FileAccess.open(path, FileAccess.READ)
+			if file == null:
+				continue
+			var content := file.get_as_text()
+			file.close()
+			var uid_text := _header_uid_from_text(content)
+			if uid_text != "":
+				var id := ResourceUID.text_to_id(uid_text)
+				if id != -1 and not ResourceUID.has_id(id):
+					ResourceUID.add_id(id, path)
+
+
+func _optional_string(value):
+	if value == null:
+		return null
+	if typeof(value) != TYPE_STRING or str(value) == "":
+		return null
+	return str(value)
+
+
+func _string_or_empty(value) -> String:
+	if typeof(value) == TYPE_STRING:
+		return str(value)
+	return ""
+
+
+func _is_integer(value) -> bool:
+	if typeof(value) == TYPE_INT:
+		return true
+	if typeof(value) == TYPE_FLOAT:
+		return is_finite(value) and value == floor(value)
+	return false
+
+
+func _is_number(value) -> bool:
+	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
+
+
+func _err(code: String, message: String) -> Dictionary:
+	return {"code": code, "message": message}
+
+
+func _exit_code_for(code: String) -> int:
+	if code.ends_with("_unsupported"):
+		return 3
+	if code == "scenario.variable_missing" or code == "scenario.argument_invalid" or code == "scenario.malformed" or code == "scenario.action_unknown":
+		return 2
+	return 1
+
+
+func _startup_fail(code: String, message: String, exit_code: int) -> void:
+	printerr("bloodot-oracle: " + code + ": " + message)
+	_finished = true
+	quit(exit_code)
+
+
+func _fatal(code: String, message: String, exit_code: int) -> void:
+	printerr("bloodot-oracle: " + code + ": " + message)
+	_finished = true
+	quit(exit_code)
+
+
+func _finish_run() -> void:
+	if _finished:
+		return
+	_trace_lines.append('{"v":1,"event":"run_finished","frames":' + str(_frames) + "}")
+	var file := FileAccess.open(_out_path, FileAccess.WRITE)
+	if file == null:
+		printerr("bloodot-oracle: could not write trace file '" + _out_path + "'")
+		_finished = true
+		quit(1)
+		return
+	file.store_string("\n".join(_trace_lines) + "\n")
+	file.close()
+	_finished = true
+	quit(0)

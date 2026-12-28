@@ -1,0 +1,197 @@
+namespace bloodot.runtime
+
+priv fn vfs_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn vfs_display_fault(
+    project_path: str,
+    settings: view bloodot.formats.ProjectSettings,
+    path: str,
+) -> (str, bloodot.core.ExitClass) needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let _ = display_vfs_path(project_path, settings, path)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+priv fn vfs_override_fault(value: str) -> (str, bloodot.core.ExitClass) {
+    try {
+        let _ = normalize_scene_override(value)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+priv fn vfs_effective_fault(
+    settings: view bloodot.formats.ProjectSettings,
+    override: Option<str>,
+) -> (str, bloodot.core.ExitClass) {
+    try {
+        let _ = effective_main_scene(settings, override)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+test "safe_dir_name matches Godot stripping, replacement, and path rules" {
+    let invalid = vfs_gs("  :*?\"<>|  ")
+    let replaced = safe_dir_name(invalid, false)
+    assert bloodot.core.GodotString.equals(replaced, vfs_gs("-------"))
+    let dotted = safe_dir_name(vfs_gs("."), false)
+    assert bloodot.core.GodotString.equals(dotted, vfs_gs("dot"))
+    let twodots = safe_dir_name(vfs_gs(".."), false)
+    assert bloodot.core.GodotString.equals(twodots, vfs_gs("twodots"))
+    let trailing = safe_dir_name(vfs_gs("Name..."), false)
+    assert bloodot.core.GodotString.equals(trailing, vfs_gs("Name"))
+    let custom = safe_dir_name(vfs_gs("  Bloodot Custom//Nested..Dir  "), true)
+    assert bloodot.core.GodotString.equals(custom, vfs_gs("Bloodot Custom/Nested-Dir"))
+    let backslash = safe_dir_name(vfs_gs("My\\Custom/Sub"), true)
+    assert bloodot.core.GodotString.equals(backslash, vfs_gs("My/Custom/Sub"))
+    let only_dot_path = safe_dir_name(vfs_gs("."), true)
+    assert bloodot.core.GodotString.equals(only_dot_path, vfs_gs(""))
+    let only_two_path = safe_dir_name(vfs_gs(".."), true)
+    assert bloodot.core.GodotString.equals(only_two_path, vfs_gs("-"))
+}
+
+test "user_data_dir derives default and custom directories from the environment" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let data_root: str = if std.os.macos() {
+            "/home/alice/Library/Application Support"
+        } else {
+            "/home/alice/.local/share"
+        }
+        let engine: str = if std.os.macos() { "Godot" } else { "godot" }
+        assert os_data_root() == data_root
+        assert engine_dir_name() == engine
+        let base = bloodot.formats.parse_project(
+            mut store,
+            "config_version=5\n[application]\nconfig/name=\"  Bloodot: Settings? App..  \"\n",
+        )?
+        assert user_data_dir(base) == "${data_root}/${engine}/app_userdata/Bloodot- Settings- App"
+        let custom = bloodot.formats.parse_project(
+            mut store,
+            "config_version=5\n[application]\nconfig/name=\"Custom Name\"\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name=\"  Bloodot Custom//Nested..Dir  \"\n",
+        )?
+        assert user_data_dir(custom) == "${data_root}/Bloodot Custom/Nested-Dir"
+        let fallback = bloodot.formats.parse_project(
+            mut store,
+            "config_version=5\n[application]\nconfig/name=\"Fallback App\"\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name=\"   \"\n",
+        )?
+        assert user_data_dir(fallback) == "${data_root}/Fallback App"
+        let unnamed = bloodot.formats.parse_project(mut store, "config_version=5\n[application]\n")?
+        assert user_data_dir(unnamed) == "${data_root}/${engine}/app_userdata/[unnamed project]"
+        let dot = bloodot.formats.parse_project(
+            mut store,
+            "config_version=5\n[application]\nconfig/name=\".\"\n",
+        )?
+        assert user_data_dir(dot) == "${data_root}/${engine}/app_userdata/dot"
+        let twodots = bloodot.formats.parse_project(
+            mut store,
+            "config_version=5\n[application]\nconfig/name=\"..\"\n",
+        )?
+        assert user_data_dir(twodots) == "${data_root}/${engine}/app_userdata/twodots"
+    }
+    if std.os.linux() {
+        let xdg_map = std.sys.EnvMap.from([
+            ("HOME", "/home/alice"),
+            ("XDG_DATA_HOME", "/xdg/data/"),
+        ])?
+        provide { std.sys.Env.Fixed(move xdg_map) } {
+            assert os_data_root() == "/xdg/data"
+        }
+        let relative_map = std.sys.EnvMap.from([
+            ("HOME", "/home/alice"),
+            ("XDG_DATA_HOME", "relative"),
+        ])?
+        provide { std.sys.Env.Fixed(move relative_map) } {
+            assert os_data_root() == "/home/alice/.local/share"
+        }
+        let config_map = std.sys.EnvMap.from([("XDG_CONFIG_HOME", "/xdg/config")])?
+        provide { std.sys.Env.Fixed(move config_map) } {
+            assert os_data_root() == "/xdg/config"
+        }
+    }
+    provide { std.sys.Env.Empty } {
+        assert os_data_root() == "."
+        assert default_cache_dir() is .None
+    }
+}
+
+test "display and globalize VFS paths are normalized and validated" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/alice")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map) } {
+        std.sys.Fs.make_dir_all("/project")?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let settings = bloodot.formats.parse_project(
+            mut store,
+            "config_version=5\n[application]\nconfig/name=\"Test Project\"\nrun/main_scene=\"res://main.tscn\"\n",
+        )?
+        let data_root: str = if std.os.macos() {
+            "/home/alice/Library/Application Support"
+        } else {
+            "/home/alice/.local/share"
+        }
+        let engine: str = if std.os.macos() { "Godot" } else { "godot" }
+        assert display_vfs_path("/project", settings, "res://scenes/main.tscn")? == "<project>/scenes/main.tscn"
+        assert display_vfs_path("/project", settings, "res://")? == "<project>"
+        assert globalize_vfs_path("/project", settings, "res://")? == "/project"
+        assert display_vfs_path("/project", settings, "user://")? == "<data>/<engine>/app_userdata/Test Project"
+        assert display_vfs_path("/project", settings, "user://save.dat")? == "<data>/<engine>/app_userdata/Test Project/save.dat"
+        assert globalize_vfs_path("/project", settings, "user://save.dat")? == "${data_root}/${engine}/app_userdata/Test Project/save.dat"
+        let custom = bloodot.formats.parse_project(
+            mut store,
+            "config_version=5\n[application]\nconfig/name=\"Custom Name\"\nconfig/use_custom_user_dir=true\nconfig/custom_user_dir_name=\"Bloodot Custom\"\n",
+        )?
+        assert display_vfs_path("/project", custom, "user://sub/file.dat")? == "<data>/Bloodot Custom/sub/file.dat"
+        assert display_vfs_path("/project", custom, "user://")? == "<data>/Bloodot Custom"
+        let unsupported = vfs_display_fault("/project", settings, "uid://abc")
+        assert unsupported.0 == "path.unsupported"
+        assert unsupported.1 is .Unsupported
+        let invalid_parent = vfs_display_fault("/project", settings, "res://../escape")
+        assert invalid_parent.0 == "path.invalid"
+        assert invalid_parent.1 is .Project
+        let invalid_backslash = vfs_display_fault("/project", settings, "res://a\\b")
+        assert invalid_backslash.0 == "path.invalid"
+        let invalid_absolute = vfs_display_fault("/project", settings, "user:///abs")
+        assert invalid_absolute.0 == "path.invalid"
+        let invalid_segment = vfs_display_fault("/project", settings, "user://a/./b")
+        assert invalid_segment.0 == "path.invalid"
+    }
+}
+
+test "scene overrides normalize relative paths and reject invalid or unsupported schemes" {
+    assert normalize_scene_override("res://scenes/alt.tscn")? == "res://scenes/alt.tscn"
+    assert normalize_scene_override("scenes/alt.tscn")? == "res://scenes/alt.tscn"
+    let unsupported = vfs_override_fault("uid://abc")
+    assert unsupported.0 == "cli.scene_unsupported"
+    assert unsupported.1 is .Unsupported
+    let other_scheme = vfs_override_fault("file:///tmp/x.tscn")
+    assert other_scheme.0 == "cli.scene_unsupported"
+    let empty = vfs_override_fault("")
+    assert empty.0 == "cli.scene_invalid"
+    assert empty.1 is .Cli
+    let absolute = vfs_override_fault("/tmp/x.tscn")
+    assert absolute.0 == "cli.scene_invalid"
+    let parent = vfs_override_fault("scenes/../x.tscn")
+    assert parent.0 == "cli.scene_invalid"
+    let res_parent = vfs_override_fault("res://../x.tscn")
+    assert res_parent.0 == "cli.scene_invalid"
+    let backslash = vfs_override_fault("scenes\\x.tscn")
+    assert backslash.0 == "cli.scene_invalid"
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let missing = bloodot.formats.parse_project(
+        mut store,
+        "config_version=5\n[application]\nconfig/name=\"No Scene\"\n",
+    )?
+    let no_override = vfs_effective_fault(missing, .None)
+    assert no_override.0 == "project.main_scene_missing"
+    assert no_override.1 is .Project
+    assert effective_main_scene(missing, .Some("scenes/alt.tscn"))? == "res://scenes/alt.tscn"
+}

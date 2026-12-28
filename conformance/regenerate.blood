@@ -1,0 +1,719 @@
+namespace bloodot.conformance
+
+priv const REGENERATE_USAGE: str = "bloodot-conformance --oracle <godot-binary> [--verify]\nbloodot-conformance --verify-release <bloodot-binary>\nbloodot-conformance --generate-classdb [--api-dump <file>] [--out <file>] [--provenance <file>]\nbloodot-conformance --generate-surface [--manifest <file>] [--api-dump <file>] [--out <file>]\nbloodot-conformance --generate-provenance [--out <file>]\n\n--oracle regenerates every checked-in golden from conformance/cases.json by running the pinned\nGodot oracle driver. With --verify it runs every scenario through both the pinned Godot oracle\nand Bloodot, and fails if the oracle trace differs from the checked-in golden, Bloodot's trace\ndiffers from the oracle, the oracle version differs from the golden, or a fixture changes.\n--verify-release runs every conformance scenario through <bloodot-binary> with isolated cache\nand trace paths and requires exit status 0, exact golden traces, unchanged fixture digests,\ngolden provenance, and the documented failure exit statuses. --generate-classdb regenerates\ncore/classdb_generated.blood from the pinned metadata/godot_classdb_api.json dump.\n--generate-surface embeds metadata/supported_surface.json into core/surface_generated.blood.\n--generate-provenance writes metadata/provenance_manifest.json for fixtures and derived\nreference data. Run from the repository root. Normal `blood test` never invokes any of these\ncommands.\n"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args: Vec<str> = std.os.args()
+        execute(args.view_of())
+    }
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for arg in args {
+        if arg == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn option_value(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == name {
+            if i + 1u64 < args.len() && args[i + 1u64].len() > 0u64 {
+                return .Some(args[i + 1u64].clone())
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn query_pinned_oracle_version(oracle_path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    let version: str = query_oracle_version(oracle_path)?
+    if !oracle_version_matches_pin(version) {
+        fail HarnessFailure {
+            message: "oracle version '${version}' does not match pinned Godot ${GODOT_REFERENCE_VERSION} (${GODOT_REFERENCE_COMMIT})",
+        }
+    }
+    version
+}
+
+priv fn query_oracle_version(oracle_path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    let cmd: std.sys.Command = std.sys.command(oracle_path)
+    std.sys.arg(mut cmd, "--version")
+    let output: std.sys.Output = std.sys.Process.run_status(cmd)?
+    match output.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail HarnessFailure { message: "oracle --version exited with status ${code}" }
+            }
+        },
+        .Signal { number } => fail HarnessFailure { message: "oracle --version was killed by signal ${number}" },
+        .Unknown => fail HarnessFailure { message: "oracle --version exited with unknown status" },
+    }
+    let version: str = output.stdout.trim()
+    if version.len() == 0u64 {
+        fail HarnessFailure { message: "oracle --version produced no version text" }
+    }
+    version
+}
+
+priv fn run_oracle(
+    oracle_path: str,
+    fixture_dir: str,
+    trace_filename: str,
+    scene_override: Option<str>,
+) needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    let cmd: std.sys.Command = std.sys.command(oracle_path)
+    std.sys.arg(mut cmd, "--headless")
+    std.sys.arg(mut cmd, "--fixed-fps")
+    std.sys.arg(mut cmd, "60")
+    std.sys.arg(mut cmd, "--path")
+    std.sys.arg(mut cmd, fixture_dir)
+    std.sys.arg(mut cmd, "--script")
+    std.sys.arg(mut cmd, "res://oracle_driver.gd")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "--scenario")
+    std.sys.arg(mut cmd, "res://oracle_scenario.json")
+    std.sys.arg(mut cmd, "--out")
+    std.sys.arg(mut cmd, "res://${trace_filename}")
+    match scene_override {
+        .Some(value) => {
+            std.sys.arg(mut cmd, "--scene-override")
+            std.sys.arg(mut cmd, value)
+        },
+        .None => (),
+    }
+    let output: std.sys.Output = std.sys.Process.run_status(cmd)?
+    match output.status {
+        .Code { code } => {
+            if code != 0u8 {
+                fail HarnessFailure {
+                    message: "oracle exited with status ${code}: ${output.stderr}${output.stdout}",
+                }
+            }
+        },
+        .Signal { number } => fail HarnessFailure { message: "oracle was killed by signal ${number}" },
+        .Unknown => fail HarnessFailure { message: "oracle exited with unknown status" },
+    }
+}
+
+priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails {
+    std.sys.IoError,
+    std.json.Bad,
+    std.Malformed,
+    HarnessFailure,
+} {
+    let scenario_hash: str = blake3_hex(case.scenario)?
+    let fixture_file_hashes: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+    let dir = std.r#test.TempDir.with_prefix("bloodot-oracle")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let base: str = std.r#test.TempDir.path(dir)
+    let fixture_copy: str = std.path.join(base, "fixture")
+    copy_tree(case.fixture, fixture_copy)?
+    let _ = std.sys.Fs.copy_file(
+        ORACLE_DRIVER_PATH,
+        std.path.join(fixture_copy, "oracle_driver.gd"),
+    )?
+    let _ = std.sys.Fs.copy_file(
+        case.scenario,
+        std.path.join(fixture_copy, "oracle_scenario.json"),
+    )?
+    let trace_filename: str = "oracle_trace.jsonl"
+    run_oracle(oracle_path, fixture_copy, trace_filename, case.scene_override)?
+    let trace_path: str = std.path.join(fixture_copy, trace_filename)
+    let trace_text: str = std.sys.Fs.read_text(trace_path)?
+    let lines: Vec<str> = trace_text.lines()
+    if lines.len() == 0u64 {
+        fail HarnessFailure { message: "oracle produced an empty trace for '${case.name}'" }
+    }
+    let golden: std.json.Value = build_golden(
+        case,
+        oracle_version,
+        scenario_hash,
+        fixture_file_hashes,
+        lines,
+    )
+    let compact: str = std.json.Value.encode(golden)
+    let pretty: str = std.json.format_pretty(compact)?
+    let golden_text: str = "${pretty}\n"
+    std.sys.Fs.make_dir_all("conformance/goldens")?
+    std.sys.Fs.write(case.golden, std.bytes.of_str(golden_text))?
+    std.sys.Stdio.write_out("wrote ${case.golden}\n")?
+}
+
+priv fn regenerate_all(
+    oracle_path: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails {
+    std.sys.IoError,
+    std.json.Bad,
+    NotFound,
+    std.Malformed,
+    HarnessFailure,
+} {
+    let oracle_version: str = query_pinned_oracle_version(oracle_path)?
+    let cases: Vec<Case> = load_cases()?
+    for case in cases {
+        regenerate_case(oracle_path, oracle_version, case)?
+    }
+    generate_provenance("metadata/provenance_manifest.json")?
+}
+
+priv fn golden_oracle_version(golden: std.json.Value) -> Option<str> {
+    try {
+        let godot: std.json.Value = golden.get("godot")?
+        godot.get("oracle_version")?.as_str()
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+priv fn fixture_hashes_equal(a: Vec<FixtureHash>, b: Vec<FixtureHash>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i].path != b[i].path || a[i].blake3 != b[i].blake3 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails {
+    std.sys.IoError,
+    std.json.Bad,
+    std.Malformed,
+    NotFound,
+    HarnessFailure,
+} {
+    let golden_text: str = std.sys.Fs.read_text(case.golden)?
+    let golden: std.json.Value = std.json.Value.parse(golden_text)?
+    let expected_lines: Vec<str> = trace_lines(golden)?
+    if !golden_provenance_ok(golden) {
+        fail HarnessFailure {
+            message: "golden for '${case.name}' lacks pinned oracle provenance",
+        }
+    }
+    match golden_oracle_version(golden) {
+        .Some(recorded) => {
+            if recorded != oracle_version {
+                fail HarnessFailure {
+                    message: "oracle version '${oracle_version}' does not match golden for '${case.name}' ('${recorded}')",
+                }
+            }
+        },
+        .None => fail HarnessFailure {
+            message: "golden for '${case.name}' has no recorded oracle version",
+        },
+    }
+    let before: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+    let dir = std.r#test.TempDir.with_prefix("bloodot-oracle-verify")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let base: str = std.r#test.TempDir.path(dir)
+    let fixture_copy: str = std.path.join(base, "oracle-fixture")
+    copy_tree(case.fixture, fixture_copy)?
+    let _ = std.sys.Fs.copy_file(
+        ORACLE_DRIVER_PATH,
+        std.path.join(fixture_copy, "oracle_driver.gd"),
+    )?
+    let _ = std.sys.Fs.copy_file(
+        case.scenario,
+        std.path.join(fixture_copy, "oracle_scenario.json"),
+    )?
+    let oracle_trace_name: str = "oracle_trace.jsonl"
+    run_oracle(oracle_path, fixture_copy, oracle_trace_name, case.scene_override)?
+    let oracle_trace_path: str = std.path.join(fixture_copy, oracle_trace_name)
+    let oracle_trace: str = std.sys.Fs.read_text(oracle_trace_path)?
+    let expected_text: str = trace_lines_text(expected_lines)
+    if oracle_trace != expected_text {
+        fail HarnessFailure {
+            message: "oracle trace differs from checked-in golden for '${case.name}'",
+        }
+    }
+    let bloodot_trace: str = std.path.join(base, "bloodot_trace.jsonl")
+    let cache_dir: str = std.path.join(base, "cache")
+    let args: Vec<str> = Vec.new()
+    args.push("scenario")
+    args.push("--headless")
+    args.push("--path")
+    args.push(case.fixture.clone())
+    args.push("--scenario")
+    args.push(case.scenario.clone())
+    args.push("--cache-dir")
+    args.push(cache_dir)
+    args.push("--fixed-fps")
+    args.push("60")
+    args.push("--seed")
+    args.push("0")
+    args.push("--trace")
+    args.push(bloodot_trace.clone())
+    match case.scene_override {
+        .Some(override_scene) => {
+            args.push("--scene")
+            args.push(override_scene.clone())
+        },
+        .None => (),
+    }
+    let status: u8 = bloodot.runtime.run_cli(args.view_of())
+    if status != 0u8 {
+        fail HarnessFailure {
+            message: "bloodot exited with status ${status} for '${case.name}'",
+        }
+    }
+    let bloodot_trace_text: str = std.sys.Fs.read_text(bloodot_trace)?
+    if bloodot_trace_text != oracle_trace {
+        fail HarnessFailure {
+            message: "bloodot trace differs from oracle for '${case.name}'",
+        }
+    }
+    let after: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+    if !fixture_hashes_equal(before, after) {
+        fail HarnessFailure {
+            message: "fixture '${case.fixture}' changed while verifying '${case.name}'",
+        }
+    }
+    std.sys.Stdio.write_out("ok ${case.name}\n")?
+}
+
+priv fn verify_all(
+    oracle_path: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails {
+    std.sys.IoError,
+    std.json.Bad,
+    NotFound,
+    std.Malformed,
+    HarnessFailure,
+} {
+    let oracle_version: str = query_pinned_oracle_version(oracle_path)?
+    let cases: Vec<Case> = load_cases()?
+    let count: u64 = cases.len()
+    for case in cases {
+        verify_case(oracle_path, oracle_version, case)?
+    }
+    std.sys.Stdio.write_out(
+        "verified ${count} conformance cases against oracle ${oracle_version}\n",
+    )?
+}
+
+priv fn run_binary(
+    binary_path: str,
+    args: Vec<str>,
+) -> (u8, str, str) needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    let cmd: std.sys.Command = std.sys.command(binary_path)
+    for arg in args {
+        std.sys.arg(mut cmd, arg)
+    }
+    let output: std.sys.Output = std.sys.Process.run_status(cmd)?
+    let code: u8 = match output.status {
+        .Code { code } => code,
+        .Signal { number } => fail HarnessFailure {
+            message: "'${binary_path}' was killed by signal ${number}",
+        },
+        .Unknown => fail HarnessFailure {
+            message: "'${binary_path}' exited with unknown status",
+        },
+    }
+    (code, output.stdout, output.stderr)
+}
+
+priv fn verify_release_case(binary_path: str, case: Case) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails {
+    std.sys.IoError,
+    std.json.Bad,
+    std.Malformed,
+    NotFound,
+    HarnessFailure,
+} {
+    let golden_text: str = std.sys.Fs.read_text(case.golden)?
+    let golden: std.json.Value = std.json.Value.parse(golden_text)?
+    if !golden_provenance_ok(golden) {
+        fail HarnessFailure {
+            message: "golden for '${case.name}' lacks pinned oracle provenance",
+        }
+    }
+    let expected_lines: Vec<str> = trace_lines(golden)?
+    let expected_text: str = trace_lines_text(expected_lines)
+    let before: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+    let fixture_obj: std.json.Value = golden.get("fixture")?
+    let golden_files: std.json.Value = fixture_obj.get("files")?
+    if !golden_fixture_hashes_match(golden_files, before) {
+        fail HarnessFailure {
+            message: "fixture '${case.fixture}' does not match golden hashes for '${case.name}'",
+        }
+    }
+    let dir = std.r#test.TempDir.with_prefix("bloodot-release")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let base: str = std.r#test.TempDir.path(dir)
+    let cache_dir: str = std.path.join(base, "cache")
+    let trace_path: str = std.path.join(base, "trace.jsonl")
+    let args: Vec<str> = Vec.new()
+    args.push("scenario")
+    args.push("--headless")
+    args.push("--path")
+    args.push(case.fixture.clone())
+    args.push("--scenario")
+    args.push(case.scenario.clone())
+    args.push("--cache-dir")
+    args.push(cache_dir)
+    args.push("--fixed-fps")
+    args.push("60")
+    args.push("--seed")
+    args.push("0")
+    args.push("--trace")
+    args.push(trace_path.clone())
+    match case.scene_override {
+        .Some(override_scene) => {
+            args.push("--scene")
+            args.push(override_scene.clone())
+        },
+        .None => (),
+    }
+    let result = run_binary(binary_path, args)?
+    if result.0 != 0u8 {
+        fail HarnessFailure {
+            message: "release binary exited with status ${result.0} for '${case.name}': ${result.2}",
+        }
+    }
+    if result.1.len() != 0u64 {
+        fail HarnessFailure {
+            message: "release binary wrote unexpected standard output for '${case.name}'",
+        }
+    }
+    if result.2.len() != 0u64 {
+        fail HarnessFailure {
+            message: "release binary wrote standard error for '${case.name}': ${result.2}",
+        }
+    }
+    let actual_trace: str = std.sys.Fs.read_text(trace_path)?
+    if actual_trace != expected_text {
+        fail HarnessFailure {
+            message: "release binary trace differs from golden for '${case.name}'",
+        }
+    }
+    let after: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+    if !fixture_hashes_equal(before, after) {
+        fail HarnessFailure {
+            message: "fixture '${case.fixture}' changed during release verification of '${case.name}'",
+        }
+    }
+    std.sys.Stdio.write_out("ok release ${case.name}\n")?
+}
+
+priv fn verify_release_exit(
+    binary_path: str,
+    args: Vec<str>,
+    want_code: u8,
+    want_stderr_prefix: str,
+) needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    let result = run_binary(binary_path, args)?
+    if result.0 != want_code {
+        fail HarnessFailure {
+            message: "release binary exited with status ${result.0}, expected ${want_code} for failure probe: ${result.2}",
+        }
+    }
+    if result.1.len() != 0u64 {
+        fail HarnessFailure {
+            message: "release binary wrote unexpected standard output for failure probe",
+        }
+    }
+    if !result.2.starts_with(want_stderr_prefix) {
+        fail HarnessFailure {
+            message: "release binary failure probe stderr '${result.2}' did not start with '${want_stderr_prefix}'",
+        }
+    }
+}
+
+priv fn verify_release_exit_statuses(binary_path: str) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails {
+    std.sys.IoError,
+    HarnessFailure,
+} {
+    let hello_before: Vec<FixtureHash> = fixture_hashes("fixtures/hello")?
+    let unknown_args: Vec<str> = Vec.new()
+    unknown_args.push("run")
+    unknown_args.push("--headless")
+    unknown_args.push("--path")
+    unknown_args.push("fixtures/hello")
+    unknown_args.push("--nope")
+    verify_release_exit(
+        binary_path,
+        unknown_args,
+        2u8,
+        "bloodot: cli.unknown_option:",
+    )?
+
+    let display_args: Vec<str> = Vec.new()
+    display_args.push("run")
+    display_args.push("--headless")
+    display_args.push("--path")
+    display_args.push("fixtures/hello")
+    display_args.push("--windowed")
+    verify_release_exit(
+        binary_path,
+        display_args,
+        3u8,
+        "bloodot: cli.display_unsupported:",
+    )?
+
+    let dir = std.r#test.TempDir.with_prefix("bloodot-release-exit")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let missing_path: str = std.path.join(std.r#test.TempDir.path(dir), "missing-project")
+    let missing_args: Vec<str> = Vec.new()
+    missing_args.push("run")
+    missing_args.push("--headless")
+    missing_args.push("--path")
+    missing_args.push(missing_path)
+    verify_release_exit(
+        binary_path,
+        missing_args,
+        1u8,
+        "bloodot: project.settings_missing:",
+    )?
+    let hello_after: Vec<FixtureHash> = fixture_hashes("fixtures/hello")?
+    if !fixture_hashes_equal(hello_before, hello_after) {
+        fail HarnessFailure {
+            message: "fixture 'fixtures/hello' changed during release failure probes",
+        }
+    }
+    std.sys.Stdio.write_out("ok release exit-status-map\n")?
+}
+
+priv fn verify_release_all(
+    binary_path: str,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails {
+    std.sys.IoError,
+    std.json.Bad,
+    NotFound,
+    std.Malformed,
+    HarnessFailure,
+} {
+    let manifest_text: str = std.sys.Fs.read_text("metadata/provenance_manifest.json")?
+    if manifest_text != render_provenance()? {
+        fail HarnessFailure {
+            message: "metadata/provenance_manifest.json is stale; run --generate-provenance",
+        }
+    }
+    let cases: Vec<Case> = load_cases()?
+    let count: u64 = cases.len()
+    for case in cases {
+        verify_release_case(binary_path, case)?
+    }
+    verify_release_exit_statuses(binary_path)?
+    std.sys.Stdio.write_out(
+        "verified release ${binary_path} against ${count} conformance cases\n",
+    )?
+}
+
+priv fn execute(args: [str]) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        try {
+            std.sys.Stdio.write_out(REGENERATE_USAGE)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8,
+        }
+        return 0u8
+    }
+    if has_flag(args, "--generate-classdb") {
+        let api_path: str = match option_value(args, "--api-dump") {
+            .Some(value) => value,
+            .None => "metadata/godot_classdb_api.json",
+        }
+        let out_path: str = match option_value(args, "--out") {
+            .Some(value) => value,
+            .None => "core/classdb_generated.blood",
+        }
+        let provenance_path: str = match option_value(args, "--provenance") {
+            .Some(value) => value,
+            .None => "metadata/godot_classdb_provenance.json",
+        }
+        try {
+            generate_classdb(api_path, out_path, provenance_path)?
+            if out_path == "core/classdb_generated.blood"
+                && provenance_path == "metadata/godot_classdb_provenance.json"
+            {
+                generate_provenance("metadata/provenance_manifest.json")?
+            }
+            return 0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: I/O error while generating ClassDB descriptors")
+                return 1u8
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: malformed ClassDB API dump")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: ClassDB API dump is not valid UTF-8")
+                return 1u8
+            },
+            NotFound { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: malformed ClassDB API dump")
+                return 1u8
+            },
+        }
+    }
+    if has_flag(args, "--generate-surface") {
+        let manifest_path: str = match option_value(args, "--manifest") {
+            .Some(value) => value,
+            .None => "metadata/supported_surface.json",
+        }
+        let out_path: str = match option_value(args, "--out") {
+            .Some(value) => value,
+            .None => "core/surface_generated.blood",
+        }
+        let api_path: str = match option_value(args, "--api-dump") {
+            .Some(value) => value,
+            .None => "metadata/godot_classdb_api.json",
+        }
+        try {
+            generate_surface(manifest_path, api_path, out_path)?
+            return 0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: I/O error while generating supported-surface module")
+                return 1u8
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: malformed supported-surface or ClassDB metadata")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: supported-surface or ClassDB metadata is not valid UTF-8")
+                return 1u8
+            },
+            NotFound { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: malformed supported-surface or ClassDB metadata")
+                return 1u8
+            },
+        }
+    }
+    if has_flag(args, "--generate-provenance") {
+        let out_path: str = match option_value(args, "--out") {
+            .Some(value) => value,
+            .None => "metadata/provenance_manifest.json",
+        }
+        try {
+            generate_provenance(out_path)?
+            return 0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: I/O error while generating provenance manifest")
+                return 1u8
+            },
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: malformed JSON while generating provenance manifest")
+                return 1u8
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: a provenance input file is not valid UTF-8")
+                return 1u8
+            },
+            NotFound { .. } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: malformed provenance inputs")
+                return 1u8
+            },
+        }
+    }
+    let release_opt: Option<str> = option_value(args, "--verify-release")
+    match release_opt {
+        .Some(binary_path) => {
+            try {
+                verify_release_all(binary_path)?
+                0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: I/O error during release verification")
+                    1u8
+                },
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: malformed JSON during release verification")
+                    1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: a conformance input file is not valid UTF-8")
+                    1u8
+                },
+                NotFound { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: malformed conformance manifest, golden, or provenance manifest")
+                    1u8
+                },
+                HarnessFailure { message } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: ${message}")
+                    1u8
+                },
+            }
+        },
+        .None => {
+            let verify: bool = has_flag(args, "--verify")
+            let oracle_opt: Option<str> = option_value(args, "--oracle")
+            let .Some(oracle_path) = oracle_opt else {
+                try {
+                    std.sys.Stdio.write_out(REGENERATE_USAGE)?
+                } catch {
+                    std.sys.IoError { .. } => return 1u8,
+                }
+                return 2u8
+            }
+            try {
+                if verify {
+                    verify_all(oracle_path)?
+                } else {
+                    regenerate_all(oracle_path)?
+                }
+                0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: I/O error during oracle conformance")
+                    1u8
+                },
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: malformed JSON during oracle conformance")
+                    1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: a conformance input file is not valid UTF-8")
+                    1u8
+                },
+                NotFound { .. } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: malformed conformance manifest or golden")
+                    1u8
+                },
+                HarnessFailure { message } => {
+                    std.sys.Stdio.eprintln("bloodot-conformance: ${message}")
+                    1u8
+                },
+            }
+        },
+    }
+}

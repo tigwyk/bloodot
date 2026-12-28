@@ -1,0 +1,949 @@
+namespace bloodot.core
+
+/// One named property or metadata entry owned by an engine object.
+pub struct ObjectProperty {
+    pub name: str,
+    pub value: Variant,
+}
+
+/// One live signal connection on an engine object. `callable` indexes the ValueStore callable
+/// table; `flags` stores Godot's ConnectFlags bitfield (deferred=1, persist=2, one-shot=4,
+/// reference-counted=8, inherited=32).
+pub struct ObjectConnection {
+    pub signal: str,
+    pub callable: u64,
+    pub flags: i64,
+    priv reference_count: i64,
+}
+
+priv struct ObjectSlot {
+    generation: u32,
+    alive: bool,
+    class_name: str,
+    refcounted: bool,
+    references: u64,
+    weak_target: u64,
+    properties: Vec<ObjectProperty>,
+    metadata: Vec<ObjectProperty>,
+    node_id: Option<u64>,
+    node_path: Option<str>,
+    held: Vec<Variant>,
+    signals: Vec<str>,
+    connections: Vec<ObjectConnection>,
+    queued_for_deletion: bool,
+}
+
+/// Engine-owned object identity. Handles pack a slot index and generation; freed slots remain as
+/// tombstones so stale handles cannot access a replacement object. RefCounted slots track explicit
+/// retain/release counts and own references stored in their properties and metadata.
+pub struct ObjectStore {
+    priv slots: Vec<ObjectSlot>,
+}
+
+pub fn ObjectStore.new() -> ObjectStore {
+    ObjectStore { slots: Vec.new() }
+}
+
+const OBJECT_INDEX_MASK: u64 = 4294967295u64
+
+priv fn object_handle(index: u64, generation: u32) -> u64 {
+    (generation.to_u64() << 32u64) | (index + 1u64)
+}
+
+priv fn object_handle_index(handle: u64) -> Option<u64> {
+    if (handle >> 32u64) == 0u64 {
+        return .None
+    }
+    let low: u64 = handle & OBJECT_INDEX_MASK
+    if low == 0u64 {
+        return .None
+    }
+    .Some(low - 1u64)
+}
+
+priv fn object_slot_index(s: view ValueStore, handle: u64) -> Option<u64> {
+    let .Some(index) = object_handle_index(handle) else {
+        return .None
+    }
+    let slots: view Vec<ObjectSlot> = s.objects.slots
+    if index >= slots.len() {
+        return .None
+    }
+    let generation: u32 = (handle >> 32u64).to_u32()
+    if !slots[index].alive || slots[index].generation != generation {
+        return .None
+    }
+    .Some(index)
+}
+
+pub fn ValueStore.object_is_valid(s: view ValueStore, handle: u64) -> bool {
+    object_slot_index(s, handle) is .Some(_)
+}
+
+pub fn ValueStore.object_new(mut s: ValueStore, class_name: str, refcounted: bool) -> u64 {
+    let index: u64 = s.objects.slots.len()
+    let generation: u32 = 1u32
+    s.objects.slots.push(ObjectSlot {
+        generation,
+        alive: true,
+        class_name: class_name.clone(),
+        refcounted,
+        references: 0u64,
+        weak_target: 0u64,
+        properties: Vec.new(),
+        metadata: Vec.new(),
+        node_id: .None,
+        node_path: .None,
+        held: Vec.new(),
+        signals: Vec.new(),
+        connections: Vec.new(),
+        queued_for_deletion: false,
+    })
+    object_handle(index, generation)
+}
+
+/// Allocates an ObjectStore handle for a Node value held by the scene tree. The handle is not
+/// RefCounted; its `node_path` is the current trace-normalized tree path.
+pub fn ValueStore.object_new_node(mut s: ValueStore, class_name: str, path: str) -> u64 {
+    object_new_node_id(mut s, class_name, 0u64, .Some(path.clone()))
+}
+
+/// Allocates a Node handle bound to a stable scene node id and optional in-tree path. Detached
+/// nodes keep the id with no path so handles survive removal and reparenting.
+pub fn ValueStore.object_new_node_id(
+    mut s: ValueStore,
+    class_name: str,
+    node_id: u64,
+    path: Option<str>,
+) -> u64 {
+    let index: u64 = s.objects.slots.len()
+    let generation: u32 = 1u32
+    s.objects.slots.push(ObjectSlot {
+        generation,
+        alive: true,
+        class_name: class_name.clone(),
+        refcounted: false,
+        references: 0u64,
+        weak_target: 0u64,
+        properties: Vec.new(),
+        metadata: Vec.new(),
+        node_id: .Some(node_id),
+        node_path: match path {
+            .Some(text) => .Some(text.clone()),
+            .None => .None,
+        },
+        held: Vec.new(),
+        signals: Vec.new(),
+        connections: Vec.new(),
+        queued_for_deletion: false,
+    })
+    object_handle(index, generation)
+}
+
+pub fn ValueStore.object_new_weakref(mut s: ValueStore, target: u64) -> u64 {
+    let index: u64 = s.objects.slots.len()
+    let generation: u32 = 1u32
+    s.objects.slots.push(ObjectSlot {
+        generation,
+        alive: true,
+        class_name: "WeakRef",
+        refcounted: true,
+        references: 0u64,
+        weak_target: target,
+        properties: Vec.new(),
+        metadata: Vec.new(),
+        node_id: .None,
+        node_path: .None,
+        held: Vec.new(),
+        signals: Vec.new(),
+        connections: Vec.new(),
+        queued_for_deletion: false,
+    })
+    object_handle(index, generation)
+}
+
+pub fn ValueStore.object_is_node(s: view ValueStore, handle: u64) -> bool {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].node_id is .Some(_),
+        .None => false,
+    }
+}
+
+pub fn ValueStore.object_node_id(s: view ValueStore, handle: u64) -> Option<u64> {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].node_id,
+        .None => .None,
+    }
+}
+
+pub fn ValueStore.object_node_path(s: view ValueStore, handle: u64) -> Option<str> {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].node_path.clone(),
+        .None => .None,
+    }
+}
+
+pub fn ValueStore.object_set_node_path(mut s: ValueStore, handle: u64, path: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    s.objects.slots[index].node_path = .Some(path.clone())
+    true
+}
+
+pub fn ValueStore.object_clear_node_path(mut s: ValueStore, handle: u64) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    s.objects.slots[index].node_path = .None
+    true
+}
+
+/// Attaches a hidden reference owned by an ObjectStore slot. Used by PackedScene templates to
+/// keep referenced resources alive for the lifetime of the loaded scene resource.
+pub fn ValueStore.object_hold_value(mut s: ValueStore, handle: u64, value: Variant) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    let retained: Variant = value.clone()
+    retain_variant_objects(mut s, value, 0u64)
+    s.objects.slots[index].held.push(retained)
+    true
+}
+
+pub fn ValueStore.object_class_name(s: view ValueStore, handle: u64) -> Option<str> {
+    match object_slot_index(s, handle) {
+        .Some(index) => .Some(s.objects.slots[index].class_name.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ValueStore.object_is_refcounted(s: view ValueStore, handle: u64) -> bool {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].refcounted,
+        .None => false,
+    }
+}
+
+pub fn ValueStore.object_reference_count(s: view ValueStore, handle: u64) -> Option<u64> {
+    match object_slot_index(s, handle) {
+        .Some(index) => {
+            if s.objects.slots[index].refcounted {
+                .Some(s.objects.slots[index].references)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Retains one reference to a valid RefCounted object.
+pub fn ValueStore.object_retain(mut s: ValueStore, handle: u64) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if s.objects.slots[index].refcounted {
+        s.objects.slots[index].references += 1u64
+    }
+    true
+}
+
+/// Releases one reference. Returns true when the release freed the object.
+pub fn ValueStore.object_release(mut s: ValueStore, handle: u64) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if !s.objects.slots[index].refcounted {
+        return false
+    }
+    if s.objects.slots[index].references == 0u64 {
+        return false
+    }
+    s.objects.slots[index].references -= 1u64
+    if s.objects.slots[index].references == 0u64 {
+        object_free_slot(mut s, index)
+        return true
+    }
+    false
+}
+
+/// Frees a valid RefCounted object only when it currently has no references.
+pub fn ValueStore.object_free_if_unreferenced(mut s: ValueStore, handle: u64) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if !s.objects.slots[index].refcounted || s.objects.slots[index].references != 0u64 {
+        return false
+    }
+    object_free_slot(mut s, index)
+    true
+}
+
+/// Discards a staged object without releasing child references. Used to roll back failed loads.
+pub fn ValueStore.object_discard(mut s: ValueStore, handle: u64) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    let handle_value: u64 = object_handle(index, s.objects.slots[index].generation)
+    object_drop_signal_state(mut s, handle_value)
+    s.objects.slots[index].alive = false
+    s.objects.slots[index].properties.clear()
+    s.objects.slots[index].metadata.clear()
+    s.objects.slots[index].references = 0u64
+    s.objects.slots[index].weak_target = 0u64
+    s.objects.slots[index].node_id = .None
+    s.objects.slots[index].node_path = .None
+    s.objects.slots[index].held.clear()
+    s.objects.slots[index].signals.clear()
+    s.objects.slots[index].connections.clear()
+    s.objects.slots[index].queued_for_deletion = false
+    true
+}
+
+/// Marks a non-RefCounted object handle (Node handles) as freed and clears its connections.
+pub fn ValueStore.object_free_nonrefcounted(mut s: ValueStore, handle: u64) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if s.objects.slots[index].refcounted {
+        return false
+    }
+    object_free_slot(mut s, index)
+    true
+}
+
+pub fn ValueStore.object_set_queued_for_deletion(
+    mut s: ValueStore,
+    handle: u64,
+    queued: bool,
+) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    s.objects.slots[index].queued_for_deletion = queued
+    true
+}
+
+pub fn ValueStore.object_is_queued_for_deletion(s: view ValueStore, handle: u64) -> bool {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].queued_for_deletion,
+        .None => false,
+    }
+}
+
+pub fn ValueStore.object_has_user_signal(s: view ValueStore, handle: u64, name: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    signal_name_index(s.objects.slots[index].signals, name) is .Some(_)
+}
+
+pub fn ValueStore.object_add_user_signal(mut s: ValueStore, handle: u64, name: str) -> bool {
+    if name.len() == 0u64 {
+        return false
+    }
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if signal_name_index(s.objects.slots[index].signals, name) is .Some(_) {
+        return false
+    }
+    s.objects.slots[index].signals.push(name.clone())
+    true
+}
+
+pub fn ValueStore.object_remove_user_signal(mut s: ValueStore, handle: u64, name: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    let names: Vec<str> = s.objects.slots[index].signals.clone()
+    let kept_names: Vec<str> = Vec.new()
+    let removed: bool = false
+    for existing in names {
+        if existing == name {
+            removed = true
+        } else {
+            kept_names.push(existing.clone())
+        }
+    }
+    s.objects.slots[index].signals = kept_names
+    let conns: Vec<ObjectConnection> = s.objects.slots[index].connections.clone()
+    let kept_conns: Vec<ObjectConnection> = Vec.new()
+    for conn in conns {
+        if conn.signal != name {
+            kept_conns.push(conn.clone())
+        } else {
+            removed = true
+        }
+    }
+    s.objects.slots[index].connections = kept_conns
+    removed
+}
+
+pub fn ValueStore.object_has_signal(s: view ValueStore, handle: u64, name: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if signal_name_index(s.objects.slots[index].signals, name) is .Some(_) {
+        return true
+    }
+    let .Some(class_name) = ValueStore.object_class_name(s, handle) else {
+        return false
+    }
+    classdb_find_signal(class_name, name) is .Some(_)
+}
+
+/// Returns whether the object currently owns a signal slot for `name`: a declared user signal, or a
+/// built-in signal with at least one live connection. Godot emits `ERR_UNAVAILABLE` otherwise.
+pub fn ValueStore.object_has_signal_slot(s: view ValueStore, handle: u64, name: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if signal_name_index(s.objects.slots[index].signals, name) is .Some(_) {
+        return true
+    }
+    for conn in s.objects.slots[index].connections {
+        if conn.signal == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Connects `callable_id` to `signal`, returning Godot's Error code (0 OK, 31 invalid parameter).
+pub fn ValueStore.object_connect(
+    mut s: ValueStore,
+    handle: u64,
+    signal: str,
+    callable_id: u64,
+    flags: i64,
+) -> i64 {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return 31i64
+    }
+    let .Some(target) = ValueStore.callable_object(s, callable_id) else {
+        return 31i64
+    }
+    if !ValueStore.object_is_valid(s, target) {
+        return 31i64
+    }
+    if ValueStore.callable_has_binds(s, callable_id)
+        && !ValueStore.callable_is_valid(s, callable_id)
+    {
+        return 31i64
+    }
+    if !ValueStore.object_has_signal(s, handle, signal) {
+        return 31i64
+    }
+    let conns: Vec<ObjectConnection> = s.objects.slots[index].connections.clone()
+    let found: i64 = -1i64
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].signal == signal
+            && ValueStore.callable_same_base(s, conns[i].callable, callable_id)
+        {
+            found = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if found >= 0i64 {
+        if (flags & 8i64) != 0i64 {
+            s.objects.slots[index].connections[found.to_u64()].reference_count += 1i64
+            return 0i64
+        }
+        return 31i64
+    }
+    let reference_count: i64 = if (flags & 8i64) != 0i64 { 1i64 } else { 0i64 }
+    s.objects.slots[index].connections.push(ObjectConnection {
+        signal: signal.clone(),
+        callable: callable_id,
+        flags,
+        reference_count,
+    })
+    0i64
+}
+
+/// Disconnects the connection matching the callable's base object and method. Returns true when
+/// the connection was removed.
+pub fn ValueStore.object_disconnect(
+    mut s: ValueStore,
+    handle: u64,
+    signal: str,
+    callable_id: u64,
+) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if ValueStore.callable_object(s, callable_id) is .None {
+        return false
+    }
+    let conns: Vec<ObjectConnection> = s.objects.slots[index].connections.clone()
+    let found: i64 = -1i64
+    let i: u64 = 0u64
+    while i < conns.len() {
+        if conns[i].signal == signal
+            && ValueStore.callable_same_base(s, conns[i].callable, callable_id)
+        {
+            found = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if found < 0i64 {
+        return false
+    }
+    let pos: u64 = found.to_u64()
+    if conns[pos].reference_count > 0i64 {
+        let remaining: i64 = conns[pos].reference_count - 1i64
+        if remaining > 0i64 {
+            s.objects.slots[index].connections[pos].reference_count = remaining
+            return false
+        }
+    }
+    let kept: Vec<ObjectConnection> = Vec.new()
+    let j: u64 = 0u64
+    while j < conns.len() {
+        if j != pos {
+            kept.push(conns[j].clone())
+        }
+        j += 1u64
+    }
+    s.objects.slots[index].connections = kept
+    true
+}
+
+pub fn ValueStore.object_is_connected(
+    s: view ValueStore,
+    handle: u64,
+    signal: str,
+    callable_id: u64,
+) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if ValueStore.callable_object(s, callable_id) is .None {
+        return false
+    }
+    let conns: Vec<ObjectConnection> = s.objects.slots[index].connections.clone()
+    for conn in conns {
+        if conn.signal == signal
+            && ValueStore.callable_same_base(s, conn.callable, callable_id)
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ValueStore.object_has_connections(s: view ValueStore, handle: u64, signal: str) -> bool {
+    match object_slot_index(s, handle) {
+        .Some(index) => {
+            for conn in s.objects.slots[index].connections {
+                if conn.signal == signal {
+                    return true
+                }
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn ValueStore.object_signal_connections(
+    s: view ValueStore,
+    handle: u64,
+    signal: str,
+) -> Vec<ObjectConnection> {
+    let out: Vec<ObjectConnection> = Vec.new()
+    let .Some(index) = object_slot_index(s, handle) else {
+        return out
+    }
+    let conns: Vec<ObjectConnection> = s.objects.slots[index].connections.clone()
+    for conn in conns {
+        if conn.signal == signal {
+            out.push(conn.clone())
+        }
+    }
+    out
+}
+
+pub fn ValueStore.object_weak_target(s: view ValueStore, handle: u64) -> Option<u64> {
+    match object_slot_index(s, handle) {
+        .Some(index) => {
+            if s.objects.slots[index].class_name == "WeakRef" {
+                .Some(s.objects.slots[index].weak_target)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn ValueStore.object_weak_get_ref(s: view ValueStore, handle: u64) -> Variant {
+    match object_slot_index(s, handle) {
+        .Some(index) => {
+            let target: u64 = s.objects.slots[index].weak_target
+            if object_slot_index(s, target) is .Some(_) {
+                Variant.from_object(target)
+            } else {
+                Variant.nil()
+            }
+        },
+        .None => Variant.nil(),
+    }
+}
+
+priv fn owned_property_index(entries: view Vec<ObjectProperty>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn ValueStore.object_get_property(s: view ValueStore, handle: u64, name: str) -> Option<Variant> {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return .None
+    }
+    if name.starts_with("metadata/") {
+        let key: str = name[9u64..].clone()
+        let entries: view Vec<ObjectProperty> = s.objects.slots[index].metadata
+        match owned_property_index(entries, key) {
+            .Some(i) => .Some(entries[i].value.clone()),
+            .None => .None,
+        }
+    } else {
+        let entries: view Vec<ObjectProperty> = s.objects.slots[index].properties
+        match owned_property_index(entries, name) {
+            .Some(i) => .Some(entries[i].value.clone()),
+            .None => .None,
+        }
+    }
+}
+
+pub fn ValueStore.object_set_property(
+    mut s: ValueStore,
+    handle: u64,
+    name: str,
+    value: Variant,
+) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if name.starts_with("metadata/") {
+        let key: str = name[9u64..].clone()
+        if key.len() == 0u64 {
+            return false
+        }
+        return object_set_owned_entry(mut s, index, key, value, true)
+    }
+    object_set_owned_entry(mut s, index, name, value, false)
+}
+
+pub fn ValueStore.object_has_property(s: view ValueStore, handle: u64, name: str) -> bool {
+    match object_slot_index(s, handle) {
+        .Some(index) => {
+            if name.starts_with("metadata/") {
+                let key: str = name[9u64..].clone()
+                owned_property_index(s.objects.slots[index].metadata, key) is .Some(_)
+            } else {
+                owned_property_index(s.objects.slots[index].properties, name) is .Some(_)
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn ValueStore.object_property_entries(s: view ValueStore, handle: u64) -> Vec<ObjectProperty> {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].properties.clone(),
+        .None => Vec.new(),
+    }
+}
+
+pub fn ValueStore.object_get_meta(s: view ValueStore, handle: u64, key: str) -> Option<Variant> {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return .None
+    }
+    let entries: view Vec<ObjectProperty> = s.objects.slots[index].metadata
+    match owned_property_index(entries, key) {
+        .Some(i) => .Some(entries[i].value.clone()),
+        .None => .None,
+    }
+}
+
+pub fn ValueStore.object_has_meta(s: view ValueStore, handle: u64, key: str) -> bool {
+    match object_slot_index(s, handle) {
+        .Some(index) => owned_property_index(s.objects.slots[index].metadata, key) is .Some(_),
+        .None => false,
+    }
+}
+
+pub fn ValueStore.object_set_meta(
+    mut s: ValueStore,
+    handle: u64,
+    key: str,
+    value: Variant,
+) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if key.len() == 0u64 {
+        return false
+    }
+    object_set_owned_entry(mut s, index, key, value, true)
+}
+
+pub fn ValueStore.object_remove_meta(mut s: ValueStore, handle: u64, key: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    let entries: Vec<ObjectProperty> = s.objects.slots[index].metadata.clone()
+    let result: bool = false
+    let kept: Vec<ObjectProperty> = Vec.new()
+    for entry in entries {
+        if entry.name == key {
+            result = true
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    s.objects.slots[index].metadata = kept
+    result
+}
+
+pub fn ValueStore.object_meta_keys(s: view ValueStore, handle: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match object_slot_index(s, handle) {
+        .Some(index) => {
+            let entries: view Vec<ObjectProperty> = s.objects.slots[index].metadata
+            let i: u64 = 0u64
+            while i < entries.len() {
+                out.push(entries[i].name.clone())
+                i += 1u64
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn ValueStore.object_meta_entries(s: view ValueStore, handle: u64) -> Vec<ObjectProperty> {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].metadata.clone(),
+        .None => Vec.new(),
+    }
+}
+
+priv fn object_set_owned_entry(
+    mut s: ValueStore,
+    index: u64,
+    name: str,
+    value: Variant,
+    metadata: bool,
+) -> bool {
+    retain_variant_objects(mut s, value, 0u64)
+    let entries: Vec<ObjectProperty> = if metadata {
+        s.objects.slots[index].metadata.clone()
+    } else {
+        s.objects.slots[index].properties.clone()
+    }
+    let old_value: Option<Variant> = .None
+    let updated: Vec<ObjectProperty> = Vec.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            old_value = .Some(entries[i].value.clone())
+            updated.push(ObjectProperty { name: name.clone(), value: value.clone() })
+        } else {
+            updated.push(entries[i].clone())
+        }
+        i += 1u64
+    }
+    if old_value is .None {
+        updated.push(ObjectProperty { name: name.clone(), value: value.clone() })
+    }
+    if metadata {
+        s.objects.slots[index].metadata = updated
+    } else {
+        s.objects.slots[index].properties = updated
+    }
+    match old_value {
+        .Some(old) => {
+            release_variant_objects(mut s, old, 0u64)
+        },
+        .None => (),
+    }
+    true
+}
+
+priv fn signal_name_index(names: view Vec<str>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn object_drop_signal_state(mut s: ValueStore, freed: u64) {
+    let .Some(index) = object_slot_index(s, freed) else {
+        return
+    }
+    s.objects.slots[index].signals.clear()
+    s.objects.slots[index].connections.clear()
+    let i: u64 = 0u64
+    while i < s.objects.slots.len() {
+        if s.objects.slots[i].alive {
+            let conns: Vec<ObjectConnection> = s.objects.slots[i].connections.clone()
+            let kept: Vec<ObjectConnection> = Vec.new()
+            for conn in conns {
+                match ValueStore.callable_object(s, conn.callable) {
+                    .Some(target) => {
+                        if target != freed {
+                            kept.push(conn.clone())
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            s.objects.slots[i].connections = kept
+        }
+        i += 1u64
+    }
+}
+
+priv fn object_free_slot(mut s: ValueStore, index: u64) {
+    if index >= s.objects.slots.len() || !s.objects.slots[index].alive {
+        return
+    }
+    let handle_value: u64 = object_handle(index, s.objects.slots[index].generation)
+    object_drop_signal_state(mut s, handle_value)
+    let props: Vec<ObjectProperty> = s.objects.slots[index].properties.clone()
+    let metas: Vec<ObjectProperty> = s.objects.slots[index].metadata.clone()
+    let held: Vec<Variant> = s.objects.slots[index].held.clone()
+    s.objects.slots[index].alive = false
+    s.objects.slots[index].references = 0u64
+    s.objects.slots[index].weak_target = 0u64
+    s.objects.slots[index].node_id = .None
+    s.objects.slots[index].node_path = .None
+    s.objects.slots[index].properties.clear()
+    s.objects.slots[index].metadata.clear()
+    s.objects.slots[index].held.clear()
+    s.objects.slots[index].signals.clear()
+    s.objects.slots[index].connections.clear()
+    s.objects.slots[index].queued_for_deletion = false
+    for entry in props {
+        release_variant_objects(mut s, entry.value, 0u64)
+    }
+    for entry in metas {
+        release_variant_objects(mut s, entry.value, 0u64)
+    }
+    for value in held {
+        release_variant_objects(mut s, value, 0u64)
+    }
+}
+
+/// Retains every object referenced by `value`, including objects nested in containers.
+pub fn ValueStore.retain_value_objects(mut s: ValueStore, value: Variant) {
+    retain_variant_objects(mut s, value, 0u64)
+}
+
+/// Releases every object referenced by `value`, including objects nested in containers.
+pub fn ValueStore.release_value_objects(mut s: ValueStore, value: Variant) {
+    release_variant_objects(mut s, value, 0u64)
+}
+
+priv fn retain_variant_objects(mut s: ValueStore, value: Variant, depth: u64) {
+    if depth > 64u64 {
+        return
+    }
+    match value {
+        .Object { id } => {
+            let _ = s.object_retain(id)
+        },
+        .Array { id } => {
+            if id < s.arrays.len() {
+                let count: u64 = s.arrays[id].items.len()
+                let i: u64 = 0u64
+                while i < count {
+                    let item: Variant = s.arrays[id].items[i].clone()
+                    retain_variant_objects(mut s, item, depth + 1u64)
+                    i += 1u64
+                }
+            }
+        },
+        .Dictionary { id } => {
+            if id < s.dicts.len() {
+                let count: u64 = s.dicts[id].entries.len()
+                let i: u64 = 0u64
+                while i < count {
+                    let key: Variant = s.dicts[id].entries[i].key.clone()
+                    let item: Variant = s.dicts[id].entries[i].value.clone()
+                    retain_variant_objects(mut s, key, depth + 1u64)
+                    retain_variant_objects(mut s, item, depth + 1u64)
+                    i += 1u64
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Callable { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. } => (),
+        }
+}
+
+priv fn release_variant_objects(mut s: ValueStore, value: Variant, depth: u64) {
+    if depth > 64u64 {
+        return
+    }
+    match value {
+        .Object { id } => {
+            let _ = s.object_release(id)
+        },
+        .Array { id } => {
+            if id < s.arrays.len() {
+                let count: u64 = s.arrays[id].items.len()
+                let i: u64 = 0u64
+                while i < count {
+                    let item: Variant = s.arrays[id].items[i].clone()
+                    release_variant_objects(mut s, item, depth + 1u64)
+                    i += 1u64
+                }
+            }
+        },
+        .Dictionary { id } => {
+            if id < s.dicts.len() {
+                let count: u64 = s.dicts[id].entries.len()
+                let i: u64 = 0u64
+                while i < count {
+                    let key: Variant = s.dicts[id].entries[i].key.clone()
+                    let item: Variant = s.dicts[id].entries[i].value.clone()
+                    release_variant_objects(mut s, key, depth + 1u64)
+                    release_variant_objects(mut s, item, depth + 1u64)
+                    i += 1u64
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Callable { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. } => (),
+        }
+}

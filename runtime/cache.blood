@@ -1,0 +1,270 @@
+namespace bloodot.runtime
+
+/// Bloodot runtime version recorded in cache paths and envelope keys.
+pub const BLOODOT_VERSION: str = "0.1.0"
+const CACHE_SCHEMA: u64 = 1u64
+const CACHE_LAYOUT: str = "v1"
+
+/// Small parsed startup result cached by source content hash and runtime version.
+pub struct StartupCache {
+    pub project_name: str,
+    pub main_scene: str,
+    pub root_name: str,
+    pub root_class: str,
+}
+
+priv fn blake3_hex_str(text: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move raw)
+    std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+}
+
+priv fn digest_fields(fields: Vec<str>) -> str {
+    let material: str = ""
+    for field in fields {
+        material.push("${field.len()}:")
+        material.push(field)
+        material.push("\n")
+    }
+    blake3_hex_str(material)
+}
+
+pub fn default_cache_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.cache_dir() {
+        .Some(root) => .Some(join_path(root, "bloodot")),
+        .None => .None,
+    }
+}
+
+/// Resolves and validates the isolated Bloodot cache directory, rejecting paths inside the
+/// project tree so project files and Godot's editor cache are never touched.
+pub fn resolve_cache_dir(
+    override_path: Option<str>,
+    project_path: str,
+) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
+    let base: str = match override_path {
+        .Some(path) => path,
+        .None => match default_cache_dir() {
+            .Some(path) => path,
+            .None => fail bloodot.core.Fault.new(
+                "cache.dir_unavailable",
+                "OS cache directory is unavailable; pass --cache-dir <dir>",
+                .Project,
+            ),
+        },
+    }
+    let cleaned: str = trim_trailing_slash(base)
+    if cleaned.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "cache.dir_invalid",
+            "cache directory must not be empty",
+            .Cli,
+        )
+    }
+    let cache_canonical: str = canonical_path(cleaned)
+    let project_canonical: str = canonical_path(project_path)
+    if cache_canonical == project_canonical
+        || cache_canonical.starts_with("${project_canonical}/")
+    {
+        fail bloodot.core.Fault.new(
+            "cache.dir_invalid",
+            "cache directory must not be the project directory or inside it",
+            .Cli,
+        )
+    }
+    cleaned
+}
+
+pub fn cache_entry_path(cache_dir: str, kind: str, source_hash: str) -> str {
+    let layout_dir: str = join_path(cache_dir, CACHE_LAYOUT)
+    let version_dir: str = join_path(layout_dir, BLOODOT_VERSION)
+    join_path(version_dir, "${kind}-${source_hash}.json")
+}
+
+pub fn run_source_hash(selected_scene: str, settings_text: str, scene_text: str) -> str {
+    blake3_hex_str(
+        "${selected_scene.len()}:${selected_scene}\n${settings_text.len()}:${settings_text}\n${scene_text.len()}:${scene_text}",
+    )
+}
+
+pub fn scenario_source_hash(selected_scene: str, settings_text: str, scenario_text: str) -> str {
+    blake3_hex_str(
+        "${selected_scene.len()}:${selected_scene}\n${settings_text.len()}:${settings_text}\n${scenario_text.len()}:${scenario_text}",
+    )
+}
+
+priv fn cache_object_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            let i: u64 = 0u64
+            let count: u64 = std.num.min<u64>(keys.len(), values.len())
+            while i < count {
+                let key_text: str = keys.get(i).clone()
+                if key_text == key {
+                    return .Some(values.get(i).clone())
+                }
+                i += 1u64
+            }
+            .None
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => .None,
+    }
+}
+
+priv fn cache_string_field(obj: std.json.Value, key: str) -> Option<str> {
+    match cache_object_field(obj, key) {
+        .Some(value) => value.as_str(),
+        .None => .None,
+    }
+}
+
+priv fn parse_startup_envelope(
+    text: str,
+    kind: str,
+    require_root: bool,
+    source_hash: str,
+    expected_main_scene: str,
+) -> Option<StartupCache> {
+    let parsed: std.json.Value = match (try std.json.Value.parse(text)) {
+        .Ok(value) => value,
+        .Err(_) => return .None,
+    }
+    match parsed {
+        .Object { .. } => (),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => return .None,
+    }
+    let schema_ok: bool = match cache_object_field(parsed, "schema") {
+        .Some(value) => value.as_u64() == .Some(CACHE_SCHEMA),
+        .None => false,
+    }
+    if !schema_ok {
+        return .None
+    }
+    if cache_string_field(parsed, "runtime_version") != .Some(BLOODOT_VERSION.clone()) {
+        return .None
+    }
+    if cache_string_field(parsed, "kind") != .Some(kind.clone()) {
+        return .None
+    }
+    if cache_string_field(parsed, "source_hash") != .Some(source_hash.clone()) {
+        return .None
+    }
+    let payload: std.json.Value = match cache_object_field(parsed, "payload") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    match payload {
+        .Object { .. } => (),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => return .None,
+    }
+    let project_name: str = match cache_string_field(payload, "project_name") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let main_scene: str = match cache_string_field(payload, "main_scene") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let root_name: str = match cache_string_field(payload, "root_name") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let root_class: str = match cache_string_field(payload, "root_class") {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if main_scene != expected_main_scene {
+        return .None
+    }
+    if require_root && (root_name.len() == 0u64 || root_class.len() == 0u64) {
+        return .None
+    }
+    let digest: str = digest_fields([project_name.clone(), main_scene.clone(), root_name.clone(), root_class.clone()])
+    if cache_string_field(parsed, "payload_digest") != .Some(digest) {
+        return .None
+    }
+    .Some(StartupCache { project_name, main_scene, root_name, root_class })
+}
+
+/// Reads and validates a cache entry. Corrupt, incomplete, or mismatched entries are discarded.
+pub fn load_startup_cache(
+    cache_dir: str,
+    kind: str,
+    require_root: bool,
+    source_hash: str,
+    expected_main_scene: str,
+) -> Option<StartupCache> needs { std.sys.Fs } {
+    let path: str = cache_entry_path(cache_dir, kind, source_hash)
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(trace_text) = text else {
+        return .None
+    }
+    match parse_startup_envelope(trace_text, kind, require_root, source_hash, expected_main_scene) {
+        .Some(cached) => .Some(cached),
+        .None => {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => (),
+                .Err(_) => (),
+            }
+            .None
+        },
+    }
+}
+
+priv fn cache_json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for entry in entries {
+        keys.push(entry.0.clone())
+        values.push(entry.1.clone())
+    }
+    .Object { keys, values }
+}
+
+/// Atomically writes a validated cache envelope through a sibling temp file and rename.
+pub fn store_startup_cache(
+    cache_dir: str,
+    kind: str,
+    source_hash: str,
+    payload: StartupCache,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let payload_obj: std.json.Value = cache_json_object([
+        ("project_name", .Str { value: payload.project_name.clone() }),
+        ("main_scene", .Str { value: payload.main_scene.clone() }),
+        ("root_name", .Str { value: payload.root_name.clone() }),
+        ("root_class", .Str { value: payload.root_class.clone() }),
+    ])
+    let digest: str = digest_fields([
+        payload.project_name.clone(),
+        payload.main_scene.clone(),
+        payload.root_name.clone(),
+        payload.root_class.clone(),
+    ])
+    let envelope: std.json.Value = cache_json_object([
+        ("schema", std.json.Value.from_u64(CACHE_SCHEMA)),
+        ("runtime_version", .Str { value: BLOODOT_VERSION.clone() }),
+        ("kind", .Str { value: kind.clone() }),
+        ("source_hash", .Str { value: source_hash.clone() }),
+        ("payload_digest", .Str { value: digest }),
+        ("payload", payload_obj),
+    ])
+    let text: str = "${std.json.Value.encode(envelope)}\n"
+    let path: str = cache_entry_path(cache_dir, kind, source_hash)
+    let layout_dir: str = join_path(cache_dir, CACHE_LAYOUT)
+    let version_dir: str = join_path(layout_dir, BLOODOT_VERSION)
+    try {
+        std.sys.Fs.make_dir_all(version_dir)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "io.write_failed",
+            "could not write cache entry '$path'",
+            .Project,
+        ),
+    }
+}
