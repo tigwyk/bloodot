@@ -5,8 +5,11 @@ instantiates nested/instanced `PackedScene` trees with subresources, overrides, 
 unique names, and stored connections, starts a `SceneTree` with Godot-ordered enter/ready/exit/
 free lifecycles, process modes, pause state, priorities, and idle/physics frame phases, advances
 deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
-`Node2D`/`CanvasItem` composition and draw order, `Sprite2D` textured quad rendering with
-inherited texture filter/repeat, clipping, and pixel snapping, WAV/FLAC audio import and
+`Node2D`/`CanvasItem` composition and draw order, `Camera2D` framing and selection,
+`CanvasLayer` layer ordering/transforms/viewport following, `Sprite2D` textured quad rendering
+with inherited texture filter/repeat, clipping, and pixel snapping, root stretch
+framing/letterboxing for disabled/`canvas_items`/`viewport` modes and aspect policies,
+WAV/FLAC audio import and
 deterministic fixed-frame `AudioStreamPlayer` playback, and emits a versioned
 newline-delimited JSON trace.
 Godot value semantics are implemented over an explicit engine
@@ -23,9 +26,10 @@ Signals cover user declarations, connection flags, bound `Callable` arguments, e
 automatic disconnect on receiver free, and stored `.tscn` connections; Node lifecycle signals,
 SceneTree frame signals, `free`/`queue_free`, deferred calls, and frame flush points follow
 Godot's object lifetime and processing order. Frame captures render the root viewport to
-canonical RGBA8 PNG sidecars from project viewport dimensions, clear color, and transparent
-background settings, compare through exact-or-tolerance image policies, and enforce capture
-path safety without modifying project files. Windowed `run` opens one main window through Blood's
+canonical RGBA8 PNG sidecars from project stretch framing (mode/aspect/scale), resized root
+window dimensions, clear color, and transparent background settings, compare through
+exact-or-tolerance image policies, and enforce capture path safety without modifying project
+files. Windowed `run` opens one main window through Blood's
 `ui`/`gpu` desktop packages, honors project window settings and documented CLI overrides, uploads
 and presents the canonical root-viewport frame, handles close/quit and resize events, and exposes
 minimal `Window`/`DisplayServer` members through the same scenario reflection surface; headless
@@ -355,7 +359,13 @@ line applies. Stable codes in Stage 1:
   resolved window dimensions obey the same pixel cap), `display/window/size/mode` (`0..3`,
   default `0`; exclusive fullscreen `4` fails `project.setting_unsupported`), and boolean
   `display/window/size/resizable` (`true` default), `borderless` (`false` default), and
-  `always_on_top` (`false` default). The window title comes from `application/config/name`.
+  `always_on_top` (`false` default). Stretch settings are `display/window/stretch/mode`
+  (`"disabled"` default, `"canvas_items"`, `"viewport"`), `display/window/stretch/aspect`
+  (`"ignore"`, `"keep"` default, `"keep_width"`, `"keep_height"`, `"expand"`), and
+  `display/window/stretch/scale` (finite positive number, default `1.0`); invalid values report
+  `project.setting_invalid`, while explicit `display/window/stretch/scale_mode` reports
+  `project.setting_unsupported` because integer scaling is not supported. The window title comes
+  from `application/config/name`.
   Supported rendering settings are `rendering/environment/defaults/default_clear_color`,
   `rendering/viewport/transparent_background`,
   `rendering/textures/canvas_textures/default_texture_filter` (`0..3`, default `1` linear),
@@ -379,14 +389,16 @@ line applies. Stable codes in Stage 1:
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
   `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, `Sprite2D`,
-  `Timer`, and `AudioStreamPlayer`.
+  `Camera2D`, `CanvasLayer`, `Timer`, and `AudioStreamPlayer`.
   Supported audio stream properties and methods are listed under "Audio streams" below.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
   `process_priority`, `process_physics_priority`), `CanvasItem` visibility/modulate/ordering
   properties, the `Node2D` position/rotation/rotation_degrees/scale/skew and global transform
   properties, the `Sprite2D` texture/centered/offset/flip_h/flip_v/hframes/vframes/frame/
-  frame_coords/region_enabled/region_rect/region_filter_clip_enabled properties, the `Timer`
+  frame_coords/region_enabled/region_rect/region_filter_clip_enabled properties, the `Camera2D`
+  enabled/zoom/offset/anchor_mode/ignore_rotation properties, the `CanvasLayer` layer/visible/
+  offset/rotation/scale/transform/follow_viewport_enabled/follow_viewport_scale properties, the `Timer`
   wait_time/autostart/one_shot/paused/process_callback/ignore_time_scale properties, and the
   `AudioStreamPlayer` stream/volume_db/volume_linear/pitch_scale/playing/autoplay/stream_paused/
   bus/max_polyphony/mix_target/playback_type properties. Numeric and vector node values are
@@ -405,8 +417,8 @@ line applies. Stable codes in Stage 1:
   `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`,
   `scene.property_unsupported`, `scene.property_invalid`, `scene.unsupported`, `scene.malformed`)
   without producing a partial tree. Text Variant parsing accepts the documented constructors
-  (`Vector*`, `Color`, `NodePath`, `Array`, `Dictionary`, `Packed*Array`, `ExtResource`,
-  `SubResource`, and `Callable()` for the null callable). Stored connections attach to the
+  (`Vector*`, `Transform2D`, `Color`, `NodePath`, `Array`, `Dictionary`, `Packed*Array`,
+  `ExtResource`, `SubResource`, and `Callable()` for the null callable). Stored connections attach to the
   source node with their
   effective flags (`2 | declared | 32`), target node id, signal, method, binds, and unbinds.
 - Document sections: `ext_resource` declarations (`id`, `type`, `path`, optional `uid`) must
@@ -599,11 +611,11 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
-| `capture_frame` | `name` (safe file stem), optional `target` (`root` or `/root`) | Renders the root viewport from project presentation settings and emits `frame_captured` with `name`, `frame`, `target`, `width`, `height`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success |
+| `capture_frame` | `name` (safe file stem), optional `target` (`root` or `/root`) | Renders the root viewport from project presentation/stretch settings and current root window size, and emits `frame_captured` with the actual render-target `width` and `height`, `name`, `frame`, `target`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success |
 | `capture_audio` | `name` (safe file stem) | Emits `audio_captured` with `name`, `frame`, `sample_rate`, `channels: 2`, `sample_count`, and `format: "wav_pcm_s32le"` (no sample payload); with `--capture-dir`, writes the cumulative stereo 32-bit PCM WAV prefix `<name>.wav` atomically after success |
 
 Value conventions:
@@ -691,6 +703,34 @@ Value conventions:
   `get_scale`/`set_scale`, `get_skew`/`set_skew`, all five `get_global_*`/`set_global_*`
   pairs, `translate`, `global_translate`, `rotate`, `apply_scale`, `move_local_x`,
   `move_local_y`, `to_local`, and `to_global`.
+- `Camera2D` emits and reflects `enabled`, `zoom`, `offset`, `anchor_mode` (`0` fixed top-left,
+  `1` drag center), and `ignore_rotation`, plus matching getters/setters and
+  `make_current`/`is_current`. Entering the tree makes the first enabled camera current when the
+  viewport has no camera; `make_current` applies only to enabled in-tree cameras; disabling,
+  removing, or clearing the current camera assigns the next enabled camera in tree order, and
+  non-enabled cameras do not affect framing. Camera framing matches Godot's `get_camera_transform`:
+  screen size is the root viewport's visible content rect, zoom is reciprocal, drag-center adds
+  the rotated half-screen offset in zoomed coordinates, anchor mode top-left omits it, camera
+  offset combines in world space, and `ignore_rotation` suppresses the camera rotation.
+- `CanvasLayer` exposes/reflects `layer`, `visible`, `offset`, `rotation`, `scale`, `transform`,
+  `follow_viewport_enabled`, `follow_viewport_scale`, and matching getter/setter plus
+  `show`/`hide`/`get_final_transform` methods and `visibility_changed`. Layers render in ascending
+  `layer` order, then sibling index, around the root canvas (`layer 0`), with hidden layers and
+  their CanvasItem subtrees omitted; visibility changes propagate to direct CanvasItem children
+  and emit `visibility_changed`. `offset`/`rotation`/`scale` update the layer transform like
+  Godot (`set_rotation_and_scale` plus origin), `transform` preserves all three views, and
+  viewport-following layers compose the active camera canvas transform with the follow scale and
+  layer transform, pivot-scaling around the root render target's center in rendering and
+  reporting the same final transform from `get_final_transform`. Unsupported members such as
+  `custom_viewport` or `get_canvas` fail explicitly.
+- Root stretch framing supports `disabled`, `canvas_items`, and `viewport` modes with `ignore`,
+  `keep`, `keep_width`, `keep_height`, and `expand` aspects and a positive scale factor. Framing
+  computes Godot's screen size, viewport size override, final render size, content scale, and
+  stretch transform (including floor/clamp-to-2 behavior and transparent background), and applies
+  consistently to software rendering, canvas capture pixels, and trace capture dimensions.
+  Resizing the root `Window` (via `size` or `set_size`) recomputes the session framing and root
+  viewport immediately so captures under all modes/aspects track the new dimensions, and repeated
+  runs stay byte-identical.
 - `Sprite2D` matches Godot's frame/region geometry and rendering: properties `texture`,
   `centered`, `offset`, `flip_h`, `flip_v`, `hframes`, `vframes`, `frame`, `frame_coords`,
   `region_enabled`, `region_rect`, and `region_filter_clip_enabled` round-trip through
@@ -733,11 +773,14 @@ Value conventions:
   fail with `scenario.argument_invalid`.
 - `SceneTree` handles come from `Node.get_tree()` while inside the tree (otherwise null): the
   `paused` property and `set_pause`/`is_paused` methods control pause, `get_frame` returns the
-  current 1-based frame, `get_node_count` counts in-tree nodes plus the virtual root Window, and
+  current 1-based frame, `get_node_count` counts in-tree nodes plus the virtual root Window,
+  `get_root` returns the root `Window` (normalized as `{"object":"Window"}`), and
   `process_frame`/`physics_frame` signals emit at the start of the idle and physics phases in
-  oracle order. Process priority sorts ascending with ties broken by tree pre-order; process
-  modes resolve recursively with inherited root nodes defaulting to pausable, and `can_process`
-  is false outside the tree.
+  oracle order. Reading or writing the root `Window` `size` (or calling `set_size`) resizes the
+  active session and refreshes root viewport framing/capture dimensions under stretch settings.
+  Process priority sorts ascending with ties broken by tree pre-order; process modes resolve
+  recursively with inherited root nodes defaulting to pausable, and `can_process` is false
+  outside the tree.
 - Inherited `Object` reflection is also available on node targets: `is_class`, `has_method`,
   `get`/`set` for the node properties, `call`, `callv`, and `free`; in-tree node values render as
   `{"ref":"/root/..."}` and handles stay bound across renames, detaches, and reparents (detached
@@ -811,7 +854,7 @@ generation counters never appear.
 | --- | --- |
 | `run_started` | `mode` (`"headless"`) |
 | `project_loaded` | `project` (project name, `""` if unset), `main_scene` (effective `res://...` main scene, including a `--scene` override) |
-| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, or `"Timer"`) |
+| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"Timer"`, or `"AudioStreamPlayer"`) |
 | `frame_started` | `frame` (0-based) |
 | `frame_finished` | `frame` (same index as its start) |
 | `property_read` | `target`, `property`, `value` (normalized value) |
@@ -830,14 +873,16 @@ safe integer range render as integers. Finite non-integral floats are rendered d
 as fixed-point JSON numbers rounded to at most 18 decimal places (ties to even, trailing zeros
 trimmed while keeping one fractional digit), matching the oracle's normalized output for f32
 and f64 values. Godot-specific values use wrapper objects: `StringName`
-as `{"string_name":"..."}`, `NodePath` as `{"node_path":"..."}`, vectors and colors as
+as `{"string_name":"..."}`, `NodePath` as `{"node_path":"..."}`, `Transform2D` as
+`{"transform2d":[xx,xy,yx,yy,ox,oy]}`, vectors and colors as
 `{"vector2":[x,y]}`-style arrays, typed arrays as
 `{"typed_array":{"type":"...","value":[...]}}`, typed dictionaries as
 `{"typed_dictionary":{"key_type":"...","value_type":"...","entries":[[k,v],...]}}`, dictionaries
 with non-string keys as `{"dictionary":[[k,v],...]}`, packed arrays as
 `{"packed_byte_array":[...]}` and sibling `packed_*_array` shapes, and objects as
-`{"object":"<Class>"}` (for example `ConfigFile`, `Resource`, `Gradient`, `PackedScene`, or
-`WeakRef`), while references to freed objects and tombstones render as `null`. Untyped arrays
+`{"object":"<Class>"}` (for example `ConfigFile`, `Resource`, `Gradient`, `PackedScene`,
+`WeakRef`, or the root `Window`), while references to freed objects and tombstones render as
+`null`. Untyped arrays
 and string-keyed dictionaries use plain JSON arrays and objects in insertion order. `run` emits
 one `frame_started`/`frame_finished` pair per `--quit-after` frame and ends with `run_finished`
 carrying the advanced frame count; `scenario` emits its step events between `project_loaded` and
@@ -942,6 +987,23 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   rounding); `canvasitem-pixel-snap.json` exercises transform and vertex snapping on rotated,
   skewed, fractional, and textured sprites (also `max_channel_delta` 1,
   `max_mismatch_ratio` 0.005).
+- `fixtures/camera2d` covers `Camera2D` framing and selection against the pinned oracle:
+  `camera2d.json` exercises default, zoom/offset/anchor, rotated, and ignore-rotation captures,
+  property/method round-trips, current-camera selection across enable/disable/`make_current`
+  and fallback, follow-viewport `CanvasLayer.get_final_transform`, and unsupported-member
+  diagnostics.
+- `fixtures/canvaslayer` covers `CanvasLayer` against the pinned oracle: `canvaslayer.json`
+  exercises layers above/below the root canvas and reordering, `visible`/`show`/`hide` and
+  `visibility_changed`, `offset`/`rotation`/`scale`/`transform` round-trips, follow-viewport
+  scale transform/capture, and unsupported-member diagnostics.
+- `fixtures/stretch-disabled`, `fixtures/stretch-ignore`, `fixtures/stretch-keep`,
+  `fixtures/stretch-keep-width`, `fixtures/stretch-keep-height`, `fixtures/stretch-expand`, and
+  `fixtures/stretch-viewport` cover every root stretch mode and aspect (plus scale factors) in
+  `stretch-disabled.json`, `stretch-ignore.json`, `stretch-keep.json`, `stretch-keep-width.json`,
+  `stretch-keep-height.json`, `stretch-expand.json`, and `stretch-viewport.json`. Each scenario
+  captures the initial frame, resizes the root `Window` to wide and tall dimensions, and
+  verifies root size snapshots, render dimensions, and pixel output; `stretch-keep.json` also
+  resizes through `Window.set_size`.
 - `fixtures/audio`, `fixtures/audio-flac`, and `fixtures/audio-bad` cover audio conformance. The
   oracle-compared scenarios are `audio-streams.json` (resource/player property and method
   reflection, `finished` watch, and silent audio capture), `audio-capture.json` (44.1 kHz
@@ -967,7 +1029,8 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   emit `probe` and `signal_emitted` events at real engine lifecycle/phase points. The driver's
   JSON writer normalizes finite non-integral floats identically to Bloodot (fixed 18-decimal
   rounding with trailing-zero trimming). For capture scenarios it accepts `--capture-dir`;
-  `capture_frame` reads the root viewport texture and saves PNG sidecars, while `capture_audio`
+  `capture_frame` reads the root viewport texture and saves PNG sidecars (reporting the actual
+  image dimensions after root resize/stretch), while `capture_audio`
   records `audio_captured` metadata and the harness extracts the canonical WAV prefix from the
   movie writer's `movie.wav` (with `--write-movie`). It loads WAV resources via
   `AudioStreamWAV.load_from_file`, restricts audio properties/methods to the supported surface,
@@ -1018,7 +1081,7 @@ trace, and capture paths, then requires the oracle version to match the golden, 
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-  `ok <case>` line per case and a summary such as `verified 45 conformance cases against oracle
+  `ok <case>` line per case and a summary such as `verified 58 conformance cases against oracle
   4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
@@ -1037,19 +1100,23 @@ require `.Process`; release verification is the offline `--verify-release` comma
   API dump and refreshes `metadata/provenance_manifest.json` when using the default paths.
 - `metadata/supported_surface.json` is the checked-in supported-surface manifest. It links each
   supported class and member to conformance or metadata evidence and records supported
-  built-ins (`Callable`), formats, and flags (`headless`, `timers`, `node2d-state`,
+  built-ins (`Callable`, `Transform2D`), formats, and flags (`headless`, `timers`, `node2d-state`,
   `deterministic-runs`, `canvasitem-composition`, `canvasitem-clipping`,
-  `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `audio-streams`, `audio-capture`,
+  `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `camera2d-framing`,
+  `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-streams`, `audio-capture`,
   `audio-import`, `audio-determinism`, and the earlier surface flags). Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
-  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, `DisplayServer`,
+  `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`, `SceneTree`,
+  `Viewport`, `Window`, `DisplayServer`,
   `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every
   supported class's ancestors are also required to be present in the manifest. Audio formats
   are `wav_source`, `flac_source`, `audio_import_sidecar`, and `audio_import_cache`; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
-  `AudioStreamWAV.load_from_file`, and `AudioStream.can_be_sampled` are reported as
-  unsupported. `Window` exposes size, position, mode, title, visibility, borderless, always-on-top,
-  unresizable, current-screen, focus, centering, attention, and window-id members;
+  `AudioStreamWAV.load_from_file`, `Camera2D.limit_enabled`, `Camera2D.get_limit`,
+  `CanvasLayer.custom_viewport`, `CanvasLayer.get_canvas`, and `AudioStream.can_be_sampled` are
+  reported as unsupported. `SceneTree.get_root` and root `Window` size resizing expose root
+  viewport framing; `Window` also exposes size, position, mode, title, visibility, borderless,
+  always-on-top, unresizable, current-screen, focus, centering, attention, and window-id members;
   `DisplayServer` exposes the deterministic headless screen/window metadata and control methods
   (`get_name`, `has_feature`, screen queries, window size/position/mode/title/focus/can-draw/
   attention), while unsupported members such as `screen_get_usable_rect` fail with

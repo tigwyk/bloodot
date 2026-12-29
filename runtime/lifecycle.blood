@@ -129,7 +129,11 @@ priv fn replace_node_in_subtree(
 /// Installs updated node fields into the in-tree or detached tree, preserving parent/children.
 priv fn install_node_update(mut state: Execution, updated: view bloodot.scene.Node) -> bool {
     if state.loaded && state.tree.find_node_by_id(updated.id) is .Some(_) {
-        return state.tree.update_node(updated.id, updated)
+        let changed: bool = state.tree.update_node(updated.id, updated)
+        if changed {
+            sync_current_camera(mut state)
+        }
+        return changed
     }
     let entries: Vec<DetachedNode> = state.detached_nodes.clone()
     let kept: Vec<DetachedNode> = Vec.new()
@@ -156,6 +160,60 @@ priv fn install_node_update(mut state: Execution, updated: view bloodot.scene.No
         true
     } else {
         false
+    }
+}
+
+/// Reconciles the active Camera2D with Godot's enable/disable and tree-membership rules.
+pub fn sync_current_camera(mut state: Execution) {
+    if state.loaded {
+        match state.current_camera {
+            .Some(id) => {
+                match state.tree.find_node_by_id(id) {
+                    .Some(node) => {
+                        if bloodot.core.surface_class_inherits(node.class, "Camera2D")
+                            && node.camera_enabled
+                        {
+                            return
+                        }
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        let ids: Vec<u64> = state.tree.node_ids_preorder()
+        for id in ids {
+            match state.tree.find_node_by_id(id) {
+                .Some(node) => {
+                    if bloodot.core.surface_class_inherits(node.class, "Camera2D")
+                        && node.camera_enabled
+                    {
+                        state.current_camera = .Some(id)
+                        return
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    state.current_camera = .None
+}
+
+/// Returns the active camera's root canvas transform, or identity when no camera is current.
+pub fn state_camera_transform(state: view Execution) -> bloodot.scene.Transform2DMat {
+    match state.current_camera {
+        .Some(id) => {
+            match state.tree.find_node_by_id(id) {
+                .Some(node) => bloodot.scene.camera2d_canvas_transform(
+                    node,
+                    node2d_parent_matrix(state, node),
+                    state.viewport.content_width,
+                    state.viewport.content_height,
+                ),
+                .None => bloodot.scene.transform2d_identity(),
+            }
+        },
+        .None => bloodot.scene.transform2d_identity(),
     }
 }
 
@@ -218,6 +276,9 @@ priv fn canvas_parent_visible(state: view Execution, node_id: u64, node: view bl
     let .Some(parent) = state.tree.find_node_by_id(parent_id) else {
         return true
     }
+    if bloodot.core.surface_class_inherits(parent.class, "CanvasLayer") {
+        return parent.visible
+    }
     if !bloodot.core.surface_class_inherits(parent.class, "CanvasItem") {
         return true
     }
@@ -278,9 +339,15 @@ priv fn set_node_visible(
     if node.visible == value {
         return false
     }
-    let parent_visible: bool = canvas_parent_visible(state, node_id, node)
     let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
     updated.visible = value
+    if bloodot.core.surface_class_inherits(node.class, "CanvasLayer") {
+        let _ = install_node_update(mut state, updated)
+        emit_node_signal_ensured(mut state, node_id, "visibility_changed", Vec.new())?
+        propagate_canvas_children(mut state, node_id, value)?
+        return true
+    }
+    let parent_visible: bool = canvas_parent_visible(state, node_id, node)
     let _ = install_node_update(mut state, updated)
     if !parent_visible {
         emit_node_signal_ensured(mut state, node_id, "visibility_changed", Vec.new())?
@@ -434,24 +501,85 @@ priv fn clone_canvas_node(source: view CanvasNode) -> CanvasNode {
     }
 }
 
-priv fn collect_plain_canvas_roots(
-    plain: view bloodot.scene.Node,
+priv struct CanvasBucket {
+    layer_node: Option<bloodot.scene.Node>,
+    layer: i64,
+    sublayer: i64,
+    sequence: u64,
+    roots: Vec<CanvasNode>,
+}
+
+priv struct CanvasCollector {
+    buckets: Vec<CanvasBucket>,
+    next_sequence: u64,
     default_filter: i64,
     default_repeat: i64,
-    mut roots: Vec<CanvasNode>,
+}
+
+priv fn canvas_collector_new(default_filter: i64, default_repeat: i64) -> CanvasCollector {
+    let buckets: Vec<CanvasBucket> = Vec.new()
+    buckets.push(CanvasBucket {
+        layer_node: .None,
+        layer: 0i64,
+        sublayer: 0i64,
+        sequence: 0u64,
+        roots: Vec.new(),
+    })
+    CanvasCollector {
+        buckets,
+        next_sequence: 1u64,
+        default_filter,
+        default_repeat,
+    }
+}
+
+priv fn add_layer_bucket(
+    mut collector: CanvasCollector,
+    node: view bloodot.scene.Node,
+    sublayer: i64,
+) -> u64 {
+    let index: u64 = collector.buckets.len()
+    let sequence: u64 = collector.next_sequence
+    collector.next_sequence += 1u64
+    collector.buckets.push(CanvasBucket {
+        layer_node: .Some(bloodot.scene.Node.duplicate(node)),
+        layer: node.layer,
+        sublayer,
+        sequence,
+        roots: Vec.new(),
+    })
+    index
+}
+
+priv fn collect_children_into_bucket(
+    parent: view bloodot.scene.Node,
+    layer_visible: Option<bool>,
+    mut collector: CanvasCollector,
+    bucket_index: u64,
 ) {
-    for child in plain.children {
+    let child_index: i64 = 0i64
+    for child in parent.children {
         if bloodot.core.surface_class_inherits(child.class, "CanvasItem") {
-            let _ = add_root_canvas_node(
+            let parent_visible: bool = match layer_visible {
+                .Some(value) => value,
+                .None => true,
+            }
+            let child_visible: bool = parent_visible && child.visible
+            add_root_to_bucket(
                 child,
-                child.visible,
-                default_filter,
-                default_repeat,
-                mut roots,
+                child_visible,
+                collector.default_filter,
+                collector.default_repeat,
+                mut collector,
+                bucket_index,
             )
+        } else if bloodot.core.surface_class_inherits(child.class, "CanvasLayer") {
+            let nested: u64 = add_layer_bucket(mut collector, child, child_index)
+            collect_children_into_bucket(child, .Some(child.visible), mut collector, nested)
         } else {
-            collect_plain_canvas_roots(child, default_filter, default_repeat, mut roots)
+            collect_children_into_bucket(child, .None, mut collector, bucket_index)
         }
+        child_index += 1i64
     }
 }
 
@@ -460,25 +588,26 @@ priv fn build_canvas_node(
     visible_in_tree: bool,
     parent_filter: i64,
     parent_repeat: i64,
-    default_filter: i64,
-    default_repeat: i64,
-    mut roots: Vec<CanvasNode>,
+    mut collector: CanvasCollector,
+    bucket_index: u64,
 ) -> CanvasNode {
     let filter: i64 = resolve_canvas_filter(node.texture_filter, parent_filter)
     let repeat: i64 = resolve_canvas_repeat(node.texture_repeat, parent_repeat)
     let copy: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
     copy.children = Vec.new()
     let children: Vec<CanvasNode> = Vec.new()
+    let child_index: i64 = 0i64
     for child in node.children {
         if bloodot.core.surface_class_inherits(child.class, "CanvasItem") {
             let child_visible: bool = visible_in_tree && child.visible
             if child.top_level {
-                let _ = add_root_canvas_node(
+                add_root_to_bucket(
                     child,
                     child_visible,
-                    default_filter,
-                    default_repeat,
-                    mut roots,
+                    collector.default_filter,
+                    collector.default_repeat,
+                    mut collector,
+                    bucket_index,
                 )
             } else {
                 let built: CanvasNode = build_canvas_node(
@@ -486,63 +615,75 @@ priv fn build_canvas_node(
                     child_visible,
                     filter,
                     repeat,
-                    default_filter,
-                    default_repeat,
-                    mut roots,
+                    mut collector,
+                    bucket_index,
                 )
                 children.push(built)
             }
+        } else if bloodot.core.surface_class_inherits(child.class, "CanvasLayer") {
+            let nested: u64 = add_layer_bucket(mut collector, child, child_index)
+            collect_children_into_bucket(child, .Some(child.visible), mut collector, nested)
         } else {
-            collect_plain_canvas_roots(child, default_filter, default_repeat, mut roots)
+            collect_children_into_bucket(child, .None, mut collector, bucket_index)
         }
+        child_index += 1i64
     }
     CanvasNode { node: copy, children, visible_in_tree, filter, repeat }
 }
 
-priv fn add_root_canvas_node(
+priv fn add_root_to_bucket(
     node: view bloodot.scene.Node,
     visible_in_tree: bool,
     default_filter: i64,
     default_repeat: i64,
-    mut roots: Vec<CanvasNode>,
-) -> u64 {
-    let index: u64 = roots.len()
-    roots.push(placeholder_canvas_node())
+    mut collector: CanvasCollector,
+    bucket_index: u64,
+) {
+    let index: u64 = collector.buckets[bucket_index].roots.len()
+    collector.buckets[bucket_index].roots.push(placeholder_canvas_node())
     let built: CanvasNode = build_canvas_node(
         node,
         visible_in_tree,
         default_filter,
         default_repeat,
-        default_filter,
-        default_repeat,
-        mut roots,
+        mut collector,
+        bucket_index,
     )
-    roots[index] = built
-    index
+    collector.buckets[bucket_index].roots[index] = built
 }
 
-priv fn build_canvas_roots(state: view Execution) -> Vec<CanvasNode> {
-    let roots: Vec<CanvasNode> = Vec.new()
+priv fn build_canvas_buckets(state: view Execution) -> Vec<CanvasBucket> {
+    let collector: CanvasCollector = canvas_collector_new(
+        state.viewport.default_texture_filter,
+        state.viewport.default_texture_repeat,
+    )
     if !state.loaded {
-        return roots
+        return Vec.new()
     }
     let .Some(scene_root) = state.tree.find_node_by_id(state.tree.root_id()) else {
-        return roots
+        return Vec.new()
     }
-    let default_filter: i64 = state.viewport.default_texture_filter
-    let default_repeat: i64 = state.viewport.default_texture_repeat
-    if bloodot.core.surface_class_inherits(scene_root.class, "CanvasItem") {
-        let _ = add_root_canvas_node(
+    if bloodot.core.surface_class_inherits(scene_root.class, "CanvasLayer") {
+        let bucket: u64 = add_layer_bucket(mut collector, scene_root, 0i64)
+        collect_children_into_bucket(
+            scene_root,
+            .Some(scene_root.visible),
+            mut collector,
+            bucket,
+        )
+    } else if bloodot.core.surface_class_inherits(scene_root.class, "CanvasItem") {
+        add_root_to_bucket(
             scene_root,
             scene_root.visible,
-            default_filter,
-            default_repeat,
-            mut roots,
+            collector.default_filter,
+            collector.default_repeat,
+            mut collector,
+            0u64,
         )
     } else {
-        collect_plain_canvas_roots(scene_root, default_filter, default_repeat, mut roots)
+        collect_children_into_bucket(scene_root, .None, mut collector, 0u64)
     }
-    roots
+    collector.buckets
 }
 
 priv fn canvas_color_mul(a: bloodot.core.Color, b: bloodot.core.Color) -> bloodot.core.Color {
@@ -1013,6 +1154,56 @@ priv fn sort_draw_entries(mut entries: Vec<DrawEntry>) {
     })
 }
 
+priv fn sort_canvas_buckets(mut buckets: Vec<CanvasBucket>) {
+    buckets.sort_by(|a: CanvasBucket, b: CanvasBucket| -> std.Ordering {
+        let layer_order: std.Ordering = a.layer.cmp(b.layer)
+        let sublayer_order: std.Ordering = layer_order.then(a.sublayer.cmp(b.sublayer))
+        sublayer_order.then(a.sequence.cmp(b.sequence))
+    })
+}
+
+priv fn pivot_scale_transform(
+    base: bloodot.scene.Transform2DMat,
+    center_x: f32,
+    center_y: f32,
+    scale: f32,
+) -> bloodot.scene.Transform2DMat {
+    if scale == 1.0f32 {
+        return base
+    }
+    let forward: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        center_x,
+        center_y,
+    )
+    let backward: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
+        1.0f32,
+        0.0f32,
+        0.0f32,
+        1.0f32,
+        -center_x,
+        -center_y,
+    )
+    let scale_matrix: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
+        scale,
+        0.0f32,
+        0.0f32,
+        scale,
+        0.0f32,
+        0.0f32,
+    )
+    bloodot.scene.transform2d_mul(
+        forward,
+        bloodot.scene.transform2d_mul(
+            scale_matrix,
+            bloodot.scene.transform2d_mul(backward, base),
+        ),
+    )
+}
+
 /// Collects CanvasItem scene draw commands in Godot composition and draw order.
 pub fn scene_render_draws(state: view Execution) -> Vec<bloodot.presentation.SceneQuadDraw> {
     let draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
@@ -1023,20 +1214,60 @@ pub fn scene_render_draws(state: view Execution) -> Vec<bloodot.presentation.Sce
         snap_transforms: state.viewport.snap_2d_transforms_to_pixel,
         snap_vertices: state.viewport.snap_2d_vertices_to_pixel,
     }
-    let roots: Vec<CanvasNode> = build_canvas_roots(state)
+    let buckets: Vec<CanvasBucket> = build_canvas_buckets(state)
+    sort_canvas_buckets(mut buckets)
+    let stretch: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
+        state.viewport.stretch.xx,
+        state.viewport.stretch.xy,
+        state.viewport.stretch.yx,
+        state.viewport.stretch.yy,
+        state.viewport.stretch.ox,
+        state.viewport.stretch.oy,
+    )
+    let camera_xform: bloodot.scene.Transform2DMat = state_camera_transform(state)
+    let render_center_x: f32 = state.viewport.width.to_f32() * 0.5f32
+    let render_center_y: f32 = state.viewport.height.to_f32() * 0.5f32
     let entries: Vec<DrawEntry> = Vec.new()
-    for root in roots {
-        cull_canvas_node(
-            state,
-            root,
-            bloodot.scene.transform2d_identity(),
-            bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
-            0i64,
-            cfg,
-            mut entries,
-        )
+    for bucket in buckets {
+        let base: bloodot.scene.Transform2DMat = match bucket.layer_node.clone() {
+            .None => bloodot.scene.transform2d_mul(stretch, camera_xform),
+            .Some(layer_node) => {
+                if layer_node.layer_follow_viewport_enabled {
+                    let combined: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(
+                        stretch,
+                        bloodot.scene.transform2d_mul(
+                            camera_xform,
+                            layer_node.layer_transform,
+                        ),
+                    )
+                    pivot_scale_transform(
+                        combined,
+                        render_center_x,
+                        render_center_y,
+                        layer_node.layer_follow_viewport_scale.to_f32(),
+                    )
+                } else {
+                    bloodot.scene.transform2d_mul(stretch, layer_node.layer_transform)
+                }
+            },
+        }
+        let bucket_entries: Vec<DrawEntry> = Vec.new()
+        for root in bucket.roots {
+            cull_canvas_node(
+                state,
+                root,
+                base,
+                bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
+                0i64,
+                cfg,
+                mut bucket_entries,
+            )
+        }
+        sort_draw_entries(mut bucket_entries)
+        for entry in bucket_entries {
+            entries.push(entry.clone())
+        }
     }
-    sort_draw_entries(mut entries)
     entries_to_scene_draws(entries)
 }
 
@@ -1479,6 +1710,7 @@ priv fn start_tree_lifecycle(mut state: Execution) fails { bloodot.core.Fault } 
     emit_enter_subtree(mut state, root, .None)?
     emit_ready_subtree(mut state, root)?
     emit_tree_signal(mut state, "tree_changed", Vec.new())?
+    sync_current_camera(mut state)
 }
 
 priv fn emit_exit_pre_subtree(
@@ -1579,6 +1811,7 @@ priv fn detach_node_with_lifecycle(
     let cleaned: bloodot.scene.Node = clean_owners_outside_subtree(detached, ids)
     emit_exit_post_subtree(mut state, cleaned)?
     state.detached_nodes.push(DetachedNode { id: cleaned.id, node: cleaned.clone() })
+    sync_current_camera(mut state)
     .Some(cleaned)
 }
 
@@ -1663,6 +1896,7 @@ priv fn attach_node_with_lifecycle(
     let parent_state: NodeState = node_state_value(state, parent_id)
     emit_enter_ready_subtree(mut state, attached, .Some(parent_id), parent_state.ready_notified)?
     emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
+    sync_current_camera(mut state)
     .Some(attached)
 }
 

@@ -395,6 +395,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Sprite2D.new()
 			return null
+		if cls_name == "Camera2D":
+			if into != null:
+				_vars[str(into)] = Camera2D.new()
+			return null
+		if cls_name == "CanvasLayer":
+			if into != null:
+				_vars[str(into)] = CanvasLayer.new()
+			return null
 		if cls_name == "Timer":
 			if into != null:
 				_vars[str(into)] = Timer.new()
@@ -1338,7 +1346,31 @@ func _node2d_property_kind(prop: String) -> String:
 
 
 func _is_node2d_cls(cls_name: String) -> bool:
-	return cls_name == "Node2D" or cls_name == "Sprite2D"
+	return cls_name == "Node2D" or cls_name == "Sprite2D" or cls_name == "Camera2D"
+
+
+func _camera2d_property_kind(prop: String) -> String:
+	if prop in ["enabled", "ignore_rotation"]:
+		return "bool"
+	if prop in ["offset", "zoom"]:
+		return "vector2"
+	if prop == "anchor_mode":
+		return "int"
+	return ""
+
+
+func _canvas_layer_property_kind(prop: String) -> String:
+	if prop in ["visible", "follow_viewport_enabled"]:
+		return "bool"
+	if prop == "layer":
+		return "int"
+	if prop in ["rotation", "follow_viewport_scale"]:
+		return "float"
+	if prop in ["offset", "scale"]:
+		return "vector2"
+	if prop == "transform":
+		return "transform2d"
+	return ""
 
 
 func _sprite2d_property_kind(prop: String) -> String:
@@ -1397,6 +1429,10 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "Sprite2D" and _sprite2d_property_kind(prop) != "":
 		return {"value": node.get(prop)}
+	if cls_name == "Camera2D" and _camera2d_property_kind(prop) != "":
+		return {"value": node.get(prop)}
+	if cls_name == "CanvasLayer" and _canvas_layer_property_kind(prop) != "":
+		return {"value": node.get(prop)}
 	if cls_name == "Timer" and (prop == "time_left" or _timer_property_kind(prop) != ""):
 		return {"value": node.get(prop)}
 	if cls_name == "AudioStreamPlayer" and _audio_player_property_kind(prop) != "":
@@ -1441,6 +1477,10 @@ func _node_property_write(node, prop: String, raw):
 		kind = _node2d_property_kind(prop)
 	if kind == "" and cls_name == "Sprite2D":
 		kind = _sprite2d_property_kind(prop)
+	elif kind == "" and cls_name == "Camera2D":
+		kind = _camera2d_property_kind(prop)
+	elif kind == "" and cls_name == "CanvasLayer":
+		kind = _canvas_layer_property_kind(prop)
 	elif kind == "" and cls_name == "Timer":
 		kind = _timer_property_kind(prop)
 	elif kind == "" and cls_name == "AudioStreamPlayer":
@@ -1472,6 +1512,10 @@ func _node_property_write(node, prop: String, raw):
 			node.set(prop, raw)
 		elif kind == "rect2":
 			if typeof(raw) != TYPE_RECT2:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "transform2d":
+			if typeof(raw) != TYPE_TRANSFORM2D:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
 		elif kind == "object":
@@ -1795,30 +1839,35 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		"get_hframes", "get_offset", "get_rect", "get_region_rect",
 		"get_texture", "get_vframes", "is_centered", "is_flipped_h",
 		"is_flipped_v", "is_region_enabled", "is_region_filter_clip_enabled",
+		"is_enabled", "is_current", "make_current", "is_ignoring_rotation",
+		"get_zoom", "get_anchor_mode", "is_following_viewport",
+		"get_layer", "get_transform", "get_final_transform",
+		"get_follow_viewport_scale",
 	]
 	var one_bool := [
 		"set_visible", "set_draw_behind_parent", "set_as_top_level",
 		"set_z_as_relative", "set_y_sort_enabled", "set_use_parent_material",
 		"set_paused", "set_one_shot", "set_autostart", "set_ignore_time_scale",
 		"set_centered", "set_flip_h", "set_flip_v", "set_region_enabled",
-		"set_region_filter_clip_enabled",
+		"set_region_filter_clip_enabled", "set_enabled", "set_ignore_rotation",
+		"set_follow_viewport",
 	]
 	var one_int := [
 		"set_z_index", "set_light_mask", "set_visibility_layer",
 		"set_clip_children_mode", "set_oversampling_with_scale",
 		"set_texture_filter", "set_texture_repeat", "set_timer_process_callback",
-		"set_frame", "set_hframes", "set_vframes",
+		"set_frame", "set_hframes", "set_vframes", "set_anchor_mode", "set_layer",
 	]
 	var one_float := [
 		"set_rotation", "set_rotation_degrees", "set_skew",
 		"set_global_rotation", "set_global_rotation_degrees", "set_global_skew",
-		"rotate", "set_wait_time",
+		"rotate", "set_wait_time", "set_follow_viewport_scale",
 	]
 	var one_color := ["set_modulate", "set_self_modulate"]
 	var one_vector2 := [
 		"set_position", "set_scale", "set_global_position", "set_global_scale",
 		"translate", "global_translate", "apply_scale", "to_local", "to_global",
-		"set_offset", "is_pixel_opaque",
+		"set_offset", "is_pixel_opaque", "set_zoom",
 	]
 	if method in no_args:
 		if args.size() != 0:
@@ -1879,6 +1928,12 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
 		if typeof(args[0]) != TYPE_VECTOR2I:
 			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a Vector2i")
+		return null
+	if method == "set_transform":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if typeof(args[0]) != TYPE_TRANSFORM2D:
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a Transform2D")
 		return null
 	if method == "set_texture":
 		if args.size() != 1:
@@ -1941,9 +1996,7 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		if args.size() != 0:
 			return _err("scenario.argument_invalid", "AudioStreamPlayer." + method + " takes no arguments")
 		return null
-	if _is_node2d_cls(cls_name):
-		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
-	if cls_name == "Timer":
+	if _is_node2d_cls(cls_name) or cls_name == "Timer" or cls_name == "CanvasLayer":
 		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
 	return null
 
@@ -1984,6 +2037,22 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 			"set_vframes", "get_vframes", "set_region_enabled", "is_region_enabled",
 			"set_region_rect", "get_region_rect", "set_region_filter_clip_enabled",
 			"is_region_filter_clip_enabled", "get_rect", "is_pixel_opaque",
+		]
+	if cls_name == "Camera2D":
+		return _node_class_method_supported("Node2D", method) or method in [
+			"set_enabled", "is_enabled", "make_current", "is_current",
+			"set_zoom", "get_zoom", "set_offset", "get_offset",
+			"set_anchor_mode", "get_anchor_mode", "set_ignore_rotation",
+			"is_ignoring_rotation",
+		]
+	if cls_name == "CanvasLayer":
+		return method in [
+			"set_layer", "get_layer", "set_visible", "is_visible", "show", "hide",
+			"set_offset", "get_offset", "set_rotation", "get_rotation",
+			"set_scale", "get_scale", "set_transform", "get_transform",
+			"get_final_transform", "set_follow_viewport",
+			"is_following_viewport", "set_follow_viewport_scale",
+			"get_follow_viewport_scale",
 		]
 	if cls_name == "Node2D":
 		return method in [
@@ -2029,6 +2098,7 @@ func _node_class_call(node, method: String, args: Array):
 	if method in [
 		"set_rotation", "set_rotation_degrees", "set_skew", "set_global_rotation",
 		"set_global_rotation_degrees", "set_global_skew", "rotate", "set_wait_time",
+		"set_follow_viewport_scale",
 	]:
 		call_args[0] = float(args[0])
 	elif method == "start" and call_args.size() == 1:
@@ -2536,7 +2606,8 @@ func _gradient_only_method(method: String) -> bool:
 
 func _scene_tree_only_method(method: String) -> bool:
 	return method == "set_pause" or method == "is_paused" \
-		or method == "get_frame" or method == "get_node_count"
+		or method == "get_frame" or method == "get_node_count" \
+		or method == "get_root"
 
 
 func _object_method_args_ok(target, method: String, args: Array):
@@ -3445,6 +3516,12 @@ func _norm(value):
 		return {"vector2i": [value.x, value.y]}
 	if t == TYPE_RECT2:
 		return {"rect2": [_norm_float(value.position.x), _norm_float(value.position.y), _norm_float(value.size.x), _norm_float(value.size.y)]}
+	if t == TYPE_TRANSFORM2D:
+		return {"transform2d": [
+			_norm_float(value.x.x), _norm_float(value.x.y),
+			_norm_float(value.y.x), _norm_float(value.y.y),
+			_norm_float(value.origin.x), _norm_float(value.origin.y),
+		]}
 	if t == TYPE_VECTOR3:
 		return {"vector3": [_norm_float(value.x), _norm_float(value.y), _norm_float(value.z)]}
 	if t == TYPE_VECTOR3I:
@@ -3456,6 +3533,8 @@ func _norm(value):
 	if t == TYPE_COLOR:
 		return {"color": [_norm_float(value.r), _norm_float(value.g), _norm_float(value.b), _norm_float(value.a)]}
 	if t == TYPE_OBJECT:
+		if value is Window and value == get_root():
+			return {"object": "Window"}
 		if value is Node:
 			if value.is_inside_tree():
 				return {"ref": str(value.get_path())}
@@ -3678,6 +3757,8 @@ func _step_capture_frame(step: Dictionary):
 		var image := texture.get_image()
 		if image == null or image.is_empty():
 			return _err("capture.render_failed", "could not read root viewport image")
+		width = image.get_width()
+		height = image.get_height()
 		var dir_err := DirAccess.make_dir_recursive_absolute(_capture_dir)
 		if dir_err != OK:
 			return _err("capture.encode_failed", "could not create capture directory '" + _capture_dir + "'")
