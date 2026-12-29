@@ -17,6 +17,14 @@ through a host sink, keyboard/mouse/focus input queued before frame callbacks wi
 `InputMap` actions, pointer coordinate mapping, deterministic scenario input injection, and
 `Input` pressed/just-state/strength/vector/velocity queries; it emits a versioned
 newline-delimited JSON trace.
+
+Stage 3 adds a pure-Blood GDScript front end, analyzer, compiler, bytecode VM, built-in values
+and utilities, script resources and attachment, read-only global class cache, autoloads,
+coroutines and signals, and oracle-derived script conformance fixtures. Scripts load read-only
+as `GDScript` resources, run deterministically with bounded budgets, emit normalized output,
+diagnostic, and backtrace trace events, and keep unsupported syntax, native members, and
+built-in requests explicit instead of silently falling back.
+
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -27,7 +35,7 @@ startup metadata is cached in an isolated content-addressed cache directory. Tex
 path fallbacks, shared resource identity, and observable `RefCounted`/`WeakRef` lifetime.
 Uncompressed Godot 4.9 binary `RSRC` `.res`/`.scn` resources load through the same transactional
 loader with external dependencies, subresources, UIDs, properties, and scene templates. The
-binary loader covers the Stage 2 presentation surface: `Sprite2D`, `Camera2D`, `CanvasLayer`,
+binary loader covers the supported presentation surface: `Sprite2D`, `Camera2D`, `CanvasLayer`,
 `Viewport`/`SubViewport`, `ViewportTexture`, `Image`/`ImageTexture`/`CompressedTexture2D`,
 `AudioStreamWAV`/`AudioStreamFLAC`/`AudioStreamPlayer`, `AudioBusLayout`, `Rect2`, and
 `Transform2D`, with text-parity traces, captures, and audio sidecars.
@@ -86,6 +94,10 @@ blood build bloodot.runtime.main -o ./bloodot
 ./bloodot run --headless --path fixtures/hello
 ./bloodot scenario --headless --path fixtures/hello \
   --scenario conformance/scenarios/walking-skeleton.json
+./bloodot scenario --headless --path fixtures/script-language \
+  --scenario conformance/scenarios/script-language-core.json
+./bloodot scenario --headless --path fixtures/script-resources \
+  --scenario conformance/scenarios/script-resources-preload-load.json
 ./bloodot capabilities
 ./bloodot run --headless --path fixtures/settings \
   --scene res://scenes/alt.tscn --cache-dir /tmp/bloodot-cache \
@@ -152,6 +164,17 @@ and big-endian payload variants, a binary main scene, and a rejection corpus.
 resources, WAV/FLAC audio, `AudioBusLayout`, `Rect2`/`Transform2D`, external image imports, and
 UID-resolved references), binary main-scene capture/audio parity, and malformed/unsupported
 presentation diagnostics with transactional rollback.
+`fixtures/script-*` and `fixtures/global-classes` supply standalone and project-integrated
+GDScript fixtures covering lexer/parser syntax, analyzer/compatibility diagnostics, functions
+and classes, built-ins and typed containers, callables/lambdas/signals, await/coroutine
+cancellation and backtraces, script resources (`preload`/`load`, UID/relative resolution,
+binary rejection, reflection), attachment/replacement, `@onready`/`%UniqueName`, lifecycle/
+process/input callbacks, script-created nodes, presentation/audio changes, warnings, limits,
+and complete/missing/malformed/stale global class cache behavior. Their registered scenarios are
+`script-language-*`, `script-functions-*`, `script-classes-*`, `script-builtins-*`,
+`script-callables-*`, `script-await-*`, `script-resources-*`, `script-attachment`,
+`script-lifecycle-*`, `script-native-*`, `script-input-*`, `script-created-nodes`,
+`script-warnings-*`, `script-runtime-backtrace`, `global-classes-*`, and `autoload-*`.
 
 `blood test` is offline: it runs the checked-in golden comparison without a Godot binary or
 network access. For capture goldens it decodes checked-in sidecars and generated sidecars and
@@ -164,17 +187,25 @@ Tier-one targets are macOS arm64 (`macos-arm64`) and Linux x64 (`linux-x64`) usi
 Blood `0.0.23` toolchain from `workspace.blood`. The release gate on either target is:
 
 ```sh
-blood check
-blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test
-blood build --release bloodot.runtime.main -o ./bloodot
-blood build --release bloodot.conformance.main -o ./bloodot-conformance
-./bloodot-conformance --verify-release ./bloodot
+export PATH="$HOME/.blood/bin:$PATH"
+./scripts/tier-one.sh
 ```
 
-The gate is exercised on macOS arm64 and Linux x64 (Ubuntu 24.04) with Blood `0.0.23`;
-Linux builds use Clang 16 or newer. Release binaries link only the platform C runtime (macOS
-`libSystem`, Linux `libc`); no upstream Godot C++ is linked.
+The script rejects platforms other than `Darwin arm64` and `Linux x86_64`, then runs:
+`blood check`; `blood lint` (must exit 0 with zero findings);
+`BLOOD_NO_VERDICT_CACHE=1 blood test`; `blood build --release bloodot.runtime.main` and
+`blood build --release bloodot.conformance.main` into a temporary directory; generated
+ClassDB/extension-API/surface/provenance freshness comparisons; pure-package capability and
+FFI boundary checks; offline release conformance via `--verify-release`; byte-identical repeated
+scripted capture, audio capture, and script diagnostic runs; four concurrent scripted runs
+sharing one cache; deterministic repair of a corrupted cache entry; isolated cache comparison;
+a scripted warnings-as-errors exit status probe; and a fixture/conformance tree immutability
+check. It requires no Godot binary, display server, audio device, or network access.
+The script was executed on macOS arm64 with Blood `0.0.23`; Linux x64 runs the same offline
+script with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not bundled in the
+macOS development environment, so the Linux invocation is documented rather than claimed as
+observed here). Release binaries link only the platform C runtime (macOS `libSystem`, Linux
+`libc`); no upstream Godot C++ is linked.
 
 `blood test` is the offline conformance gate: it verifies every supported-surface manifest
 class/member/builtin/format/flag has existing scenario or metadata evidence, every supported
@@ -208,24 +239,33 @@ minimized windows with `window.setting_unsupported` (exit 3) because the pinned 
 no setter APIs for them; the memory host used by the contract tests supports all project window
 settings.
 
-`--verify-release` additionally runs every conformance scenario through the given release
-binary headlessly against the original fixture with isolated cache and trace paths, compares
-its trace byte-for-byte with the golden, requires exit status 0 with empty stdout/stderr, and
-requires every fixture's file hashes to be unchanged. Capture scenarios pass `--capture-dir`
-and compare generated PNG sidecars against golden sidecars using the recorded image policy. It
-also probes the documented failure exit statuses (missing project = 1, unknown option = 2,
-display option = 3) and checks that the checked-in provenance manifest is current. No upstream
-Godot C++ is linked into either binary; the Godot oracle is only launched by the explicit
-oracle jobs below.
+`--verify-release` additionally runs every conformance scenario (including all scripted
+fixtures and capture/audio cases) through the given release binary headlessly against the
+original fixture with isolated cache, trace, and capture paths, compares its trace
+byte-for-byte with the golden, requires exit status 0 with empty stdout/stderr, and requires
+every fixture's file hashes to be unchanged. Capture scenarios pass `--capture-dir` and compare
+generated PNG/WAV sidecars against golden sidecars using the recorded policy. It also probes
+the documented failure exit statuses (missing project = 1, unknown option = 2, display option =
+3) and checks that the checked-in provenance manifest is current. The tier-one script adds
+repeated-run byte-identical trace/capture/audio/diagnostic checks, shared-cache concurrency,
+cache corruption/rebuild, isolated caches, and a scripted warnings-as-errors exit 1 probe. No
+upstream Godot C++ is linked into either binary; the Godot oracle is only launched by the
+explicit oracle jobs below.
 
 ## Package boundaries
 
 - `bloodot.core` — pure shared engine values and explicit engine state: failure classifications,
   UTF-32 `GodotString`, the interned `StringName` table, `NodePath`, math structs, the closed
   `Variant` sum, `ContainerType`, handle-backed `ValueStore` containers (`Array`, `Dictionary`,
-  all `Packed*Array` types), `Callable` slots, generated `ClassDB` descriptors, and conversions,
-  equality, and ordering. Generated surface metadata and the embedded capability report stay
-  pure and self-contained. No capabilities, no FFI.
+  all `Packed*Array` types), `Callable` slots, generated `ClassDB`/extension-API descriptors,
+  the pinned GDScript warning table, and conversions, equality, and ordering. Generated surface
+  metadata and the embedded capability report stay pure and self-contained. No capabilities, no
+  FFI.
+- `bloodot.binding` — pure shared native property/method binding layer used by both scenario
+  actions and the GDScript VM: supported-surface checks, Godot value conversion, property and
+  method dispatch, lifecycle/process/input callbacks, and stable diagnostics. No capabilities,
+  no FFI; depends on `bloodot.core`, `bloodot.formats`, `bloodot.scene`, and
+  `bloodot.presentation`.
 - `bloodot.presentation` — pure root-viewport rendering, canonical RGBA8 PNG encoding/decoding
   (via the pinned Blood `image` package), and frame diff reporting. No capabilities, no FFI.
 - `bloodot.formats` — pure readers and codecs for `project.godot`, text `.tscn`/`.tres`
@@ -240,13 +280,20 @@ oracle jobs below.
   localized resources), and the supported `Resource`/`Gradient`/`PackedScene` classes,
   properties, defaults, reflection conversions, packed copy-on-get/copy-on-set boundaries, and
   shallow duplication. No capabilities, no FFI.
+- `bloodot.scripting` — pure GDScript lexer, parser, analyzer, compiler, module serializer,
+  deterministic bytecode VM, lambdas/callables/signals, coroutines, built-in values and
+  utilities, global class cache parsing, warnings, diagnostics, and deterministic limits. Host
+  filesystem, native dispatch, output, and diagnostics enter only through the narrow injected
+  `ScriptHost` interface. No capabilities, no FFI; depends only on `bloodot.core`.
 - `bloodot.runtime` — the `bloodot` executable, host filesystem and standard-stream access,
   command parsing, scenario execution, object-handle and `Callable` dispatch, reflection
-  methods, transactional resource loading and UID resolution, VFS/user-data derivation, cache
-  management, injected fixed-clock/seeded-random services, capability output, and trace output.
+  methods, script resource loading/attachment, transactional resource loading and UID
+  resolution, VFS/user-data derivation, cache management, injected fixed-clock/seeded-random
+  services, capability output, and trace output.
   Filesystem, environment, and standard-stream access are confined here; it has no process
   capability. Its `caps` are `.Fs`, `.Env`, and `.Stdio`; dependencies are `bloodot.core`,
-  `bloodot.formats`, `bloodot.presentation`, `bloodot.scene`, `ui`, and `audio`. It uses the
+  `bloodot.binding`, `bloodot.scripting`, `bloodot.formats`, `bloodot.presentation`,
+  `bloodot.scene`, `ui`, and `audio`. It uses the
   `ui` package's host FFI (`blood_ui_*`) for the live window layer and the `audio_device.c`
   C shim (`bloodot_audio_*`) for live audio output.
 - `bloodot.conformance` — test-only golden harness and the explicit oracle verification,
@@ -356,23 +403,27 @@ bloodot capabilities
   `capture.path_invalid` without leaving a trace.
 - `-h` / `--help` prints usage and exits 0.
 - `capabilities` prints the self-contained machine-readable supported-surface JSON report
-  (supported classes/members with evidence, unsupported classes and direct members, formats,
-  flags, pinned commit/version, and ClassDB/manifest hashes) and requires no project flags.
+  (supported classes/members, built-ins with verified methods, utilities, global enums and
+  constants, diagnostics, formats, and flags with evidence; unsupported classes, direct members,
+  built-ins, utilities, enums, and constants; pinned commit/version; and ClassDB/extension-API
+  source hashes and extension-API source digest) and requires no project flags.
 - Unknown commands, unknown options, extra arguments, and missing option values are usage errors.
 
 ### Exit status
 
 | Status | Meaning | Examples |
 | --- | --- | --- |
-| `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
-| `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure (`cache.*`, `import.cache_failed`); trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); I/O failure |
+| `0` | Success or help | Fixture run, scenario run (including nonfatal runtime script errors recorded as diagnostics/trace events), `capabilities`, `--help`, trace file write |
+| `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure (`cache.*`, `import.cache_failed`); trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); script load/parse/analyze/compile failure, missing script/preload, inheritance cycle, warning escalated to error, or script limit breach (`script.*`, `autoload.*`); I/O failure |
 | `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`) |
+| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`), unsupported GDScript syntax/annotation/language feature, unsupported script base/native class/member/built-in/utility (`script.unsupported_feature`, `script.base_unsupported`, `script.native_class_unsupported`, `script.native_member_unsupported`, `script.builtin_unsupported`, `script.utility_unsupported`), and unsupported autoload/input-event resource type |
 
 ## Diagnostics
 
 Diagnostics are written to stderr as `bloodot: <code>: <message>` with ` (line N)` when a source
-line applies. Stable codes in Stage 1:
+line applies. Script diagnostics additionally appear in traces as normalized `script_diagnostic`
+events with phase, severity, code, `res://` path, line, column, function, and message. Stable
+runtime, CLI, capture, and resource codes:
 
 - `cli.missing_command`, `cli.unknown_command`, `cli.unknown_option`, `cli.missing_value`,
   `cli.missing_path`, `cli.missing_scenario`, `cli.unexpected_argument`,
@@ -414,6 +465,38 @@ line applies. Stable codes in Stage 1:
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
 - `io.read_failed`, `io.write_failed`
+- GDScript and scripting codes: `script.abstract_instantiation`, `script.analyze_error`,
+  `script.annotation_inapplicable`, `script.annotation_invalid`, `script.annotation_unknown`,
+  `script.base_unsupported`, `script.builtin_unsupported`, `script.compile_error`,
+  `script.external_unavailable`, `script.file_missing`, `script.function_missing`,
+  `script.inheritance_cycle`, `script.inheritance_invalid`, `script.instantiate_failed`,
+  `script.limit_exceeded`, `script.load_failed`, `script.module_missing`,
+  `script.native_argument_invalid`, `script.native_class_not_constructible`,
+  `script.native_class_unsupported`, `script.native_member_unsupported`, `script.parse_error`,
+  `script.path_invalid`, `script.printerr`, `script.push_error`, `script.push_warning`,
+  `script.runtime_error`, `script.unsupported_feature`, and `script.utility_unsupported`.
+  `script.printerr`/`script.push_error`/`script.push_warning` are nonfatal runtime diagnostics
+  (severity `error`/`warning`); other runtime errors abort the active script call/coroutine and
+  return the Godot default result while engine execution continues (exit status 0). Fatal
+  parse/analyze/compile/load/limit failures exit 1; unsupported language/native/built-in/utility
+  requests exit 3.
+- GDScript warnings use `script.warning_<setting>` with project level `0` ignore, `1` warning,
+  or `2` error (error escalates to a fatal load failure). `core/gdscript_warnings.blood` carries
+  the pinned 52-entry Godot 4.9 warning setting/code/default-level table used for project
+  configuration and annotation validation; the analyzer currently emits these 27 warning
+  settings: `assert_always_false`, `assert_always_true`, `empty_file`, `incompatible_ternary`,
+  `inferred_declaration`, `integer_division`, `narrowing_conversion`, `onready_with_export`,
+  `redundant_await`, `return_value_discarded`, `shadowed_global_identifier`,
+  `standalone_expression`, `standalone_ternary`, `unassigned_variable`,
+  `unassigned_variable_op_assign`, `unreachable_code`, `unreachable_pattern`,
+  `unsafe_call_argument`, `unsafe_cast`, `unsafe_method_access`, `unsafe_property_access`,
+  `untyped_declaration`, `unused_local_constant`, `unused_parameter`,
+  `unused_private_class_variable`, `unused_signal`, and `unused_variable`. Table entries not
+  in that list are accepted in warning settings and `@warning_ignore*` annotations but are not
+  emitted.
+- Autoload/project scripting startup codes: `project.autoload_unsupported_type`,
+  `project.autoload_name_invalid`, `project.autoload_duplicate`, `autoload.file_missing`, and
+  `autoload.base_invalid`.
 
  Failures never emit a success trace or report success. The runtime reads project files and
  writes only its isolated cache directory; it never writes to the project directory, Godot's
@@ -542,6 +625,136 @@ line applies. Stable codes in Stage 1:
   startup (invalid autoload declarations reject startup instead of continuing), only supported
   script/PackedScene targets and supported node base classes are accepted, and `@tool`/editor-only
   autoload behavior is not implemented.
+
+## GDScript scripting
+
+- **Front end and execution model.** `bloodot.scripting` is a pure-Blood package with no host
+  capabilities or FFI: UTF-8 lexer with spans, recursive-descent parser with bounded AST,
+  static analyzer and gradual type checker, warning engine, compiler to a deterministic internal
+  bytecode module, module serializer, and a VM with explicit locals, captures, call frames, and
+  instruction budgets. Script output, diagnostics, resource loading, native calls, and value
+  formatting enter through the narrow injected `ScriptHost` interface; native property/method
+  dispatch uses the shared pure `bloodot.binding` layer used by scenario actions. There is no
+  JIT, native code generation, host-thread execution, file watcher, or hot reload; `reload()`
+  performs an explicit deterministic recompile. Compiled modules are content-addressed cache
+  entries keyed by source/path metadata.
+- **Supported syntax and semantics.** GDScript indentation blocks, line continuations, comments,
+  integer (`_`, hex, binary) and float literals, escaped/raw/triple strings, `&"StringName"` and
+  `^"NodePath"` literals, arrays/dictionaries (typed and untyped), `const`, `enum` (named and
+  anonymous), `class_name`, `extends` native/script bases, inner classes, member/local/static
+  variables, properties with getter/setter blocks, typed and untyped functions with default and
+  vararg arguments and return paths, static methods, abstract classes/methods, `_init`/
+  `_static_init`, operators (arithmetic, integer/float division and modulo semantics, power,
+  bitwise, shifts, comparisons, logical, ternary), `is`/`as` casts, `in`, indexing and slicing,
+  `if`/`elif`/`else`, `while`, `for` over arrays/ranges/dictionaries, `match` with literal,
+  array/dictionary, wildcard, guard, and binding patterns, `break`/`continue`, lambdas with
+  capture/reassignment semantics, `self`/`super`, `_to_string`, `assert`, and script `signal`
+  declarations with `connect`/`disconnect`/`emit`/`is_connected`/`has_connections`/
+  `get_connections`. Gradual typing converts typed assignments/calls and reports statically
+  invalid operations with stable analyzer diagnostics; untyped runtime failures abort only the
+  active call.
+- **Coroutines and `await`.** `await` is deterministic coroutine suspension/resumption:
+  awaiting a signal registers a continuation resolved when the signal fires; awaiting a coroutine
+  resumes with its return value; frame signals resume at the same phase as Godot. Suspended
+  coroutine state is per owner, bounded, and cancelled/released when the owner is freed or its
+  script instance is replaced. Invalid coroutine states report normalized runtime diagnostics;
+  resumed errors preserve caller frames in `script_backtrace`. Signal emission honors connection
+  flags (`CONNECT_DEFERRED`, `CONNECT_ONE_SHOT`, `CONNECT_REFERENCE_COUNTED`), bound arguments,
+  reentrancy, and disconnect-on-free.
+- **Built-in values, utilities, and global enums/constants.** Supported built-in value types are
+  `bool`, `int`, `float`, `String`, `StringName`, `NodePath`, `Vector2`, `Vector2i`, `Vector3`,
+  `Vector3i`, `Vector4`, `Vector4i`, `Rect2`, `Transform2D`, `Color`, `Array`, `Dictionary`,
+  `PackedByteArray`, `PackedInt32Array`, `PackedInt64Array`, `PackedFloat32Array`,
+  `PackedFloat64Array`, `PackedStringArray`, `PackedVector2Array`, `PackedVector3Array`,
+  `PackedVector4Array`, `PackedColorArray`, `Callable`, and `Signal`. Constructors, constants,
+  members, static/method dispatch, operators, typed-container checks, packed array copy
+  boundaries, conversions, iteration, truthiness/equality, formatting, and `_to_string` hooks
+  follow the pinned extension-API metadata (`metadata/godot_extension_api.json`) for the
+  implemented subset. Supported global utilities include printing and diagnostics (`print`,
+  `prints`, `printt`, `printraw`, `printerr`, `push_error`, `push_warning`), `range`, `str`,
+  `len`, type/conversion/instance helpers, assertions, and common math helpers (see
+  `supported_utilities` in `metadata/supported_surface.json` for the live list). All 22 pinned
+  global enums (including `Error`, `Key`, `MouseButton`, `Variant.Type`, and `Variant.Operator`)
+  and all 15 pinned global constants (`PI`, `TAU`, `INF`, `NAN`, and integer limits) are resolved
+  from the extension-API baseline; enum values work as bare constants (for example `TYPE_INT`)
+  and qualified member access (`Error.OK`). Metadata-known but unimplemented built-ins, methods,
+  and utilities fail explicitly with `script.builtin_unsupported`/`script.utility_unsupported`
+  (exit 3) instead of silently succeeding; unknown names follow ordinary script diagnostics.
+  `Signal` values support constructors (`Signal()` and `Signal(object, name)`), `get_name`,
+  `get_object`, `get_object_id`, `is_null`, `has_connections`, `is_connected`,
+  `get_connections`, `connect`, `disconnect`, and `emit`.
+- **Annotations.** Parsed and validated annotations are `@export` and export variants
+  (`@export_category`, `@export_color_no_alpha`, `@export_dir`, `@export_enum`,
+  `@export_exp_easing`, `@export_file`, `@export_flags` and 2D/3D navigation/physics/render flag
+  variants, `@export_global_dir`, `@export_global_file`, `@export_group`, `@export_multiline`,
+  `@export_node_path`, `@export_placeholder`, `@export_range`, `@export_storage`,
+  `@export_subgroup`), `@abstract`, `@tool`, `@icon`, `@rpc`, `@onready`, `@static_unload`,
+  `@warning_ignore`, `@warning_ignore_start`, and `@warning_ignore_restore`. Argument counts,
+  string-literal shapes, target kinds, `@rpc` option strings (`any_peer`, `authority`,
+  `call_local`, `call_remote`, `reliable`, `unreliable`, `unreliable_ordered`), `@warning_ignore`
+  setting names, `@onready` on non-Node classes/static variables, and abstract-function
+  placement are validated with `script.annotation_*`/`script.analyze_error` diagnostics.
+  `@tool` metadata is parsed/reflected only and editor hint is false at runtime; `@rpc` metadata
+  is validated and exposed through `get_rpc_config()` but RPC transport/execution is out of
+  scope. Export metadata is retained for reflection and scene property overrides.
+- **Script resources and attachment.** `.gd` files load read-only as `GDScript`/`Script`
+  resources through the transactional loader with `.gd.uid` sidecars, UID/path resolution,
+  relative/external dependency tracking, content-addressed cache entries, and shared resource
+  identity. Script resources expose `get_source_code`, `set_source_code`, `has_source_code`,
+  `reload`, `get_base_script`, `get_instance_base_type`, `get_global_name`, `is_abstract`,
+  `is_tool`, `can_instantiate`, `has_script_method`, `has_script_signal`, `instance_has`,
+  `get_script_method_list`, `get_script_property_list`, `get_script_signal_list`,
+  `get_script_constant_map`, `get_rpc_config`, and `new`, plus `source_code`,
+  `resource_path`, `resource_name`, and `resource_scene_unique_id` properties.
+  Objects expose `get_script`/`set_script`; attaching, replacing, or clearing a script validates
+  the native base, initializes member slots, applies defaults and scene property overrides in
+  Godot order, merges script/native reflection, invalidates old callables/coroutines, and
+  releases old script state. Scene/resources may reference external `.gd` scripts through
+  `script`/`ExtResource`; script declarations are validated before scene property overrides and
+  stored connections are accepted. Embedded script payloads and script classes in binary
+  resources remain explicit unsupported diagnostics (`resource.binary_script_unsupported`).
+- **Global class cache.** `class_name` globals come exclusively from the project's read-only
+  `.godot/global_script_class_cache.cfg` (fields: class, path, base, language, abstract, tool).
+  Bloodot never scans `.gd` sources to synthesize missing globals and never reads or writes
+  other `.godot` editor/import/UID caches. A missing or malformed cache leaves the global
+  registry empty and produces Godot-compatible undeclared-identifier failures on references;
+  stale entries are trusted as Godot trusts them and fail on the referenced path/base instead of
+  being silently repaired. Global classes and autoload globals are registered before dependent
+  scripts compile. The complete/missing/malformed/stale/abstract/scenes cases are covered by
+  `global-classes-*` scenarios.
+- **`preload` and `load`.** `preload("...")` is resolved at compile time with literal path
+  validation and transactionally caches the target; missing files fail with the Godot preload
+  `script.parse_error` message, unsupported resource extensions fail with
+  `script.unsupported_feature` (exit 3) or `script.parse_error` depending on the extension.
+  Supported preload/load targets are `.gd`, `.tres`, `.tscn`, `.res`, `.scn`, image sources, and
+  audio sources. `load("...")` resolves at runtime through the same loader and content-addressed
+  cache, returns `null` and emits a nonfatal `script.load_failed` runtime diagnostic on
+  missing/failed resources, and shares resource identity with preloads and scene references.
+  Relative paths, `res://`, UIDs, and path fallback follow the existing resource rules.
+- **Lifecycle, process, and input callbacks.** Node-attached scripts receive `_init`,
+  `_static_init` (once deterministically before first static/instance use), `_enter_tree`,
+  `_ready`, `_exit_tree`, `_notification`, `_process`, `_physics_process`, `_input`,
+  `_shortcut_input`, `_unhandled_key_input`, and `_unhandled_input` in the existing tree
+  lifecycle/frame order. Process/physics callbacks honor process mode, pause state, priority,
+  and auto-enable rules; input callbacks receive deterministic queued/injected
+  `InputEventKey`/`InputEventMouseButton`/`InputEventMouseMotion`/focus events through
+  `bloodot.binding`. `@onready` initializes after tree entry; `%UniqueName` and `$Path` lookups
+  resolve scene nodes; script-created nodes, deferred calls, signal flushes, pending frees, and
+  script presentation/audio changes use the same lifecycle seam. Pre-trace `_init`, parented
+  (`18`), and scene-instantiated (`20`) output is suppressed in scenario traces to match the
+  oracle logger timing.
+- **Runtime errors, warnings, and deterministic limits.** Nonfatal runtime errors emit
+  `script_diagnostic` plus `script_backtrace` (innermost first with `res://` paths, line, column,
+  and function), abort only the current function/coroutine, return the Godot default result, and
+  keep exit status 0. Fatal parse/analyze/compile/load and unsupported requests are
+  transactional and exit 1 or 3 as documented. Deterministic limits are
+  `MAX_SOURCE_BYTES = 1_048_576`, `MAX_TOKENS = 131_072`, `MAX_AST_DEPTH = 128`,
+  `MAX_AST_NODES = 65_536`, `MAX_SCRIPT_CLASSES = 256`, `MAX_SCRIPT_DEPENDENCIES = 64`,
+  `MAX_SCRIPT_DIAGNOSTICS = 128`, `MAX_CALL_DEPTH = 64`, `MAX_STEPS = 100_000`,
+  `MAX_COROUTINE_FRAMES = 64`, and `MAX_COROUTINES_PER_OWNER = 16`; breaches report
+  `script.limit_exceeded` (exit 1 for load/compile; nonfatal runtime bounds report through
+  diagnostics) without trapping or publishing partial compiled scripts. Warning configuration,
+  directives, emitted warning settings, and diagnostic codes are listed under Diagnostics.
 
 ## Text scenes, resources, and UIDs
 
@@ -799,6 +1012,9 @@ the fixture tree is byte-for-byte unchanged.
 | `load_scene` | `scene` (`res://...`) | Loads a composed text or binary scene, attaches stored connections, emits enter/ready lifecycle signals for the subtree, emits `node_added` for each node in the new tree, and starts it |
 | `load_main_scene` | none | Loads the effective main scene (project setting or `--scene` override) with the same stored-connection/lifecycle/node_added ordering as `load_scene`; missing selection fails with `project.main_scene_missing` |
 | `load_resource` | `path` (`res://...`), optional `into` | Loads a supported `.tres`/`.tscn`/`.res`/`.scn` resource or `.wav`/`.flac` audio source through the transactional loader, stores an object handle, with no trace event |
+| `check_script` | `path` (`res://...`) | Compiles/analyzes a standalone `.gd` script through the same loader/cache, emits `script_checked` with the normalized path, and fails transactionally on parse/analyze/compile/load/warning-as-error/limit diagnostics; no instance is created and no output is stored |
+| `load_script` | `path` (`res://...`), optional `into` | Compiles/loads a `.gd` file as a `GDScript`/`Script` resource, emits `script_loaded` with the normalized path, and stores the object handle when `into` is present |
+| `run_script` | `path` (`res://...`), optional `method` (default `_ready`), optional `into` | Compiles/instantiates a standalone script on its declared base (a supported node base or `RefCounted`), emits `script_loaded`, calls `method` with no arguments, stores any result when `into` is present, and emits `script_output`/`script_diagnostic`/`script_backtrace` as the script runs; missing functions fail `script.function_missing` and unsupported bases `script.base_unsupported` |
 | `weakref` | `from` or `from_var`, optional `into` | Creates a `WeakRef` targeting an object value, with no trace event; non-object input fails with `scenario.argument_invalid` |
 | `is_instance_valid` | `from`/`from_var` or `value`/`value_var`, optional `into` | Stores whether an object handle is still valid (false for non-objects), with no trace event |
 | `class_exists` | `class`, optional `into` | Queries the generated `ClassDB` descriptors and stores a `bool`, with no trace event |
@@ -1153,6 +1369,11 @@ generation counters never appear.
 | --- | --- |
 | `run_started` | `mode` (`"headless"`) |
 | `project_loaded` | `project` (project name, `""` if unset), `main_scene` (effective `res://...` main scene, including a `--scene` override) |
+| `script_loaded` | `path` (normalized `res://...` path); emitted for project scripts compiled during startup/autoload/main-scene load and for `load_script`/`run_script` |
+| `script_checked` | `path` (normalized `res://...` path); emitted by `check_script` |
+| `script_output` | `text` (one captured `print`/`prints`/`printt`/`printraw` output string) |
+| `script_diagnostic` | `phase` (`parse`, `analyze`, `compile`, `load`, or `runtime`), `severity` (`error` or `warning`), `code` (stable `script.*` code), `path` (normalized `res://...`), `line`, `column`, `function`, `message` |
+| `script_backtrace` | `frames` (array ordered innermost first of `{path, line, column, function}`); emitted with runtime `script_diagnostic` events that capture call frames |
 | `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, or `"AudioStreamPlayer"`) |
 | `frame_started` | `frame` (0-based) |
 | `frame_finished` | `frame` (same index as its start) |
@@ -1405,6 +1626,22 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   script creates a `Node`, attaches a script, connects its signal before insertion, adds it to
   the tree, awaits a signal emitted after a frame from the child coroutine, observes lifecycle
   exit, and queues the node free.
+- Script conformance cases use the same scenario seam and case registry as Stage 1/2. The
+  fixtures under `fixtures/script-*` cover language parsing/analysis/runtime, functions,
+  classes/inheritance/static/abstract members, built-ins/utilities/global enums, callables/
+  lambdas/signals, await/coroutine cancellation and backtraces, script resources and
+  `preload`/`load`, attachment/replacement, lifecycle/process/input callbacks, script-created
+  nodes, diagnostics/warnings/limits, and presentation/audio changes; `fixtures/global-classes`
+  and `fixtures/autoload-*` cover the global class cache and autoload startup cases. Oracle
+  regeneration uses `conformance/oracle/oracle_driver.gd` with public `Logger`/
+  `OS.add_logger` in-process output/diagnostic capture and no stdout scraping or private
+  internals. Goldens with oracle parity carry the Godot oracle provenance block; Bloodot-only
+  diagnostic/warning/backtrace/limit goldens are explicitly marked `"generator":
+  "bloodot-runtime"` and `runtime_only: true` with per-case reasons in provenance. Normal
+  `blood test` never launches Godot; `--verify-release` verifies all 160 registered cases
+  through the release binary offline. The upstream GDScript corpus triage above records every
+  included, adapted, and excluded upstream file and the known divergences; see "Out of scope"
+  for excluded subsystems.
 - `conformance/oracle/oracle_driver.gd` is the GDScript oracle driver. It uses only public Godot
   APIs, extends `SceneTree`, writes the same normalized JSONL trace to an output file, and lives
   outside the Blood runtime packages. It mirrors `SubViewport` properties/methods,
@@ -1545,8 +1782,10 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   from the metadata. Stage 3 scripting implements constructors, members, methods, operators,
   constants/enums, typed containers, packed arrays, and global utilities for the supported
   built-in value types (`bool`, `int`, `float`, `String`, `StringName`, `NodePath`, vectors,
-  `Rect2`, `Transform2D`, `Color`, `Array`, `Dictionary`, and `Packed*Array`); metadata-known but
-  unimplemented built-ins and utilities fail with stable `.Unsupported` diagnostics
+  `Rect2`, `Transform2D`, `Color`, `Array`, `Dictionary`, `Packed*Array`, `Callable`, and
+  `Signal`), with `load`/`preload` as global resource functions and all pinned global enums and
+  constants resolved from this baseline. Metadata-known but unimplemented built-ins, methods,
+  and utilities fail with stable `.Unsupported` diagnostics
   (`script.builtin_unsupported`, `script.utility_unsupported`) and analyzer errors, while unknown
   names follow ordinary script diagnostics. `print` emits `script_output`; `printerr` and
   `push_error` emit nonfatal `runtime` diagnostics (`script.printerr`, `script.push_error`) and
@@ -1557,7 +1796,9 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   enablement, per-warning levels (`0` ignore, `1` warning, `2` error), directory rules, and
   `treat_warnings_as_errors`; `@warning_ignore`, `@warning_ignore_start`, and
   `@warning_ignore_restore` suppress warnings by pinned warning name. Warning diagnostics use
-  `script.warning_<setting>` and escalate to fatal load errors when configured as errors.
+  `script.warning_<setting>` and escalate to fatal load errors when configured as errors; the
+  pinned warning table has 52 settings/default levels and the analyzer currently emits the 27
+  implemented settings listed under Diagnostics.
   Deterministic limits report `script.limit_exceeded` for source/token/AST/dependency/class/
   diagnostic/call-depth/coroutine/instruction budgets without partial script publication.
   Runtime script errors emit the normalized `script_diagnostic` event plus a deterministic
@@ -1571,16 +1812,25 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   covered by the runtime-only goldens `script-warnings-config.json` and
   `script-warnings-error.json`; nested and freed-object backtraces are covered by the
   runtime-only golden `script-runtime-backtrace.json`.
-- `metadata/supported_surface.json` is the checked-in supported-surface manifest. It links each
-  supported class and member to conformance or metadata evidence and records supported
-  built-ins, supported global utilities, formats, and flags (`headless`, `timers`, `node2d-state`,
-  `deterministic-runs`, `canvasitem-composition`, `canvasitem-clipping`,
-  `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `camera2d-framing`,
-  `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-streams`, `audio-capture`,
-  `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`, `write-movie`,
+- `metadata/supported_surface.json` is the checked-in supported-surface manifest. It records the
+  pinned ClassDB path/BLAKE3 and extension-API path/BLAKE3/SHA-256 digest, links every supported
+  class, member, built-in, utility, global enum, global constant, format, flag, and diagnostic
+  code to conformance or metadata evidence, and lists supported classes and direct members,
+  built-ins (including `Signal` methods), utilities (including `load`/`preload`), all 22 global
+  enums, all 15 global constants, scenario-evidenced diagnostic codes, formats, and flags.
+  `supported_builtins` methods, global enums, constants, formats, flags, and diagnostics are
+  validated against the pinned extension API/baselines by `blood test`; claims without evidence
+  or stale baseline hashes fail. Scripting flags include `gdscript-language`, `gdscript-analyzer`,
+  `gdscript-compiler-vm`, `gdscript-builtins`, `gdscript-callables`, `gdscript-signals`,
+  `gdscript-await-coroutines`, `gdscript-script-resources`, `gdscript-script-attachment`,
+  `gdscript-lifecycle`, `gdscript-input-callbacks`, `gdscript-native-surface`,
+  `global-script-class-cache`, `gdscript-warning-config`, `gdscript-warning-as-error`, and
+  `script-runtime-backtrace`, alongside the earlier Stage 1/2 flags (`headless`, `timers`,
+  `node2d-state`, `deterministic-runs`, `canvasitem-*`, `camera2d-framing`,
+  `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-*`, `write-movie`,
   `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
-  `scenario-input-injection`, `gdscript-warning-config`, `gdscript-warning-as-error`,
-  `script-runtime-backtrace`, and the earlier surface flags). Supported classes include
+  `scenario-input-injection`, upstream corpus flags, and the remaining presentation/binary
+  flags). Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
   `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
   `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
@@ -1591,7 +1841,9 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `audio_bus_layout`; capture and movie output formats are `png_capture`, `wav_capture`, and
   `movie_png_wav`; `input_map_project_settings` records project `[input]` action/binding
   support; `autoload_project_settings` and the `autoload-singletons` flag record project
-  `[autoload]`/`[autoload_prepend]` singleton support; unsupported
+  `[autoload]`/`[autoload_prepend]` singleton support; `gd_script_source`,
+  `gd_script_uid_sidecar`, and `global_script_class_cache` record `.gd` source, `.gd.uid`, and
+  read-only `.godot/global_script_class_cache.cfg` support; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
   `AudioStreamWAV.load_from_file`, `Camera2D.limit_enabled`, `Camera2D.get_limit`,
   `CanvasLayer.custom_viewport`, `CanvasLayer.get_canvas`, and `AudioStream.can_be_sampled` are
@@ -1608,8 +1860,11 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   (`get_name`, `has_feature`, screen queries, window size/position/mode/title/focus/can-draw/
   attention), while unsupported members such as `screen_get_usable_rect` fail with
   `scenario.method_unsupported`.
-  `core/surface_generated.blood` embeds the self-contained capability report;
-  `bloodot-conformance --generate-surface` regenerates it from the manifest and API dump.
+  `core/surface_generated.blood` embeds the self-contained capability report (including
+  ClassDB/extension-API baseline paths/hashes/digest, supported and unsupported classes/members,
+  supported and unsupported built-ins/utilities/enums/constants, diagnostics, formats, and
+  flags); `bloodot-conformance --generate-surface` regenerates it from the manifest and baseline
+  dumps, failing if the manifest baseline hashes/digests are stale.
   `bloodot capabilities` prints that report without reading host metadata files.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
   `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
@@ -1631,20 +1886,24 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
 
 - `LICENSE` is the MIT license for Bloodot. `THIRD_PARTY_NOTICES.md` records the Godot Engine
   MIT copyright and license for the pinned reference baseline and identifies the derived
-  reference data: `metadata/godot_classdb_api.json`,
-  `metadata/godot_classdb_provenance.json`, `conformance/goldens/*.json`, the oracle-captured
-  PNG/WAV sidecars under `conformance/captures/`, `conformance/upstream_triage.json`, and the
-  MIT-attributed derived GDScript cases under `fixtures/upstream-corpus/`,
-  `fixtures/upstream-warnings/`, and `fixtures/upstream-triage/`. All other fixtures under
-  `fixtures/` are original Bloodot projects.
+  reference data: `metadata/godot_classdb_api.json`, `metadata/godot_classdb_provenance.json`,
+  `metadata/godot_extension_api.json`, `metadata/godot_extension_api_provenance.json`,
+  `core/classdb_generated.blood`, `core/extension_api_generated.blood`,
+  `core/surface_generated.blood`, `conformance/goldens/*.json`, the oracle-captured PNG/WAV
+  sidecars under `conformance/captures/`, `conformance/upstream_triage.json`, the checked-in
+  read-only global script class caches, and the MIT-attributed derived GDScript cases under
+  `fixtures/upstream-corpus/`, `fixtures/upstream-warnings/`, and `fixtures/upstream-triage/`.
+  All other fixtures under `fixtures/` are original Bloodot projects.
 - `metadata/provenance_manifest.json` records the project license, upstream repository,
   reference commit/version, oracle version, oracle renderer/rendering driver/rendering method,
-  build identity, BLAKE3 digest, and an entry for every fixture file, class cache, golden, and
-  derived reference artifact with its origin, upstream commit/version, upstream source path where
-  derived, generator, license, and BLAKE3 digest. Runtime-only goldens carry
-  `runtime_only: true` in the manifest and `"generator": "bloodot-runtime"` in the golden;
-  checks reject unlabeled runtime-only goldens, stale digests, missing provenance fields, and
-  derived fixture entries that disagree with `conformance/upstream_triage.json`. Regenerate it
+  build identity, BLAKE3 digest, and an entry for every fixture file, class cache, golden,
+  derived reference artifact, and generated core metadata module with its origin
+  (`original`/`derived`), upstream commit/version, upstream source path where derived,
+  generator, license, and BLAKE3 digest. Runtime-only goldens carry `runtime_only: true` in the
+  manifest and `"generator": "bloodot-runtime"` in the golden; generated modules use kind
+  `generated_metadata`. Checks reject unknown/missing kinds or provenance fields, unlabeled
+  runtime-only goldens, stale digests, missing generated entries, and derived fixture entries
+  that disagree with `conformance/upstream_triage.json`. Regenerate it
   after fixture, golden, or derived metadata changes with:
   ```sh
   ./bloodot-conformance --generate-provenance
@@ -1657,10 +1916,11 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   ```sh
   /path/to/pinned-godot --headless --path fixtures/hello --quit-after 1
   ```
-  Normal fixture runs only read `project.godot`, `.tscn`, `.tres`, `.res`, and `.scn` files and write their
-  isolated cache and requested trace output outside the project tree.
+  Normal fixture runs only read `project.godot`, `.tscn`, `.tres`, `.res`, `.scn`, `.gd`, and
+  the read-only `.godot/global_script_class_cache.cfg` files, and write their isolated cache and
+  requested trace output outside the project tree.
 
-## Formats accepted in Stage 1
+## Formats accepted
 
 - `project.godot`: ConfigFile syntax with a required top-level integer `config_version=5` and
   typed application settings (`config/name`, `config/features`, `config/use_custom_user_dir`,
@@ -1682,7 +1942,7 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   named-scene-ID and UID flags, optional real-double flag and big-endian encoding, string table,
   external/internal resource tables, UIDs, binary Variant payloads (including `Rect2` and
   `Transform2D`), and PackedScene `_bundled` node/property/connection records for the supported
-  Stage 2 presentation classes and properties. The codec is exposed by `bloodot.formats`
+  presentation classes and properties. The codec is exposed by `bloodot.formats`
   (`parse_binary_document`, `parse_binary_properties`, `binary_uid_text`, `binary_file_uid`).
 - Godot text Variant values (`parse_variant`): `;` comments, `null`/`nil`, booleans, ints and
   floats including `inf`/`-inf`/`nan`, escaped strings with `\uXXXX`/`\UXXXXXX` and surrogate
@@ -1693,8 +1953,44 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
 - `ConfigFile` text (`ConfigFile.parse`): sections, quoted/escaped keys and sections, `=`
   assignments, trailing comments, top-level section `""`, insertion-ordered sections and keys,
   null value erasure, and atomic parse failure with `config.malformed`.
+- GDScript source (`.gd`): read-only `GDScript`/`Script` resources with `.gd.uid` sidecar UIDs,
+  content-addressed compilation cache entries, external/resource dependency tracking, and
+  transactional load/compile diagnostics; `.gd` files are executable script fixtures and
+  scripted project resources as documented under "GDScript scripting".
+- Global script class cache (`.godot/global_script_class_cache.cfg`): the single permitted
+  read-only `.godot` input, parsed into `class_name` globals; missing/malformed caches leave the
+  registry empty and stale entries are trusted/failed as Godot does. Bloodot never writes
+  `.godot` and never reads editor/import/UID caches.
 
 Compressed/encrypted binary resources, binary format versions or flags outside the documented
-set, additional node or resource classes, presentation node/resource members outside the
-supported Stage 2 surface, deep resource duplication, and scripts are rejected with explicit
-diagnostics until later stages.
+set, additional native node or resource classes, presentation node/resource members outside the
+supported surface, embedded/compiled script payloads in binary resources, deep resource
+duplication, editor/LSP/hot-reload features, and the other out-of-scope subsystems below are
+rejected with explicit diagnostics rather than silently succeeding.
+
+## Out of scope
+
+- Editor, project manager, debugger, profiler, remote inspector, script editor, language
+  server, autocomplete/completion, syntax highlighting, documentation generation, script
+  templates, and editor-only resource tools.
+- Live script hot reload/file watchers, editor `@tool` execution, and editor-side scene
+  editing; `@tool` metadata is parsed/reflected only and runtime editor hint is false.
+- C#/.NET, GDExtension, other scripting languages, binary compiled script formats, embedded
+  scripts in binary resources, script encryption, and export pipelines.
+- GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler
+  output, Godot C++ test harness internals, and requiring a tests/editor-capable oracle build
+  or `gdscript_test_runner`.
+- Script-facing OS/Logger/FileAccess/DirAccess APIs, source scanning to synthesize global class
+  names, and host I/O/process/environment APIs from scripts.
+- Multiplayer/RPC transport and networking (`rpc`/`rpc_id` execution; `@rpc` metadata is
+  parsed/validated and reflected only), threads/workers, audio effects, and networking.
+- Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
+  diagnostics.
+- Native classes/members outside the supported surface and gameplay/3D/UI/physics/animation/
+  tilemap/navigation/particle/shader/font/glTF subsystems belonging to later stages; script
+  access to these fails explicitly.
+- Custom main-loop script execution replacing the engine main loop, script-defined export
+  templates, real-display smoke runs in the gating tier-one lane (documented above as optional
+  and un-gated), and platforms beyond macOS arm64 and Linux x64.
+- Bug-for-bug compatibility with unsupported features, undocumented engine internals, or raw
+  C++ diagnostics containing host/compiler-specific noise.
