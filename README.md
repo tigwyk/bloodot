@@ -1211,21 +1211,37 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   GDScript test corpus at commit `b729a56c899680fdc5093270d727c5c8f31479a9`
   (`modules/gdscript/tests/scripts`, MIT). It enumerates every `.gd` corpus file (all 710,
   including `.notest.gd` helpers, completion/LSP fixtures, and deprecated cases) with
-  `included`, `adapted`, or `excluded` status, a reason/reason code, owning stage, source/output
-  hashes, and upstream commit/version/license attribution; excluded cases are never silently
-  dropped. `conformance/oracle/generate_upstream_corpus.py` regenerates the manifest and the
-  derived fixture subset from a pinned source checkout (`--write`) and checks them (`--check`).
-  The adapted subset (82 cases, 75 included verbatim and 7 adapted) lives in standard Godot
-  fixture projects `fixtures/upstream-corpus` and `fixtures/upstream-warnings` across the
-  `upstream-parser` (oracle-compared parser errors and parser features), `upstream-analyzer-features`
-  (oracle-compared analyzer features), `upstream-runtime` (oracle-compared runtime errors and
-  features), `upstream-analyzer-errors`, and `upstream-warnings` scenarios. Parser errors,
-  parser/analyzer features, and runtime outputs are captured in-process through Godot's public
-  `Logger`/`OS.add_logger` in `oracle_driver.gd`. Godot's template-debug Logger emits analyzer
-  errors as parse-phase `script.parse_error` with column 0 and does not emit analyzer warnings
-  without the editor debugger, so `upstream-analyzer-errors` and `upstream-warnings` goldens are
-  explicitly labeled `bloodot-runtime` (with per-case runtime-only reasons in the triage
-  manifest and provenance entries) rather than claiming oracle parity.
+  `included`, `adapted`, or `excluded` status, a concrete reason/reason code, owning stage,
+  source/output hashes, and upstream commit/version/license attribution; excluded cases are never
+  silently dropped. Each entry also records the actual Bloodot attempt (`attempted`, method,
+  expected/actual status, matched-upstream flag, outcome, failure kind, and concrete detail).
+  `conformance/oracle/generate_upstream_corpus.py` builds a temporary standard Godot project from
+  the pinned corpus, attempts all 710 `.gd` files through Bloodot's scenario
+  compile/analyze/runtime path (including helpers and editor completion/LSP fixtures), compares
+  the 516 upstream test cases with expected `.out` files, records concrete mismatches for every
+  remaining case, and derives the fixture subset. The command requires a built Bloodot binary
+  (`--bloodot <path>`) and regenerates (`--write`) or checks (`--check`) the manifest and derived
+  fixture files.
+  The included/adapted subset is 119 cases (112 included verbatim, 7 adapted): the original 82
+  cases live in `fixtures/upstream-corpus` and `fixtures/upstream-warnings` across
+  `upstream-parser`, `upstream-analyzer-features`, `upstream-analyzer-errors`,
+  `upstream-warnings`, and `upstream-runtime`; 37 additional verbatim cases whose upstream `.out`
+  matched Bloodot's all-warnings attempt exactly live in `fixtures/upstream-triage` across
+  `upstream-triage-parser-errors`, `upstream-triage-parser-features`,
+  `upstream-triage-parser-warnings`, `upstream-triage-analyzer-features`,
+  `upstream-triage-analyzer-errors`, and `upstream-triage-runtime`. The remaining 591 excluded
+  entries are 397 concrete test-case mismatches (diagnostic/code/message/count parity, missing
+  output or engine errors, unsupported native/utility/builtin surface, and deprecated
+  compatibility), 42 `.notest.gd` helpers, 140 editor completion fixtures, and 12 LSP fixtures,
+  each with the actual Bloodot attempt result and a specific owning follow-up instead of a
+  category blanket. Parser errors, parser/analyzer features, and runtime outputs are captured
+  in-process through Godot's public `Logger`/`OS.add_logger` in `oracle_driver.gd`. Godot's
+  template-debug Logger emits analyzer errors as parse-phase `script.parse_error` with column 0,
+  normalizes parser annotation errors to `script.parse_error`, and does not emit analyzer
+  warnings without the editor debugger, so the analyzer-error/warning and
+  `upstream-triage-parser-errors` goldens are explicitly labeled `bloodot-runtime` (with
+  per-case runtime-only reasons in the triage manifest and provenance entries) rather than
+  claiming oracle parity.
 - `conformance/scenarios/walking-skeleton.json` is the Stage 1 scenario: load `res://main.tscn`,
   advance one frame, read `name`, call `get_path` and `get_name`, and snapshot the node and local
   values.
@@ -1433,11 +1449,12 @@ conformance/oracle/build_oracle.sh /path/to/godot-source-checkout   # optional r
 ```
 
 The upstream GDScript corpus manifest and derived fixture scripts can be regenerated or verified
-from a pinned Godot source checkout without requiring a rebuild:
+from a pinned Godot source checkout and a built Bloodot binary (default `/tmp/bloodot-17`, or
+pass `--bloodot <path>`):
 
 ```sh
-python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --write
-python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --check
+python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot-17 --write
+python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot-17 --check
 ```
 
 `conformance/oracle/build_oracle.sh` reproduces the pinned render-capable oracle from an
@@ -1602,9 +1619,9 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   reference data: `metadata/godot_classdb_api.json`,
   `metadata/godot_classdb_provenance.json`, `conformance/goldens/*.json`, the oracle-captured
   PNG/WAV sidecars under `conformance/captures/`, `conformance/upstream_triage.json`, and the
-  MIT-attributed derived GDScript cases under `fixtures/upstream-corpus/` and
-  `fixtures/upstream-warnings/`. All other fixtures under `fixtures/` are original Bloodot
-  projects.
+  MIT-attributed derived GDScript cases under `fixtures/upstream-corpus/`,
+  `fixtures/upstream-warnings/`, and `fixtures/upstream-triage/`. All other fixtures under
+  `fixtures/` are original Bloodot projects.
 - `metadata/provenance_manifest.json` records the project license, upstream repository,
   reference commit/version, oracle version, oracle renderer/rendering driver/rendering method,
   build identity, BLAKE3 digest, and an entry for every fixture file, class cache, golden, and

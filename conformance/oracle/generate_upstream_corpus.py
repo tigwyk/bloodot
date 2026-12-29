@@ -3,19 +3,27 @@
 manifest from the pinned Godot source checkout.
 
 Usage:
-  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --write
-  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --check
+  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot --write
+  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot --check
+
+Every upstream .gd corpus file is attempted through Bloodot's scenario compile/analyze/runtime
+path; cases whose output matches upstream .out verbatim are derived into fixture scenarios, and
+remaining corpus files receive concrete per-file attempt results in conformance/upstream_triage.json.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
+import concurrent.futures
 import hashlib
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 PINNED_COMMIT = "b729a56c899680fdc5093270d727c5c8f31479a9"
 PINNED_VERSION = "4.9.dev"
@@ -36,11 +44,38 @@ WARNINGS_GOLDEN = "conformance/goldens/upstream-warnings.json"
 RUNTIME_SCENARIO = "conformance/scenarios/upstream-runtime.json"
 RUNTIME_GOLDEN = "conformance/goldens/upstream-runtime.json"
 
+TRIAGE_FIXTURE_PROJECT = "fixtures/upstream-triage"
+TRIAGE_PARSER_ERRORS_SCENARIO = "conformance/scenarios/upstream-triage-parser-errors.json"
+TRIAGE_PARSER_ERRORS_GOLDEN = "conformance/goldens/upstream-triage-parser-errors.json"
+TRIAGE_PARSER_FEATURES_SCENARIO = "conformance/scenarios/upstream-triage-parser-features.json"
+TRIAGE_PARSER_FEATURES_GOLDEN = "conformance/goldens/upstream-triage-parser-features.json"
+TRIAGE_PARSER_WARNINGS_SCENARIO = "conformance/scenarios/upstream-triage-parser-warnings.json"
+TRIAGE_PARSER_WARNINGS_GOLDEN = "conformance/goldens/upstream-triage-parser-warnings.json"
+TRIAGE_ANALYZER_FEATURES_SCENARIO = "conformance/scenarios/upstream-triage-analyzer-features.json"
+TRIAGE_ANALYZER_FEATURES_GOLDEN = "conformance/goldens/upstream-triage-analyzer-features.json"
+TRIAGE_ANALYZER_ERRORS_SCENARIO = "conformance/scenarios/upstream-triage-analyzer-errors.json"
+TRIAGE_ANALYZER_ERRORS_GOLDEN = "conformance/goldens/upstream-triage-analyzer-errors.json"
+TRIAGE_RUNTIME_SCENARIO = "conformance/scenarios/upstream-triage-runtime.json"
+TRIAGE_RUNTIME_GOLDEN = "conformance/goldens/upstream-triage-runtime.json"
+
+TRIAGE_PARSER_ERROR_RUNTIME_REASON = (
+    "Godot's Logger normalizes parser annotation errors to code script.parse_error while Bloodot "
+    "reports the annotation-specific script.annotation_unknown code; this golden is labeled "
+    "bloodot-runtime for that documented diagnostic-code normalization. The upstream parser "
+    "message itself matches the triage attempt."
+)
+TRIAGE_ANALYZER_ERROR_RUNTIME_REASON = (
+    "Godot's Logger exposes analyzer errors as GDScript::reload parse-phase errors with column 0 "
+    "and code script.parse_error, while Bloodot reports phase analyze and code "
+    "script.analyze_error; this golden is labeled bloodot-runtime for that documented "
+    "normalization difference."
+)
+
 
 def adapt(upstream, category_dir, scenario, golden, comparison, *, transform=None,
-          fixture_project="fixtures/upstream-corpus", note=None, runtime_only_reason=None):
-    fixture_dir = "fixtures/upstream-corpus" if fixture_project == "fixtures/upstream-corpus" else "fixtures/upstream-warnings"
-    fixture = f"{fixture_dir}/{category_dir}/{pathlib.Path(upstream).stem}.gd"
+          fixture_project="fixtures/upstream-corpus", note=None, runtime_only_reason=None,
+          expect_code=None):
+    fixture = f"{fixture_project}/{category_dir}/{pathlib.Path(upstream).stem}.gd"
     return {
         "upstream": upstream,
         "fixture": fixture,
@@ -51,6 +86,7 @@ def adapt(upstream, category_dir, scenario, golden, comparison, *, transform=Non
         "transform": transform or [],
         "note": note or "",
         "runtime_only_reason": runtime_only_reason,
+        "expect_code": expect_code,
     }
 
 
@@ -344,6 +380,25 @@ def render_scenarios(adaptations):
             for item in sorted(items, key=lambda i: i["fixture"]):
                 path = res_path(item)
                 steps.append({"action": "run_script", "path": f"res://{path}", "method": "test"})
+        elif scenario == TRIAGE_PARSER_ERRORS_SCENARIO:
+            for item in sorted(items, key=lambda i: i["fixture"]):
+                path = res_path(item)
+                steps.append({"action": "check_script", "path": f"res://{path}"})
+                steps.append({"action": "expect_diagnostic", "code": item["expect_code"]})
+        elif scenario == TRIAGE_ANALYZER_ERRORS_SCENARIO:
+            for item in sorted(items, key=lambda i: i["fixture"]):
+                path = res_path(item)
+                steps.append({"action": "check_script", "path": f"res://{path}"})
+                steps.append({"action": "expect_diagnostic", "code": "script.analyze_error"})
+        elif scenario in (TRIAGE_PARSER_FEATURES_SCENARIO, TRIAGE_ANALYZER_FEATURES_SCENARIO):
+            for item in sorted(items, key=lambda i: i["fixture"]):
+                path = res_path(item)
+                steps.append({"action": "check_script", "path": f"res://{path}"})
+                steps.append({"action": "run_script", "path": f"res://{path}", "method": "test"})
+        elif scenario in (TRIAGE_PARSER_WARNINGS_SCENARIO, TRIAGE_RUNTIME_SCENARIO):
+            for item in sorted(items, key=lambda i: i["fixture"]):
+                path = res_path(item)
+                steps.append({"action": "run_script", "path": f"res://{path}", "method": "test"})
         return steps
 
     scenarios = {}
@@ -358,115 +413,720 @@ def render_scenarios(adaptations):
     return scenarios
 
 
-def exclusion_for(path: str, category: str, role: str, source: str):
-    if role == "helper":
-        return (
-            "Upstream test helper (.notest.gd) supporting other cases, not a standalone test case; "
-            "no scenario adaptation.",
-            "not-applicable-helper",
-            "upstream_helper",
+def parse_warning_defs():
+    warnings_path = pathlib.Path(__file__).resolve().parents[2] / "core/gdscript_warnings.blood"
+    text = warnings_path.read_text(encoding="utf-8")
+    return re.findall(r'setting: "([^"]+)", code: "([^"]+)"', text)
+
+
+def generate_class_cache(corpus: pathlib.Path) -> str:
+    entries = []
+    for path in sorted(corpus.rglob("*.gd")):
+        rel = path.relative_to(corpus).as_posix()
+        if rel.startswith(("completion/", "lsp/")):
+            continue
+        src = path.read_text(encoding="utf-8", errors="replace")
+        match = re.search(r"^\s*class_name\s+([A-Za-z_][A-Za-z0-9_]*)", src, re.M)
+        if match is None:
+            continue
+        base = "RefCounted"
+        same_line = re.search(
+            r"^\s*class_name\s+[A-Za-z_][A-Za-z0-9_]*\s+extends\s+([A-Za-z_][A-Za-z0-9_.]*)",
+            src,
+            re.M,
         )
-    if role == "corpus_support":
-        return (
-            "Upstream corpus support script, not a standalone test case; retained as pinned corpus context.",
-            "not-applicable-support",
-            "upstream_support_script",
-        )
-    if role == "completion_fixture":
-        return (
-            "Godot editor completion/LSP fixture requiring completion database APIs; outside Stage 3 "
-            "script runtime scenario conformance.",
-            "stage-5-authoring",
-            "editor_completion_fixture",
-        )
-    if role == "lsp_fixture":
-        return (
-            "Godot language server protocol fixture requiring the editor LSP server; outside Stage 3 "
-            "script runtime scenario conformance.",
-            "stage-5-authoring",
-            "editor_lsp_fixture",
-        )
-    if role == "deprecated_case":
-        return (
-            "Deprecated GDScript compatibility case; current pinned language support takes precedence, "
-            "compatibility ownership is tracked with later language coverage.",
-            "stage-4-or-later",
-            "deprecated_compatibility_case",
-        )
-    if ".notest.gd" in source:
-        return (
-            "Case depends on upstream .notest.gd helper scripts that are not adapted in the Stage 3 "
-            "representative subset; tracked for later GDScript corpus expansion.",
-            "stage-4-or-later",
-            "depends_on_upstream_helper",
-        )
-    if category.startswith("parser/errors"):
-        return (
-            "Parser error case outside the Stage 3 adapted subset (exact message/line parity not "
-            "verified by the adapted fixtures); tracked for later GDScript parser parity expansion.",
-            "stage-4-or-later",
-            "parser_error_not_selected",
-        )
-    if category.startswith("parser/features"):
-        return (
-            "Parser feature case outside the Stage 3 adapted representative subset; broader GDScript "
-            "syntax parity is tracked for later stages.",
-            "stage-4-or-later",
-            "parser_feature_not_selected",
-        )
-    if category.startswith("parser/warnings"):
-        return (
-            "Parser warning case outside the Stage 3 warning subset; warning parity for this code is "
-            "tracked for later warning coverage.",
-            "stage-4-or-later",
-            "parser_warning_not_selected",
-        )
-    if category.startswith("analyzer/errors"):
-        return (
-            "Analyzer error case outside the Stage 3 adapted representative subset (requires "
-            "unsupported native surface or differs in diagnostic coverage); tracked for later "
-            "GDScript analyzer parity expansion.",
-            "stage-4-or-later",
-            "analyzer_error_not_selected",
-        )
-    if category.startswith("analyzer/features"):
-        return (
-            "Analyzer feature case outside the Stage 3 adapted representative subset; broader "
-            "GDScript type/analyzer parity is tracked for later stages.",
-            "stage-4-or-later",
-            "analyzer_feature_not_selected",
-        )
-    if category.startswith("analyzer/warnings"):
-        return (
-            "Analyzer warning case outside the Stage 3 implemented warning subset and adapted "
-            "selection; tracked for later warning parity expansion.",
-            "stage-4-or-later",
-            "analyzer_warning_not_selected",
-        )
-    if category.startswith("runtime/errors"):
-        return (
-            "Runtime error case outside the Stage 3 adapted representative subset (requires "
-            "unsupported native surface or differs in diagnostic normalization); tracked for later "
-            "GDScript runtime parity expansion.",
-            "stage-4-or-later",
-            "runtime_error_not_selected",
-        )
-    if category.startswith("runtime/features"):
-        return (
-            "Runtime feature case outside the Stage 3 adapted representative subset; broader "
-            "GDScript runtime/VM parity is tracked for later stages.",
-            "stage-4-or-later",
-            "runtime_feature_not_selected",
-        )
+        if same_line is not None:
+            base = same_line.group(1)
+        else:
+            base_match = re.search(r"^\s*extends\s+([A-Za-z_][A-Za-z0-9_.]*)", src, re.M)
+            if base_match is not None:
+                base = base_match.group(1)
+        is_abstract = "@abstract" in src[:match.start()]
+        is_tool = "@tool" in src[:match.start()]
+        fields = [
+            f'"base": &"{base}"',
+            f'"class": &"{match.group(1)}"',
+            '"icon": ""',
+            f'"is_abstract": {"true" if is_abstract else "false"}',
+            f'"is_tool": {"true" if is_tool else "false"}',
+            '"language": &"GDScript"',
+            f'"path": "res://{rel}"',
+        ]
+        entries.append("{\n" + ",\n".join(fields) + "\n}")
+    return "list=[" + ", ".join(entries) + "]\n"
+
+
+def write_triage_project(proj: pathlib.Path, warning_defs, source: str) -> None:
+    (proj / "main.gd").write_text("extends Node\nfunc _ready():\n\tpass\n", encoding="utf-8")
+    (proj / "main.tscn").write_text(
+        '[gd_scene load_steps=2 format=3]\n\n'
+        '[ext_resource type="Script" path="res://main.gd" id="1"]\n\n'
+        '[node name="Main" type="Node"]\nscript = ExtResource("1")\n',
+        encoding="utf-8",
+    )
+    lines = [
+        "config_version=5",
+        "",
+        "[application]",
+        "",
+        'config/name="Bloodot Upstream GDScript Triage"',
+        'run/main_scene="res://main.tscn"',
+        'config/features=PackedStringArray("4.9", "GL Compatibility")',
+        "",
+        "[debug]",
+        "gdscript/warnings/enable=true",
+    ]
+    for setting, _code in warning_defs:
+        if setting == "untyped_declaration":
+            level = 1 if "# enable UNTYPED_DECLARATION" in source else 0
+        elif setting == "inferred_declaration":
+            level = 1 if "# enable INFERRED_DECLARATION" in source else 0
+        else:
+            level = 1
+        lines.append(f"gdscript/warnings/{setting}={level}")
+    (proj / "project.godot").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def run_bloodot_scenario(bloodot_path: str, proj: pathlib.Path, scenario: dict, trace_path: pathlib.Path):
+    scenario_path = proj.parent / "scenario.json"
+    scenario_path.write_text(json.dumps(scenario), encoding="utf-8")
+    if trace_path.exists():
+        trace_path.unlink()
+    proc = subprocess.run(
+        [
+            bloodot_path,
+            "scenario",
+            "--headless",
+            "--path",
+            str(proj),
+            "--scenario",
+            str(scenario_path),
+            "--cache-dir",
+            str(trace_path.parent / "cache"),
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+            "--trace",
+            str(trace_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    trace = trace_path.read_text(encoding="utf-8") if trace_path.exists() else ""
+    return proc.returncode, proc.stdout, proc.stderr, trace
+
+
+def parse_bloodot_error(stderr: str):
+    for raw_line in reversed(stderr.strip().splitlines()):
+        line = raw_line.strip()
+        match = re.match(r"^bloodot: ([^:]+): (.*)$", line)
+        if match is None:
+            continue
+        code = match.group(1)
+        rest = match.group(2)
+        line_value = None
+        line_match = re.match(r"^(.*) \(line (\d+)\)$", rest)
+        if line_match is not None:
+            rest = line_match.group(1)
+            line_value = int(line_match.group(2))
+        return code, rest, line_value
+    return None
+
+
+def trace_events(trace: str):
+    events = []
+    for line in trace.splitlines():
+        if line.strip():
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    return events
+
+
+def warning_line(diag, setting_to_code) -> str:
+    code = diag.get("code", "")
+    setting = code[len("script.warning_"):] if code.startswith("script.warning_") else code
+    warning_code = setting_to_code.get(setting, setting.upper())
+    return f"~~ WARNING at line {diag.get('line')}: ({warning_code}) {diag.get('message')}"
+
+
+def runtime_error_line(diag, rel: str) -> str:
     return (
-        "Upstream corpus case not selected for the Stage 3 representative adaptation; tracked for "
-        "later GDScript parity expansion.",
-        "stage-4-or-later",
-        "not_selected_stage3_subset",
+        f">> SCRIPT ERROR at {rel}:{diag.get('line')} on {diag.get('function')}(): "
+        f"{diag.get('message')}"
     )
 
 
-def build_manifest(godot_source: pathlib.Path):
+def trace_sequence(events, rel: str, setting_to_code):
+    sequence = []
+    warnings = []
+    runtime_errors = []
+    other_errors = []
+    for event in events:
+        kind = event.get("event")
+        if kind == "script_output":
+            text = str(event.get("text", ""))
+            for piece in text.split("\n"):
+                sequence.append(piece)
+        elif kind == "script_diagnostic":
+            if event.get("phase") == "analyze" and event.get("severity") == "warning":
+                line = warning_line(event, setting_to_code)
+                sequence.append(line)
+                warnings.append(line)
+            elif event.get("phase") == "runtime" and event.get("severity") == "error":
+                line = runtime_error_line(event, rel)
+                sequence.append(line)
+                runtime_errors.append(line)
+            elif event.get("severity") == "error":
+                other_errors.append(
+                    f"{event.get('phase')}/{event.get('code')} line {event.get('line')}: "
+                    f"{event.get('message')}"
+                )
+    return sequence, warnings, runtime_errors, other_errors
+
+
+def expected_summary(expected) -> str:
+    status = expected["status"]
+    lines = expected["lines"]
+    if status == "GDTEST_PARSER_ERROR":
+        return f'{status} message "{lines[0] if lines else ""}"'
+    if status == "GDTEST_ANALYZER_ERROR":
+        errors = []
+        for line in lines:
+            match = re.match(r"^>> ERROR at line (\d+): (.*)$", line)
+            if match is not None:
+                errors.append((int(match.group(1)), match.group(2)))
+        if len(errors) == 1:
+            return f'{status} line {errors[0][0]}: "{errors[0][1]}"'
+        if errors:
+            return f'{status} with {len(errors)} errors starting line {errors[0][0]}: "{errors[0][1]}"'
+        return f"{status} with no parseable error lines"
+    if lines:
+        return f'{status} starting with "{lines[0][:120]}"'
+    return f"{status} with no output lines"
+
+
+def clip(text: str, limit: int = 240) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "..."
+
+
+def failure_kind_for_code(code: str) -> str:
+    if code.startswith("script.native_class_unsupported") or code.startswith("script.native_member_unsupported"):
+        return "unsupported_native_class_or_member"
+    if code.startswith("script.utility_unsupported"):
+        return "unsupported_global_utility"
+    if code.startswith("script.builtin_unsupported"):
+        return "unsupported_builtin_surface"
+    if code.startswith("script.annotation_"):
+        return "annotation_validation_divergence"
+    if code == "script.parse_error":
+        return "parse_error_while_compiling_ok_case"
+    if code == "script.analyze_error":
+        return "analyze_error_while_compiling_ok_case"
+    if code == "script.compile_error":
+        return "compile_error_divergence"
+    if code.startswith("script.unsupported_"):
+        return "unsupported_language_feature"
+    if code == "script.inheritance_cycle":
+        return "inheritance_cycle_check_divergence"
+    if code.startswith("scenario."):
+        return "scenario_action_unsupported"
+    return "bloodot_execution_failure"
+
+
+def attempt_file(proj: pathlib.Path, bloodot_path: str, rel: str, source: str, expected, setting_to_code):
+    write_triage_project(proj, WARNING_DEFS, source)
+    target = proj / rel
+    trace_path = proj.parent / "trace.jsonl"
+    attempt = {
+        "attempted": True,
+        "method": "",
+        "expected_status": expected["status"] if expected is not None else None,
+        "actual_status": "",
+        "matched_upstream": False,
+        "outcome": "",
+        "failure_kind": "",
+        "detail": "",
+    }
+    if expected is None:
+        attempt["method"] = "bloodot-scenario-check_script"
+        attempt["outcome"] = "no_upstream_out"
+        attempt["failure_kind"] = "no_upstream_out"
+        status, stdout, stderr, trace = run_bloodot_scenario(
+            bloodot_path,
+            proj,
+            {"schema": 1, "name": "triage", "steps": [
+                {"action": "check_script", "path": f"res://{rel}"},
+            ]},
+            trace_path,
+        )
+        if status == 0:
+            events = trace_events(trace)
+            diags = [e for e in events if e.get("event") == "script_diagnostic"]
+            attempt["actual_status"] = "compiled"
+            if diags:
+                summary = "; ".join(
+                    f"{d.get('phase')}/{d.get('severity')}/{d.get('code')} line {d.get('line')}: {d.get('message')}"
+                    for d in diags[:3]
+                )
+                attempt["detail"] = (
+                    f"standalone Bloodot check_script compiled with diagnostics: {clip(summary, 300)}"
+                )
+            else:
+                attempt["detail"] = "standalone Bloodot check_script compiled cleanly"
+        else:
+            parsed = parse_bloodot_error(stderr)
+            attempt["actual_status"] = "compile_error"
+            if parsed is not None:
+                actual_code, actual_message, actual_line = parsed
+                attempt["actual_code"] = actual_code
+                location = f" (line {actual_line})" if actual_line is not None else ""
+                attempt["detail"] = (
+                    f"standalone Bloodot check_script failed: "
+                    f"{actual_code}: {clip(actual_message)}{location}"
+                )
+            else:
+                attempt["detail"] = (
+                    f"standalone Bloodot check_script failed (exit {status}): "
+                    f"{clip((stdout + stderr).strip(), 240)}"
+                )
+        return attempt
+
+    expected_status = expected["status"]
+    expected_lines = expected["lines"]
+    expected_text = expected_summary(expected)
+    if expected_status in ("GDTEST_PARSER_ERROR", "GDTEST_ANALYZER_ERROR"):
+        attempt["method"] = "bloodot-scenario-check_script"
+        status, stdout, stderr, trace = run_bloodot_scenario(
+            bloodot_path,
+            proj,
+            {"schema": 1, "name": "triage", "steps": [
+                {"action": "check_script", "path": f"res://{rel}"},
+            ]},
+            trace_path,
+        )
+        if status == 0:
+            events = trace_events(trace)
+            diags = [e for e in events if e.get("event") == "script_diagnostic" and e.get("severity") == "error"]
+            attempt["actual_status"] = "GDTEST_OK"
+            attempt["outcome"] = "mismatch"
+            attempt["failure_kind"] = "expected_compile_failure_but_compiled"
+            diag_detail = ""
+            if diags:
+                diag_detail = "; Bloodot check_script diagnostics: " + "; ".join(
+                    f"{d.get('phase')}/{d.get('code')} line {d.get('line')}: {d.get('message')}"
+                    for d in diags[:3]
+                )
+            attempt["detail"] = (
+                f"expected {expected_text} but Bloodot check_script compiled cleanly{diag_detail}"
+            )
+            return attempt
+        parsed = parse_bloodot_error(stderr)
+        if parsed is None:
+            attempt["actual_status"] = "GDTEST_LOAD_ERROR"
+            attempt["outcome"] = "mismatch"
+            attempt["failure_kind"] = "bloodot_execution_failure"
+            attempt["detail"] = (
+                f"expected {expected_text} but Bloodot check_script failed without a structured "
+                f"diagnostic (exit {status}): {clip((stdout + stderr).strip(), 240)}"
+            )
+            return attempt
+        actual_code, actual_message, actual_line = parsed
+        attempt["actual_code"] = actual_code
+        if actual_code == "script.parse_error":
+            actual_status = "GDTEST_PARSER_ERROR"
+        elif actual_code == "script.analyze_error":
+            actual_status = "GDTEST_ANALYZER_ERROR"
+        elif actual_code.startswith(("script.annotation_", "script.unsupported_", "script.native_")):
+            actual_status = "GDTEST_PARSER_ERROR"
+        elif "parse" in actual_code:
+            actual_status = "GDTEST_PARSER_ERROR"
+        else:
+            actual_status = "GDTEST_ANALYZER_ERROR"
+        attempt["actual_status"] = actual_status
+        location = f"line {actual_line}" if actual_line is not None else "unknown line"
+        if actual_status != expected_status:
+            attempt["outcome"] = "mismatch"
+            attempt["failure_kind"] = "parser_vs_analyzer_phase_mismatch"
+            attempt["detail"] = (
+                f"expected {expected_text} but Bloodot emitted {actual_status} diagnostic "
+                f"{actual_code}: \"{clip(actual_message)}\" ({location})"
+            )
+            return attempt
+        if expected_status == "GDTEST_PARSER_ERROR":
+            expected_message = expected_lines[0] if expected_lines else ""
+            if actual_message == expected_message:
+                attempt["matched_upstream"] = True
+                attempt["outcome"] = "matched"
+                attempt["detail"] = (
+                    f"matched upstream .out GDTEST_PARSER_ERROR message: \"{expected_message}\" "
+                    f"(Bloodot code {actual_code}, {location})"
+                )
+            else:
+                attempt["outcome"] = "mismatch"
+                attempt["failure_kind"] = "parser_message_mismatch"
+                attempt["detail"] = (
+                    f"parser message mismatch: expected \"{expected_message}\" from upstream .out; "
+                    f"Bloodot emitted {actual_code}: \"{clip(actual_message)}\" ({location})"
+                )
+            return attempt
+        expected_errors = []
+        for expected_line in expected_lines:
+            match = re.match(r"^>> ERROR at line (\d+): (.*)$", expected_line)
+            if match is not None:
+                expected_errors.append((int(match.group(1)), match.group(2)))
+        if len(expected_errors) == 1:
+            expected_line_no, expected_message = expected_errors[0]
+            if actual_line == expected_line_no and actual_message == expected_message:
+                attempt["matched_upstream"] = True
+                attempt["outcome"] = "matched"
+                attempt["detail"] = (
+                    f"matched upstream .out GDTEST_ANALYZER_ERROR at line {expected_line_no}: "
+                    f"\"{expected_message}\""
+                )
+            else:
+                attempt["outcome"] = "mismatch"
+                attempt["failure_kind"] = "analyzer_message_or_line_mismatch"
+                attempt["detail"] = (
+                    f"analyzer error mismatch: expected line {expected_line_no}: "
+                    f"\"{expected_message}\" from upstream .out; Bloodot emitted {actual_code} "
+                    f"{location}: \"{clip(actual_message)}\""
+                )
+            return attempt
+        if expected_errors:
+            first_line_no, first_message = expected_errors[0]
+            if actual_line == first_line_no and actual_message == first_message:
+                attempt["outcome"] = "mismatch"
+                attempt["failure_kind"] = "analyzer_error_count_mismatch"
+                attempt["detail"] = (
+                    f"diagnostic count mismatch: Bloodot reports 1 of {len(expected_errors)} upstream "
+                    f"analyzer errors; first matches line {first_line_no}: \"{first_message}\""
+                )
+            else:
+                attempt["outcome"] = "mismatch"
+                attempt["failure_kind"] = "analyzer_message_or_line_mismatch"
+                attempt["detail"] = (
+                    f"analyzer diagnostics mismatch: Bloodot reports 1 of {len(expected_errors)} upstream "
+                    f"errors; expected first line {first_line_no}: \"{first_message}\"; Bloodot emitted "
+                    f"{actual_code} {location}: \"{clip(actual_message)}\""
+                )
+            return attempt
+        attempt["outcome"] = "mismatch"
+        attempt["failure_kind"] = "analyzer_message_or_line_mismatch"
+        attempt["detail"] = (
+            f"upstream .out has no parseable analyzer error lines; Bloodot emitted {actual_code} "
+            f"{location}: \"{clip(actual_message)}\""
+        )
+        return attempt
+
+    norun = rel.endswith(".norun.gd")
+    attempt["method"] = (
+        "bloodot-scenario-check_script-no-run" if norun else "bloodot-scenario-run_script"
+    )
+    steps = (
+        [{"action": "check_script", "path": f"res://{rel}"}]
+        if norun
+        else [{"action": "run_script", "path": f"res://{rel}", "method": "test"}]
+    )
+    status, stdout, stderr, trace = run_bloodot_scenario(
+        bloodot_path,
+        proj,
+        {"schema": 1, "name": "triage", "steps": steps},
+        trace_path,
+    )
+    if status != 0 and not trace:
+        parsed = parse_bloodot_error(stderr)
+        attempt["actual_status"] = "GDTEST_LOAD_ERROR"
+        attempt["outcome"] = "mismatch"
+        if parsed is not None:
+            actual_code, actual_message, actual_line = parsed
+            attempt["actual_code"] = actual_code
+            attempt["failure_kind"] = failure_kind_for_code(actual_code)
+            location = f" (line {actual_line})" if actual_line is not None else ""
+            attempt["detail"] = (
+                f"expected {expected_text} but Bloodot {attempt['method']} failed with "
+                f"{actual_code}: \"{clip(actual_message)}\"{location}"
+            )
+        else:
+            attempt["failure_kind"] = "bloodot_execution_failure"
+            attempt["detail"] = (
+                f"expected {expected_text} but Bloodot {attempt['method']} exited {status} without "
+                f"a structured diagnostic: {clip((stdout + stderr).strip(), 240)}"
+            )
+        return attempt
+    events = trace_events(trace)
+    sequence, warnings, runtime_errors, other_errors = trace_sequence(events, rel, setting_to_code)
+    actual_status = "GDTEST_RUNTIME_ERROR" if runtime_errors else "GDTEST_OK"
+    attempt["actual_status"] = actual_status
+    if actual_status != expected_status:
+        attempt["outcome"] = "mismatch"
+        attempt["failure_kind"] = (
+            "unexpected_runtime_error" if actual_status == "GDTEST_RUNTIME_ERROR" else "missing_runtime_error"
+        )
+        if actual_status == "GDTEST_RUNTIME_ERROR":
+            extra = "; runtime diagnostics: " + "; ".join(runtime_errors[:3])
+        else:
+            extra = f"; Bloodot output lines: {sequence[:3]}" if sequence else "; Bloodot produced no output"
+        attempt["detail"] = (
+            f"status mismatch: expected {expected_text}; Bloodot produced {actual_status}{clip(extra, 300)}"
+        )
+        return attempt
+    if sequence == expected_lines:
+        attempt["matched_upstream"] = True
+        attempt["outcome"] = "matched"
+        attempt["detail"] = (
+            f"matched upstream .out {expected_status} exactly ({len(expected_lines)} output/warning/error lines)"
+        )
+        return attempt
+    attempt["outcome"] = "mismatch"
+    common = min(len(sequence), len(expected_lines))
+    diff_index = common
+    for index in range(common):
+        if sequence[index] != expected_lines[index]:
+            diff_index = index
+            break
+    expected_line = expected_lines[diff_index] if diff_index < len(expected_lines) else "<missing>"
+    got_line = sequence[diff_index] if diff_index < len(sequence) else "<missing>"
+    if expected_line.startswith(">> ERROR:") and got_line == "<missing>":
+        attempt["failure_kind"] = "missing_engine_error_line"
+        attempt["detail"] = (
+            f"missing upstream engine error line at output line {diff_index}: \"{clip(expected_line)}\"; "
+            f"Bloodot produced no equivalent engine diagnostic"
+        )
+    elif expected_line.startswith("~~ WARNING") or got_line.startswith("~~ WARNING"):
+        if got_line == "<missing>":
+            attempt["failure_kind"] = "warning_missing"
+        elif expected_line == "<missing>" or not expected_line.startswith("~~ WARNING"):
+            attempt["failure_kind"] = "unexpected_warning"
+        else:
+            attempt["failure_kind"] = "warning_message_mismatch"
+        attempt["detail"] = (
+            f"warning mismatch at output line {diff_index}: expected \"{clip(expected_line)}\"; "
+            f"Bloodot emitted \"{clip(got_line)}\""
+        )
+    elif got_line == "<missing>":
+        attempt["failure_kind"] = "missing_output"
+        attempt["detail"] = (
+            f"missing output at line {diff_index}: expected \"{clip(expected_line)}\"; "
+            f"Bloodot ended its output stream ({len(sequence)} lines)"
+        )
+    elif expected_line == "<missing>":
+        attempt["failure_kind"] = "unexpected_output"
+        attempt["detail"] = (
+            f"unexpected output at line {diff_index}: Bloodot emitted \"{clip(got_line)}\"; "
+            f"upstream .out has {len(expected_lines)} output/warning/error lines"
+        )
+    else:
+        attempt["failure_kind"] = "output_text_mismatch"
+        attempt["detail"] = (
+            f"output mismatch at line {diff_index}: expected \"{clip(expected_line)}\"; "
+            f"Bloodot emitted \"{clip(got_line)}\""
+        )
+    return attempt
+
+
+def load_expected(corpus: pathlib.Path, rel: str):
+    out_path = corpus / pathlib.Path(rel).with_suffix(".out")
+    if not out_path.exists():
+        return None
+    lines = out_path.read_text(encoding="utf-8").splitlines()
+    return {"status": lines[0] if lines else "", "lines": lines[1:]}
+
+
+SETTING_TO_CODE = dict(parse_warning_defs())
+WARNING_DEFS = list(SETTING_TO_CODE.items())
+
+
+def attempt_worker(corpus: pathlib.Path, bloodot_path: str, worker_id: int, worker_count: int, files):
+    tmp_root = pathlib.Path(tempfile.mkdtemp(prefix=f"bloodot-triage-w{worker_id}-"))
+    try:
+        proj = tmp_root / "proj"
+        shutil.copytree(corpus, proj)
+        (proj / ".godot").mkdir(exist_ok=True)
+        (proj / ".godot" / "global_script_class_cache.cfg").write_text(
+            generate_class_cache(corpus), encoding="utf-8"
+        )
+        results = {}
+        mine = [rel for index, rel in enumerate(files) if index % worker_count == worker_id]
+        for rel in mine:
+            source = (corpus / rel).read_text(encoding="utf-8", errors="replace")
+            try:
+                results[rel] = attempt_file(
+                    proj,
+                    bloodot_path,
+                    rel,
+                    source,
+                    load_expected(corpus, rel),
+                    SETTING_TO_CODE,
+                )
+            except Exception as exc:  # pragma: no cover - defensive harness diagnostic
+                results[rel] = {
+                    "attempted": True,
+                    "method": "bloodot-scenario",
+                    "expected_status": None,
+                    "actual_status": "harness_error",
+                    "matched_upstream": False,
+                    "outcome": "mismatch",
+                    "failure_kind": "bloodot_execution_failure",
+                    "detail": f"Bloodot attempt harness failed: {clip(str(exc), 240)}",
+                }
+        return results
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def attempt_corpus(corpus: pathlib.Path, bloodot_path: str):
+    files = sorted(p.relative_to(corpus).as_posix() for p in corpus.rglob("*.gd"))
+    worker_count = min(8, max(1, len(files)))
+    attempts = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [
+            executor.submit(attempt_worker, corpus, bloodot_path, index, worker_count, files)
+            for index in range(worker_count)
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            attempts.update(future.result())
+    return attempts
+
+
+TRIAGE_ROUTES = {
+    "parser/errors": (
+        "parser_errors", TRIAGE_PARSER_ERRORS_SCENARIO, TRIAGE_PARSER_ERRORS_GOLDEN,
+        "bloodot-runtime", TRIAGE_PARSER_ERROR_RUNTIME_REASON,
+    ),
+    "parser/features": (
+        "parser_features", TRIAGE_PARSER_FEATURES_SCENARIO, TRIAGE_PARSER_FEATURES_GOLDEN,
+        "oracle", None,
+    ),
+    "parser/warnings": (
+        "parser_warnings", TRIAGE_PARSER_WARNINGS_SCENARIO, TRIAGE_PARSER_WARNINGS_GOLDEN,
+        "oracle", None,
+    ),
+    "analyzer/features": (
+        "analyzer_features", TRIAGE_ANALYZER_FEATURES_SCENARIO, TRIAGE_ANALYZER_FEATURES_GOLDEN,
+        "oracle", None,
+    ),
+    "analyzer/errors": (
+        "analyzer_errors", TRIAGE_ANALYZER_ERRORS_SCENARIO, TRIAGE_ANALYZER_ERRORS_GOLDEN,
+        "bloodot-runtime", TRIAGE_ANALYZER_ERROR_RUNTIME_REASON,
+    ),
+    "runtime/errors": (
+        "runtime_errors", TRIAGE_RUNTIME_SCENARIO, TRIAGE_RUNTIME_GOLDEN,
+        "oracle", None,
+    ),
+    "runtime/features": (
+        "runtime_features", TRIAGE_RUNTIME_SCENARIO, TRIAGE_RUNTIME_GOLDEN,
+        "oracle", None,
+    ),
+}
+
+
+def build_matched_adaptations(attempts):
+    items = []
+    for rel in sorted(attempts):
+        attempt = attempts[rel]
+        if not attempt["matched_upstream"] or rel in ADAPT_MAP:
+            continue
+        category = "/".join(rel.split("/")[:2])
+        route = TRIAGE_ROUTES.get(category)
+        if route is None:
+            raise RuntimeError(f"matched upstream corpus case has no triage fixture route: {rel}")
+        category_dir, scenario, golden, comparison, runtime_reason = route
+        expect_code = None
+        if category == "parser/errors":
+            expect_code = attempt.get("actual_code")
+            if expect_code is None:
+                raise RuntimeError(f"matched parser error case is missing its Bloodot diagnostic code: {rel}")
+        items.append(adapt(
+            rel,
+            category_dir,
+            scenario,
+            golden,
+            comparison,
+            fixture_project=TRIAGE_FIXTURE_PROJECT,
+            note=(
+                "Copied verbatim from the pinned Godot GDScript corpus after the Bloodot triage "
+                f"attempt matched upstream .out exactly ({category})."
+            ),
+            runtime_only_reason=runtime_reason,
+            expect_code=expect_code,
+        ))
+    return items
+
+
+STAGE_BY_FAILURE = {
+    "unsupported_native_class_or_member": "post-stage-3-native-surface",
+    "unsupported_global_utility": "post-stage-3-native-surface",
+    "unsupported_builtin_surface": "post-stage-3-native-surface",
+    "annotation_validation_divergence": "stage-3-annotation-follow-up",
+    "parse_error_while_compiling_ok_case": "stage-3-parser-follow-up",
+    "parser_message_mismatch": "stage-3-parser-follow-up",
+    "parser_vs_analyzer_phase_mismatch": "stage-3-parser-follow-up",
+    "unsupported_language_feature": "stage-3-language-follow-up",
+    "analyze_error_while_compiling_ok_case": "stage-3-analyzer-follow-up",
+    "analyzer_message_or_line_mismatch": "stage-3-analyzer-follow-up",
+    "analyzer_error_count_mismatch": "stage-3-analyzer-follow-up",
+    "expected_compile_failure_but_compiled": "stage-3-analyzer-follow-up",
+    "inheritance_cycle_check_divergence": "stage-3-analyzer-follow-up",
+    "warning_message_mismatch": "stage-3-warning-follow-up",
+    "warning_missing": "stage-3-warning-follow-up",
+    "unexpected_warning": "stage-3-warning-follow-up",
+    "compile_error_divergence": "stage-3-compiler-follow-up",
+    "unexpected_runtime_error": "stage-3-runtime-follow-up",
+    "missing_runtime_error": "stage-3-runtime-follow-up",
+    "missing_engine_error_line": "stage-3-runtime-follow-up",
+    "missing_output": "stage-3-runtime-follow-up",
+    "unexpected_output": "stage-3-runtime-follow-up",
+    "output_text_mismatch": "stage-3-runtime-follow-up",
+    "scenario_action_unsupported": "stage-3-runtime-follow-up",
+    "bloodot_execution_failure": "stage-3-runtime-follow-up",
+    "no_upstream_out": "stage-5-authoring",
+}
+
+
+def classify_exclusion(rel: str, role: str, attempt) -> tuple[str, str, str]:
+    detail = attempt["detail"]
+    failure_kind = attempt["failure_kind"] or "bloodot_execution_failure"
+    if role == "helper":
+        return (
+            f"Upstream .notest.gd helper has no standalone upstream .out; {detail}",
+            "not-applicable-helper",
+            "upstream_helper_no_standalone_out",
+        )
+    if role == "corpus_support":
+        return (
+            f"Upstream corpus support script has no standalone upstream .out; {detail}",
+            "not-applicable-support",
+            "upstream_support_no_standalone_out",
+        )
+    if role == "completion_fixture":
+        return (
+            f"Godot editor completion fixture has no standalone upstream .out; {detail}",
+            "stage-5-authoring-completion",
+            "editor_completion_fixture_attempted",
+        )
+    if role == "lsp_fixture":
+        return (
+            f"Godot language-server fixture has no standalone upstream .out; {detail}",
+            "stage-5-authoring-lsp",
+            "editor_lsp_fixture_attempted",
+        )
+    if role == "deprecated_case":
+        return (
+            f"Deprecated GDScript compatibility case; Bloodot attempt result: {detail}",
+            "post-stage-3-compatibility",
+            f"deprecated_case_{failure_kind}",
+        )
+    return detail, STAGE_BY_FAILURE.get(failure_kind, "stage-3-follow-up"), failure_kind
+
+
+def build_manifest(godot_source: pathlib.Path, bloodot_path: str):
     corpus = godot_source / CORPUS_REL
     if not corpus.is_dir():
         raise RuntimeError(f"upstream GDScript corpus not found at {corpus}")
@@ -478,9 +1138,15 @@ def build_manifest(godot_source: pathlib.Path):
     gd_files = [p for p in all_files if p.suffix == ".gd"]
     out_files = [p for p in all_files if p.suffix == ".out"]
 
+    attempts = attempt_corpus(corpus, bloodot_path)
+    adaptations = ADAPTATIONS + build_matched_adaptations(attempts)
+    adaptation_map = {item["upstream"]: item for item in adaptations}
+
     cases = []
     status_counts = {"included": 0, "adapted": 0, "excluded": 0}
     category_stats = {}
+    reason_code_counts = collections.Counter()
+    outcome_counts = collections.Counter()
     for path in gd_files:
         rel = path.relative_to(corpus).as_posix()
         category = str(pathlib.Path(rel).parent)
@@ -498,24 +1164,28 @@ def build_manifest(godot_source: pathlib.Path):
         else:
             role = "case"
 
+        attempt = attempts[rel]
+        if not attempt.get("attempted", False):
+            raise RuntimeError(f"upstream corpus file was not attempted: {rel}")
+        outcome_counts[attempt["outcome"]] += 1
         entry = {
             "path": rel,
             "category": category,
             "role": role,
             "source_sha256": sha256_file(path),
+            "attempt": attempt,
         }
         out_path = path.with_suffix(".out")
         if out_path.exists():
             entry["upstream_out"] = out_path.relative_to(corpus).as_posix()
             entry["upstream_out_sha256"] = sha256_file(out_path)
 
-        adaptation = ADAPT_MAP.get(rel)
+        adaptation = adaptation_map.get(rel)
         if adaptation is not None:
             if role != "case":
                 raise RuntimeError(f"adaptation target is not a case: {rel}")
             adapted = apply_transform(source, adaptation["transform"])
             status = "adapted" if adaptation["transform"] else "included"
-            fixture_path = pathlib.Path(adaptation["fixture"])
             entry.update({
                 "status": status,
                 "reason": adaptation["note"],
@@ -529,13 +1199,16 @@ def build_manifest(godot_source: pathlib.Path):
             if adaptation["runtime_only_reason"] is not None:
                 entry["runtime_only_reason"] = adaptation["runtime_only_reason"]
         else:
-            reason, owning_stage, reason_code = exclusion_for(rel, category, role, source)
+            if attempt["matched_upstream"]:
+                raise RuntimeError(f"matched upstream corpus case is not adapted into a fixture: {rel}")
+            reason, owning_stage, reason_code = classify_exclusion(rel, role, attempt)
             entry.update({
                 "status": "excluded",
                 "reason": reason,
                 "owning_stage": owning_stage,
                 "reason_code": reason_code,
             })
+            reason_code_counts[reason_code] += 1
         status_counts[entry["status"]] += 1
         stats = category_stats.setdefault(category, {"total": 0, "included": 0, "adapted": 0, "excluded": 0})
         stats["total"] += 1
@@ -569,15 +1242,23 @@ def build_manifest(godot_source: pathlib.Path):
             "included": status_counts["included"],
             "adapted": status_counts["adapted"],
             "excluded": status_counts["excluded"],
+            "attempted_cases": sum(1 for case in cases if case["attempt"]["attempted"]),
+            "matched_upstream": outcome_counts["matched"],
+            "mismatched_upstream": outcome_counts["mismatch"],
+            "no_upstream_out": outcome_counts["no_upstream_out"],
             "by_category": [
                 {"category": category, **category_stats[category]}
                 for category in sorted(category_stats)
+            ],
+            "by_reason_code": [
+                {"reason_code": code, "count": count}
+                for code, count in sorted(reason_code_counts.items())
             ],
         },
         "support_files": support_files,
         "cases": cases,
     }
-    return manifest, apply_adaptations(ADAPTATIONS, corpus)
+    return manifest, apply_adaptations(adaptations, corpus)
 
 
 def apply_adaptations(adaptations, corpus: pathlib.Path):
@@ -594,13 +1275,17 @@ def apply_adaptations(adaptations, corpus: pathlib.Path):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot-source", default="/tmp/godot-pinned")
+    parser.add_argument("--bloodot", default="/tmp/bloodot-17", help="Bloodot binary used to attempt every corpus file")
     parser.add_argument("--out", default=MANIFEST_PATH)
     parser.add_argument("--write", action="store_true", help="write derived fixtures, scenarios, and manifest")
     parser.add_argument("--check", action="store_true", help="verify checked-in derived files and manifest")
     args = parser.parse_args()
     godot_source = pathlib.Path(args.godot_source)
     verify_pin(godot_source)
-    manifest, files = build_manifest(godot_source)
+    bloodot_path = pathlib.Path(args.bloodot)
+    if not bloodot_path.is_file():
+        raise RuntimeError(f"Bloodot binary not found at {bloodot_path}; pass --bloodot <path>")
+    manifest, files = build_manifest(godot_source, str(bloodot_path))
     manifest_text = json.dumps(manifest, indent=2) + "\n"
 
     if args.check:
@@ -615,7 +1300,10 @@ def main() -> int:
         if stale:
             print("stale upstream corpus artifacts:", ", ".join(stale), file=sys.stderr)
             return 1
-        print(f"ok: {len(files)} derived upstream corpus files and {args.out} are current")
+        print(
+            f"ok: attempted {manifest['summary']['attempted_cases']} corpus files, "
+            f"{len(files)} derived upstream corpus files and {args.out} are current"
+        )
         return 0
 
     if args.write:
