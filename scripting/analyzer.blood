@@ -45,6 +45,7 @@ priv struct Analysis {
     compile_class_key: str,
     compile_class_refs: Vec<ClassRefEntry>,
     compile_base_alias: str,
+    base_class: str,
 }
 
 priv struct LocalInfo {
@@ -366,51 +367,87 @@ priv fn eval_const_binary(op: str, left: ConstValue, right: ConstValue) -> Optio
     .None
 }
 
-priv fn eval_const_expr(expr: view Expr, consts: view Vec<NamedConst>) -> Option<ConstValue> {
+priv fn eval_const_expr(
+    expr: view Expr,
+    base_class: str,
+    consts: view Vec<NamedConst>,
+) -> Option<ConstValue> {
     match expr {
         .IntLit { value, .. } => .Some(ConstValue.Int { value: value }),
         .FloatLit { value, .. } => .Some(ConstValue.Float { value: value }),
         .BoolLit { value, .. } => .Some(ConstValue.Bool { value: value }),
         .StrLit { value, .. } => .Some(ConstValue.Str { value: value.clone() }),
         .NullLit { .. } => .Some(ConstValue.Null),
-        .Ident { name, .. } => find_const(consts, name),
+        .Ident { name, .. } => match find_const(consts, name) {
+            .Some(value) => .Some(value),
+            .None => match native_constant_value(base_class, name) {
+                .Some(value) => .Some(ConstValue.Int { value }),
+                .None => .None,
+            },
+        },
         .Member { object, property, .. } => match object.view() {
             .Ident { name, .. } => {
                 let qualified: str = "${name}.${property}"
-                find_const(consts, qualified)
+                match find_const(consts, qualified) {
+                    .Some(value) => .Some(value),
+                    .None => if bloodot.core.surface_script_class_supported(name) {
+                        match bloodot.core.classdb_integer_constant(name, property) {
+                            .Some(value) => .Some(ConstValue.Int { value }),
+                            .None => .None,
+                        }
+                    } else {
+                        match native_enum_member(base_class, name, property) {
+                            .Some(value) => .Some(ConstValue.Int { value }),
+                            .None => .None,
+                        }
+                    },
+                }
+            },
+            .Member { object: inner, property: enum_name, .. } => match inner.view() {
+                .Ident { name, .. } => {
+                    if bloodot.core.surface_script_class_supported(name) {
+                        match bloodot.core.classdb_enum_value(name, enum_name, property) {
+                            .Some(value) => .Some(ConstValue.Int { value }),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
             },
             _ => .None,
         },
         .Unary { op, operand, .. } => {
-            let .Some(value) = eval_const_expr(operand.view(), consts) else {
+            let .Some(value) = eval_const_expr(operand.view(), base_class, consts) else {
                 return .None
             }
             eval_const_unary(op, value)
         },
         .Binary { op, left, right, .. } => {
-            let .Some(a) = eval_const_expr(left.view(), consts) else {
+            let .Some(a) = eval_const_expr(left.view(), base_class, consts) else {
                 return .None
             }
-            let .Some(b) = eval_const_expr(right.view(), consts) else {
+            let .Some(b) = eval_const_expr(right.view(), base_class, consts) else {
                 return .None
             }
             eval_const_binary(op, a, b)
         },
         .Ternary { cond, true_expr, false_expr, .. } => {
-            let .Some(c) = eval_const_expr(cond.view(), consts) else {
+            let .Some(c) = eval_const_expr(cond.view(), base_class, consts) else {
                 return .None
             }
             if const_truthy(c) {
-                eval_const_expr(true_expr.view(), consts)
+                eval_const_expr(true_expr.view(), base_class, consts)
             } else {
-                eval_const_expr(false_expr.view(), consts)
+                eval_const_expr(false_expr.view(), base_class, consts)
             }
         },
         .TypeTest { op, value, type_name, .. } => {
             if op == "as" {
-                return eval_const_expr(value.view(), consts)
+                return eval_const_expr(value.view(), base_class, consts)
             }
-            let .Some(inner) = eval_const_expr(value.view(), consts) else {
+            let .Some(inner) = eval_const_expr(value.view(), base_class, consts) else {
                 return .None
             }
             let matches: bool = const_type_matches(inner, type_name)
@@ -459,7 +496,7 @@ priv fn type_annotation_base(type_name: str) -> str {
 }
 
 priv fn literal_const_type(expr: view Expr, consts: view Vec<NamedConst>) -> Option<ConstValue> {
-    eval_const_expr(expr, consts)
+    eval_const_expr(expr, "", consts)
 }
 
 priv fn type_accepts_const(type_name: str, value: view ConstValue) -> Option<bool> {
@@ -659,6 +696,13 @@ priv fn types_compatible(ctx: view AnalyzeCtx, src: str, target: str) -> bool {
     }
     let tb: str = type_annotation_base(target)
     let sb: str = type_annotation_base(src)
+    let source_native_enum: bool = is_native_enum_type(ctx, sb)
+    if source_native_enum && (tb == "int" || tb == "float" || tb == "bool") {
+        return true
+    }
+    if is_native_enum_type(ctx, tb) {
+        return sb == "int" || sb == "bool" || source_native_enum
+    }
     if tb == "int" {
         return sb == "int" || sb == "float" || sb == "bool"
     }
@@ -807,7 +851,7 @@ priv fn validate_type_name(
         return
     }
     if is_builtin_type_name(base) || in_names(ctx.enum_names, base)
-        || class_name_known(ctx, base)
+        || class_name_known(ctx, base) || is_native_enum_type(ctx, base)
     {
         return
     }
@@ -969,14 +1013,51 @@ priv fn global_call_return_type(name: str) -> Option<str> {
     .None
 }
 
-priv fn global_connect_flag_value(name: str) -> Option<i64> {
-    match name {
-        "CONNECT_DEFERRED" => .Some(1i64),
-        "CONNECT_PERSIST" => .Some(2i64),
-        "CONNECT_ONE_SHOT" => .Some(4i64),
-        "CONNECT_REFERENCE_COUNTED" => .Some(8i64),
-        "CONNECT_APPEND_SOURCE_OBJECT" => .Some(16i64),
-        _ => .None,
+priv fn native_constant_value(base_class: str, name: str) -> Option<i64> {
+    if base_class.len() > 0u64 {
+        if bloodot.core.classdb_integer_constant(base_class, name) is .Some(value) {
+            return .Some(value)
+        }
+    }
+    bloodot.core.classdb_integer_constant("Object", name)
+}
+
+priv fn native_enum_member(base_class: str, enum_name: str, member_name: str) -> Option<i64> {
+    if base_class.len() == 0u64 {
+        return .None
+    }
+    let .Some(found) = bloodot.core.classdb_find_enum(base_class, enum_name) else {
+        return .None
+    }
+    for value in found.values {
+        if value.name == member_name {
+            return .Some(value.value)
+        }
+    }
+    .None
+}
+
+priv fn split_qualified_type_name(type_name: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < type_name.len() {
+        if type_name.byte(i) == 46u8 {
+            return .Some((type_name[0u64..i].clone(), type_name[i + 1u64..].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_native_enum_type(ctx: view AnalyzeCtx, type_name: str) -> bool {
+    match split_qualified_type_name(type_name) {
+        .Some((class_name, enum_name)) => {
+            if enum_name.contains(".") {
+                return false
+            }
+            bloodot.core.surface_script_class_supported(class_name)
+                && bloodot.core.classdb_enum_exists(class_name, enum_name)
+        },
+        .None => bloodot.core.classdb_find_enum(ctx.base_class, type_name) is .Some(_),
     }
 }
 
@@ -988,9 +1069,6 @@ priv fn is_known_global_identifier(name: str) -> bool {
         return true
     }
     if bloodot.core.extension_api_find_global_constant(name) is .Some(_) {
-        return true
-    }
-    if global_connect_flag_value(name.clone()) is .Some(_) {
         return true
     }
     bloodot.core.extension_api_global_enum(name) is .Some(_)
@@ -1832,7 +1910,7 @@ priv fn check_expr(
             if bloodot.core.extension_api_global_enum(ident_name.clone()) is .Some(_) {
                 return .Some("")
             }
-            if global_connect_flag_value(ident_name.clone()) is .Some(_) {
+            if native_constant_value(ctx.base_class, ident_name) is .Some(_) {
                 return .Some("int")
             }
             if is_known_global_identifier(ident_name) {
@@ -2028,6 +2106,29 @@ priv fn check_expr(
         },
         .Member { object, property, .. } => {
             match object.view() {
+                .Member { object: inner, property: enum_name, .. } => match inner.view() {
+                    .Ident { name, .. } => {
+                        if bloodot.core.surface_script_class_supported(name)
+                            && bloodot.core.classdb_enum_exists(name, enum_name)
+                        {
+                            if bloodot.core.classdb_enum_value(name, enum_name, property) is .Some(_) {
+                                return .Some("int")
+                            }
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(expr),
+                                ctx.function.clone(),
+                                "script.native_member_unsupported",
+                                "Static member \"$property\" is not supported on native enum \"${name}.${enum_name}\".",
+                                .Unsupported,
+                            )
+                        }
+                    },
+                    _ => (),
+                },
+                _ => (),
+            }
+            match object.view() {
                 .SuperRef { span } => {
                     return fail analyze_error(
                         ctx.path.clone(),
@@ -2045,6 +2146,21 @@ priv fn check_expr(
                     }
                     if class_name_known(ctx, name.clone()) {
                         return .None
+                    }
+                    if bloodot.core.classdb_find_enum(ctx.base_class, name) is .Some(found) {
+                        for value in found.values {
+                            if value.name == property {
+                                return .Some("int")
+                            }
+                        }
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            expr_span(expr),
+                            ctx.function.clone(),
+                            "script.native_member_unsupported",
+                            "Static member \"$property\" is not supported on native enum \"$name\".",
+                            .Unsupported,
+                        )
                     }
                     if bloodot.core.surface_script_class_supported(name.clone()) {
                         if bloodot.core.classdb_integer_constant(
@@ -2730,7 +2846,7 @@ priv fn evaluate_enums_and_constants(
             }
             // Re-check with the constant now in scope after initializer validation.
             ctx.const_names.push(constant.name.clone())
-            match eval_const_expr(constant.init, analysis.constants) {
+            match eval_const_expr(constant.init, ctx.base_class, analysis.constants) {
                 .Some(value) => {
                     analysis.constants.push(NamedConst {
                         name: constant.name.clone(),
@@ -2796,7 +2912,7 @@ priv fn evaluate_enums_and_constants(
                             in_await: false,
                         }
                         check_expr(enum_ctx, no_locals_enum, expr)?
-                        match eval_const_expr(expr, enum_eval_consts) {
+                        match eval_const_expr(expr, ctx.base_class, enum_eval_consts) {
                             .Some(const_value) => match const_int(const_value) {
                                 .Some(number) => number,
                                 .None => fail analyze_error(
@@ -2935,7 +3051,7 @@ priv fn annotation_arg_text(expr: view Expr, consts: view Vec<NamedConst>) -> st
         } else {
             annotation_arg_text(operand.view(), consts)
         },
-        _ => match eval_const_expr(expr, consts) {
+        _ => match eval_const_expr(expr, "", consts) {
             .Some(value) => const_value_text(value),
             .None => "",
         },
@@ -3963,6 +4079,7 @@ priv fn analyze_class(
         compile_class_key: class_key.clone(),
         compile_class_refs: Vec.new(),
         compile_base_alias: "",
+        base_class: base_native.clone(),
     }
     let all_functions: Vec<FunctionSig> = base_functions.clone()
     let fsi: u64 = 0u64

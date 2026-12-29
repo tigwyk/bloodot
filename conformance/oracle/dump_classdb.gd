@@ -88,8 +88,6 @@ func _collect_methods(cname: String) -> Array:
 	var filtered := []
 	for m in raw:
 		var mname := str(m.get("name", ""))
-		if mname.begins_with("_"):
-			continue
 		var ret: Dictionary = m.get("return", {})
 		var entry := {
 			"name": mname,
@@ -107,7 +105,6 @@ func _collect_methods(cname: String) -> Array:
 		if defaults.size() > 0:
 			entry["default_args"] = defaults
 		filtered.append(entry)
-	filtered.sort_custom(func(a, b): return str(a["name"]) < str(b["name"]))
 	return filtered
 
 
@@ -127,7 +124,6 @@ func _collect_properties(cname: String) -> Array:
 		entry["setter"] = str(ClassDB.class_get_property_setter(cname, pname))
 		entry["default"] = var_to_str(ClassDB.class_get_property_default_value(cname, pname))
 		filtered.append(entry)
-	filtered.sort_custom(func(a, b): return str(a["name"]) < str(b["name"]))
 	return filtered
 
 
@@ -145,18 +141,15 @@ func _collect_signals(cname: String) -> Array:
 		if args.size() > 0:
 			entry["args"] = args
 		filtered.append(entry)
-	filtered.sort_custom(func(a, b): return str(a["name"]) < str(b["name"]))
 	return filtered
 
 
 func _collect_enums(cname: String) -> Array:
 	var names: PackedStringArray = ClassDB.class_get_enum_list(cname, true)
-	names.sort()
 	var enums := []
 	for ename in names:
 		var values := []
 		var constants: PackedStringArray = ClassDB.class_get_enum_constants(cname, ename, true)
-		constants.sort()
 		for ec in constants:
 			values.append({
 				"name": str(ec),
@@ -172,7 +165,6 @@ func _collect_enums(cname: String) -> Array:
 
 func _collect_constants(cname: String) -> Array:
 	var names: PackedStringArray = ClassDB.class_get_integer_constant_list(cname, true)
-	names.sort()
 	var constants := []
 	for constant_name in names:
 		if str(ClassDB.class_get_integer_constant_enum(cname, constant_name, true)) != "":
