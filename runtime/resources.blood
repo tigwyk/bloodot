@@ -31,6 +31,82 @@ priv struct StagedProperty {
     value: bloodot.core.Variant,
 }
 
+priv struct ParsedNodeProperty {
+    name: str,
+    value: bloodot.core.Variant,
+    line: Option<u64>,
+}
+
+priv fn classify_scene_node_properties(
+    store: view bloodot.core.ValueStore,
+    class_opt: Option<str>,
+    is_override: bool,
+    script_index: i64,
+    entries: Vec<ParsedNodeProperty>,
+) -> (Vec<bloodot.scene.SceneProperty>, Vec<bloodot.scene.SceneProperty>) fails { bloodot.core.Fault } {
+    let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+    let runtime_properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: ParsedNodeProperty = entries[i].clone()
+        if entry.name == "script" {
+            i += 1u64
+            continue
+        }
+        if script_index >= 0i64 && i.to_i64() > script_index {
+            runtime_properties.push(bloodot.scene.SceneProperty {
+                name: entry.name.clone(),
+                value: entry.value,
+            })
+            i += 1u64
+            continue
+        }
+        let parsed: bloodot.core.Variant = node_scene_property_value(
+            store,
+            class_opt.clone(),
+            entry.name.clone(),
+            entry.value,
+        )
+        let check: bloodot.scene.NodeValueCheck = match class_opt.clone() {
+            .Some(class_name) => bloodot.scene.node_check_class_property(
+                class_name,
+                entry.name.clone(),
+                parsed,
+            ),
+            .None => bloodot.scene.node_check_untyped_property(entry.name.clone(), parsed),
+        }
+        match check {
+            .Ok => {
+                properties.push(bloodot.scene.SceneProperty {
+                    name: entry.name.clone(),
+                    value: parsed,
+                })
+            },
+            .Unknown => if is_override {
+                runtime_properties.push(bloodot.scene.SceneProperty {
+                    name: entry.name.clone(),
+                    value: entry.value.clone(),
+                })
+            } else {
+                fail fault_at_opt(
+                    "scene.property_unsupported",
+                    "node property '${entry.name}' is not supported in this stage",
+                    entry.line,
+                    .Unsupported,
+                )
+            },
+            .Invalid => fail fault_at_opt(
+                "scene.property_invalid",
+                "node property '${entry.name}' has an invalid value type",
+                entry.line,
+                .Project,
+            ),
+        }
+        i += 1u64
+    }
+    (properties, runtime_properties)
+}
+
 priv struct StagedEntry {
     handle: u64,
     cache_key: str,
@@ -1047,18 +1123,29 @@ priv fn build_scene_template(
             },
             .None => .None,
         }
-        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        let property_entries: Vec<ParsedNodeProperty> = Vec.new()
         let script_path: Option<str> = .None
         let input_props: Vec<bloodot.formats.TextProperty> = node.properties.clone()
         for prop in input_props {
             let parsed: bloodot.core.Variant = parse_property_value(
                 mut store,
-                prop,
+                prop.clone(),
                 refs,
                 "scene.malformed",
             )?
-            if prop.name == "script" {
-                match parsed {
+            property_entries.push(ParsedNodeProperty {
+                name: prop.name.clone(),
+                value: parsed,
+                line: .Some(prop.line),
+            })
+        }
+        let mut_script_index: i64 = -1i64
+        let script_i: u64 = 0u64
+        while script_i < property_entries.len() {
+            let entry: ParsedNodeProperty = property_entries[script_i].clone()
+            if entry.name == "script" {
+                mut_script_index = script_i.to_i64()
+                match entry.value {
                     .Null => (),
                     .Object { id } => {
                         let ext_id_opt: Option<str> = find_ext_id_for_handle(refs, id)
@@ -1066,37 +1153,37 @@ priv fn build_scene_template(
                             .Some(ext_id) => {
                                 let decl_type: Option<str> = ext_decl_type(ext_resources, ext_id)
                                 if !matches_script_decl_type(decl_type) {
-                                    fail bloodot.core.Fault.at(
+                                    fail fault_at_opt(
                                         "scene.script_unsupported",
                                         "node script property must reference a Script resource",
-                                        prop.line,
+                                        entry.line,
                                         .Unsupported,
                                     )
                                 }
                                 match ext_path_for_id(ext_paths, ext_id) {
                                     .Some(path) => {
                                         if !path.ends_with(".gd") {
-                                            fail bloodot.core.Fault.at(
+                                            fail fault_at_opt(
                                                 "scene.script_unsupported",
                                                 "script resource '$path' must be a .gd file",
-                                                prop.line,
+                                                entry.line,
                                                 .Unsupported,
                                             )
                                         }
                                         script_path = .Some(path)
                                     },
-                                    .None => fail bloodot.core.Fault.at(
+                                    .None => fail fault_at_opt(
                                         "scene.script_unsupported",
                                         "node script ext_resource has no resolved path",
-                                        prop.line,
+                                        entry.line,
                                         .Unsupported,
                                     ),
                                 }
                             },
-                            .None => fail bloodot.core.Fault.at(
+                            .None => fail fault_at_opt(
                                 "scene.script_unsupported",
                                 "node script property must reference an ext_resource",
-                                prop.line,
+                                entry.line,
                                 .Unsupported,
                             ),
                         }
@@ -1111,50 +1198,26 @@ priv fn build_scene_template(
                         | .PackedFloat64Array { .. } | .PackedStringArray { .. }
                         | .PackedVector2Array { .. } | .PackedVector3Array { .. }
                         | .PackedVector4Array { .. } | .Rect2 { .. } | .Transform2D { .. }
-                        | .PackedColorArray { .. } => fail bloodot.core.Fault.at(
+                        | .PackedColorArray { .. } => fail fault_at_opt(
                             "scene.property_invalid",
                             "node property 'script' must reference a Script resource or null",
-                            prop.line,
+                            entry.line,
                             .Project,
                         ),
                 }
-                continue
             }
-            let parsed: bloodot.core.Variant = node_scene_property_value(
-                store,
-                node.class,
-                prop.name,
-                parsed,
-            )
-            let check: bloodot.scene.NodeValueCheck = match node.class {
-                .Some(class_name) => bloodot.scene.node_check_class_property(
-                    class_name,
-                    prop.name,
-                    parsed,
-                ),
-                .None => bloodot.scene.node_check_untyped_property(prop.name, parsed),
-            }
-            match check {
-                .Ok => {
-                    properties.push(bloodot.scene.SceneProperty {
-                        name: prop.name.clone(),
-                        value: parsed,
-                    })
-                },
-                .Unknown => fail bloodot.core.Fault.at(
-                    "scene.property_unsupported",
-                    "node property '${prop.name}' is not supported in this stage",
-                    prop.line,
-                    .Unsupported,
-                ),
-                .Invalid => fail bloodot.core.Fault.at(
-                    "scene.property_invalid",
-                    "node property '${prop.name}' has an invalid value type",
-                    prop.line,
-                    .Project,
-                ),
-            }
+            script_i += 1u64
         }
+        let is_override: bool = node.class is .None && node.instance_id is .None
+            && node.parent is .Some(_)
+        let classified: (Vec<bloodot.scene.SceneProperty>, Vec<bloodot.scene.SceneProperty>) =
+            classify_scene_node_properties(
+                store,
+                node.class.clone(),
+                is_override,
+                mut_script_index,
+                property_entries,
+            )?
         defs.push(bloodot.scene.SceneNodeDef {
             name: node.name.clone(),
             class: node.class.clone(),
@@ -1164,7 +1227,8 @@ priv fn build_scene_template(
             groups: node.groups.clone(),
             instance_path,
             script_path: script_path.clone(),
-            properties,
+            properties: classified.0,
+            runtime_properties: classified.1,
             line: node.line,
         })
     }
@@ -1686,7 +1750,7 @@ priv fn build_binary_scene_template(
         } else {
             .None
         }
-        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        let property_entries: Vec<ParsedNodeProperty> = Vec.new()
         let script_path: Option<str> = .None
         let prop_count: u64 = property_count_raw.to_u64()
         let prop_i: u64 = 0u64
@@ -1725,18 +1789,27 @@ priv fn build_binary_scene_template(
                     .Project,
                 )
             }
-            let prop_value: bloodot.core.Variant = node_scene_property_value(
-                store,
-                class_opt,
-                prop_name,
-                variants[prop_value_index.to_u64()].clone(),
-            )
-            if prop_name == "script" {
+            property_entries.push(ParsedNodeProperty {
+                name: prop_name.clone(),
+                value: variants[prop_value_index.to_u64()].clone(),
+                line: .None,
+            })
+            prop_i += 1u64
+        }
+        let mut_script_index: i64 = -1i64
+        let script_i: u64 = 0u64
+        while script_i < property_entries.len() {
+            let entry: ParsedNodeProperty = property_entries[script_i].clone()
+            if entry.name == "script" {
+                mut_script_index = script_i.to_i64()
+                let prop_value: bloodot.core.Variant = node_scene_property_value(
+                    store,
+                    class_opt.clone(),
+                    entry.name.clone(),
+                    entry.value,
+                )
                 match prop_value {
-                    .Null => {
-                        prop_i += 1u64
-                        continue
-                    },
+                    .Null => (),
                     .Object { id } => {
                         let ext_index_opt: Option<u64> = find_binary_ext_handle(refs, id)
                         let .Some(ext_index) = ext_index_opt else {
@@ -1770,8 +1843,6 @@ priv fn build_binary_scene_template(
                             )
                         }
                         script_path = .Some(resolved_script)
-                        prop_i += 1u64
-                        continue
                     },
                     .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
                         | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
@@ -1790,34 +1861,19 @@ priv fn build_binary_scene_template(
                         ),
                 }
             }
-            let check: bloodot.scene.NodeValueCheck = match class_opt {
-                .Some(class_name) => bloodot.scene.node_check_class_property(
-                    class_name,
-                    prop_name,
-                    prop_value,
-                ),
-                .None => bloodot.scene.node_check_untyped_property(prop_name, prop_value),
-            }
-            match check {
-                .Ok => {
-                    properties.push(bloodot.scene.SceneProperty {
-                        name: prop_name.clone(),
-                        value: prop_value,
-                    })
-                },
-                .Unknown => fail bloodot.core.Fault.new(
-                    "scene.property_unsupported",
-                    "node property '$prop_name' is not supported in this stage",
-                    .Unsupported,
-                ),
-                .Invalid => fail bloodot.core.Fault.new(
-                    "scene.property_invalid",
-                    "node property '$prop_name' has an invalid value type",
-                    .Project,
-                ),
-            }
-            prop_i += 1u64
+            script_i += 1u64
         }
+        let is_override: bool = class_opt is .None && !instance_declared && parent_id != -1i64
+        let classified: (Vec<bloodot.scene.SceneProperty>, Vec<bloodot.scene.SceneProperty>) =
+            classify_scene_node_properties(
+                store,
+                class_opt.clone(),
+                is_override,
+                mut_script_index,
+                property_entries,
+            )?
+        let properties: Vec<bloodot.scene.SceneProperty> = classified.0
+        let runtime_properties: Vec<bloodot.scene.SceneProperty> = classified.1
         if pos >= nodes.len() {
             fail bloodot.core.Fault.new(
                 "scene.malformed",
@@ -1906,6 +1962,7 @@ priv fn build_binary_scene_template(
             instance_path,
             script_path: script_path.clone(),
             properties,
+            runtime_properties,
             line: 0u64,
         })
         built_paths.push(node_path)
