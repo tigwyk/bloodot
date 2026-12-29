@@ -1,0 +1,234 @@
+namespace bloodot.binding
+
+priv fn test_state() -> NativeState {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let tree_handle: u64 = store.object_new("SceneTree", false)
+    let root_window: u64 = store.object_new("Window", false)
+    let viewport: bloodot.presentation.ViewportConfig = bloodot.presentation.ViewportConfig.new(
+        64u32,
+        64u32,
+        bloodot.core.Color.new(0.0, 0.0, 0.0, 1.0),
+        false,
+    )
+    NativeState {
+        trace: "",
+        store,
+        objects: Vec.new(),
+        node_handles: Vec.new(),
+        detached_nodes: Vec.new(),
+        node_states: Vec.new(),
+        tree_handle,
+        tree: bloodot.scene.SceneTree.new(bloodot.scene.Node.new("Root", "Node")),
+        loaded: false,
+        frames: 0u64,
+        deferred_calls: Vec.new(),
+        pending_free: Vec.new(),
+        signal_counts: Map.new(),
+        viewport,
+        viewport_frame: bloodot.presentation.Frame {
+            width: 64u32,
+            height: 64u32,
+            pixels: Vec.new(),
+        },
+        audio_buses: bloodot.presentation.AudioBusGraph.new_default(),
+        window_objects: Vec.new(),
+        display_server: bloodot.presentation.DisplayServerState.headless(),
+        current_cameras: Vec.new(),
+        viewport_targets: Vec.new(),
+        viewport_texture_bindings: Vec.new(),
+        root_window,
+        input_state: bloodot.scene.InputState.new(Vec.new()),
+        frame_delta: 1.0f64 / 60.0f64,
+    }
+}
+
+priv fn detached_node(mut state: NativeState, class_name: str, node_id: u64) -> bloodot.scene.Node {
+    let node: bloodot.scene.Node = bloodot.scene.Node.new("Node", class_name)
+    node.id = node_id
+    state.detached_nodes.push(DetachedNode { id: node_id, node: node.clone() })
+    node
+}
+
+test "shared binding dispatch matches registered surface and variant conversion" {
+    let state: NativeState = test_state()
+    let node: bloodot.scene.Node = detached_node(mut state, "Node2D", 1u64)
+    let position: bloodot.core.Variant = NativeBinding.get_property(
+        mut state,
+        NativeTarget.Node { node: node.clone(), path: .None },
+        "position",
+    )?
+    assert position is .Vector2
+    match position {
+        .Vector2 { value } => assert value.x == 0.0 && value.y == 0.0,
+        _ => assert false,
+    }
+
+    let moved: bloodot.core.Vector2 = bloodot.core.Vector2.new(3.0, 4.0)
+    let written: bloodot.core.Variant = NativeBinding.set_property(
+        mut state,
+        NativeTarget.Node { node: node.clone(), path: .None },
+        "position",
+        bloodot.core.Variant.Vector2 { value: moved },
+    )?
+    match written {
+        .Vector2 { value } => assert value.x == 3.0 && value.y == 4.0,
+        _ => assert false,
+    }
+    let fresh: bloodot.scene.Node = match find_node_anywhere(state, 1u64) {
+        .Some(found) => found,
+        .None => node.clone(),
+    }
+    let method_result: bloodot.core.Variant = NativeBinding.call_method(
+        mut state,
+        NativeTarget.Node { node: fresh.clone(), path: .None },
+        "get_position",
+        Vec.new(),
+    )?
+    match method_result {
+        .Vector2 { value } => assert value.x == 3.0 && value.y == 4.0,
+        _ => assert false,
+    }
+
+    // Every registered readable Node2D property dispatches through the same registry check.
+    for spec in bloodot.core.surface_property_specs("Node2D") {
+        if spec.readable {
+            let read: bloodot.core.Variant = NativeBinding.get_property(
+                mut state,
+                NativeTarget.Node { node: fresh.clone(), path: .None },
+                spec.name,
+            )?
+            assert !(read is .Null) || spec.kind is .Object || spec.kind is .Transform2D
+        }
+    }
+}
+
+test "shared binding accepts converted arguments and rejects invalid argument types" {
+    let state: NativeState = test_state()
+    let node: bloodot.scene.Node = detached_node(mut state, "Node2D", 2u64)
+    let set_args: Vec<bloodot.core.Variant> = Vec.new()
+    set_args.push(bloodot.core.Variant.Vector2 {
+        value: bloodot.core.Vector2.new(1.5, -2.5),
+    })
+    let applied: bloodot.core.Variant = NativeBinding.call_method(
+        mut state,
+        NativeTarget.Node { node: node.clone(), path: .None },
+        "set_position",
+        set_args,
+    )?
+    assert applied is .Null
+    let fresh: bloodot.scene.Node = match find_node_anywhere(state, 2u64) {
+        .Some(found) => found,
+        .None => node.clone(),
+    }
+    let read: bloodot.core.Variant = NativeBinding.get_property(
+        mut state,
+        NativeTarget.Node { node: fresh, path: .None },
+        "position",
+    )?
+    match read {
+        .Vector2 { value } => assert value.x == 1.5 && value.y == -2.5,
+        _ => assert false,
+    }
+
+    let bad_args: Vec<bloodot.core.Variant> = Vec.new()
+    bad_args.push(bloodot.core.Variant.from_int(1i64))
+    let code: str = try {
+        let _ = NativeBinding.call_method(
+            mut state,
+            NativeTarget.Node { node: node.clone(), path: .None },
+            "set_position",
+            bad_args,
+        )?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert code == "scenario.argument_invalid"
+}
+
+
+test "shared binding rejects unknown classes and members through the centralized path" {
+    let state: NativeState = test_state()
+    let node: bloodot.scene.Node = detached_node(mut state, "Node2D", 3u64)
+    let missing_property: str = try {
+        let _ = NativeBinding.get_property(
+            mut state,
+            NativeTarget.Node { node: node.clone(), path: .None },
+            "autostart",
+        )?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert missing_property == "scenario.property_unsupported"
+    let missing_method: str = try {
+        let _ = NativeBinding.call_method(
+            mut state,
+            NativeTarget.Node { node: node.clone(), path: .None },
+            "missing_method",
+            Vec.new(),
+        )?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert missing_method == "scenario.method_unsupported"
+
+    let unsupported_id: u64 = state.store.object_new("Sprite3D", false)
+    let unsupported_property: str = try {
+        let _ = NativeBinding.get_property(
+            mut state,
+            NativeTarget.Object { id: unsupported_id },
+            "position",
+        )?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert unsupported_property == "scenario.property_unsupported"
+    let unsupported_method: str = try {
+        let _ = NativeBinding.call_method(
+            mut state,
+            NativeTarget.Object { id: unsupported_id },
+            "queue_free",
+            Vec.new(),
+        )?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert unsupported_method == "scenario.method_unsupported"
+}
+
+test "shared surface registry drives supported class and property decisions" {
+    assert bloodot.core.surface_class_is_supported("Node2D")
+    assert !bloodot.core.surface_class_is_supported("Sprite3D")
+    assert bloodot.core.surface_property_spec("Node2D", "position") is .Some(_)
+    assert bloodot.core.surface_property_spec("Node2D", "autostart") is .None
+    assert bloodot.core.surface_property_spec("Timer", "wait_time") is .Some(_)
+    let state: NativeState = test_state()
+    let timer: bloodot.scene.Node = detached_node(mut state, "Timer", 4u64)
+    let wait: bloodot.core.Variant = NativeBinding.get_property(
+        mut state,
+        NativeTarget.Node { node: timer.clone(), path: .None },
+        "wait_time",
+    )?
+    match wait {
+        .Float { value } => assert value == 1.0,
+        _ => assert false,
+    }
+    let rejected: str = try {
+        let _ = NativeBinding.set_property(
+            mut state,
+            NativeTarget.Node { node: timer.clone(), path: .None },
+            "position",
+            bloodot.core.Variant.Vector2 {
+                value: bloodot.core.Vector2.new(2.0, 2.0),
+            },
+        )?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert rejected == "scenario.property_unsupported"
+}

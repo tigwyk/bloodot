@@ -1,475 +1,41 @@
 namespace bloodot.runtime
 
-/// Returns whether a node has any state record; each in-tree or detached node receives one when
-/// the tree is loaded or a probe node is created.
-priv fn node_state_index(state: view Execution, node_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < state.node_states.len() {
-        if state.node_states[i].node_id == node_id {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
 
-priv fn ensure_node_state(mut state: Execution, node_id: u64) -> u64 {
-    match node_state_index(state, node_id) {
-        .Some(index) => index,
-        .None => {
-            let index: u64 = state.node_states.len()
-            state.node_states.push(NodeState {
-                node_id,
-                process_mode: 0i64,
-                process_priority: 0i64,
-                physics_priority: 0i64,
-                processing: false,
-                physics_processing: false,
-                ready_notified: false,
-                ready_first: true,
-                probe_label: .None,
-            })
-            index
-        },
-    }
-}
 
-priv fn remove_node_states_for_ids(mut state: Execution, ids: view Vec<u64>) {
-    let kept: Vec<NodeState> = Vec.new()
-    for item in state.node_states {
-        let drop_it: bool = false
-        let s: u64 = 0u64
-        while s < ids.len() {
-            if ids[s] == item.node_id {
-                drop_it = true
-                break
-            }
-            s += 1u64
-        }
-        if !drop_it {
-            kept.push(item.clone())
-        }
-    }
-    state.node_states = kept
-}
 
-priv fn emit_probe_phase(mut state: Execution, node_id: u64, phase: str) {
-    let .Some(index) = node_state_index(state, node_id) else {
-        return
-    }
-    match state.node_states[index].probe_label {
-        .Some(label) => {
-            state.trace.push(probe_event(state.frames, label, phase))
-            state.trace.push("\n")
-        },
-        .None => (),
-    }
-}
 
-priv fn find_node_in_subtree(node: view bloodot.scene.Node, node_id: u64) -> Option<bloodot.scene.Node> {
-    if node.id == node_id {
-        return .Some(bloodot.scene.Node.duplicate(node))
-    }
-    for child in node.children {
-        match find_node_in_subtree(child, node_id) {
-            .Some(found) => return .Some(found),
-            .None => (),
-        }
-    }
-    .None
-}
 
-priv fn find_node_anywhere(state: view Execution, node_id: u64) -> Option<bloodot.scene.Node> {
-    if state.loaded {
-        match state.tree.find_node_by_id(node_id) {
-            .Some(node) => return .Some(node),
-            .None => (),
-        }
-    }
-    for entry in state.detached_nodes {
-        match find_node_in_subtree(entry.node, node_id) {
-            .Some(found) => return .Some(found),
-            .None => (),
-        }
-    }
-    .None
-}
 
-priv fn replace_node_in_subtree(
-    n: view bloodot.scene.Node,
-    node_id: u64,
-    updated: view bloodot.scene.Node,
-) -> Option<bloodot.scene.Node> {
-    if n.id == node_id {
-        return .Some(bloodot.scene.Node.duplicate(updated))
-    }
-    let kept: Vec<bloodot.scene.Node> = Vec.new()
-    let found: bool = false
-    for child in n.children {
-        if found {
-            kept.push(child.clone())
-        } else {
-            match replace_node_in_subtree(child, node_id, updated) {
-                .Some(changed) => {
-                    found = true
-                    kept.push(changed)
-                },
-                .None => kept.push(child.clone()),
-            }
-        }
-    }
-    if !found {
-        return .None
-    }
-    let current: bloodot.scene.Node = bloodot.scene.Node.duplicate(n)
-    current.children = kept
-    .Some(current)
-}
 
-/// Installs updated node fields into the in-tree or detached tree, preserving parent/children.
-priv fn install_node_update(mut state: Execution, updated: view bloodot.scene.Node) -> bool {
-    if state.loaded && state.tree.find_node_by_id(updated.id) is .Some(_) {
-        let changed: bool = state.tree.update_node(updated.id, updated)
-        if changed {
-            sync_current_camera(mut state)
-        }
-        return changed
-    }
-    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
-    let kept: Vec<DetachedNode> = Vec.new()
-    let changed: bool = false
-    for entry in entries {
-        if entry.id == updated.id {
-            changed = true
-            kept.push(DetachedNode {
-                id: updated.id,
-                node: bloodot.scene.Node.duplicate(updated),
-            })
-        } else {
-            match replace_node_in_subtree(entry.node, updated.id, updated) {
-                .Some(root) => {
-                    changed = true
-                    kept.push(DetachedNode { id: root.id, node: root })
-                },
-                .None => kept.push(entry.clone()),
-            }
-        }
-    }
-    if changed {
-        state.detached_nodes = kept
-        true
-    } else {
-        false
-    }
-}
 
-/// Returns the nearest ancestor SubViewport node id for a node, or 0 for the root viewport.
-pub fn node_viewport_key(state: view Execution, node_id: u64) -> u64 {
-    if !state.loaded {
-        return 0u64
-    }
-    node_viewport_key_walk(state, node_id, 0u64)
-}
 
-priv fn node_viewport_key_walk(state: view Execution, node_id: u64, depth: u64) -> u64 {
-    if depth >= 512u64 {
-        return 0u64
-    }
-    let .Some(parent_id) = state.tree.parent_id_by_id(node_id) else {
-        return 0u64
-    }
-    match state.tree.find_node_by_id(parent_id) {
-        .Some(parent) => if bloodot.core.surface_class_inherits(parent.class, "SubViewport") {
-            return parent_id
-        },
-        .None => (),
-    }
-    node_viewport_key_walk(state, parent_id, depth + 1u64)
-}
 
-pub fn is_current_camera(state: view Execution, camera_id: u64) -> bool {
-    let key: u64 = node_viewport_key(state, camera_id)
-    match current_camera_for(state, key) {
-        .Some(id) => id == camera_id,
-        .None => false,
-    }
-}
 
-priv fn current_camera_for(state: view Execution, key: u64) -> Option<u64> {
-    for pair in state.current_cameras {
-        if pair.0 == key {
-            return .Some(pair.1)
-        }
-    }
-    .None
-}
 
-/// Replaces the active Camera2D for one viewport key (0 is the root viewport).
-pub fn set_current_camera(mut state: Execution, key: u64, camera_id: Option<u64>) {
-    let kept: Vec<(u64, u64)> = Vec.new()
-    let existing: Vec<(u64, u64)> = state.current_cameras.clone()
-    for pair in existing {
-        if pair.0 != key {
-            kept.push(pair)
-        }
-    }
-    match camera_id {
-        .Some(id) => kept.push((key, id)),
-        .None => (),
-    }
-    state.current_cameras = kept
-}
 
-/// Reconciles active Camera2D nodes per viewport with enable/disable and tree-membership rules.
-pub fn sync_current_cameras(mut state: Execution) {
-    if !state.loaded {
-        state.current_cameras = Vec.new()
-        return
-    }
-    let kept: Vec<(u64, u64)> = Vec.new()
-    let existing: Vec<(u64, u64)> = state.current_cameras.clone()
-    for pair in existing {
-        let key: u64 = pair.0
-        let id: u64 = pair.1
-        if camera_pairs_have_key(kept, key) {
-            continue
-        }
-        match state.tree.find_node_by_id(id) {
-            .Some(node) => {
-                if bloodot.core.surface_class_inherits(node.class, "Camera2D")
-                    && node.camera_enabled
-                    && node_viewport_key(state, id) == key
-                {
-                    kept.push(pair)
-                }
-            },
-            .None => (),
-        }
-    }
-    state.current_cameras = kept
-    let ids: Vec<u64> = state.tree.node_ids_preorder()
-    for id in ids {
-        match state.tree.find_node_by_id(id) {
-            .Some(node) => {
-                if bloodot.core.surface_class_inherits(node.class, "Camera2D")
-                    && node.camera_enabled
-                {
-                    let key: u64 = node_viewport_key(state, id)
-                    if !camera_pairs_have_key(state.current_cameras, key) {
-                        state.current_cameras.push((key, id))
-                    }
-                }
-            },
-            .None => (),
-        }
-    }
-}
 
-priv fn camera_pairs_have_key(pairs: view Vec<(u64, u64)>, key: u64) -> bool {
-    let i: u64 = 0u64
-    while i < pairs.len() {
-        if pairs[i].0 == key {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
 
-pub fn sync_current_camera(mut state: Execution) {
-    sync_current_cameras(mut state)
-}
 
-/// Returns the active camera canvas transform for one viewport key, or identity.
-pub fn state_camera_transform_for(
-    state: view Execution,
-    key: u64,
-    width: f32,
-    height: f32,
-) -> bloodot.scene.Transform2DMat {
-    match current_camera_for(state, key) {
-        .Some(id) => match state.tree.find_node_by_id(id) {
-            .Some(node) => bloodot.scene.camera2d_canvas_transform(
-                node,
-                node2d_parent_matrix(state, node),
-                width,
-                height,
-            ),
-            .None => bloodot.scene.transform2d_identity(),
-        },
-        .None => bloodot.scene.transform2d_identity(),
-    }
-}
 
 /// Returns the active camera's root canvas transform, or identity when no camera is current.
 pub fn state_camera_transform(state: view Execution) -> bloodot.scene.Transform2DMat {
     state_camera_transform_for(
         state,
         0u64,
-        state.viewport.content_width,
-        state.viewport.content_height,
+        state.native.viewport.content_width,
+        state.native.viewport.content_height,
     )
 }
 
-priv fn find_parent_id_in_subtree(n: view bloodot.scene.Node, child_id: u64) -> Option<u64> {
-    for child in n.children {
-        if child.id == child_id {
-            return .Some(n.id)
-        }
-        match find_parent_id_in_subtree(child, child_id) {
-            .Some(parent_id) => return .Some(parent_id),
-            .None => (),
-        }
-    }
-    .None
-}
 
-priv fn node_parent_id_anywhere(state: view Execution, node_id: u64) -> Option<u64> {
-    if state.loaded && state.tree.find_node_by_id(node_id) is .Some(_) {
-        return state.tree.parent_id_by_id(node_id)
-    }
-    for entry in state.detached_nodes {
-        match find_parent_id_in_subtree(entry.node, node_id) {
-            .Some(parent_id) => return .Some(parent_id),
-            .None => (),
-        }
-    }
-    .None
-}
 
-/// Immediate CanvasItem parent transform for a Node2D, or None for root/top-level/non-Node2D parent.
-priv fn node2d_parent_matrix(state: view Execution, node: view bloodot.scene.Node) -> Option<bloodot.scene.Transform2DMat> {
-    if node.top_level {
-        return .None
-    }
-    let .Some(parent_id) = node_parent_id_anywhere(state, node.id) else {
-        return .None
-    }
-    let .Some(parent) = find_node_anywhere(state, parent_id) else {
-        return .None
-    }
-    if !bloodot.core.surface_class_inherits(parent.class, "Node2D") {
-        return .None
-    }
-    .Some(node2d_global_matrix(state, parent))
-}
 
-priv fn node2d_global_matrix(state: view Execution, node: view bloodot.scene.Node) -> bloodot.scene.Transform2DMat {
-    bloodot.scene.node2d_global_transform(node, node2d_parent_matrix(state, node))
-}
 
-/// Derived CanvasItem parent visibility state (immediate parent CanvasItem, else viewport/root).
-priv fn canvas_parent_visible(state: view Execution, node_id: u64, node: view bloodot.scene.Node) -> bool {
-    if !state.loaded || state.tree.find_node_by_id(node_id) is .None {
-        return false
-    }
-    let _ = node
-    let .Some(parent_id) = state.tree.parent_id_by_id(node_id) else {
-        return true
-    }
-    let .Some(parent) = state.tree.find_node_by_id(parent_id) else {
-        return true
-    }
-    if bloodot.core.surface_class_inherits(parent.class, "CanvasLayer") {
-        return parent.visible
-    }
-    if !bloodot.core.surface_class_inherits(parent.class, "CanvasItem") {
-        return true
-    }
-    canvas_visible_in_tree(state, parent_id)
-}
 
-priv fn canvas_visible_in_tree(state: view Execution, node_id: u64) -> bool {
-    if !state.loaded {
-        return false
-    }
-    let .Some(node) = state.tree.find_node_by_id(node_id) else {
-        return false
-    }
-    if !bloodot.core.surface_class_inherits(node.class, "CanvasItem") {
-        return false
-    }
-    node.visible && canvas_parent_visible(state, node_id, node)
-}
 
-/// Emits CanvasItem visibility signals to direct children for a parent visibility transition.
-priv fn propagate_canvas_children(
-    mut state: Execution,
-    parent_id: u64,
-    parent_visible: bool,
-) fails { bloodot.core.Fault } {
-    let .Some(parent) = state.tree.find_node_by_id(parent_id) else {
-        return
-    }
-    let child_ids: Vec<u64> = Vec.new()
-    for child in parent.children {
-        child_ids.push(child.id)
-    }
-    for child_id in child_ids {
-        let .Some(child) = state.tree.find_node_by_id(child_id) else {
-            continue
-        }
-        if !bloodot.core.surface_class_inherits(child.class, "CanvasItem") || !child.visible {
-            continue
-        }
-        emit_node_signal_ensured(mut state, child_id, "visibility_changed", Vec.new())?
-        if !parent_visible {
-            emit_node_signal_ensured(mut state, child_id, "hidden", Vec.new())?
-        }
-        propagate_canvas_children(mut state, child_id, parent_visible)?
-    }
-}
 
-/// Updates a Node2D `visible` property with Godot {@code visibility_changed}/{@code hidden}
-/// signaling and CanvasItem child propagation. Returns whether the value changed.
-priv fn set_node_visible(
-    mut state: Execution,
-    node_id: u64,
-    value: bool,
-) -> bool fails { bloodot.core.Fault } {
-    let .Some(node) = find_node_anywhere(state, node_id) else {
-        return false
-    }
-    if node.visible == value {
-        return false
-    }
-    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-    updated.visible = value
-    if bloodot.core.surface_class_inherits(node.class, "CanvasLayer") {
-        let _ = install_node_update(mut state, updated)
-        emit_node_signal_ensured(mut state, node_id, "visibility_changed", Vec.new())?
-        propagate_canvas_children(mut state, node_id, value)?
-        return true
-    }
-    let parent_visible: bool = canvas_parent_visible(state, node_id, node)
-    let _ = install_node_update(mut state, updated)
-    if !parent_visible {
-        emit_node_signal_ensured(mut state, node_id, "visibility_changed", Vec.new())?
-        return true
-    }
-    emit_node_signal_ensured(mut state, node_id, "visibility_changed", Vec.new())?
-    if !value {
-        emit_node_signal_ensured(mut state, node_id, "hidden", Vec.new())?
-    }
-    propagate_canvas_children(mut state, node_id, value)?
-    true
-}
 
-priv fn emit_enter_visibility(mut state: Execution, node: view bloodot.scene.Node) fails { bloodot.core.Fault } {
-    if !bloodot.core.surface_class_inherits(node.class, "CanvasItem") || !node.visible {
-        return
-    }
-    if canvas_parent_visible(state, node.id, node) {
-        emit_node_signal_ensured(mut state, node.id, "visibility_changed", Vec.new())?
-    }
-}
 
-priv fn collect_subtree_ids(node: view bloodot.scene.Node, mut out: Vec<u64>) {
-    out.push(node.id)
-    for child in node.children {
-        collect_subtree_ids(child, mut out)
-    }
-}
 
 priv fn collect_subtree_paths(
     node: view bloodot.scene.Node,
@@ -482,21 +48,7 @@ priv fn collect_subtree_paths(
     }
 }
 
-priv fn resolve_canvas_filter(raw: i64, parent_filter: i64) -> i64 {
-    if raw >= 1i64 && raw <= 6i64 {
-        raw
-    } else {
-        parent_filter
-    }
-}
 
-priv fn resolve_canvas_repeat(raw: i64, parent_repeat: i64) -> i64 {
-    if raw >= 1i64 && raw <= 3i64 {
-        raw
-    } else {
-        parent_repeat
-    }
-}
 
 /// Resolves the effective CanvasItem texture filter for a tree node against viewport defaults.
 priv fn canvas_effective_texture_filter(state: view Execution, node: view bloodot.scene.Node) -> i64 {
@@ -505,921 +57,47 @@ priv fn canvas_effective_texture_filter(state: view Execution, node: view bloodo
         return raw
     }
     if node.top_level {
-        return state.viewport.default_texture_filter
+        return state.native.viewport.default_texture_filter
     }
     let .Some(parent_id) = node_parent_id_anywhere(state, node.id) else {
-        return state.viewport.default_texture_filter
+        return state.native.viewport.default_texture_filter
     }
     let .Some(parent) = find_node_anywhere(state, parent_id) else {
-        return state.viewport.default_texture_filter
+        return state.native.viewport.default_texture_filter
     }
     if bloodot.core.surface_class_inherits(parent.class, "CanvasItem") {
         return canvas_effective_texture_filter(state, parent)
     }
-    state.viewport.default_texture_filter
+    state.native.viewport.default_texture_filter
 }
 
-/// Resolves the effective CanvasItem texture repeat for a tree node against viewport defaults.
-priv fn canvas_effective_texture_repeat(state: view Execution, node: view bloodot.scene.Node) -> i64 {
-    let raw: i64 = node.texture_repeat
-    if raw >= 1i64 && raw <= 3i64 {
-        return raw
-    }
-    if node.top_level {
-        return state.viewport.default_texture_repeat
-    }
-    let .Some(parent_id) = node_parent_id_anywhere(state, node.id) else {
-        return state.viewport.default_texture_repeat
-    }
-    let .Some(parent) = find_node_anywhere(state, parent_id) else {
-        return state.viewport.default_texture_repeat
-    }
-    if bloodot.core.surface_class_inherits(parent.class, "CanvasItem") {
-        return canvas_effective_texture_repeat(state, parent)
-    }
-    state.viewport.default_texture_repeat
-}
 
-/// One CanvasItem in the canvas item hierarchy. Non-CanvasItem nodes and `top_level` items
-/// start a new canvas root, so the hierarchy is intentionally separate from the scene tree.
-priv struct CanvasNode {
-    node: bloodot.scene.Node,
-    children: Vec<CanvasNode>,
-    visible_in_tree: bool,
-    filter: i64,
-    repeat: i64,
-}
 
-@derive(Copy)
-priv struct CanvasRenderConfig {
-    snap_transforms: bool,
-    snap_vertices: bool,
-}
 
-priv struct DrawEntry {
-    z: i64,
-    order: u64,
-    quad: Option<bloodot.presentation.SpriteQuad>,
-    group: Option<bloodot.presentation.ClipGroup>,
-}
 
-priv struct YSortEntry {
-    canvas: CanvasNode,
-    rel: bloodot.scene.Transform2DMat,
-    base_modulate: bloodot.core.Color,
-    parent_abs_z: i64,
-    order: u64,
-}
 
-priv fn placeholder_canvas_node() -> CanvasNode {
-    CanvasNode {
-        node: bloodot.scene.Node.new("", "Node"),
-        children: Vec.new(),
-        visible_in_tree: false,
-        filter: 1i64,
-        repeat: 1i64,
-    }
-}
 
-priv fn clone_canvas_node(source: view CanvasNode) -> CanvasNode {
-    let children: Vec<CanvasNode> = Vec.new()
-    for child in source.children {
-        children.push(clone_canvas_node(child))
-    }
-    CanvasNode {
-        node: bloodot.scene.Node.duplicate(source.node),
-        children,
-        visible_in_tree: source.visible_in_tree,
-        filter: source.filter,
-        repeat: source.repeat,
-    }
-}
 
-priv struct CanvasBucket {
-    layer_node: Option<bloodot.scene.Node>,
-    layer: i64,
-    sublayer: i64,
-    sequence: u64,
-    roots: Vec<CanvasNode>,
-}
 
-priv struct CanvasCollector {
-    buckets: Vec<CanvasBucket>,
-    next_sequence: u64,
-    default_filter: i64,
-    default_repeat: i64,
-}
 
-priv fn canvas_collector_new(default_filter: i64, default_repeat: i64) -> CanvasCollector {
-    let buckets: Vec<CanvasBucket> = Vec.new()
-    buckets.push(CanvasBucket {
-        layer_node: .None,
-        layer: 0i64,
-        sublayer: 0i64,
-        sequence: 0u64,
-        roots: Vec.new(),
-    })
-    CanvasCollector {
-        buckets,
-        next_sequence: 1u64,
-        default_filter,
-        default_repeat,
-    }
-}
 
-priv fn add_layer_bucket(
-    mut collector: CanvasCollector,
-    node: view bloodot.scene.Node,
-    sublayer: i64,
-) -> u64 {
-    let index: u64 = collector.buckets.len()
-    let sequence: u64 = collector.next_sequence
-    collector.next_sequence += 1u64
-    collector.buckets.push(CanvasBucket {
-        layer_node: .Some(bloodot.scene.Node.duplicate(node)),
-        layer: node.layer,
-        sublayer,
-        sequence,
-        roots: Vec.new(),
-    })
-    index
-}
 
-priv fn collect_children_into_bucket(
-    parent: view bloodot.scene.Node,
-    layer_visible: Option<bool>,
-    mut collector: CanvasCollector,
-    bucket_index: u64,
-) {
-    let child_index: i64 = 0i64
-    for child in parent.children {
-        if bloodot.core.surface_class_inherits(child.class, "SubViewport") {
-            child_index += 1i64
-            continue
-        }
-        if bloodot.core.surface_class_inherits(child.class, "CanvasItem") {
-            let parent_visible: bool = match layer_visible {
-                .Some(value) => value,
-                .None => true,
-            }
-            let child_visible: bool = parent_visible && child.visible
-            add_root_to_bucket(
-                child,
-                child_visible,
-                collector.default_filter,
-                collector.default_repeat,
-                mut collector,
-                bucket_index,
-            )
-        } else if bloodot.core.surface_class_inherits(child.class, "CanvasLayer") {
-            let nested: u64 = add_layer_bucket(mut collector, child, child_index)
-            collect_children_into_bucket(child, .Some(child.visible), mut collector, nested)
-        } else {
-            collect_children_into_bucket(child, .None, mut collector, bucket_index)
-        }
-        child_index += 1i64
-    }
-}
 
-priv fn build_canvas_node(
-    node: view bloodot.scene.Node,
-    visible_in_tree: bool,
-    parent_filter: i64,
-    parent_repeat: i64,
-    mut collector: CanvasCollector,
-    bucket_index: u64,
-) -> CanvasNode {
-    let filter: i64 = resolve_canvas_filter(node.texture_filter, parent_filter)
-    let repeat: i64 = resolve_canvas_repeat(node.texture_repeat, parent_repeat)
-    let copy: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-    copy.children = Vec.new()
-    let children: Vec<CanvasNode> = Vec.new()
-    let child_index: i64 = 0i64
-    for child in node.children {
-        if bloodot.core.surface_class_inherits(child.class, "SubViewport") {
-            child_index += 1i64
-            continue
-        }
-        if bloodot.core.surface_class_inherits(child.class, "CanvasItem") {
-            let child_visible: bool = visible_in_tree && child.visible
-            if child.top_level {
-                add_root_to_bucket(
-                    child,
-                    child_visible,
-                    collector.default_filter,
-                    collector.default_repeat,
-                    mut collector,
-                    bucket_index,
-                )
-            } else {
-                let built: CanvasNode = build_canvas_node(
-                    child,
-                    child_visible,
-                    filter,
-                    repeat,
-                    mut collector,
-                    bucket_index,
-                )
-                children.push(built)
-            }
-        } else if bloodot.core.surface_class_inherits(child.class, "CanvasLayer") {
-            let nested: u64 = add_layer_bucket(mut collector, child, child_index)
-            collect_children_into_bucket(child, .Some(child.visible), mut collector, nested)
-        } else {
-            collect_children_into_bucket(child, .None, mut collector, bucket_index)
-        }
-        child_index += 1i64
-    }
-    CanvasNode { node: copy, children, visible_in_tree, filter, repeat }
-}
 
-priv fn add_root_to_bucket(
-    node: view bloodot.scene.Node,
-    visible_in_tree: bool,
-    default_filter: i64,
-    default_repeat: i64,
-    mut collector: CanvasCollector,
-    bucket_index: u64,
-) {
-    let index: u64 = collector.buckets[bucket_index].roots.len()
-    collector.buckets[bucket_index].roots.push(placeholder_canvas_node())
-    let built: CanvasNode = build_canvas_node(
-        node,
-        visible_in_tree,
-        default_filter,
-        default_repeat,
-        mut collector,
-        bucket_index,
-    )
-    collector.buckets[bucket_index].roots[index] = built
-}
 
-priv fn build_canvas_buckets_for_subviewport(
-    state: view Execution,
-    node: view bloodot.scene.Node,
-) -> Vec<CanvasBucket> {
-    let collector: CanvasCollector = canvas_collector_new(
-        state.viewport.default_texture_filter,
-        state.viewport.default_texture_repeat,
-    )
-    collect_children_into_bucket(node, .None, mut collector, 0u64)
-    collector.buckets
-}
 
-priv fn build_canvas_buckets(state: view Execution) -> Vec<CanvasBucket> {
-    let collector: CanvasCollector = canvas_collector_new(
-        state.viewport.default_texture_filter,
-        state.viewport.default_texture_repeat,
-    )
-    if !state.loaded {
-        return Vec.new()
-    }
-    let .Some(scene_root) = state.tree.find_node_by_id(state.tree.root_id()) else {
-        return Vec.new()
-    }
-    if bloodot.core.surface_class_inherits(scene_root.class, "SubViewport") {
-        return collector.buckets
-    }
-    if bloodot.core.surface_class_inherits(scene_root.class, "CanvasLayer") {
-        let bucket: u64 = add_layer_bucket(mut collector, scene_root, 0i64)
-        collect_children_into_bucket(
-            scene_root,
-            .Some(scene_root.visible),
-            mut collector,
-            bucket,
-        )
-    } else if bloodot.core.surface_class_inherits(scene_root.class, "CanvasItem") {
-        add_root_to_bucket(
-            scene_root,
-            scene_root.visible,
-            collector.default_filter,
-            collector.default_repeat,
-            mut collector,
-            0u64,
-        )
-    } else {
-        collect_children_into_bucket(scene_root, .None, mut collector, 0u64)
-    }
-    collector.buckets
-}
 
-priv fn canvas_color_mul(a: bloodot.core.Color, b: bloodot.core.Color) -> bloodot.core.Color {
-    bloodot.core.Color.new(
-        (a.r.to_f32() * b.r.to_f32()).to_f64(),
-        (a.g.to_f32() * b.g.to_f32()).to_f64(),
-        (a.b.to_f32() * b.b.to_f32()).to_f64(),
-        (a.a.to_f32() * b.a.to_f32()).to_f64(),
-    )
-}
 
-priv fn clamp_canvas_z(value: i64) -> i64 {
-    if value < -4096i64 {
-        -4096i64
-    } else if value > 4096i64 {
-        4096i64
-    } else {
-        value
-    }
-}
 
-priv fn canvas_effective_z(node: view bloodot.scene.Node, parent_z: i64) -> i64 {
-    if node.z_as_relative {
-        clamp_canvas_z(parent_z + node.z_index)
-    } else {
-        clamp_canvas_z(node.z_index)
-    }
-}
 
-priv fn canvas_sprite_quad(
-    state: view Execution,
-    canvas_node: view CanvasNode,
-    xform: bloodot.scene.Transform2DMat,
-    modulate_this: bloodot.core.Color,
-    cfg: view CanvasRenderConfig,
-) -> Option<bloodot.presentation.SpriteQuad> {
-    let node: view bloodot.scene.Node = canvas_node.node
-    if !bloodot.core.surface_class_inherits(node.class, "Sprite2D") {
-        return .None
-    }
-    let .Some(texture_id) = node.sprite_texture else {
-        return .None
-    }
-    if !state.store.object_is_valid(texture_id) {
-        return .None
-    }
-    let class_name: str = match state.store.object_class_name(texture_id) {
-        .Some(name) => name,
-        .None => return .None,
-    }
-    if !bloodot.scene.resource_class_inherits(class_name, "Texture2D") {
-        return .None
-    }
-    let tex_w: i64 = bloodot.scene.texture_width(state.store, texture_id)
-    let tex_h: i64 = bloodot.scene.texture_height(state.store, texture_id)
-    if tex_w <= 0i64 || tex_h <= 0i64 {
-        return .None
-    }
-    let pixels: Vec<u8> = bloodot.scene.texture_rgba_bytes(state.store, texture_id)
-    if pixels.len() < tex_w.to_u64() * tex_h.to_u64() * 4u64 {
-        return .None
-    }
-    let src: bloodot.core.Rect2 = bloodot.scene.sprite2d_source_rect(
-        node,
-        tex_w.to_f32(),
-        tex_h.to_f32(),
-    )
-    let dst: bloodot.core.Rect2 = bloodot.scene.sprite2d_destination_rect(
-        node,
-        tex_w.to_f32(),
-        tex_h.to_f32(),
-        cfg.snap_transforms,
-    )
-    if dst.w <= 0.0 || dst.h <= 0.0 {
-        return .None
-    }
-    let (xx, xy, yx, yy, ox, oy) = bloodot.scene.transform2d_components(xform)
-    let filter: i64 = canvas_node.filter
-    let linear_filter: bool = filter != 1i64 && filter != 3i64 && filter != 5i64
-    .Some(bloodot.presentation.SpriteQuad {
-        transform: bloodot.presentation.CanvasTransform {
-            xx,
-            xy,
-            yx,
-            yy,
-            ox,
-            oy,
-        },
-        dst_x: dst.x.to_f32(),
-        dst_y: dst.y.to_f32(),
-        dst_w: dst.w.to_f32(),
-        dst_h: dst.h.to_f32(),
-        src_x: src.x.to_f32(),
-        src_y: src.y.to_f32(),
-        src_w: src.w.to_f32(),
-        src_h: src.h.to_f32(),
-        flip_h: node.sprite_flip_h,
-        flip_v: node.sprite_flip_v,
-        texture_width: tex_w.to_u32(),
-        texture_height: tex_h.to_u32(),
-        pixels,
-        linear_filter,
-        region_clip: node.sprite_region_enabled && node.sprite_region_filter_clip_enabled,
-        texture_repeat: canvas_node.repeat,
-        modulate: canvas_color_mul(modulate_this, node.self_modulate),
-        snap_vertices: cfg.snap_vertices,
-    })
-}
 
-priv fn clip_mask_from_quad(quad: view bloodot.presentation.SpriteQuad) -> bloodot.presentation.ClipMask {
-    bloodot.presentation.ClipMask {
-        transform: quad.transform,
-        dst_x: quad.dst_x,
-        dst_y: quad.dst_y,
-        dst_w: quad.dst_w,
-        dst_h: quad.dst_h,
-        src_x: quad.src_x,
-        src_y: quad.src_y,
-        src_w: quad.src_w,
-        src_h: quad.src_h,
-        flip_h: quad.flip_h,
-        flip_v: quad.flip_v,
-        texture_width: quad.texture_width,
-        texture_height: quad.texture_height,
-        pixels: quad.pixels.clone(),
-        linear_filter: quad.linear_filter,
-        region_clip: quad.region_clip,
-        texture_repeat: quad.texture_repeat,
-        modulate_alpha: quad.modulate.a,
-        snap_vertices: quad.snap_vertices,
-    }
-}
 
-priv fn emit_quad_entry(
-    mut out: Vec<DrawEntry>,
-    z: i64,
-    quad: Option<bloodot.presentation.SpriteQuad>,
-) {
-    match quad {
-        .Some(value) => {
-            let order: u64 = out.len()
-            out.push(DrawEntry {
-                z,
-                order,
-                quad: .Some(value.clone()),
-                group: .None,
-            })
-        },
-        .None => (),
-    }
-}
 
-priv fn scene_draw_from_entry(entry: view DrawEntry) -> Option<bloodot.presentation.SceneQuadDraw> {
-    match entry.group {
-        .Some(group) => .Some(bloodot.presentation.SceneQuadDraw {
-            quad: .None,
-            group: .Some(group.clone()),
-        }),
-        .None => match entry.quad {
-            .Some(quad) => .Some(bloodot.presentation.SceneQuadDraw {
-                quad: .Some(quad.clone()),
-                group: .None,
-            }),
-            .None => .None,
-        },
-    }
-}
 
-priv fn entries_to_scene_draws(entries: view Vec<DrawEntry>) -> Vec<bloodot.presentation.SceneQuadDraw> {
-    let draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
-    let i: u64 = 0u64
-    while i < entries.len() {
-        match scene_draw_from_entry(entries[i]) {
-            .Some(draw) => draws.push(draw),
-            .None => (),
-        }
-        i += 1u64
-    }
-    draws
-}
 
-priv fn emit_group_entry(
-    mut out: Vec<DrawEntry>,
-    z: i64,
-    mask: bloodot.presentation.ClipMask,
-    group_draws: view Vec<bloodot.presentation.SceneQuadDraw>,
-) {
-    let order: u64 = out.len()
-    out.push(DrawEntry {
-        z,
-        order,
-        quad: .None,
-        group: .Some(bloodot.presentation.ClipGroup {
-            mask: mask.clone(),
-            draws: group_draws.to_owned(),
-        }),
-    })
-}
 
-priv fn collect_ysort_children(
-    parent: view CanvasNode,
-    parent_rel: bloodot.scene.Transform2DMat,
-    accum_modulate: bloodot.core.Color,
-    parent_effective_z: i64,
-    snap_transforms: bool,
-    mut entries: Vec<YSortEntry>,
-) {
-    for child in parent.children {
-        if !child.visible_in_tree {
-            continue
-        }
-        let local: bloodot.scene.Transform2DMat = bloodot.scene.node2d_local_transform(child.node)
-        let child_local: bloodot.scene.Transform2DMat = if snap_transforms {
-            bloodot.scene.transform2d_snap_origin(local)
-        } else {
-            local
-        }
-        let rel: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(parent_rel, child_local)
-        let child_effective_z: i64 = canvas_effective_z(child.node, parent_effective_z)
-        let order: u64 = entries.len()
-        entries.push(YSortEntry {
-            canvas: clone_canvas_node(child),
-            rel,
-            base_modulate: accum_modulate,
-            parent_abs_z: parent_effective_z,
-            order,
-        })
-        if child.node.y_sort_enabled {
-            let child_accum: bloodot.core.Color = canvas_color_mul(accum_modulate, child.node.modulate)
-            collect_ysort_children(
-                child,
-                rel,
-                child_accum,
-                child_effective_z,
-                snap_transforms,
-                mut entries,
-            )
-        }
-    }
-}
 
-priv fn ysort_entry_y(entry: view YSortEntry) -> f32 {
-    let (_, _, _, _, _, oy) = bloodot.scene.transform2d_components(entry.rel)
-    oy
-}
 
-priv fn sort_ysort_entries(mut entries: Vec<YSortEntry>) {
-    entries.sort_by(|a: YSortEntry, b: YSortEntry| -> std.Ordering {
-        let ay: f32 = ysort_entry_y(a)
-        let by: f32 = ysort_entry_y(b)
-        let diff: f32 = ay - by
-        let abs_diff: f32 = if diff < 0.0f32 { -diff } else { diff }
-        let abs_a: f32 = if ay < 0.0f32 { -ay } else { ay }
-        let abs_b: f32 = if by < 0.0f32 { -by } else { by }
-        let scale: f32 = if abs_a > abs_b { abs_a } else { abs_b }
-        let epsilon: f32 = 0.00001f32 * (if scale > 1.0f32 { scale } else { 1.0f32 })
-        if abs_diff < epsilon {
-            a.order.cmp(b.order)
-        } else if ay < by {
-            std.Ordering.Less
-        } else {
-            std.Ordering.Greater
-        }
-    })
-}
-
-priv fn cull_resolved_item(
-    state: view Execution,
-    canvas_node: view CanvasNode,
-    final_xform: bloodot.scene.Transform2DMat,
-    modulate_this: bloodot.core.Color,
-    parent_abs_z: i64,
-    effective_z: i64,
-    already_sorted: bool,
-    cfg: view CanvasRenderConfig,
-    mut out: Vec<DrawEntry>,
-) {
-    let node: view bloodot.scene.Node = canvas_node.node
-    if node.y_sort_enabled {
-        if !already_sorted {
-            let entries: Vec<YSortEntry> = Vec.new()
-            let root_entry: YSortEntry = YSortEntry {
-                canvas: clone_canvas_node(canvas_node),
-                rel: bloodot.scene.transform2d_identity(),
-                base_modulate: modulate_this,
-                parent_abs_z,
-                order: 0u64,
-            }
-            entries.push(root_entry)
-            collect_ysort_children(
-                canvas_node,
-                bloodot.scene.transform2d_identity(),
-                modulate_this,
-                effective_z,
-                cfg.snap_transforms,
-                mut entries,
-            )
-            sort_ysort_entries(mut entries)
-            for entry in entries {
-                let entry_xform: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(
-                    final_xform,
-                    entry.rel,
-                )
-                let entry_modulate: bloodot.core.Color = canvas_color_mul(
-                    entry.canvas.node.modulate,
-                    entry.base_modulate,
-                )
-                if entry_modulate.a < 0.007f64 {
-                    continue
-                }
-                let entry_z: i64 = canvas_effective_z(entry.canvas.node, entry.parent_abs_z)
-                cull_resolved_item(
-                    state,
-                    entry.canvas,
-                    entry_xform,
-                    entry_modulate,
-                    entry.parent_abs_z,
-                    entry_z,
-                    true,
-                    cfg,
-                    mut out,
-                )
-            }
-            return
-        }
-        let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-            state,
-            canvas_node,
-            final_xform,
-            modulate_this,
-            cfg,
-        )
-        emit_quad_entry(mut out, effective_z, own_quad)
-        return
-    }
-
-    let clip_mode: i64 = node.clip_children
-    if clip_mode == 1i64 || clip_mode == 2i64 {
-        let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-            state,
-            canvas_node,
-            final_xform,
-            modulate_this,
-            cfg,
-        )
-        match own_quad {
-            .Some(quad) => {
-                let mask: bloodot.presentation.ClipMask = clip_mask_from_quad(quad)
-                let child_entries: Vec<DrawEntry> = Vec.new()
-                for child in canvas_node.children {
-                    cull_canvas_node(
-                        state,
-                        child,
-                        final_xform,
-                        modulate_this,
-                        effective_z,
-                        cfg,
-                        mut child_entries,
-                    )
-                }
-                sort_draw_entries(mut child_entries)
-                let child_draws: Vec<bloodot.presentation.SceneQuadDraw> = entries_to_scene_draws(
-                    child_entries,
-                )
-                let group_draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
-                if clip_mode == 2i64 {
-                    group_draws.push(bloodot.presentation.SceneQuadDraw {
-                        quad: .Some(quad.clone()),
-                        group: .None,
-                    })
-                }
-                for draw in child_draws {
-                    group_draws.push(draw.clone())
-                }
-                emit_group_entry(mut out, effective_z, mask, group_draws)
-                return
-            },
-            .None => (),
-        }
-    }
-
-    for child in canvas_node.children {
-        if child.node.show_behind_parent {
-            cull_canvas_node(
-                state,
-                child,
-                final_xform,
-                modulate_this,
-                effective_z,
-                cfg,
-                mut out,
-            )
-        }
-    }
-    let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-        state,
-        canvas_node,
-        final_xform,
-        modulate_this,
-        cfg,
-    )
-    emit_quad_entry(mut out, effective_z, own_quad)
-    for child in canvas_node.children {
-        if !child.node.show_behind_parent {
-            cull_canvas_node(
-                state,
-                child,
-                final_xform,
-                modulate_this,
-                effective_z,
-                cfg,
-                mut out,
-            )
-        }
-    }
-}
-
-priv fn cull_canvas_node(
-    state: view Execution,
-    canvas_node: view CanvasNode,
-    parent_xform: bloodot.scene.Transform2DMat,
-    parent_modulate: bloodot.core.Color,
-    parent_z: i64,
-    cfg: view CanvasRenderConfig,
-    mut out: Vec<DrawEntry>,
-) {
-    if !canvas_node.visible_in_tree {
-        return
-    }
-    let node: view bloodot.scene.Node = canvas_node.node
-    let local_raw: bloodot.scene.Transform2DMat = bloodot.scene.node2d_local_transform(node)
-    let local: bloodot.scene.Transform2DMat = if cfg.snap_transforms {
-        bloodot.scene.transform2d_snap_origin(local_raw)
-    } else {
-        local_raw
-    }
-    let parent_snapped: bloodot.scene.Transform2DMat = if cfg.snap_transforms {
-        bloodot.scene.transform2d_snap_origin(parent_xform)
-    } else {
-        parent_xform
-    }
-    let final_xform: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(
-        parent_snapped,
-        local,
-    )
-    let modulate_this: bloodot.core.Color = canvas_color_mul(node.modulate, parent_modulate)
-    if modulate_this.a < 0.007f64 {
-        return
-    }
-    let effective_z: i64 = canvas_effective_z(node, parent_z)
-    cull_resolved_item(
-        state,
-        canvas_node,
-        final_xform,
-        modulate_this,
-        parent_z,
-        effective_z,
-        false,
-        cfg,
-        mut out,
-    )
-}
-
-priv fn sort_draw_entries(mut entries: Vec<DrawEntry>) {
-    entries.sort_by(|a: DrawEntry, b: DrawEntry| -> std.Ordering {
-        let z_order: std.Ordering = a.z.cmp(b.z)
-        z_order.then(a.order.cmp(b.order))
-    })
-}
-
-priv fn sort_canvas_buckets(mut buckets: Vec<CanvasBucket>) {
-    buckets.sort_by(|a: CanvasBucket, b: CanvasBucket| -> std.Ordering {
-        let layer_order: std.Ordering = a.layer.cmp(b.layer)
-        let sublayer_order: std.Ordering = layer_order.then(a.sublayer.cmp(b.sublayer))
-        sublayer_order.then(a.sequence.cmp(b.sequence))
-    })
-}
-
-priv fn pivot_scale_transform(
-    base: bloodot.scene.Transform2DMat,
-    center_x: f32,
-    center_y: f32,
-    scale: f32,
-) -> bloodot.scene.Transform2DMat {
-    if scale == 1.0f32 {
-        return base
-    }
-    let forward: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
-        1.0f32,
-        0.0f32,
-        0.0f32,
-        1.0f32,
-        center_x,
-        center_y,
-    )
-    let backward: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
-        1.0f32,
-        0.0f32,
-        0.0f32,
-        1.0f32,
-        -center_x,
-        -center_y,
-    )
-    let scale_matrix: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
-        scale,
-        0.0f32,
-        0.0f32,
-        scale,
-        0.0f32,
-        0.0f32,
-    )
-    bloodot.scene.transform2d_mul(
-        forward,
-        bloodot.scene.transform2d_mul(
-            scale_matrix,
-            bloodot.scene.transform2d_mul(backward, base),
-        ),
-    )
-}
-
-/// Collects scene draw commands for the root viewport or one SubViewport render target.
-priv fn scene_render_draws_for(
-    state: view Execution,
-    viewport_id: u64,
-    width: u32,
-    height: u32,
-    content_width: f32,
-    content_height: f32,
-    stretch: bloodot.scene.Transform2DMat,
-) -> Vec<bloodot.presentation.SceneQuadDraw> {
-    let draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
-    if !state.loaded {
-        return draws
-    }
-    let cfg: CanvasRenderConfig = CanvasRenderConfig {
-        snap_transforms: state.viewport.snap_2d_transforms_to_pixel,
-        snap_vertices: state.viewport.snap_2d_vertices_to_pixel,
-    }
-    let buckets: Vec<CanvasBucket> = if viewport_id == 0u64 {
-        build_canvas_buckets(state)
-    } else {
-        match state.tree.find_node_by_id(viewport_id) {
-            .Some(node) => build_canvas_buckets_for_subviewport(state, node),
-            .None => Vec.new(),
-        }
-    }
-    sort_canvas_buckets(mut buckets)
-    let camera_xform: bloodot.scene.Transform2DMat = state_camera_transform_for(
-        state,
-        viewport_id,
-        content_width,
-        content_height,
-    )
-    let render_center_x: f32 = width.to_f32() * 0.5f32
-    let render_center_y: f32 = height.to_f32() * 0.5f32
-    let entries: Vec<DrawEntry> = Vec.new()
-    for bucket in buckets {
-        let base: bloodot.scene.Transform2DMat = match bucket.layer_node.clone() {
-            .None => bloodot.scene.transform2d_mul(stretch, camera_xform),
-            .Some(layer_node) => {
-                if layer_node.layer_follow_viewport_enabled {
-                    let combined: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(
-                        stretch,
-                        bloodot.scene.transform2d_mul(
-                            camera_xform,
-                            layer_node.layer_transform,
-                        ),
-                    )
-                    pivot_scale_transform(
-                        combined,
-                        render_center_x,
-                        render_center_y,
-                        layer_node.layer_follow_viewport_scale.to_f32(),
-                    )
-                } else {
-                    bloodot.scene.transform2d_mul(stretch, layer_node.layer_transform)
-                }
-            },
-        }
-        let bucket_entries: Vec<DrawEntry> = Vec.new()
-        for root in bucket.roots {
-            cull_canvas_node(
-                state,
-                root,
-                base,
-                bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
-                0i64,
-                cfg,
-                mut bucket_entries,
-            )
-        }
-        sort_draw_entries(mut bucket_entries)
-        for entry in bucket_entries {
-            entries.push(entry.clone())
-        }
-    }
-    entries_to_scene_draws(entries)
-}
-
-/// Collects CanvasItem scene draw commands for the root viewport in Godot composition order.
-pub fn scene_render_draws(state: view Execution) -> Vec<bloodot.presentation.SceneQuadDraw> {
-    let stretch: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
-        state.viewport.stretch.xx,
-        state.viewport.stretch.xy,
-        state.viewport.stretch.yx,
-        state.viewport.stretch.yy,
-        state.viewport.stretch.ox,
-        state.viewport.stretch.oy,
-    )
-    scene_render_draws_for(
-        state,
-        0u64,
-        state.viewport.width,
-        state.viewport.height,
-        state.viewport.content_width,
-        state.viewport.content_height,
-        stretch,
-    )
-}
 
 priv fn scene_render_draws_for_subviewport(
     state: view Execution,
@@ -1439,114 +117,30 @@ priv fn scene_render_draws_for_subviewport(
     )
 }
 
-pub fn viewport_target_index(state: view Execution, node_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < state.viewport_targets.len() {
-        if state.viewport_targets[i].node_id == node_id {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
 
 pub fn viewport_target_frame(
     state: view Execution,
     node_id: u64,
 ) -> Option<bloodot.presentation.Frame> {
     match viewport_target_index(state, node_id) {
-        .Some(index) => .Some(state.viewport_targets[index].frame.clone()),
+        .Some(index) => .Some(state.native.viewport_targets[index].frame.clone()),
         .None => .None,
     }
 }
 
-priv fn viewport_initial_frame(
-    width: u32,
-    height: u32,
-    transparent_bg: bool,
-) -> bloodot.presentation.Frame fails { bloodot.core.Fault } {
-    let config: bloodot.presentation.ViewportConfig = bloodot.presentation.ViewportConfig.new(
-        width,
-        height,
-        bloodot.core.Color.new(0.0, 0.0, 0.0, 0.0),
-        transparent_bg,
-    )
-    try {
-        bloodot.presentation.initial_root_viewport_frame(config)?
-    } catch {
-        _ => fail bloodot.core.Fault.new(
-            "capture.render_failed",
-            "could not allocate the SubViewport render target",
-            .Project,
-        ),
-    }
-}
 
-pub fn viewport_content_dimensions(state: view Execution, key: u64) -> (f32, f32) {
-    if key == 0u64 {
-        return (state.viewport.content_width, state.viewport.content_height)
-    }
-    match state.tree.find_node_by_id(key) {
-        .Some(node) => {
-            let dims: (u32, u32) = viewport_dimensions(node)
-            (dims.0.to_f32(), dims.1.to_f32())
-        },
-        .None => (state.viewport.content_width, state.viewport.content_height),
-    }
-}
 
-priv fn viewport_dimensions(node: view bloodot.scene.Node) -> (u32, u32) {
-    let width: u32 = if node.viewport_size.x < 1i32 {
-        1u32
-    } else {
-        node.viewport_size.x.to_u32()
-    }
-    let height: u32 = if node.viewport_size.y < 1i32 {
-        1u32
-    } else {
-        node.viewport_size.y.to_u32()
-    }
-    (width, height)
-}
 
-pub fn ensure_viewport_target(
-    mut state: Execution,
-    node: view bloodot.scene.Node,
-) -> u64 fails { bloodot.core.Fault } {
-    match viewport_target_index(state, node.id) {
-        .Some(index) => index,
-        .None => {
-            let dims: (u32, u32) = viewport_dimensions(node)
-            let width: u32 = dims.0
-            let height: u32 = dims.1
-            let frame: bloodot.presentation.Frame = viewport_initial_frame(
-                width,
-                height,
-                node.viewport_transparent_bg,
-            )?
-            let index: u64 = state.viewport_targets.len()
-            state.viewport_targets.push(ViewportTarget {
-                node_id: node.id,
-                width,
-                height,
-                frame,
-                once_pending: node.viewport_update_mode == 1i64,
-            })
-            sync_bound_viewport_textures(mut state, node.id)
-            index
-        },
-    }
-}
 
 pub fn sync_viewport_texture(
     mut state: Execution,
     texture_id: u64,
     frame: view bloodot.presentation.Frame,
 ) {
-    if !state.store.object_is_valid(texture_id) {
+    if !state.native.store.object_is_valid(texture_id) {
         return
     }
-    match state.store.object_class_name(texture_id) {
+    match state.native.store.object_class_name(texture_id) {
         .Some(class_name) => if class_name != "ViewportTexture" {
             return
         },
@@ -1554,7 +148,7 @@ pub fn sync_viewport_texture(
     }
     let pixels: Vec<u8> = frame.pixels.clone()
     bloodot.scene.texture_set_state(
-        mut state.store,
+        mut state.native.store,
         texture_id,
         frame.width.to_i64(),
         frame.height.to_i64(),
@@ -1564,323 +158,31 @@ pub fn sync_viewport_texture(
     )
 }
 
-pub fn sync_bound_viewport_textures(mut state: Execution, viewport_node_id: u64) {
-    let bindings: Vec<(u64, u64)> = state.viewport_texture_bindings.clone()
-    for binding in bindings {
-        if binding.1 != viewport_node_id {
-            continue
-        }
-        let texture_id: u64 = binding.0
-        if !state.store.object_is_valid(texture_id) {
-            continue
-        }
-        match viewport_target_index(state, viewport_node_id) {
-            .Some(index) => {
-                let width: u32 = state.viewport_targets[index].frame.width
-                let height: u32 = state.viewport_targets[index].frame.height
-                let pixels: Vec<u8> = state.viewport_targets[index].frame.pixels.clone()
-                bloodot.scene.texture_set_state(
-                    mut state.store,
-                    texture_id,
-                    width.to_i64(),
-                    height.to_i64(),
-                    bloodot.scene.IMAGE_FORMAT_RGBA8,
-                    false,
-                    move pixels,
-                )
-            },
-            .None => (),
-        }
-    }
-}
 
-pub fn viewport_texture_bound_node(state: view Execution, texture_id: u64) -> Option<u64> {
-    match state.store.object_get_property(texture_id, "_viewport_node_id") {
-        .Some(.Int { value }) => if value > 0i64 {
-            .Some(value.to_u64())
-        } else {
-            .None
-        },
-        _ => .None,
-    }
-}
 
-priv fn contains_node_id(ids: view Vec<u64>, id: u64) -> bool {
-    let i: u64 = 0u64
-    while i < ids.len() {
-        if ids[i] == id {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
 
-pub fn viewport_texture_path_text(state: view Execution, texture_id: u64) -> str {
-    match state.store.object_get_property(texture_id, "viewport_path") {
-        .Some(.NodePath { value: path }) => {
-            bloodot.core.GodotString.to_str_lossy(bloodot.core.NodePath.to_string(path))
-        },
-        .Some(.String { value: text }) => bloodot.core.GodotString.to_str_lossy(text),
-        .Some(.StringName { value: name }) => {
-            bloodot.core.GodotString.to_str_lossy(state.store.string_name_text(name))
-        },
-        _ => "",
-    }
-}
 
-priv fn resolve_viewport_path_node(
-    state: view Execution,
-    path_text: str,
-) -> Option<bloodot.scene.Node> {
-    if path_text.len() == 0u64 || !state.loaded {
-        return .None
-    }
-    if path_text.starts_with("/") {
-        return state.tree.find_node(path_text)
-    }
-    let base: str = state.tree.root_path()
-    match state.tree.resolve_path(base, path_text) {
-        .Some(resolved) => state.tree.find_node(resolved),
-        .None => .None,
-    }
-}
 
-pub fn unbind_viewport_texture(mut state: Execution, texture_id: u64) {
-    let kept: Vec<(u64, u64)> = Vec.new()
-    let bindings: Vec<(u64, u64)> = state.viewport_texture_bindings.clone()
-    for binding in bindings {
-        if binding.0 != texture_id {
-            kept.push(binding)
-        }
-    }
-    state.viewport_texture_bindings = kept
-    if state.store.object_is_valid(texture_id) {
-        let _ = state.store.object_set_property(
-            texture_id,
-            "_viewport_node_id",
-            bloodot.core.Variant.from_int(0i64),
-        )
-        let empty: Vec<u8> = Vec.new()
-        bloodot.scene.texture_set_state(
-            mut state.store,
-            texture_id,
-            0i64,
-            0i64,
-            bloodot.scene.IMAGE_FORMAT_RGBA8,
-            false,
-            move empty,
-        )
-    }
-}
 
-pub fn bind_viewport_texture(
-    mut state: Execution,
-    texture_id: u64,
-    viewport_node_id: u64,
-) fails { bloodot.core.Fault } {
-    if !state.store.object_is_valid(texture_id) {
-        fail bloodot.core.Fault.new(
-            "scene.reference_invalid",
-            "ViewportTexture object is no longer valid",
-            .Project,
-        )
-    }
-    let .Some(node) = find_node_anywhere(state, viewport_node_id) else {
-        fail bloodot.core.Fault.new(
-            "scene.reference_invalid",
-            "ViewportTexture target node was not found",
-            .Project,
-        )
-    }
-    if !bloodot.core.surface_class_inherits(node.class, "Viewport") {
-        fail bloodot.core.Fault.new(
-            "scene.reference_invalid",
-            "ViewportTexture target '${node.name}' is not a Viewport",
-            .Project,
-        )
-    }
-    let kept: Vec<(u64, u64)> = Vec.new()
-    let bindings: Vec<(u64, u64)> = state.viewport_texture_bindings.clone()
-    for binding in bindings {
-        if binding.0 != texture_id {
-            kept.push(binding)
-        }
-    }
-    kept.push((texture_id, viewport_node_id))
-    state.viewport_texture_bindings = kept
-    let _ = state.store.object_set_property(
-        texture_id,
-        "_viewport_node_id",
-        bloodot.core.Variant.from_int(viewport_node_id.to_i64()),
-    )
-    let _ = ensure_viewport_target(mut state, node)?
-    sync_bound_viewport_textures(mut state, viewport_node_id)
-}
 
-pub fn bind_viewport_texture_by_path(
-    mut state: Execution,
-    texture_id: u64,
-) fails { bloodot.core.Fault } {
-    let path_text: str = viewport_texture_path_text(state, texture_id)
-    if path_text.len() == 0u64 {
-        unbind_viewport_texture(mut state, texture_id)
-        return
-    }
-    let .Some(node) = resolve_viewport_path_node(state, path_text) else {
-        fail bloodot.core.Fault.new(
-            "scene.reference_invalid",
-            "ViewportTexture viewport_path '$path_text' could not be resolved",
-            .Project,
-        )
-    }
-    if !bloodot.core.surface_class_inherits(node.class, "Viewport") {
-        fail bloodot.core.Fault.new(
-            "scene.reference_invalid",
-            "ViewportTexture viewport_path '$path_text' does not reference a Viewport",
-            .Project,
-        )
-    }
-    bind_viewport_texture(mut state, texture_id, node.id)?
-}
 
-pub fn resolve_viewport_texture_bindings(mut state: Execution) fails { bloodot.core.Fault } {
-    if !state.loaded {
-        return
-    }
-    let ids: Vec<u64> = state.tree.node_ids_preorder()
-    for id in ids {
-        let .Some(node) = state.tree.find_node_by_id(id) else {
-            continue
-        }
-        if !bloodot.core.surface_class_inherits(node.class, "Sprite2D") {
-            continue
-        }
-        let .Some(texture_id) = node.sprite_texture else {
-            continue
-        }
-        if !state.store.object_is_valid(texture_id) {
-            continue
-        }
-        match state.store.object_class_name(texture_id) {
-            .Some(class_name) => if class_name != "ViewportTexture" {
-                continue
-            },
-            .None => continue,
-        }
-        if viewport_texture_bound_node(state, texture_id) is .Some(_) {
-            continue
-        }
-        let path_text: str = viewport_texture_path_text(state, texture_id)
-        if path_text.len() == 0u64 {
-            continue
-        }
-        bind_viewport_texture_by_path(mut state, texture_id)?
-    }
-}
 
-pub fn ensure_subviewport_targets(mut state: Execution) fails { bloodot.core.Fault } {
-    if !state.loaded {
-        return
-    }
-    let ids: Vec<u64> = state.tree.node_ids_preorder()
-    for id in ids {
-        let .Some(node) = state.tree.find_node_by_id(id) else {
-            continue
-        }
-        if bloodot.core.surface_class_inherits(node.class, "SubViewport") {
-            let _ = ensure_viewport_target(mut state, node)?
-        }
-    }
-}
 
-pub fn on_subviewport_size_changed(
-    mut state: Execution,
-    node: view bloodot.scene.Node,
-) fails { bloodot.core.Fault } {
-    let dims: (u32, u32) = viewport_dimensions(node)
-    match viewport_target_index(state, node.id) {
-        .Some(index) => {
-            state.viewport_targets[index].width = dims.0
-            state.viewport_targets[index].height = dims.1
-            let frame: bloodot.presentation.Frame = viewport_initial_frame(
-                dims.0,
-                dims.1,
-                node.viewport_transparent_bg,
-            )?
-            state.viewport_targets[index].frame = frame
-            sync_bound_viewport_textures(mut state, node.id)
-        },
-        .None => {
-            let _ = ensure_viewport_target(mut state, node)?
-        },
-    }
-}
 
-pub fn on_subviewport_update_mode_changed(
-    mut state: Execution,
-    node: view bloodot.scene.Node,
-) fails { bloodot.core.Fault } {
-    let index: u64 = ensure_viewport_target(mut state, node)?
-    if node.viewport_update_mode == 1i64 {
-        state.viewport_targets[index].once_pending = true
-    }
-}
 
-pub fn invalidate_viewport_ids(mut state: Execution, ids: view Vec<u64>) {
-    let kept_targets: Vec<ViewportTarget> = Vec.new()
-    let targets: Vec<ViewportTarget> = state.viewport_targets.clone()
-    for target in targets {
-        if !contains_node_id(ids, target.node_id) {
-            kept_targets.push(target.clone())
-        }
-    }
-    state.viewport_targets = kept_targets
-    let kept_bindings: Vec<(u64, u64)> = Vec.new()
-    let bindings: Vec<(u64, u64)> = state.viewport_texture_bindings.clone()
-    for binding in bindings {
-        if contains_node_id(ids, binding.1) {
-            if state.store.object_is_valid(binding.0) {
-                let _ = state.store.object_set_property(
-                    binding.0,
-                    "_viewport_node_id",
-                    bloodot.core.Variant.from_int(0i64),
-                )
-                let empty: Vec<u8> = Vec.new()
-                bloodot.scene.texture_set_state(
-                    mut state.store,
-                    binding.0,
-                    0i64,
-                    0i64,
-                    bloodot.scene.IMAGE_FORMAT_RGBA8,
-                    false,
-                    move empty,
-                )
-            }
-        } else {
-            kept_bindings.push(binding)
-        }
-    }
-    state.viewport_texture_bindings = kept_bindings
-}
 
-pub fn invalidate_viewports_for_subtree(mut state: Execution, root: view bloodot.scene.Node) {
-    let ids: Vec<u64> = Vec.new()
-    collect_subtree_ids(root, mut ids)
-    invalidate_viewport_ids(mut state, ids)
-}
 
 pub fn invalidate_all_viewport_targets(mut state: Execution) {
     let kept: Vec<u64> = Vec.new()
-    let bindings: Vec<(u64, u64)> = state.viewport_texture_bindings.clone()
+    let bindings: Vec<(u64, u64)> = state.native.viewport_texture_bindings.clone()
     for binding in bindings {
         if !contains_node_id(kept, binding.0) {
             kept.push(binding.0)
         }
         unbind_viewport_texture(mut state, binding.0)
     }
-    state.viewport_targets = Vec.new()
-    state.viewport_texture_bindings = Vec.new()
+    state.native.viewport_targets = Vec.new()
+    state.native.viewport_texture_bindings = Vec.new()
 }
 
 priv fn collect_viewport_dep_textures(
@@ -1910,10 +212,10 @@ priv fn viewport_dependencies(
     collect_viewport_dep_textures(node, mut textures)
     let deps: Vec<u64> = Vec.new()
     for texture_id in textures {
-        if !state.store.object_is_valid(texture_id) {
+        if !state.native.store.object_is_valid(texture_id) {
             continue
         }
-        match state.store.object_class_name(texture_id) {
+        match state.native.store.object_class_name(texture_id) {
             .Some(class_name) => if class_name != "ViewportTexture" {
                 continue
             },
@@ -1935,13 +237,13 @@ priv fn viewport_dependencies(
 /// Renders every SubViewport target in composition dependency order.
 pub fn render_all_viewports(mut state: Execution) fails { bloodot.core.Fault } {
     sync_current_cameras(mut state)
-    if !state.loaded {
+    if !state.native.loaded {
         return
     }
-    let ids: Vec<u64> = state.tree.node_ids_preorder()
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
     let sub_ids: Vec<u64> = Vec.new()
     for id in ids {
-        let .Some(node) = state.tree.find_node_by_id(id) else {
+        let .Some(node) = state.native.tree.find_node_by_id(id) else {
             continue
         }
         if bloodot.core.surface_class_inherits(node.class, "SubViewport") {
@@ -1953,7 +255,7 @@ pub fn render_all_viewports(mut state: Execution) fails { bloodot.core.Fault } {
     }
     let deps_list: Vec<Vec<u64>> = Vec.new()
     for id in sub_ids {
-        let .Some(node) = state.tree.find_node_by_id(id) else {
+        let .Some(node) = state.native.tree.find_node_by_id(id) else {
             continue
         }
         deps_list.push(viewport_dependencies(state, node, sub_ids))
@@ -1996,32 +298,32 @@ pub fn render_all_viewports(mut state: Execution) fails { bloodot.core.Fault } {
         }
     }
     for id in order {
-        let .Some(node) = state.tree.find_node_by_id(id) else {
+        let .Some(node) = state.native.tree.find_node_by_id(id) else {
             continue
         }
         let index: u64 = ensure_viewport_target(mut state, node)?
         let dims: (u32, u32) = viewport_dimensions(node)
-        if state.viewport_targets[index].width != dims.0
-            || state.viewport_targets[index].height != dims.1
+        if state.native.viewport_targets[index].width != dims.0
+            || state.native.viewport_targets[index].height != dims.1
         {
-            state.viewport_targets[index].width = dims.0
-            state.viewport_targets[index].height = dims.1
+            state.native.viewport_targets[index].width = dims.0
+            state.native.viewport_targets[index].height = dims.1
             let frame: bloodot.presentation.Frame = viewport_initial_frame(
                 dims.0,
                 dims.1,
                 node.viewport_transparent_bg,
             )?
-            state.viewport_targets[index].frame = frame
+            state.native.viewport_targets[index].frame = frame
             sync_bound_viewport_textures(mut state, id)
         }
         let mode: i64 = node.viewport_update_mode
         let should_render: bool = mode == 4i64 || mode == 3i64
-            || (mode == 1i64 && state.viewport_targets[index].once_pending)
+            || (mode == 1i64 && state.native.viewport_targets[index].once_pending)
         if !should_render {
             continue
         }
-        let width: u32 = state.viewport_targets[index].width
-        let height: u32 = state.viewport_targets[index].height
+        let width: u32 = state.native.viewport_targets[index].width
+        let height: u32 = state.native.viewport_targets[index].height
         let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws_for_subviewport(
             state,
             node,
@@ -2029,10 +331,10 @@ pub fn render_all_viewports(mut state: Execution) fails { bloodot.core.Fault } {
             height,
         )
         let defaults: bloodot.presentation.CanvasDefaults = bloodot.presentation.CanvasDefaults {
-            default_texture_filter: state.viewport.default_texture_filter,
-            default_texture_repeat: state.viewport.default_texture_repeat,
-            snap_2d_transforms_to_pixel: state.viewport.snap_2d_transforms_to_pixel,
-            snap_2d_vertices_to_pixel: state.viewport.snap_2d_vertices_to_pixel,
+            default_texture_filter: state.native.viewport.default_texture_filter,
+            default_texture_repeat: state.native.viewport.default_texture_repeat,
+            snap_2d_transforms_to_pixel: state.native.viewport.snap_2d_transforms_to_pixel,
+            snap_2d_vertices_to_pixel: state.native.viewport.snap_2d_vertices_to_pixel,
         }
         let config: bloodot.presentation.ViewportConfig = bloodot.presentation.ViewportConfig.with_canvas(
             bloodot.presentation.ViewportConfig.new(
@@ -2052,174 +354,33 @@ pub fn render_all_viewports(mut state: Execution) fails { bloodot.core.Fault } {
                 .Project,
             ),
         }
-        state.viewport_targets[index].frame = frame
+        state.native.viewport_targets[index].frame = frame
         if mode == 1i64 {
-            state.viewport_targets[index].once_pending = false
+            state.native.viewport_targets[index].once_pending = false
         }
         sync_bound_viewport_textures(mut state, id)
     }
 }
 
-priv fn node_handle_for_id(state: view Execution, node_id: u64) -> Option<u64> {
-    for handle in state.node_handles {
-        if state.store.object_is_valid(handle)
-            && state.store.object_node_id(handle) == .Some(node_id)
-        {
-            return .Some(handle)
-        }
-    }
-    .None
-}
 
-priv fn ensure_node_handle_for_node(
-    mut state: Execution,
-    node: view bloodot.scene.Node,
-    path: Option<str>,
-) -> u64 {
-    match node_handle_for_id(state, node.id) {
-        .Some(handle) => {
-            match path {
-                .Some(text) => {
-                    let _ = state.store.object_set_node_path(handle, text)
-                },
-                .None => {
-                    let _ = state.store.object_clear_node_path(handle)
-                },
-            }
-            handle
-        },
-        .None => {
-            let handle: u64 = state.store.object_new_node_id(node.class, node.id, path)
-            state.node_handles.push(handle)
-            handle
-        },
-    }
-}
 
-priv fn update_node_handle_paths(mut state: Execution, old_path: str, new_path: str) {
-    let handles: Vec<u64> = state.node_handles.clone()
-    for handle in handles {
-        if !state.store.object_is_valid(handle) {
-            continue
-        }
-        match state.store.object_node_path(handle) {
-            .Some(handle_path) => {
-                if handle_path == old_path {
-                    let _ = state.store.object_set_node_path(handle, new_path)
-                } else if handle_path.starts_with("${old_path}/") {
-                    let suffix: str = handle_path[old_path.len()..].clone()
-                    let _ = state.store.object_set_node_path(handle, "${new_path}${suffix}")
-                }
-            },
-            .None => (),
-        }
-    }
-}
 
-priv fn update_handle_path_for_id(mut state: Execution, node_id: u64, path: Option<str>) {
-    let handles: Vec<u64> = state.node_handles.clone()
-    for handle in handles {
-        if !state.store.object_is_valid(handle) {
-            continue
-        }
-        if state.store.object_node_id(handle) != .Some(node_id) {
-            continue
-        }
-        match path {
-            .Some(text) => {
-                let _ = state.store.object_set_node_path(handle, text)
-            },
-            .None => {
-                let _ = state.store.object_clear_node_path(handle)
-            },
-        }
-    }
-}
 
-priv fn refresh_subtree_handle_paths(
-    mut state: Execution,
-    node: view bloodot.scene.Node,
-    prefix: Option<str>,
-) {
-    update_handle_path_for_id(mut state, node.id, prefix)
-    for child in node.children {
-        let child_prefix: Option<str> = match prefix {
-            .Some(text) => .Some("${text}/${child.name}"),
-            .None => .None,
-        }
-        refresh_subtree_handle_paths(mut state, child, child_prefix)
-    }
-}
 
 priv fn release_node_handles(mut state: Execution) {
-    let handles: Vec<u64> = state.node_handles.clone()
+    let handles: Vec<u64> = state.native.node_handles.clone()
     for handle in handles {
-        if state.store.object_is_valid(handle) {
-            let _ = state.store.object_free_nonrefcounted(handle)
+        if state.native.store.object_is_valid(handle) {
+            let _ = state.native.store.object_free_nonrefcounted(handle)
         }
     }
-    state.node_handles.clear()
-    state.pending_free.clear()
+    state.native.node_handles.clear()
+    state.native.pending_free.clear()
 }
 
-priv fn ensure_node_handle(mut state: Execution, path: str) -> u64 fails { bloodot.core.Fault } {
-    let .Some(node) = lookup_node(state, path) else {
-        fail bloodot.core.Fault.new(
-            "scenario.target_not_found",
-            "node target '$path' was not found",
-            .Project,
-        )
-    }
-    ensure_node_handle_for_node(mut state, node, .Some(path.clone()))
-}
 
-priv fn node_object_variant(mut state: Execution, path: str) -> bloodot.core.Variant fails { bloodot.core.Fault } {
-    let handle: u64 = ensure_node_handle(mut state, path)?
-    bloodot.core.Variant.from_object(handle)
-}
 
-priv fn node_object_variant_by_id(
-    mut state: Execution,
-    node_id: u64,
-) -> bloodot.core.Variant fails { bloodot.core.Fault } {
-    let .Some(node) = find_node_anywhere(state, node_id) else {
-        fail bloodot.core.Fault.new(
-            "scenario.target_invalid",
-            "scenario object is no longer valid",
-            .Project,
-        )
-    }
-    let path: Option<str> = if state.loaded {
-        state.tree.node_path_by_id(node_id)
-    } else {
-        .None
-    }
-    let handle: u64 = ensure_node_handle_for_node(mut state, node, path)
-    bloodot.core.Variant.from_object(handle)
-}
 
-priv fn release_node_values(
-    mut store: bloodot.core.ValueStore,
-    node: view bloodot.scene.Node,
-) {
-    match node.sprite_texture {
-        .Some(texture_id) => store.release_value_objects(bloodot.core.Variant.from_object(texture_id)),
-        .None => (),
-    }
-    let metas: Vec<bloodot.scene.NodeMetadata> = node.meta_entries()
-    for entry in metas {
-        store.release_value_objects(entry.value)
-    }
-    let connections: Vec<bloodot.scene.NodeConnection> = node.connections.clone()
-    for conn in connections {
-        for bind in conn.binds {
-            store.release_value_objects(bind)
-        }
-    }
-    for child in node.children {
-        release_node_values(mut store, child)
-    }
-}
 
 priv fn release_node_textures(
     mut store: bloodot.core.ValueStore,
@@ -2235,37 +396,30 @@ priv fn release_node_textures(
 }
 
 priv fn release_tree_metadata(mut state: Execution) {
-    if state.loaded {
-        let entries: Vec<bloodot.scene.NodeMetadata> = state.tree.root_meta_entries()
+    if state.native.loaded {
+        let entries: Vec<bloodot.scene.NodeMetadata> = state.native.tree.root_meta_entries()
         for entry in entries {
-            state.store.release_value_objects(entry.value)
+            state.native.store.release_value_objects(entry.value)
         }
-        let binds: Vec<bloodot.core.Variant> = state.tree.root_connection_binds()
+        let binds: Vec<bloodot.core.Variant> = state.native.tree.root_connection_binds()
         for bind in binds {
-            state.store.release_value_objects(bind)
+            state.native.store.release_value_objects(bind)
         }
-        let root: Option<bloodot.scene.Node> = state.tree.find_node_by_id(state.tree.root_id())
+        let root: Option<bloodot.scene.Node> = state.native.tree.find_node_by_id(state.native.tree.root_id())
         match root {
-            .Some(node) => release_node_textures(mut state.store, node),
+            .Some(node) => release_node_textures(mut state.native.store, node),
             .None => (),
         }
     }
-    let detached: Vec<DetachedNode> = state.detached_nodes.clone()
+    let detached: Vec<bloodot.binding.DetachedNode> = state.native.detached_nodes.clone()
     for entry in detached {
-        release_node_values(mut state.store, entry.node)
+        release_node_values(mut state.native.store, entry.node)
     }
-    state.detached_nodes.clear()
-    state.node_states.clear()
+    state.native.detached_nodes.clear()
+    state.native.node_states.clear()
     release_node_handles(mut state)
 }
 
-priv fn emit_tree_signal(
-    mut state: Execution,
-    signal: str,
-    args: Vec<bloodot.core.Variant>,
-) fails { bloodot.core.Fault } {
-    let _ = emit_signal_on(mut state, state.tree_handle, signal, args)?
-}
 
 priv fn emit_node_signal(
     mut state: Execution,
@@ -2276,223 +430,33 @@ priv fn emit_node_signal(
     let .Some(handle) = node_handle_for_id(state, node_id) else {
         return
     }
-    if !state.store.object_is_valid(handle) {
+    if !state.native.store.object_is_valid(handle) {
         return
     }
     let _ = emit_signal_on(mut state, handle, signal, args)?
 }
 
-priv fn ensure_node_signal_handle(
-    mut state: Execution,
-    node_id: u64,
-) -> Option<u64> {
-    match node_handle_for_id(state, node_id) {
-        .Some(handle) => {
-            if state.store.object_is_valid(handle) {
-                return .Some(handle)
-            }
-        },
-        .None => (),
-    }
-    let .Some(node) = find_node_anywhere(state, node_id) else {
-        return .None
-    }
-    let path: Option<str> = if state.loaded {
-        state.tree.node_path_by_id(node_id)
-    } else {
-        .None
-    }
-    .Some(ensure_node_handle_for_node(mut state, node, path))
-}
 
-priv fn emit_node_signal_ensured(
-    mut state: Execution,
-    node_id: u64,
-    signal: str,
-    args: Vec<bloodot.core.Variant>,
-) fails { bloodot.core.Fault } {
-    let .Some(handle) = ensure_node_signal_handle(mut state, node_id) else {
-        return
-    }
-    let _ = emit_signal_on(mut state, handle, signal, args)?
-}
 
-priv fn node_handle_arg(mut state: Execution, node_id: u64) -> bloodot.core.Variant fails { bloodot.core.Fault } {
-    node_object_variant_by_id(mut state, node_id)?
-}
 
-priv fn node_state_value(state: view Execution, node_id: u64) -> NodeState {
-    match node_state_index(state, node_id) {
-        .Some(index) => state.node_states[index].clone(),
-        .None => NodeState {
-            node_id,
-            process_mode: 0i64,
-            process_priority: 0i64,
-            physics_priority: 0i64,
-            processing: false,
-            physics_processing: false,
-            ready_notified: false,
-            ready_first: true,
-            probe_label: .None,
-        },
-    }
-}
 
-priv fn set_node_ready_flags(
-    mut state: Execution,
-    node_id: u64,
-    ready_notified: bool,
-    ready_first: Option<bool>,
-) {
-    let index: u64 = ensure_node_state(mut state, node_id)
-    state.node_states[index].ready_notified = ready_notified
-    match ready_first {
-        .Some(flag) => state.node_states[index].ready_first = flag,
-        .None => (),
-    }
-}
 
-priv fn set_node_processing(
-    mut state: Execution,
-    node_id: u64,
-    processing: Option<bool>,
-    physics_processing: Option<bool>,
-) {
-    let index: u64 = ensure_node_state(mut state, node_id)
-    match processing {
-        .Some(flag) => state.node_states[index].processing = flag,
-        .None => (),
-    }
-    match physics_processing {
-        .Some(flag) => state.node_states[index].physics_processing = flag,
-        .None => (),
-    }
-}
 
-priv fn set_node_process_mode(mut state: Execution, node_id: u64, mode: i64) {
-    let index: u64 = ensure_node_state(mut state, node_id)
-    state.node_states[index].process_mode = mode
-}
 
-priv fn set_node_process_priority(mut state: Execution, node_id: u64, priority: i64) {
-    let index: u64 = ensure_node_state(mut state, node_id)
-    state.node_states[index].process_priority = priority
-}
 
-priv fn set_node_physics_priority(mut state: Execution, node_id: u64, priority: i64) {
-    let index: u64 = ensure_node_state(mut state, node_id)
-    state.node_states[index].physics_priority = priority
-}
 
-priv fn effective_process_mode(state: view Execution, node_id: u64) -> i64 {
-    let current: NodeState = node_state_value(state, node_id)
-    if current.process_mode != 0i64 {
-        return current.process_mode
-    }
-    if !state.loaded {
-        return 1i64
-    }
-    match state.tree.parent_id_by_id(node_id) {
-        .Some(parent_id) => effective_process_mode(state, parent_id),
-        .None => 1i64,
-    }
-}
 
-priv fn node_can_process(state: view Execution, node_id: u64) -> bool {
-    if !state.loaded || state.tree.find_node_by_id(node_id) is .None {
-        return false
-    }
-    let mode: i64 = effective_process_mode(state, node_id)
-    if mode == 4i64 {
-        return false
-    }
-    if mode == 3i64 {
-        return true
-    }
-    if state.tree.is_paused() {
-        return mode == 2i64
-    }
-    mode == 1i64
-}
 
-priv fn emit_enter_subtree(
-    mut state: Execution,
-    node: bloodot.scene.Node,
-    parent_id: Option<u64>,
-) fails { bloodot.core.Fault } {
-    emit_probe_phase(mut state, node.id, "enter_tree")
-    if bloodot.core.surface_class_inherits(node.class, "AudioStreamPlayer") {
-        audio_player_enter_tree(mut state, node.id)
-    }
-    emit_enter_visibility(mut state, node)?
-    emit_node_signal_ensured(mut state, node.id, "tree_entered", Vec.new())?
-    let node_arg: bloodot.core.Variant = node_handle_arg(mut state, node.id)?
-    emit_tree_signal(mut state, "node_added", vec_new_variant(node_arg))?
-    match parent_id {
-        .Some(pid) => {
-            emit_node_signal_ensured(mut state, pid, "child_entered_tree", vec_new_variant(node_arg))?
-        },
-        .None => (),
-    }
-    for child in node.children {
-        emit_enter_subtree(mut state, child, .Some(node.id))?
-    }
-}
 
-priv fn vec_new_variant(value: bloodot.core.Variant) -> Vec<bloodot.core.Variant> {
-    let args: Vec<bloodot.core.Variant> = Vec.new()
-    args.push(value.clone())
-    args
-}
 
-priv fn emit_ready_subtree(
-    mut state: Execution,
-    node: bloodot.scene.Node,
-) fails { bloodot.core.Fault } {
-    set_node_ready_flags(mut state, node.id, true, .None)
-    for child in node.children {
-        emit_ready_subtree(mut state, child)?
-    }
-    emit_probe_phase(mut state, node.id, "post_enter_tree")
-    let current: NodeState = node_state_value(state, node.id)
-    if current.ready_first {
-        set_node_ready_flags(mut state, node.id, true, .Some(false))
-        emit_probe_phase(mut state, node.id, "ready")
-        if node.class == "Timer" {
-            let .Some(fresh) = find_node_anywhere(state, node.id) else {
-                return
-            }
-            if fresh.timer_autostart {
-                let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(fresh)
-                updated.timer_start(-1.0)
-                updated.timer_autostart = false
-                let _ = install_node_update(mut state, updated)
-            }
-        }
-        emit_node_signal_ensured(mut state, node.id, "ready", Vec.new())?
-    }
-}
 
-priv fn emit_enter_ready_subtree(
-    mut state: Execution,
-    node: bloodot.scene.Node,
-    parent_id: Option<u64>,
-    parent_ready: bool,
-) fails { bloodot.core.Fault } {
-    emit_probe_phase(mut state, node.id, "parented")
-    emit_enter_subtree(mut state, node, parent_id)?
-    if parent_ready {
-        emit_ready_subtree(mut state, node)?
-    }
-    emit_tree_signal(mut state, "tree_changed", Vec.new())?
-}
 
 priv fn start_tree_lifecycle(mut state: Execution) fails { bloodot.core.Fault } {
-    let root_id: u64 = state.tree.root_id()
-    let .Some(root) = state.tree.find_node_by_id(root_id) else {
+    let root_id: u64 = state.native.tree.root_id()
+    let .Some(root) = state.native.tree.find_node_by_id(root_id) else {
         return
     }
-    let ids: Vec<u64> = state.tree.node_ids_preorder()
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
     for id in ids {
         let _ = ensure_node_state(mut state, id)
     }
@@ -2502,194 +466,13 @@ priv fn start_tree_lifecycle(mut state: Execution) fails { bloodot.core.Fault } 
     sync_current_camera(mut state)
 }
 
-priv fn emit_exit_pre_subtree(
-    mut state: Execution,
-    node: bloodot.scene.Node,
-    parent_id: Option<u64>,
-) fails { bloodot.core.Fault } {
-    let children: Vec<bloodot.scene.Node> = node.children.clone()
-    let count: u64 = children.len()
-    let i: u64 = count
-    while i > 0u64 {
-        i -= 1u64
-        emit_exit_pre_subtree(mut state, children[i].clone(), .Some(node.id))?
-    }
-    emit_probe_phase(mut state, node.id, "exit_tree")
-    emit_node_signal_ensured(mut state, node.id, "tree_exiting", Vec.new())?
-    let node_arg: bloodot.core.Variant = node_handle_arg(mut state, node.id)?
-    emit_tree_signal(mut state, "node_removed", vec_new_variant(node_arg))?
-    match parent_id {
-        .Some(pid) => {
-            emit_node_signal_ensured(mut state, pid, "child_exiting_tree", vec_new_variant(node_arg))?
-        },
-        .None => (),
-    }
-    emit_tree_signal(mut state, "tree_changed", Vec.new())?
-    set_node_ready_flags(mut state, node.id, false, .None)
-}
 
-priv fn emit_exit_post_subtree(
-    mut state: Execution,
-    node: bloodot.scene.Node,
-) fails { bloodot.core.Fault } {
-    let children: Vec<bloodot.scene.Node> = node.children.clone()
-    let count: u64 = children.len()
-    let i: u64 = count
-    while i > 0u64 {
-        i -= 1u64
-        emit_exit_post_subtree(mut state, children[i].clone())?
-    }
-    emit_node_signal_ensured(mut state, node.id, "tree_exited", Vec.new())?
-}
 
-priv fn clean_owners_outside_subtree(
-    node: bloodot.scene.Node,
-    ids: view Vec<u64>,
-) -> bloodot.scene.Node {
-    let out: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-    match out.owner {
-        .Some(owner_id) => {
-            let inside: bool = false
-            let s: u64 = 0u64
-            while s < ids.len() {
-                if ids[s] == owner_id {
-                    inside = true
-                    break
-                }
-                s += 1u64
-            }
-            if !inside {
-                out.owner = .None
-            }
-        },
-        .None => (),
-    }
-    let kept: Vec<bloodot.scene.Node> = Vec.new()
-    let child_index: u64 = 0u64
-    while child_index < out.children.len() {
-        kept.push(clean_owners_outside_subtree(out.children[child_index].clone(), ids))
-        child_index += 1u64
-    }
-    out.children = kept
-    out
-}
 
-/// Detaches a node subtree from the tree with full exit signal ordering. The detached subtree is
-/// returned so callers can drop it (free) or immediately reattach it (reparent).
-priv fn detach_node_with_lifecycle(
-    mut state: Execution,
-    node_id: u64,
-) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
-    let .Some(node) = state.tree.find_node_by_id(node_id) else {
-        return .None
-    }
-    let .Some(parent_id) = state.tree.parent_id_by_id(node_id) else {
-        fail tree_invalid_fault("the scene tree root cannot be removed")
-    }
-    emit_exit_pre_subtree(mut state, node, .Some(parent_id))?
-    let .Some((detached_parent, detached)) = state.tree.detach_node_by_id(node_id) else {
-        return .None
-    }
-    let _ = detached_parent
-    let ids: Vec<u64> = Vec.new()
-    collect_subtree_ids(detached, mut ids)
-    refresh_subtree_handle_paths(mut state, detached, .None)
-    emit_tree_signal(mut state, "tree_changed", Vec.new())?
-    emit_probe_phase(mut state, detached.id, "unparented")
-    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
-    let cleaned: bloodot.scene.Node = clean_owners_outside_subtree(detached, ids)
-    emit_exit_post_subtree(mut state, cleaned)?
-    state.detached_nodes.push(DetachedNode { id: cleaned.id, node: cleaned.clone() })
-    sync_current_camera(mut state)
-    .Some(cleaned)
-}
 
-priv fn tree_invalid_fault(message: str) -> bloodot.core.Fault {
-    bloodot.core.Fault.new("scenario.tree_invalid", message, .Project)
-}
 
-priv fn extract_detached_node(mut state: Execution, node_id: u64) -> Option<bloodot.scene.Node> {
-    let kept: Vec<DetachedNode> = Vec.new()
-    let found: Option<bloodot.scene.Node> = .None
-    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
-    for entry in entries {
-        if found.is_some() {
-            kept.push(entry.clone())
-        } else if entry.id == node_id {
-            found = .Some(entry.node)
-        } else {
-            let pruned: bloodot.scene.Node = bloodot.scene.Node.duplicate(entry.node)
-            match detach_subtree_in_node(pruned, node_id) {
-                .Some((remaining, extracted)) => {
-                    found = .Some(extracted)
-                    kept.push(DetachedNode { id: remaining.id, node: remaining })
-                },
-                .None => kept.push(entry.clone()),
-            }
-        }
-    }
-    state.detached_nodes = kept
-    found
-}
 
-priv fn detach_subtree_in_node(
-    n: bloodot.scene.Node,
-    node_id: u64,
-) -> Option<(bloodot.scene.Node, bloodot.scene.Node)> {
-    let kept: Vec<bloodot.scene.Node> = Vec.new()
-    let removed: Option<bloodot.scene.Node> = .None
-    for child in n.children {
-        if removed.is_none() && child.id == node_id {
-            removed = .Some(child.clone())
-        } else if removed.is_none() {
-            match detach_subtree_in_node(child, node_id) {
-                .Some((remaining, extracted)) => {
-                    removed = .Some(extracted)
-                    kept.push(remaining)
-                },
-                .None => kept.push(child.clone()),
-            }
-        } else {
-            kept.push(child.clone())
-        }
-    }
-    let .Some(extracted) = removed else {
-        return .None
-    }
-    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(n)
-    updated.children = kept
-    .Some((updated, extracted))
-}
 
-/// Attaches a detached subtree below an in-tree parent with full enter/ready ordering.
-priv fn attach_node_with_lifecycle(
-    mut state: Execution,
-    parent_id: u64,
-    node: bloodot.scene.Node,
-) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
-    if state.tree.find_node_by_id(parent_id) is .None {
-        return .None
-    }
-    let .Some(attached) = state.tree.add_child_node(parent_id, node) else {
-        return .None
-    }
-    match state.tree.node_path_by_id(attached.id) {
-        .Some(path) => refresh_subtree_handle_paths(mut state, attached, .Some(path)),
-        .None => refresh_subtree_handle_paths(mut state, attached, .None),
-    }
-    let ids: Vec<u64> = Vec.new()
-    collect_subtree_ids(attached, mut ids)
-    for id in ids {
-        let _ = ensure_node_state(mut state, id)
-    }
-    let parent_state: NodeState = node_state_value(state, parent_id)
-    emit_enter_ready_subtree(mut state, attached, .Some(parent_id), parent_state.ready_notified)?
-    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
-    sync_current_camera(mut state)
-    let _ = ensure_subviewport_targets(mut state)?
-    let _ = resolve_viewport_texture_bindings(mut state)?
-    .Some(attached)
-}
 
 /// Creates a new node attached to an in-tree parent with lifecycle events (used by probes).
 priv fn create_node_with_lifecycle(
@@ -2703,155 +486,41 @@ priv fn create_node_with_lifecycle(
     process_priority: Option<i64>,
     physics_priority: Option<i64>,
 ) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
-    if state.tree.find_node_by_id(parent_id) is .None {
+    if state.native.tree.find_node_by_id(parent_id) is .None {
         return .None
     }
     let _ = ensure_node_state(mut state, node.id)
     let index: u64 = ensure_node_state(mut state, node.id)
-    state.node_states[index].probe_label = probe_label.clone()
-    state.node_states[index].processing = processing
-    state.node_states[index].physics_processing = physics_processing
+    state.native.node_states[index].probe_label = probe_label.clone()
+    state.native.node_states[index].processing = processing
+    state.native.node_states[index].physics_processing = physics_processing
     match process_mode {
-        .Some(value) => state.node_states[index].process_mode = value,
+        .Some(value) => state.native.node_states[index].process_mode = value,
         .None => (),
     }
     match process_priority {
-        .Some(value) => state.node_states[index].process_priority = value,
+        .Some(value) => state.native.node_states[index].process_priority = value,
         .None => (),
     }
     match physics_priority {
-        .Some(value) => state.node_states[index].physics_priority = value,
+        .Some(value) => state.native.node_states[index].physics_priority = value,
         .None => (),
     }
     attach_node_with_lifecycle(mut state, parent_id, node)?
 }
 
-priv fn invalidate_subtree_handles(mut state: Execution, ids: view Vec<u64>) {
-    let kept: Vec<u64> = Vec.new()
-    let handles: Vec<u64> = state.node_handles.clone()
-    for handle in handles {
-        if !state.store.object_is_valid(handle) {
-            continue
-        }
-        let node_id: Option<u64> = state.store.object_node_id(handle)
-        let matched: bool = false
-        match node_id {
-            .Some(id) => {
-                let s: u64 = 0u64
-                while s < ids.len() {
-                    if ids[s] == id {
-                        matched = true
-                        break
-                    }
-                    s += 1u64
-                }
-            },
-            .None => (),
-        }
-        if matched {
-            let _ = state.store.object_free_nonrefcounted(handle)
-        } else {
-            kept.push(handle)
-        }
-    }
-    state.node_handles = kept
-}
 
-priv fn destroy_detached_child(
-    mut state: Execution,
-    child: bloodot.scene.Node,
-    parent_id: u64,
-) fails { bloodot.core.Fault } {
-    emit_probe_phase(mut state, child.id, "predelete")
-    emit_probe_phase(mut state, child.id, "unparented")
-    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
-    let children: Vec<bloodot.scene.Node> = child.children.clone()
-    let count: u64 = children.len()
-    let i: u64 = count
-    while i > 0u64 {
-        i -= 1u64
-        destroy_detached_child(mut state, children[i].clone(), child.id)?
-    }
-}
 
-priv fn free_detached_root(mut state: Execution, root: bloodot.scene.Node, predelete_emitted: bool) fails { bloodot.core.Fault } {
-    let ids: Vec<u64> = Vec.new()
-    collect_subtree_ids(root, mut ids)
-    if !predelete_emitted {
-        emit_probe_phase(mut state, root.id, "predelete")
-    }
-    let children: Vec<bloodot.scene.Node> = root.children.clone()
-    let count: u64 = children.len()
-    let i: u64 = count
-    while i > 0u64 {
-        i -= 1u64
-        destroy_detached_child(mut state, children[i].clone(), root.id)?
-    }
-    invalidate_viewports_for_subtree(mut state, root)
-    invalidate_subtree_handles(mut state, ids)
-    remove_node_states_for_ids(mut state, ids)
-    release_node_values(mut state.store, root)
-}
 
-/// Frees an in-tree or detached node subtree immediately with Godot's predelete/exit ordering.
-priv fn free_node_by_id(mut state: Execution, node_id: u64) -> bool fails { bloodot.core.Fault } {
-    if state.loaded && state.tree.find_node_by_id(node_id) is .Some(_) {
-        emit_probe_phase(mut state, node_id, "predelete")
-        if node_id == state.tree.root_id() {
-            let .Some(root_node) = state.tree.find_node_by_id(node_id) else {
-                return false
-            }
-            emit_exit_pre_subtree(mut state, root_node, .None)?
-            let path: str = state.tree.root_path()
-            let .Some(removed) = state.tree.remove_node(path) else {
-                return false
-            }
-            refresh_subtree_handle_paths(mut state, removed, .None)
-            emit_exit_post_subtree(mut state, removed)?
-            free_detached_root(mut state, removed, true)?
-            return true
-        }
-        let .Some(detached) = detach_node_with_lifecycle(mut state, node_id)? else {
-            return false
-        }
-        let _ = extract_detached_node(mut state, detached.id)
-        free_detached_root(mut state, detached, true)?
-        return true
-    }
-    match extract_detached_node(mut state, node_id) {
-        .Some(orphan) => {
-            free_detached_root(mut state, orphan, false)?
-            true
-        },
-        .None => false,
-    }
-}
 
-priv fn queue_free_node_by_id(mut state: Execution, handle: u64) -> bool {
-    if !state.store.object_is_valid(handle) {
-        return false
-    }
-    let _ = state.store.object_set_queued_for_deletion(handle, true)
-    let already: bool = for pending in state.pending_free {
-        if pending == handle {
-            break true
-        }
-    } else {
-        false
-    }
-    if !already {
-        state.pending_free.push(handle)
-    }
-    true
-}
 
 priv fn flush_pending_free(mut state: Execution) fails { bloodot.core.Fault } {
-    let pending: Vec<u64> = std.mem.take(mut state.pending_free)
+    let pending: Vec<u64> = std.mem.take(mut state.native.pending_free)
     for handle in pending {
-        if !state.store.object_is_valid(handle) {
+        if !state.native.store.object_is_valid(handle) {
             continue
         }
-        match state.store.object_node_id(handle) {
+        match state.native.store.object_node_id(handle) {
             .Some(node_id) => {
                 let _ = free_node_by_id(mut state, node_id)?
             },
@@ -2860,266 +529,24 @@ priv fn flush_pending_free(mut state: Execution) fails { bloodot.core.Fault } {
     }
 }
 
-priv fn emit_node_renamed(mut state: Execution, path: str) -> () fails { bloodot.core.Fault } {
-    if !state.loaded {
-        return
-    }
-    let handle: u64 = ensure_node_handle(mut state, path)?
-    let _ = emit_signal_on(mut state, handle, "renamed", Vec.new())?
-    let .Some(node_id) = state.store.object_node_id(handle) else {
-        return
-    }
-    let .Some(node) = find_node_anywhere(state, node_id) else {
-        return
-    }
-    let arg: bloodot.core.Variant = node_object_variant_by_id(mut state, node.id)?
-    emit_tree_signal(mut state, "node_renamed", vec_new_variant(arg))?
-    emit_tree_signal(mut state, "tree_changed", Vec.new())?
-}
 
-priv fn update_detached_subtree(
-    node: bloodot.scene.Node,
-    node_id: u64,
-    new_name: str,
-) -> Option<bloodot.scene.Node> {
-    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-    if updated.id == node_id {
-        updated.name = new_name.clone()
-        return .Some(updated)
-    }
-    let kept: Vec<bloodot.scene.Node> = Vec.new()
-    let found: bool = false
-    for child in updated.children {
-        match update_detached_subtree(child, node_id, new_name) {
-            .Some(changed) => {
-                found = true
-                kept.push(changed)
-            },
-            .None => kept.push(child.clone()),
-        }
-    }
-    if !found {
-        return .None
-    }
-    updated.children = kept
-    .Some(updated)
-}
 
-priv fn set_detached_node_name(
-    mut state: Execution,
-    node_id: u64,
-    new_name: str,
-) -> bool fails { bloodot.core.Fault } {
-    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
-    let updated_entries: Vec<DetachedNode> = Vec.new()
-    let changed: bool = false
-    for entry in entries {
-        match update_detached_subtree(entry.node, node_id, new_name) {
-            .Some(changed_node) => {
-                changed = true
-                refresh_subtree_handle_paths(mut state, changed_node, .None)
-                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
-            },
-            .None => updated_entries.push(entry.clone()),
-        }
-    }
-    state.detached_nodes = updated_entries
-    if changed {
-        let _ = emit_node_signal_ensured(mut state, node_id, "renamed", Vec.new())?
-    }
-    changed
-}
 
-priv fn update_detached_unique(
-    node: bloodot.scene.Node,
-    node_id: u64,
-    flag: bool,
-) -> Option<bloodot.scene.Node> {
-    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-    if updated.id == node_id {
-        updated.unique_name_in_owner = flag
-        return .Some(updated)
-    }
-    let kept: Vec<bloodot.scene.Node> = Vec.new()
-    let found: bool = false
-    for child in updated.children {
-        match update_detached_unique(child, node_id, flag) {
-            .Some(changed) => {
-                found = true
-                kept.push(changed)
-            },
-            .None => kept.push(child.clone()),
-        }
-    }
-    if !found {
-        return .None
-    }
-    updated.children = kept
-    .Some(updated)
-}
 
-priv fn set_detached_node_unique(mut state: Execution, node_id: u64, flag: bool) -> bool {
-    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
-    let updated_entries: Vec<DetachedNode> = Vec.new()
-    let changed: bool = false
-    for entry in entries {
-        match update_detached_unique(entry.node, node_id, flag) {
-            .Some(changed_node) => {
-                changed = true
-                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
-            },
-            .None => updated_entries.push(entry.clone()),
-        }
-    }
-    state.detached_nodes = updated_entries
-    changed
-}
 
-priv fn update_detached_meta(
-    node: bloodot.scene.Node,
-    node_id: u64,
-    key: str,
-    value: bloodot.core.Variant,
-) -> Option<bloodot.scene.Node> {
-    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-    if updated.id == node_id {
-        let _ = updated.set_meta(key, value)
-        return .Some(updated)
-    }
-    let kept: Vec<bloodot.scene.Node> = Vec.new()
-    let found: bool = false
-    for child in updated.children {
-        match update_detached_meta(child, node_id, key, value) {
-            .Some(changed) => {
-                found = true
-                kept.push(changed)
-            },
-            .None => kept.push(child.clone()),
-        }
-    }
-    if !found {
-        return .None
-    }
-    updated.children = kept
-    .Some(updated)
-}
 
-priv fn set_detached_node_meta(
-    mut state: Execution,
-    node_id: u64,
-    key: str,
-    value: bloodot.core.Variant,
-) -> Option<Option<bloodot.core.Variant>> {
-    let old_node: Option<bloodot.scene.Node> = find_node_anywhere(state, node_id)
-    let old_value: Option<bloodot.core.Variant> = match old_node {
-        .Some(node) => node.get_meta(key),
-        .None => .None,
-    }
-    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
-    let updated_entries: Vec<DetachedNode> = Vec.new()
-    let changed: bool = false
-    for entry in entries {
-        match update_detached_meta(entry.node, node_id, key, value) {
-            .Some(changed_node) => {
-                changed = true
-                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
-            },
-            .None => updated_entries.push(entry.clone()),
-        }
-    }
-    state.detached_nodes = updated_entries
-    if changed {
-        .Some(old_value)
-    } else {
-        .None
-    }
-}
 
-priv fn set_detached_node_group(
-    mut state: Execution,
-    node_id: u64,
-    group: str,
-    add: bool,
-) -> bool {
-    let entries: Vec<DetachedNode> = state.detached_nodes.clone()
-    let updated_entries: Vec<DetachedNode> = Vec.new()
-    let changed: bool = false
-    for entry in entries {
-        let profile: Option<bloodot.scene.Node> = update_detached_group(
-            entry.node,
-            node_id,
-            group,
-            add,
-        )
-        match profile {
-            .Some(changed_node) => {
-                changed = true
-                updated_entries.push(DetachedNode { id: changed_node.id, node: changed_node })
-            },
-            .None => updated_entries.push(entry.clone()),
-        }
-    }
-    state.detached_nodes = updated_entries
-    changed
-}
 
-priv fn update_detached_group(
-    node: bloodot.scene.Node,
-    node_id: u64,
-    group: str,
-    add: bool,
-) -> Option<bloodot.scene.Node> {
-    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-    if updated.id == node_id {
-        let already: bool = for existing in updated.groups {
-            if existing == group {
-                break true
-            }
-        } else {
-            false
-        }
-        if add {
-            if !already {
-                updated.groups.push(group.clone())
-            }
-        } else if already {
-            let kept: Vec<str> = Vec.new()
-            for existing in updated.groups {
-                if existing != group {
-                    kept.push(existing.clone())
-                }
-            }
-            updated.groups = kept
-        }
-        return .Some(updated)
-    }
-    let kept: Vec<bloodot.scene.Node> = Vec.new()
-    let found: bool = false
-    for child in updated.children {
-        match update_detached_group(child, node_id, group, add) {
-            .Some(changed) => {
-                found = true
-                kept.push(changed)
-            },
-            .None => kept.push(child.clone()),
-        }
-    }
-    if !found {
-        return .None
-    }
-    updated.children = kept
-    .Some(updated)
-}
 
 priv fn process_phase(mut state: Execution, physics: bool, delta: f64) fails { bloodot.core.Fault } {
-    let ids: Vec<u64> = state.tree.node_ids_preorder()
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
     let entries: Vec<(i64, u64)> = Vec.new()
     for id in ids {
         let .Some(index) = node_state_index(state, id) else {
             continue
         }
-        let state_value: NodeState = state.node_states[index].clone()
-        let .Some(node) = state.tree.find_node_by_id(id) else {
+        let state_value: bloodot.binding.NodeState = state.native.node_states[index].clone()
+        let .Some(node) = state.native.tree.find_node_by_id(id) else {
             continue
         }
         let timer_enabled: bool = node.class == "Timer"
@@ -3150,7 +577,7 @@ priv fn process_phase(mut state: Execution, physics: bool, delta: f64) fails { b
     }
     for entry in entries {
         let node_id: u64 = entry.1
-        let .Some(current_node) = state.tree.find_node_by_id(node_id) else {
+        let .Some(current_node) = state.native.tree.find_node_by_id(node_id) else {
             continue
         }
         if !node_can_process(state, node_id) {
@@ -3172,9 +599,9 @@ priv fn process_phase(mut state: Execution, physics: bool, delta: f64) fails { b
             continue
         }
         let enabled: bool = if physics {
-            state.node_states[index].physics_processing
+            state.native.node_states[index].physics_processing
         } else {
-            state.node_states[index].processing
+            state.native.node_states[index].processing
         }
         if !enabled {
             continue
@@ -3182,9 +609,9 @@ priv fn process_phase(mut state: Execution, physics: bool, delta: f64) fails { b
         emit_probe_phase(mut state, node_id, if physics { "physics_process" } else { "process" })
     }
     if !physics {
-        let player_ids: Vec<u64> = state.tree.node_ids_preorder()
+        let player_ids: Vec<u64> = state.native.tree.node_ids_preorder()
         for node_id in player_ids {
-            let .Some(player_node) = state.tree.find_node_by_id(node_id) else {
+            let .Some(player_node) = state.native.tree.find_node_by_id(node_id) else {
                 continue
             }
             if !bloodot.core.surface_class_inherits(player_node.class, "AudioStreamPlayer") {

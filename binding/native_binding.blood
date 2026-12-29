@@ -1,0 +1,215 @@
+namespace bloodot.binding
+
+/// One native binding target addressed by node value or object store handle.
+pub enum NativeTarget {
+    Node { node: bloodot.scene.Node, path: Option<str> },
+    Object { id: u64 },
+}
+
+/// Narrow injected interface for native property and method dispatch.
+///
+/// Pure callers such as the scripting VM depend on this trait and receive an
+/// implementation from the engine host without referencing runtime internals.
+pub trait NativeBinding {
+    fn get_property(
+        mut binding: Self,
+        target: NativeTarget,
+        property: str,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault };
+
+    fn set_property(
+        mut binding: Self,
+        target: NativeTarget,
+        property: str,
+        value: bloodot.core.Variant,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault };
+
+    fn call_method(
+        mut binding: Self,
+        target: NativeTarget,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault };
+}
+
+/// Reads a property from an object handle using the scenario-compatible diagnostics.
+pub fn object_property_value(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if state.store.object_is_node(id) {
+        let .Some(node_id) = state.store.object_node_id(id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let .Some(node) = find_node_anywhere(state, node_id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let node_path: str = match node_handle_path(state, id) {
+            .Some(text) => text,
+            .None => "",
+        }
+        return node_property_variant(mut state, node_path, node, property)?
+    }
+    if state.store.object_class_name(id) == .Some("SceneTree") {
+        return scene_tree_property_value(mut state, property)?
+    }
+    if state.store.object_class_name(id) == .Some("Window") {
+        return window_property_value(state, id, property)?
+    }
+    if state.store.object_class_name(id) == .Some("DisplayServer") {
+        return display_property_value(state, property)?
+    }
+    if state.store.object_class_name(id) == .Some("AudioServer") {
+        return audio_server_property_value(mut state, property)?
+    }
+    if state.store.object_class_name(id) == .Some("Input") {
+        return input_property_value(state, property)?
+    }
+    read_resource_property(mut state.store, id, property)?
+}
+
+/// Writes a property on an object handle using the scenario-compatible diagnostics.
+pub fn object_set_property_value(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if state.store.object_is_node(id) {
+        let .Some(node_id) = state.store.object_node_id(id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let .Some(node) = find_node_anywhere(state, node_id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let node_path: Option<str> = node_handle_path(state, id)
+        return node_set_property_for_node(mut state, node_path, node, property, value)?
+    }
+    if state.store.object_class_name(id) == .Some("SceneTree") {
+        return scene_tree_set_property_value(mut state, property, value)?
+    }
+    if state.store.object_class_name(id) == .Some("Window") {
+        return window_set_property_value(mut state, id, property, value)?
+    }
+    if state.store.object_class_name(id) == .Some("DisplayServer") {
+        return display_set_property_value(mut state, property, value)?
+    }
+    if state.store.object_class_name(id) == .Some("AudioServer") {
+        return audio_server_set_property_value(mut state, property, value)?
+    }
+    if state.store.object_class_name(id) == .Some("Input") {
+        return input_set_property_value(mut state, property, value)?
+    }
+    let .Some(class_name) = state.store.object_class_name(id) else {
+        fail bloodot.core.Fault.new(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        )
+    }
+    if !bloodot.scene.resource_is_supported_class(class_name) {
+        fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "property '$property' is not supported on a scenario variable",
+            .Unsupported,
+        )
+    }
+    match bloodot.scene.resource_convert_value(
+        mut state.store,
+        class_name,
+        property,
+        value,
+    ) {
+        .Ok { value: converted } => {
+            let _ = bloodot.scene.resource_apply_value(
+                mut state.store,
+                id,
+                property,
+                converted,
+            )
+            if class_name == "ViewportTexture" && property == "viewport_path" {
+                bind_viewport_texture_by_path(mut state, id)?
+            }
+            match bloodot.scene.resource_get_property(mut state.store, id, property) {
+                .Some(current) => current,
+                .None => converted,
+            }
+        },
+        .Unknown => fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "property '$property' is not supported on resource '$class_name'",
+            .Unsupported,
+        ),
+        .Invalid => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "property '$property' has an invalid value type",
+            .Cli,
+        ),
+    }
+}
+
+impl NativeBinding for NativeState {
+    fn get_property(
+        mut binding: Self,
+        target: NativeTarget,
+        property: str,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        match target {
+            .Node { node, path } => {
+                let node_path: str = match path {
+                    .Some(text) => text,
+                    .None => "",
+                }
+                node_property_variant(mut binding, node_path, node, property)?
+            },
+            .Object { id } => reflection_get_property(mut binding, id, property)?,
+        }
+    }
+
+    fn set_property(
+        mut binding: Self,
+        target: NativeTarget,
+        property: str,
+        value: bloodot.core.Variant,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        match target {
+            .Node { node, path } => node_set_property_for_node(
+                mut binding,
+                path,
+                node,
+                property,
+                value,
+            )?,
+            .Object { id } => reflection_set_property(mut binding, id, property, value)?,
+        }
+    }
+
+    fn call_method(
+        mut binding: Self,
+        target: NativeTarget,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        match target {
+            .Node { node, path } => node_method(path, node, method, args, mut binding)?,
+            .Object { id } => invoke_object_method(mut binding, id, method, args)?,
+        }
+    }
+}
