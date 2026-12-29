@@ -1,17 +1,25 @@
 namespace bloodot.runtime
 
-/// Returns true for binary scene/resource extensions rejected before any text read.
+/// Returns true for binary scene/resource extensions handled by the RSRC loader.
 pub fn resource_is_binary_path(path: str) -> bool {
     path.ends_with(".res") || path.ends_with(".scn")
 }
 
-/// Stable unsupported-feature fault for binary `.res`/`.scn` paths.
-pub fn resource_binary_fault(path: str) -> bloodot.core.Fault {
-    bloodot.core.Fault.new(
-        "resource.binary_unsupported",
-        "binary resource '$path' is not supported in this stage",
-        .Unsupported,
-    )
+priv fn fault_at_opt(
+    code: str,
+    message: str,
+    line: Option<u64>,
+    class: bloodot.core.ExitClass,
+) -> bloodot.core.Fault {
+    match line {
+        .Some(number) => bloodot.core.Fault.at(code, message, number, class),
+        .None => bloodot.core.Fault.new(code, message, class),
+    }
+}
+
+priv fn resource_type_is_script(name: str) -> bool {
+    name == "GDScript" || name == "Script" || name == "CSharpScript"
+        || name == "ScriptExtension"
 }
 
 priv struct StagedProperty {
@@ -35,6 +43,15 @@ priv struct LoadTransaction {
 @derive(Copy)
 priv struct LoadedDocument {
     handle: u64,
+}
+
+priv struct ExternalDependencyDecl {
+    project_path: str,
+    res_path: str,
+    decl_type: str,
+    decl_path: str,
+    decl_uid: Option<str>,
+    line: Option<u64>,
 }
 
 /// Per-run resource cache, template registry, and UID index. Cache entries are non-owning and
@@ -212,6 +229,24 @@ priv fn ensure_uid_index(mut loader: ResourceLoaderState, project_path: str) nee
                 },
                 .None => (),
             }
+        } else if rel.ends_with(".res") || rel.ends_with(".scn") {
+            let full: str = join_path(project_path, rel)
+            let raw: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(full)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match raw {
+                .Some(data) => match bloodot.formats.binary_file_uid(data.view_of()) {
+                    .Some(uid) => {
+                        if !uid_in_index(index, uid) {
+                            index.push((uid, "res://${rel}"))
+                        }
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
         }
     }
     loader.uid_index = .Some(index)
@@ -311,7 +346,11 @@ priv fn read_resource_text(
         ),
     }
     if resource_is_binary_path(res_path) {
-        fail resource_binary_fault(res_path)
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource '$res_path' does not name a text .tres or .tscn file",
+            .Unsupported,
+        )
     }
     if !res_path.ends_with(".tres") && !res_path.ends_with(".tscn") {
         fail bloodot.core.Fault.new(
@@ -338,6 +377,43 @@ priv fn read_resource_text(
         std.Malformed { .. } => fail bloodot.core.Fault.new(
             "resource.file_missing",
             "resource '$res_path' is not valid UTF-8",
+            .Project,
+        ),
+    }
+}
+
+priv fn read_resource_bytes(
+    project_path: str,
+    res_path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(relative) => relative,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    if !resource_is_binary_path(res_path) {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource '$res_path' does not name a binary .res or .scn file",
+            .Unsupported,
+        )
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
             .Project,
         ),
     }
@@ -420,6 +496,30 @@ priv fn parse_property_value(
     }
 }
 
+priv fn stage_resource_property_value(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    parsed: bloodot.core.Variant,
+    line: Option<u64>,
+) -> StagedProperty fails { bloodot.core.Fault } {
+    match bloodot.scene.resource_check_value(mut store, class_name, name, parsed) {
+        .Ok { value } => StagedProperty { name: name.clone(), value },
+        .Unknown => fail fault_at_opt(
+            "resource.property_unsupported",
+            "property '$name' is not supported on resource class '$class_name'",
+            line,
+            .Unsupported,
+        ),
+        .Invalid => fail fault_at_opt(
+            "resource.property_invalid",
+            "property '$name' on '$class_name' has an invalid value type",
+            line,
+            .Project,
+        ),
+    }
+}
+
 priv fn stage_resource_properties(
     mut store: bloodot.core.ValueStore,
     class_name: str,
@@ -430,23 +530,53 @@ priv fn stage_resource_properties(
     let staged: Vec<StagedProperty> = Vec.new()
     for prop in properties {
         let parsed: bloodot.core.Variant = parse_property_value(mut store, prop, refs, variant_code)?
-        match bloodot.scene.resource_check_value(mut store, class_name, prop.name, parsed) {
-            .Ok { value } => {
-                staged.push(StagedProperty { name: prop.name.clone(), value })
-            },
-            .Unknown => fail bloodot.core.Fault.at(
-                "resource.property_unsupported",
-                "property '${prop.name}' is not supported on resource class '$class_name'",
-                prop.line,
-                .Unsupported,
-            ),
-            .Invalid => fail bloodot.core.Fault.at(
-                "resource.property_invalid",
-                "property '${prop.name}' on '$class_name' has an invalid value type",
-                prop.line,
-                .Project,
-            ),
+        staged.push(stage_resource_property_value(
+            mut store,
+            class_name,
+            prop.name,
+            parsed,
+            .Some(prop.line),
+        )?)
+    }
+    staged
+}
+
+priv fn stage_binary_resource_properties(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    properties: Vec<bloodot.formats.BinaryProperty>,
+) -> Vec<StagedProperty> fails { bloodot.core.Fault } {
+    let staged: Vec<StagedProperty> = Vec.new()
+    for prop in properties {
+        if prop.name == "script" {
+            match prop.value {
+                .Null => {
+                    continue
+                },
+                .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                    | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                    | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+                    | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
+                    | .Object { .. } | .Callable { .. } | .Array { .. }
+                    | .Dictionary { .. } | .PackedByteArray { .. }
+                    | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                    | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                    | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                    | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                    | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                        "resource.binary_script_unsupported",
+                        "embedded scripts in binary resources are not supported in this stage",
+                        .Unsupported,
+                    ),
+            }
         }
+        staged.push(stage_resource_property_value(
+            mut store,
+            class_name,
+            prop.name,
+            prop.value,
+            .None,
+        )?)
     }
     staged
 }
@@ -724,6 +854,1065 @@ priv fn build_scene_template(
     }
 }
 
+priv fn validate_binary_resource_class(type_name: str, role: str) fails { bloodot.core.Fault } {
+    if resource_type_is_script(type_name) {
+        fail bloodot.core.Fault.new(
+            "resource.binary_script_unsupported",
+            "script resource '$type_name' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    if !bloodot.scene.resource_is_supported_class(type_name) {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "$role type '$type_name' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+}
+
+priv fn load_external_dependency(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    decl: view ExternalDependencyDecl,
+    mut tx: LoadTransaction,
+) -> (u64, str) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let target: Option<str> = resolve_ext_path(
+        loader,
+        decl.res_path,
+        decl.decl_uid.clone(),
+        decl.decl_path,
+    )
+    let .Some(target_path) = target else {
+        fail fault_at_opt(
+            "resource.dependency_missing",
+            "external resource '${decl.decl_path}' referenced by '${decl.res_path}' could not be resolved",
+            decl.line,
+            .Project,
+        )
+    }
+    let target_rel: str = match bloodot.formats.res_file_path(target_path) {
+        .Some(relative_path) => relative_path,
+        .None => fail fault_at_opt(
+            "resource.dependency_missing",
+            "external resource '${decl.decl_path}' referenced by '${decl.res_path}' has an invalid path",
+            decl.line,
+            .Project,
+        ),
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(join_path(decl.project_path, target_rel))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        fail fault_at_opt(
+            "resource.dependency_missing",
+            "missing dependency '${target_path}' referenced by '${decl.res_path}'",
+            decl.line,
+            .Project,
+        )
+    }
+    let dependency: LoadedDocument = load_document(
+        mut loader,
+        mut store,
+        decl.project_path,
+        target_path,
+        .Some(decl.decl_type.clone()),
+        mut tx,
+        true,
+    )?
+    (dependency.handle, target_path)
+}
+
+priv fn bundle_lookup(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<bloodot.core.Variant> {
+    let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(dict_id)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        match entries[i].key {
+            .String { value } => {
+                if bloodot.core.GodotString.to_str_lossy(value) == key {
+                    return .Some(entries[i].value.clone())
+                }
+            },
+            .StringName { value } => {
+                if bloodot.core.GodotString.to_str_lossy(store.string_name_text(value)) == key {
+                    return .Some(entries[i].value.clone())
+                }
+            },
+            .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .NodePath { .. }
+                | .Vector2 { .. } | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+                | .Vector4 { .. } | .Vector4i { .. } | .Color { .. } | .Object { .. }
+                | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                | .PackedVector4Array { .. } | .PackedColorArray { .. } => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bundle_required(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match bundle_lookup(store, dict_id, key) {
+        .Some(value) => value,
+        .None => fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene data is missing '$key'",
+            .Project,
+        ),
+    }
+}
+
+priv fn bundle_int_value(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+    required: bool,
+    fallback: i64,
+) -> i64 fails { bloodot.core.Fault } {
+    match bundle_lookup(store, dict_id, key) {
+        .Some(.Int { value }) => value,
+        .Some(.Null | .Bool { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. }) => fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene field '$key' must be an integer",
+                .Project,
+            ),
+        .None => if required {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene data is missing '$key'",
+                .Project,
+            )
+        } else {
+            fallback
+        },
+    }
+}
+
+priv fn bundle_strings(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Vec<str> fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bundle_required(store, dict_id, key)?
+    let .PackedStringArray { id } = value else {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene field '$key' must be a PackedStringArray",
+            .Project,
+        )
+    }
+    let items: Vec<bloodot.core.GodotString> = store.packed_string_items(id)
+    let out: Vec<str> = Vec.new()
+    for item in items {
+        out.push(bloodot.core.GodotString.to_str_lossy(item))
+    }
+    out
+}
+
+priv fn bundle_ints(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Vec<i64> fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bundle_required(store, dict_id, key)?
+    let .PackedInt32Array { id } = value else {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene field '$key' must be a PackedInt32Array",
+            .Project,
+        )
+    }
+    let items: Vec<i32> = store.packed_int32_items(id)
+    let out: Vec<i64> = Vec.new()
+    for item in items {
+        out.push(item.to_i64())
+    }
+    out
+}
+
+priv fn bundle_variants(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+) -> Vec<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bundle_required(store, dict_id, "variants")?
+    let .Array { id } = value else {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene field 'variants' must be an Array",
+            .Project,
+        )
+    }
+    store.array_items(id)
+}
+
+priv fn bundle_node_paths(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+) -> Vec<str> fails { bloodot.core.Fault } {
+    let out: Vec<str> = Vec.new()
+    match bundle_lookup(store, dict_id, "node_paths") {
+        .Some(.Array { id }) => {
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            for item in items {
+                match item {
+                    .NodePath { value } => {
+                        out.push(
+                            bloodot.core.GodotString.to_str_lossy(
+                                bloodot.core.NodePath.to_string(value),
+                            ),
+                        )
+                    },
+                    .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .Vector2 { .. } | .Vector2i { .. }
+                        | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                        | .Vector4i { .. } | .Color { .. } | .Object { .. }
+                        | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                        | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                        | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                        | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                        | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                        | .PackedVector4Array { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                            "scene.malformed",
+                            "packed scene node_paths entries must be NodePath values",
+                            .Project,
+                        ),
+                }
+            }
+        },
+        .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. }) => fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene field 'node_paths' must be an Array",
+                .Project,
+            ),
+        .None => (),
+    }
+    out
+}
+
+priv fn resolve_binary_scene_ref(
+    raw: i64,
+    node_paths: view Vec<str>,
+    built_paths: view Vec<str>,
+    what: str,
+) -> str fails { bloodot.core.Fault } {
+    if raw < 0i64 {
+        fail bloodot.core.Fault.new(
+            "scene.reference_invalid",
+            "binary scene $what node reference ${raw} is invalid",
+            .Project,
+        )
+    }
+    if (raw & 1073741824i64) != 0i64 {
+        let index: u64 = (raw & 16777215i64).to_u64()
+        if index >= node_paths.len() {
+            fail bloodot.core.Fault.new(
+                "scene.reference_invalid",
+                "binary scene $what node path reference ${index} is out of range",
+                .Project,
+            )
+        }
+        let path: str = node_paths[index].clone()
+        if path.len() == 0u64 {
+            fail bloodot.core.Fault.new(
+                "scene.reference_invalid",
+                "binary scene $what node path reference ${index} is empty",
+                .Project,
+            )
+        }
+        return path
+    }
+    let index: u64 = (raw & 16777215i64).to_u64()
+    if index >= built_paths.len() {
+        fail bloodot.core.Fault.new(
+            "scene.reference_invalid",
+            "binary scene $what node reference ${raw} is out of range",
+            .Project,
+        )
+    }
+    built_paths[index].clone()
+}
+
+priv fn build_binary_scene_template(
+    store: view bloodot.core.ValueStore,
+    res_path: str,
+    document: view bloodot.formats.BinaryResourceDocument,
+    bundle: bloodot.core.Variant,
+    refs: view bloodot.formats.BinaryReferences,
+    ext_paths: view Vec<str>,
+) -> bloodot.scene.SceneTemplate fails { bloodot.core.Fault } {
+    let .Dictionary { id: dict_id } = bundle else {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene field '_bundled' must be a Dictionary",
+            .Project,
+        )
+    }
+    if bundle_lookup(store, dict_id, "base_scene") is .Some(_) {
+        fail bloodot.core.Fault.new(
+            "scene.unsupported",
+            "scene inheritance in binary PackedScene resources is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    match bundle_lookup(store, dict_id, "editable_instances") {
+        .Some(.Array { id }) => if store.array_len(id) > 0u64 {
+            fail bloodot.core.Fault.new(
+                "scene.unsupported",
+                "editable instances in binary PackedScene resources are not supported in this stage",
+                .Unsupported,
+            )
+        },
+        .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. }) => fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene field 'editable_instances' must be an Array",
+                .Project,
+            ),
+        .None => (),
+    }
+    let version_raw: i64 = bundle_int_value(store, dict_id, "version", false, 1i64)?
+    if version_raw < 1i64 || version_raw > 3i64 {
+        fail bloodot.core.Fault.new(
+            "scene.unsupported",
+            "packed scene format version ${version_raw} is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let version: u64 = version_raw.to_u64()
+    let names: Vec<str> = bundle_strings(store, dict_id, "names")?
+    let variants: Vec<bloodot.core.Variant> = bundle_variants(store, dict_id)?
+    let node_paths: Vec<str> = bundle_node_paths(store, dict_id)?
+    let nodes: Vec<i64> = bundle_ints(store, dict_id, "nodes")?
+    let conns: Vec<i64> = bundle_ints(store, dict_id, "conns")?
+    let node_count_raw: i64 = bundle_int_value(store, dict_id, "node_count", true, 0i64)?
+    let conn_count_raw: i64 = bundle_int_value(store, dict_id, "conn_count", true, 0i64)?
+    if node_count_raw < 0i64 || conn_count_raw < 0i64 {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene node and connection counts must be non-negative",
+            .Project,
+        )
+    }
+    let node_count: u64 = node_count_raw.to_u64()
+    let conn_count: u64 = conn_count_raw.to_u64()
+    if node_count == 0u64 {
+        fail bloodot.core.Fault.at("scene.malformed", "scene has no root node", 1u64, .Project)
+    }
+    let defs: Vec<bloodot.scene.SceneNodeDef> = Vec.new()
+    let built_paths: Vec<str> = Vec.new()
+    let pos: u64 = 0u64
+    let node_i: u64 = 0u64
+    while node_i < node_count {
+        if pos + 6u64 > nodes.len() {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene node data is truncated",
+                .Project,
+            )
+        }
+        let parent_id: i64 = nodes[pos]
+        let owner_id: i64 = nodes[pos + 1u64]
+        let type_index: i64 = nodes[pos + 2u64]
+        let name_bits_raw: i64 = nodes[pos + 3u64]
+        let instance_raw: i64 = nodes[pos + 4u64]
+        let property_count_raw: i64 = nodes[pos + 5u64]
+        pos += 6u64
+        if property_count_raw < 0i64 {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene node property count is negative",
+                .Project,
+            )
+        }
+        let name_bits: u64 = (name_bits_raw & 4294967295i64).to_u64()
+        let name_index: u64 = name_bits & 262143u64
+        if name_index >= names.len() {
+            fail bloodot.core.Fault.new(
+                "scene.reference_invalid",
+                "binary scene node name reference ${name_index} is out of range",
+                .Project,
+            )
+        }
+        let name: str = names[name_index].clone()
+        let index_bits: u64 = name_bits >> 18u64
+        let node_index: Option<i64> = if index_bits == 0u64 {
+            .None
+        } else {
+            .Some(index_bits.to_i64() - 1i64)
+        }
+        let instance_declared: bool = instance_raw >= 0i64
+        let class_opt: Option<str> = if instance_declared || type_index == 2147483647i64 {
+            .None
+        } else {
+            if type_index < 0i64 || type_index.to_u64() >= names.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.reference_invalid",
+                    "binary scene node type reference ${type_index} is out of range",
+                    .Project,
+                )
+            }
+            .Some(names[type_index.to_u64()].clone())
+        }
+        let instance_path: Option<str> = if instance_declared {
+            if (instance_raw & 1073741824i64) != 0i64 {
+                fail bloodot.core.Fault.new(
+                    "scene.instance_invalid",
+                    "instance placeholders in binary scenes are not supported in this stage",
+                    .Project,
+                )
+            }
+            let variant_index: u64 = (instance_raw & 16777215i64).to_u64()
+            if variant_index >= variants.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.reference_invalid",
+                    "binary scene instance variant reference ${variant_index} is out of range",
+                    .Project,
+                )
+            }
+            let .Object { id } = variants[variant_index] else {
+                fail bloodot.core.Fault.new(
+                    "scene.instance_invalid",
+                    "node '$name' instance does not reference a PackedScene resource",
+                    .Project,
+                )
+            }
+            let ext_index: Option<u64> = find_binary_ext_handle(refs, id)
+            let .Some(found) = ext_index else {
+                fail bloodot.core.Fault.new(
+                    "scene.instance_invalid",
+                    "node '$name' instance resource is not an external dependency",
+                    .Project,
+                )
+            }
+            if found >= document.ext_resources.len() || found >= ext_paths.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.instance_invalid",
+                    "node '$name' instance dependency is missing",
+                    .Project,
+                )
+            }
+            if document.ext_resources[found].type_name != "PackedScene" {
+                fail bloodot.core.Fault.new(
+                    "scene.instance_invalid",
+                    "instance ext_resource has type '${document.ext_resources[found].type_name}' (expected PackedScene)",
+                    .Project,
+                )
+            }
+            .Some(ext_paths[found].clone())
+        } else {
+            .None
+        }
+        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        let prop_count: u64 = property_count_raw.to_u64()
+        let prop_i: u64 = 0u64
+        while prop_i < prop_count {
+            if pos + 2u64 > nodes.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.malformed",
+                    "packed scene node property data is truncated",
+                    .Project,
+                )
+            }
+            let prop_name_raw: i64 = nodes[pos]
+            let prop_value_index: i64 = nodes[pos + 1u64]
+            pos += 2u64
+            let prop_bits: u64 = (prop_name_raw & 4294967295i64).to_u64()
+            if (prop_bits & 1073741824u64) != 0u64 {
+                fail bloodot.core.Fault.new(
+                    "scene.unsupported",
+                    "deferred NodePath node properties in binary scenes are not supported in this stage",
+                    .Unsupported,
+                )
+            }
+            let prop_name_index: u64 = prop_bits & 1073741823u64
+            if prop_name_index >= names.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.reference_invalid",
+                    "binary scene property name reference ${prop_name_index} is out of range",
+                    .Project,
+                )
+            }
+            let prop_name: str = names[prop_name_index].clone()
+            if prop_value_index < 0i64 || prop_value_index.to_u64() >= variants.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.reference_invalid",
+                    "binary scene property value reference ${prop_value_index} is out of range",
+                    .Project,
+                )
+            }
+            let prop_value: bloodot.core.Variant = variants[prop_value_index.to_u64()].clone()
+            if prop_name == "script" {
+                match prop_value {
+                    .Null => {
+                        prop_i += 1u64
+                        continue
+                    },
+                    .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                        | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
+                        | .Object { .. } | .Callable { .. } | .Array { .. }
+                        | .Dictionary { .. } | .PackedByteArray { .. }
+                        | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                        | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                        | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                        | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                        | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                            "resource.binary_script_unsupported",
+                            "embedded scripts in binary scenes are not supported in this stage",
+                            .Unsupported,
+                        ),
+                }
+            }
+            let check: bloodot.scene.NodeValueCheck = match class_opt {
+                .Some(class_name) => bloodot.scene.node_check_class_property(
+                    class_name,
+                    prop_name,
+                    prop_value,
+                ),
+                .None => bloodot.scene.node_check_untyped_property(prop_name, prop_value),
+            }
+            match check {
+                .Ok => {
+                    properties.push(bloodot.scene.SceneProperty {
+                        name: prop_name.clone(),
+                        value: prop_value,
+                    })
+                },
+                .Unknown => fail bloodot.core.Fault.new(
+                    "scene.property_unsupported",
+                    "node property '$prop_name' is not supported in this stage",
+                    .Unsupported,
+                ),
+                .Invalid => fail bloodot.core.Fault.new(
+                    "scene.property_invalid",
+                    "node property '$prop_name' has an invalid value type",
+                    .Project,
+                ),
+            }
+            prop_i += 1u64
+        }
+        if pos >= nodes.len() {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene node group data is truncated",
+                .Project,
+            )
+        }
+        let group_count_raw: i64 = nodes[pos]
+        pos += 1u64
+        if group_count_raw < 0i64 {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene node group count is negative",
+                .Project,
+            )
+        }
+        let group_count: u64 = group_count_raw.to_u64()
+        if pos + group_count > nodes.len() {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene node group data is truncated",
+                .Project,
+            )
+        }
+        let groups: Vec<str> = Vec.new()
+        let g: u64 = 0u64
+        while g < group_count {
+            let group_index: i64 = nodes[pos]
+            pos += 1u64
+            if group_index < 0i64 || group_index.to_u64() >= names.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.reference_invalid",
+                    "binary scene group name reference ${group_index} is out of range",
+                    .Project,
+                )
+            }
+            groups.push(names[group_index.to_u64()].clone())
+            g += 1u64
+        }
+        let parent_path: Option<str> = if node_i == 0u64 {
+            if parent_id != -1i64 {
+                fail bloodot.core.Fault.new(
+                    "scene.malformed",
+                    "root node cannot declare a parent",
+                    .Project,
+                )
+            }
+            if owner_id != -1i64 {
+                fail bloodot.core.Fault.new(
+                    "scene.owner_path_invalid",
+                    "root node cannot declare an owner",
+                    .Project,
+                )
+            }
+            .None
+        } else {
+            if parent_id == -1i64 {
+                fail bloodot.core.Fault.new(
+                    "scene.node_parent_missing",
+                    "node '$name' has no parent reference",
+                    .Project,
+                )
+            }
+            .Some(resolve_binary_scene_ref(parent_id, node_paths, built_paths, "parent")?)
+        }
+        let owner_path: Option<str> = if owner_id == -1i64 || node_i == 0u64 {
+            .None
+        } else {
+            .Some(resolve_binary_scene_ref(owner_id, node_paths, built_paths, "owner")?)
+        }
+        let node_path: str = match parent_path {
+            .Some(parent) => if parent == "." {
+                name.clone()
+            } else {
+                "${parent}/${name}"
+            },
+            .None => ".",
+        }
+        defs.push(bloodot.scene.SceneNodeDef {
+            name: name.clone(),
+            class: class_opt,
+            parent: parent_path,
+            owner: owner_path,
+            index: node_index,
+            groups,
+            instance_path,
+            properties,
+            line: 0u64,
+        })
+        built_paths.push(node_path)
+        node_i += 1u64
+    }
+    if pos != nodes.len() {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene node data has trailing entries",
+            .Project,
+        )
+    }
+    let connections: Vec<bloodot.scene.SceneConnectionDef> = Vec.new()
+    let cpos: u64 = 0u64
+    let conn_i: u64 = 0u64
+    while conn_i < conn_count {
+        if cpos + 6u64 > conns.len() {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene connection data is truncated",
+                .Project,
+            )
+        }
+        let from_id: i64 = conns[cpos]
+        let to_id: i64 = conns[cpos + 1u64]
+        let signal_index: i64 = conns[cpos + 2u64]
+        let method_index: i64 = conns[cpos + 3u64]
+        let flags: i64 = conns[cpos + 4u64]
+        let bind_count_raw: i64 = conns[cpos + 5u64]
+        cpos += 6u64
+        if signal_index < 0i64 || signal_index.to_u64() >= names.len() {
+            fail bloodot.core.Fault.new(
+                "scene.reference_invalid",
+                "binary scene connection signal reference ${signal_index} is out of range",
+                .Project,
+            )
+        }
+        if method_index < 0i64 || method_index.to_u64() >= names.len() {
+            fail bloodot.core.Fault.new(
+                "scene.reference_invalid",
+                "binary scene connection method reference ${method_index} is out of range",
+                .Project,
+            )
+        }
+        if bind_count_raw < 0i64 {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene connection bind count is negative",
+                .Project,
+            )
+        }
+        let bind_count: u64 = bind_count_raw.to_u64()
+        if cpos + bind_count > conns.len() {
+            fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "packed scene connection bind data is truncated",
+                .Project,
+            )
+        }
+        let binds: Vec<bloodot.core.Variant> = Vec.new()
+        let bidx: u64 = 0u64
+        while bidx < bind_count {
+            let variant_index: i64 = conns[cpos]
+            cpos += 1u64
+            if variant_index < 0i64 || variant_index.to_u64() >= variants.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.reference_invalid",
+                    "binary scene connection bind reference ${variant_index} is out of range",
+                    .Project,
+                )
+            }
+            binds.push(variants[variant_index.to_u64()].clone())
+            bidx += 1u64
+        }
+        let unbinds: u64 = if version >= 3u64 {
+            if cpos >= conns.len() {
+                fail bloodot.core.Fault.new(
+                    "scene.malformed",
+                    "packed scene connection unbind count is truncated",
+                    .Project,
+                )
+            }
+            let raw_unbinds: i64 = conns[cpos]
+            cpos += 1u64
+            if raw_unbinds < 0i64 {
+                fail bloodot.core.Fault.new(
+                    "scene.malformed",
+                    "packed scene connection unbind count is negative",
+                    .Project,
+                )
+            }
+            raw_unbinds.to_u64()
+        } else {
+            0u64
+        }
+        let from_path: str = resolve_binary_scene_ref(from_id, node_paths, built_paths, "connection source")?
+        let to_path: str = resolve_binary_scene_ref(to_id, node_paths, built_paths, "connection target")?
+        connections.push(bloodot.scene.SceneConnectionDef {
+            signal: names[signal_index.to_u64()].clone(),
+            from: from_path,
+            to: to_path,
+            method: names[method_index.to_u64()].clone(),
+            flags,
+            binds,
+            unbinds,
+            line: 0u64,
+        })
+        conn_i += 1u64
+    }
+    if cpos != conns.len() {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "packed scene connection data has trailing entries",
+            .Project,
+        )
+    }
+    bloodot.scene.SceneTemplate {
+        scene_path: res_path.clone(),
+        nodes: defs,
+        connections,
+    }
+}
+
+priv fn find_binary_ext_handle(refs: view bloodot.formats.BinaryReferences, handle: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < refs.ext.len() {
+        if refs.ext[i] == handle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn load_binary_resource_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    bytes: Vec<u8>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let document: bloodot.formats.BinaryResourceDocument = bloodot.formats.parse_binary_document(
+        bytes.view_of(),
+    )?
+    if res_path.ends_with(".scn") && document.main_type != "PackedScene" {
+        fail bloodot.core.Fault.new(
+            "scene.unsupported",
+            "scene '$res_path' must contain a PackedScene resource",
+            .Unsupported,
+        )
+    }
+    let scene_file: bool = document.main_type == "PackedScene"
+    validate_binary_resource_class(document.main_type, "resource")?
+    let internal_count: u64 = document.internal_resources.len()
+    let main_internal_index: u64 = internal_count - 1u64
+    let check_i: u64 = 0u64
+    while check_i < internal_count {
+        if check_i != main_internal_index {
+            validate_binary_resource_class(
+                document.internal_resources[check_i].type_name.clone(),
+                "subresource",
+            )?
+        }
+        check_i += 1u64
+    }
+    let check_e: u64 = 0u64
+    while check_e < document.ext_resources.len() {
+        validate_binary_resource_class(
+            document.ext_resources[check_e].type_name.clone(),
+            "external resource",
+        )?
+        check_e += 1u64
+    }
+    let refs: bloodot.formats.BinaryReferences = bloodot.formats.BinaryReferences.new()
+    let ext_paths: Vec<str> = Vec.new()
+    let e: u64 = 0u64
+    while e < document.ext_resources.len() {
+        let decl: bloodot.formats.BinaryExtResource = document.ext_resources[e].clone()
+        let request: ExternalDependencyDecl = ExternalDependencyDecl {
+            project_path: project_path.clone(),
+            res_path: res_path.clone(),
+            decl_type: decl.type_name.clone(),
+            decl_path: decl.path.clone(),
+            decl_uid: decl.uid.clone(),
+            line: .None,
+        }
+        let loaded: (u64, str) = load_external_dependency(
+            mut loader,
+            mut store,
+            request,
+            mut tx,
+        )?
+        refs.ext.push(loaded.0)
+        ext_paths.push(loaded.1)
+        e += 1u64
+    }
+    let main_class: str = document.main_type.clone()
+    let main_handle_opt: Option<u64> = bloodot.scene.resource_create(mut store, main_class)
+    let .Some(main_handle) = main_handle_opt else {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type '$main_class' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    tx.entries.push(StagedEntry {
+        handle: main_handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+    let main_entry_index: u64 = match tx_entry_index(tx, res_path) {
+        .Some(index) => index,
+        .None => fail bloodot.core.Fault.new(
+            "resource.dependency_cycle",
+            "resource transaction lost '$res_path'",
+            .Project,
+        ),
+    }
+    let sub_reused: Vec<bool> = Vec.new()
+    let sub_keys: Vec<str> = Vec.new()
+    let sub_handles: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < internal_count {
+        if i == main_internal_index {
+            refs.internal.push(main_handle)
+            sub_reused.push(true)
+            sub_keys.push("")
+            sub_handles.push(main_handle)
+        } else {
+            let entry: bloodot.formats.BinaryResourceEntry = document.internal_resources[i].clone()
+            let key: str = "${res_path}::${entry.unique_id}"
+            match cache_lookup(loader, store, key) {
+                .Some(existing) => {
+                    refs.internal.push(existing)
+                    sub_reused.push(true)
+                    sub_keys.push(key)
+                    sub_handles.push(existing)
+                },
+                .None => {
+                    let created: Option<u64> = bloodot.scene.resource_create(
+                        mut store,
+                        entry.type_name,
+                    )
+                    let .Some(sub_handle) = created else {
+                        fail bloodot.core.Fault.new(
+                            "resource.type_unsupported",
+                            "subresource type '${entry.type_name}' is not supported in this stage",
+                            .Unsupported,
+                        )
+                    }
+                    refs.internal.push(sub_handle)
+                    sub_reused.push(false)
+                    sub_keys.push(key.clone())
+                    sub_handles.push(sub_handle)
+                    tx.entries.push(StagedEntry {
+                        handle: sub_handle,
+                        cache_key: key.clone(),
+                        properties: Vec.new(),
+                        held: Vec.new(),
+                    })
+                },
+            }
+        }
+        i += 1u64
+    }
+    let stage_i: u64 = 0u64
+    while stage_i < internal_count {
+        if stage_i != main_internal_index && !sub_reused[stage_i] {
+            let entry: bloodot.formats.BinaryResourceEntry = document.internal_resources[stage_i].clone()
+            let decoded: Vec<bloodot.formats.BinaryProperty> = bloodot.formats.parse_binary_properties(
+                mut store,
+                bytes.view_of(),
+                document,
+                stage_i,
+                refs,
+            )?
+            let props: Vec<StagedProperty> = stage_binary_resource_properties(
+                mut store,
+                entry.type_name,
+                decoded,
+            )?
+            let idx: u64 = match tx_entry_index(tx, sub_keys[stage_i]) {
+                .Some(index) => index,
+                .None => fail bloodot.core.Fault.new(
+                    "resource.malformed",
+                    "missing staged binary subresource '${entry.unique_id}'",
+                    .Project,
+                ),
+            }
+            tx.entries[idx].properties = props
+        }
+        stage_i += 1u64
+    }
+    if scene_file {
+        let main_props: Vec<bloodot.formats.BinaryProperty> = bloodot.formats.parse_binary_properties(
+            mut store,
+            bytes.view_of(),
+            document,
+            main_internal_index,
+            refs,
+        )?
+        let bundle: Option<bloodot.core.Variant> = .None
+        let seen_bundle: bool = false
+        for prop in main_props {
+            if prop.name == "script" {
+                match prop.value {
+                    .Null => (),
+                    .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                        | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
+                        | .Object { .. } | .Callable { .. } | .Array { .. }
+                        | .Dictionary { .. } | .PackedByteArray { .. }
+                        | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                        | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                        | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                        | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                        | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                            "resource.binary_script_unsupported",
+                            "embedded scripts in binary scenes are not supported in this stage",
+                            .Unsupported,
+                        ),
+                }
+            } else if prop.name == "_bundled" {
+                if seen_bundle {
+                    fail bloodot.core.Fault.new(
+                        "scene.malformed",
+                        "packed scene resource has duplicate '_bundled' data",
+                        .Project,
+                    )
+                }
+                seen_bundle = true
+                bundle = .Some(prop.value)
+            } else {
+                fail bloodot.core.Fault.new(
+                    "resource.property_unsupported",
+                    "property '${prop.name}' is not supported on scene resources",
+                    .Unsupported,
+                )
+            }
+        }
+        let bundle_value: bloodot.core.Variant = match bundle {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new(
+                "scene.malformed",
+                "PackedScene resource is missing '_bundled' data",
+                .Project,
+            ),
+        }
+        let template: bloodot.scene.SceneTemplate = build_binary_scene_template(
+            store,
+            res_path,
+            document,
+            bundle_value,
+            refs,
+            ext_paths,
+        )?
+        let combined: Vec<bloodot.scene.SceneTemplateEntry> = merged_templates(loader, tx)
+        bloodot.scene.scene_validate_template(template, combined)?
+        tx.templates.push(bloodot.scene.SceneTemplateEntry {
+            scene_path: res_path.clone(),
+            template: template.clone(),
+        })
+        let held: Vec<u64> = Vec.new()
+        for handle in refs.ext {
+            push_unique_handle(mut held, handle)
+        }
+        let held_i: u64 = 0u64
+        while held_i < refs.internal.len() {
+            if held_i != main_internal_index {
+                push_unique_handle(mut held, refs.internal[held_i])
+            }
+            held_i += 1u64
+        }
+        tx.entries[main_entry_index].held = held
+        check_expected_type(store, main_handle, expected_type)?
+        return LoadedDocument { handle: main_handle }
+    }
+    let main_props: Vec<bloodot.formats.BinaryProperty> = bloodot.formats.parse_binary_properties(
+        mut store,
+        bytes.view_of(),
+        document,
+        main_internal_index,
+        refs,
+    )?
+    let main_staged: Vec<StagedProperty> = stage_binary_resource_properties(
+        mut store,
+        main_class,
+        main_props,
+    )?
+    tx.entries[main_entry_index].properties = main_staged
+    check_expected_type(store, main_handle, expected_type)?
+    LoadedDocument { handle: main_handle }
+}
+
 priv fn load_document(
     mut loader: ResourceLoaderState,
     mut store: bloodot.core.ValueStore,
@@ -757,13 +1946,11 @@ priv fn load_document(
             .None => (),
         }
     }
-    if resource_is_binary_path(res_path) {
-        fail resource_binary_fault(res_path)
-    }
-    if res_path.ends_with(".uid") || (!res_path.ends_with(".tres") && !res_path.ends_with(".tscn")) {
+    let binary_path: bool = resource_is_binary_path(res_path)
+    if res_path.ends_with(".uid") || (!binary_path && !res_path.ends_with(".tres") && !res_path.ends_with(".tscn")) {
         fail bloodot.core.Fault.new(
             "resource.type_unsupported",
-            "resource '$res_path' does not name a text .tres or .tscn file",
+            "resource '$res_path' does not name a supported .tres, .tscn, .res, or .scn file",
             .Unsupported,
         )
     }
@@ -775,6 +1962,20 @@ priv fn load_document(
         )
     }
     tx.active.push(res_path.clone())
+    if binary_path {
+        let bytes: Vec<u8> = read_resource_bytes(project_path, res_path)?
+        let loaded: LoadedDocument = load_binary_resource_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            bytes,
+            mut tx,
+        )?
+        tx.active.truncate(tx.active.len() - 1u64)
+        return loaded
+    }
     let text: str = read_resource_text(project_path, res_path)?
     let scene_file: bool = res_path.ends_with(".tscn")
     let document: bloodot.formats.TextResourceDocument = bloodot.formats.parse_text_resource(text, scene_file)?
@@ -1076,15 +2277,25 @@ pub fn ResourceLoaderState.load_scene_node(
     res_path: str,
 ) -> bloodot.scene.Node needs { std.sys.Fs } fails { bloodot.core.Fault } {
     ensure_uid_index(mut loader, project_path)
-    if resource_is_binary_path(res_path) {
-        fail resource_binary_fault(res_path)
-    }
-    if !res_path.ends_with(".tscn") {
+    if !resource_is_binary_path(res_path) && !res_path.ends_with(".tscn") {
         fail bloodot.core.Fault.new(
             "scene.unsupported",
-            "scene '$res_path' must be a text .tscn file",
+            "scene '$res_path' must be a .tscn, .scn, or .res file",
             .Unsupported,
         )
+    }
+    if resource_is_binary_path(res_path) {
+        let guard_bytes: Vec<u8> = read_resource_bytes(project_path, res_path)?
+        let guard_document: bloodot.formats.BinaryResourceDocument = bloodot.formats.parse_binary_document(
+            guard_bytes.view_of(),
+        )?
+        if guard_document.main_type != "PackedScene" {
+            fail bloodot.core.Fault.new(
+                "scene.unsupported",
+                "scene '$res_path' must contain a PackedScene resource",
+                .Unsupported,
+            )
+        }
     }
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),

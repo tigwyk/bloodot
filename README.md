@@ -14,6 +14,8 @@ and a public `ConfigFile` text parsing and value access API. Project settings co
 startup metadata is cached in an isolated content-addressed cache directory. Text `.tscn` and
 `.tres` documents load through a transactional resource loader with header and sidecar UIDs,
 path fallbacks, shared resource identity, and observable `RefCounted`/`WeakRef` lifetime.
+Uncompressed Godot 4.9 binary `RSRC` `.res`/`.scn` resources load through the same transactional
+loader with external dependencies, subresources, UIDs, properties, and scene templates.
 Signals cover user declarations, connection flags, bound `Callable` arguments, emission order,
 automatic disconnect on receiver free, and stored `.tscn` connections; Node lifecycle signals,
 SceneTree frame signals, `free`/`queue_free`, deferred calls, and frame flush points follow
@@ -70,6 +72,9 @@ stored lifecycle signal loggers for enter/ready/exit/reparent/queue-free probing
 and manual timers plus stored `timeout` loggers. `fixtures/node2d` supplies nested `Node2D` and
 `Node` nodes with transform, skew, visibility, modulate, z-order, top-level, and stored
 `visibility_changed`/`hidden` loggers.
+`fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
+resource and composed-scene surface, including binary external dependencies, UIDs, real-double
+and big-endian payload variants, a binary main scene, and a rejection corpus.
 
 `blood test` is offline: it runs the checked-in golden comparison without a Godot binary or
 network access.
@@ -198,7 +203,7 @@ bloodot capabilities
 | `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); I/O failure |
 | `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache directory inside the project, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion |
+| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion |
 
 ## Diagnostics
 
@@ -216,12 +221,16 @@ line applies. Stable codes in Stage 1:
 - `cache.dir_invalid`, `cache.dir_unavailable`
 - `scene.file_missing`, `scene.malformed`, `scene.unsupported`, `scene.property_unsupported`,
   `scene.property_invalid`, `scene.node_parent_missing`, `scene.node_path_missing`,
-  `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.connection_target_missing`,
-  `scene.connection_invalid`
+  `scene.owner_path_invalid`, `scene.instance_invalid`, `scene.reference_invalid`,
+  `scene.connection_target_missing`, `scene.connection_invalid`
 - `resource.path_invalid`, `resource.file_missing`, `resource.malformed`, `resource.unsupported`,
-  `resource.format_unsupported`, `resource.binary_unsupported`, `resource.type_unsupported`,
-  `resource.type_mismatch`, `resource.dependency_missing`, `resource.dependency_cycle`,
-  `resource.property_invalid`, `resource.property_unsupported`
+  `resource.format_unsupported`, `resource.type_unsupported`, `resource.type_mismatch`,
+  `resource.dependency_missing`, `resource.dependency_cycle`, `resource.property_invalid`,
+  `resource.property_unsupported`, `resource.binary_compressed`,
+  `resource.binary_format_unsupported`, `resource.binary_flag_unsupported`,
+  `resource.binary_script_unsupported`, `resource.binary_variant_unsupported`,
+  `resource.binary_malformed`, `resource.binary_table_invalid`,
+  `resource.binary_duplicate_id`, `resource.binary_reference_invalid`
 - `scenario.file_missing`, `scenario.malformed`, `scenario.schema_unsupported`,
   `scenario.action_unknown`, `scenario.variable_missing`, `scenario.target_not_found`,
   `scenario.target_invalid`, `scenario.property_unsupported`, `scenario.method_unsupported`,
@@ -348,7 +357,7 @@ line applies. Stable codes in Stage 1:
   metadata value, array, or dictionary retains it, overwriting releases it, and freeing an object
   releases its owned references recursively. `WeakRef` does not retain its target and returns
   null after the target is freed; `is_instance_valid` observes stale handles as false.
-  `Resource.duplicate()` is shallow: it copies regular properties and metadata into a new
+- `Resource.duplicate()` is shallow: it copies regular properties and metadata into a new
   built-in resource with empty `resource_path` and `resource_scene_unique_id`; `is_built_in()`
   is true for empty paths and subresource paths containing `::`.
 - Packed-array properties use copy-on-get and copy-on-set boundaries: `resource_get_property`,
@@ -362,6 +371,26 @@ line applies. Stable codes in Stage 1:
   `PackedFloat32Array`/`PackedColorArray`, and empty packed arrays when a scalar is assigned to
   a packed property. Unknown properties report `scenario.property_unsupported`; invalid
   arguments report `scenario.argument_invalid`.
+
+## Binary scenes and resources
+
+- Uncompressed `RSRC` binary `.res` and `.scn` files use Godot 4.9's format version 6 with
+  named scene IDs and UIDs enabled. Both little- and big-endian headers are accepted, and the
+  `FORMAT_FLAG_REAL_T_IS_DOUBLE` flag selects 32-bit or 64-bit scalar/vector real payloads;
+  fixed-width `PackedFloat32`/`Color` arrays stay 32-bit. Header UIDs join the same UID index as
+  text resources, and external resources/subresources share dependency resolution, cycles,
+  class validation, cache identity (`res://path` and `res://path::scene_unique_id`), and
+  transactional rollback with text loading. Binary main scenes run through the same project,
+  scenario, and cache paths, with raw binary bytes included in source hashes.
+- Binary PackedScene `_bundled` data decodes into the same node/property/connection template
+  surface as `.tscn`: node classes, properties, nested instances, overrides, owners, groups,
+  unique names, index ordering, stored connections and binds. Binary resources support the same
+  Variant types as text resources for the supported property surface.
+- Compression/encryption (`RSCC`), newer format/engine versions, unknown or missing required
+  flags, script-class flags and embedded `script` properties, unsupported Variant tags,
+  truncated/malformed payloads, invalid/duplicate tables or IDs, out-of-range/legacy object
+  references, and unsupported classes fail before any staged object, cache entry, or template
+  is exposed, with the distinct `resource.binary_*`, `resource.type_*`, and `scene.*` codes above.
 
 ## Cache
 
@@ -391,9 +420,9 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 
 | Action | Fields | Behavior |
 | --- | --- | --- |
-| `load_scene` | `scene` (`res://...`) | Loads a composed text scene, attaches stored connections, emits enter/ready lifecycle signals for the subtree, emits `node_added` for each node in the new tree, and starts it |
+| `load_scene` | `scene` (`res://...`) | Loads a composed text or binary scene, attaches stored connections, emits enter/ready lifecycle signals for the subtree, emits `node_added` for each node in the new tree, and starts it |
 | `load_main_scene` | none | Loads the effective main scene (project setting or `--scene` override) with the same stored-connection/lifecycle/node_added ordering as `load_scene`; missing selection fails with `project.main_scene_missing` |
-| `load_resource` | `path` (`res://...`), optional `into` | Loads a `.tres`/`.tscn` resource through the transactional loader, stores an object handle, with no trace event |
+| `load_resource` | `path` (`res://...`), optional `into` | Loads a supported `.tres`/`.tscn`/`.res`/`.scn` resource through the transactional loader, stores an object handle, with no trace event |
 | `weakref` | `from` or `from_var`, optional `into` | Creates a `WeakRef` targeting an object value, with no trace event; non-object input fails with `scenario.argument_invalid` |
 | `is_instance_valid` | `from`/`from_var` or `value`/`value_var`, optional `into` | Stores whether an object handle is still valid (false for non-objects), with no trace event |
 | `class_exists` | `class`, optional `into` | Queries the generated `ClassDB` descriptors and stores a `bool`, with no trace event |
@@ -796,7 +825,7 @@ require `.Process`; release verification is the offline `--verify-release` comma
   ```sh
   /path/to/pinned-godot --headless --path fixtures/hello --quit-after 1
   ```
-  Normal fixture runs only read `project.godot`, `.tscn`, and `.tres` files and write their
+  Normal fixture runs only read `project.godot`, `.tscn`, `.tres`, `.res`, and `.scn` files and write their
   isolated cache and requested trace output outside the project tree.
 
 ## Formats accepted in Stage 1
@@ -817,6 +846,12 @@ require `.Process`; release verification is the offline `--verify-release` comma
   and never writes to the project.
 - Text UID canonicalization and `ExtResource`/`SubResource` Variant references are exposed by
   `bloodot.formats` (`canonical_uid`, `uid_is_valid`, `parse_variant_with_refs`).
+- Binary `.res`/`.scn`: uncompressed `RSRC` format version 6 (engine major 4), required
+  named-scene-ID and UID flags, optional real-double flag and big-endian encoding, string table,
+  external/internal resource tables, UIDs, binary Variant payloads, and PackedScene `_bundled`
+  node/property/connection records for the supported Stage 1 classes and properties. The codec
+  is exposed by `bloodot.formats` (`parse_binary_document`, `parse_binary_properties`,
+  `binary_uid_text`, `binary_file_uid`).
 - Godot text Variant values (`parse_variant`): `;` comments, `null`/`nil`, booleans, ints and
   floats including `inf`/`-inf`/`nan`, escaped strings with `\uXXXX`/`\UXXXXXX` and surrogate
   pairs, `&"..."`/`@"..."` names, `NodePath(...)`, `Vector2`/`2i`/`3`/`3i`/`4`/`4i`,
@@ -827,6 +862,7 @@ require `.Process`; release verification is the offline `--verify-release` comma
   assignments, trailing comments, top-level section `""`, insertion-ordered sections and keys,
   null value erasure, and atomic parse failure with `config.malformed`.
 
-Binary `.res`/`.scn` resources, imported assets, additional node or resource classes, node
-properties outside the supported `Node`/`CanvasItem`/`Node2D`/`Timer` sets, deep resource
-duplication, and scripts are rejected with explicit diagnostics until later stages.
+Compressed/encrypted binary resources, binary format versions or flags outside the documented
+set, imported assets, additional node or resource classes, node properties outside the supported
+`Node`/`CanvasItem`/`Node2D`/`Timer` sets, deep resource duplication, and scripts are rejected
+with explicit diagnostics until later stages.

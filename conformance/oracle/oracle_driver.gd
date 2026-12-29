@@ -702,11 +702,469 @@ func _valid_res_path(path: String) -> bool:
 	return true
 
 
+class BloodotBinaryReader:
+	var data: PackedByteArray
+	var pos: int = 0
+	var big_endian: bool = false
+	var real_double: bool = false
+	var failed: bool = false
+
+	func _init(bytes: PackedByteArray):
+		data = bytes
+
+	func need(count: int) -> bool:
+		if count < 0 or pos < 0 or pos + count > data.size():
+			failed = true
+			return false
+		return true
+
+	func u16() -> int:
+		if not need(2):
+			return 0
+		var a: int = data[pos]
+		var b: int = data[pos + 1]
+		pos += 2
+		if big_endian:
+			return (a << 8) | b
+		return a | (b << 8)
+
+	func u32() -> int:
+		if not need(4):
+			return 0
+		var a: int = data[pos]
+		var b: int = data[pos + 1]
+		var c: int = data[pos + 2]
+		var d: int = data[pos + 3]
+		pos += 4
+		if big_endian:
+			return (a << 24) | (b << 16) | (c << 8) | d
+		return a | (b << 8) | (c << 16) | (d << 24)
+
+	func u64() -> int:
+		var a: int = u32()
+		var b: int = u32()
+		if big_endian:
+			return (a << 32) | b
+		return a | (b << 32)
+
+	func skip(count: int) -> void:
+		if need(count):
+			pos += count
+
+	func raw_utf8(count: int) -> String:
+		if not need(count):
+			return ""
+		var start: int = pos
+		pos += count
+		var end: int = pos
+		if end > start and data[end - 1] == 0:
+			end -= 1
+		if end <= start:
+			return ""
+		return data.slice(start, end).get_string_from_utf8()
+
+	func ustr() -> String:
+		var count: int = u32()
+		if failed:
+			return ""
+		return raw_utf8(count)
+
+	func string_ref(strings: Array) -> String:
+		var raw: int = u32()
+		if failed:
+			return ""
+		if (raw & 2147483648) != 0:
+			return raw_utf8(raw & 2147483647)
+		if raw < 0 or raw >= strings.size():
+			failed = true
+			return ""
+		return str(strings[raw])
+
+
+func _binary_class_error(type_name: String) -> String:
+	if type_name == "GDScript" or type_name == "Script" or type_name == "CSharpScript" or type_name == "ScriptExtension":
+		return "resource.binary_script_unsupported"
+	if type_name != "Resource" and type_name != "Gradient" and type_name != "PackedScene":
+		return "resource.type_unsupported"
+	return ""
+
+
+func _binary_resolve_path(from_path: String, ext_path: String) -> String:
+	if ext_path.begins_with("res://"):
+		return ext_path
+	return from_path.get_base_dir().path_join(ext_path)
+
+
+func _binary_scan_reals(r: BloodotBinaryReader, count: int) -> void:
+	var size := 8 if r.real_double else 4
+	if count < 0 or count > 1000000:
+		r.failed = true
+		return
+	r.skip(count * size)
+
+
+func _binary_scan_variant(r: BloodotBinaryReader, strings: Array, ext_count: int, internal_count: int, depth: int) -> String:
+	var tag: int = r.u32()
+	if r.failed:
+		return "resource.binary_malformed"
+	return _binary_scan_variant_tag(tag, r, strings, ext_count, internal_count, depth)
+
+
+func _binary_scan_variant_tag(tag: int, r: BloodotBinaryReader, strings: Array, ext_count: int, internal_count: int, depth: int) -> String:
+	if tag == 1:
+		return ""
+	if tag == 2 or tag == 3:
+		r.skip(4)
+	elif tag == 4:
+		r.skip(8 if r.real_double else 4)
+	elif tag == 5 or tag == 44:
+		var _text: String = r.ustr()
+	elif tag == 10:
+		_binary_scan_reals(r, 2)
+	elif tag == 11 or tag == 13 or tag == 14 or tag == 15 or tag == 16 or tag == 17 or tag == 18 or tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
+		return "resource.binary_variant_unsupported"
+	elif tag == 12:
+		_binary_scan_reals(r, 3)
+	elif tag == 20:
+		r.skip(16)
+	elif tag == 22:
+		var name_count: int = r.u16()
+		var sub_raw: int = r.u16()
+		var sub_count: int = sub_raw & 32767
+		for _i in range(name_count + sub_count):
+			var _part: String = r.string_ref(strings)
+	elif tag == 24:
+		var kind: int = r.u32()
+		if r.failed:
+			return "resource.binary_malformed"
+		if kind == 0:
+			return ""
+		if kind == 2:
+			var idx: int = r.u32()
+			if r.failed:
+				return "resource.binary_malformed"
+			if idx < 0 or idx >= internal_count:
+				return "resource.binary_reference_invalid"
+			return ""
+		if kind == 3:
+			var idx2: int = r.u32()
+			if r.failed:
+				return "resource.binary_malformed"
+			if idx2 < 0 or idx2 >= ext_count:
+				return "resource.binary_reference_invalid"
+			return ""
+		return "resource.binary_reference_invalid"
+	elif tag == 26:
+		var pair_count: int = r.u32() & 2147483647
+		if r.failed or depth >= 128:
+			return "resource.binary_malformed"
+		for _i in range(pair_count):
+			var code: String = _binary_scan_variant(r, strings, ext_count, internal_count, depth + 1)
+			if code != "":
+				return code
+			code = _binary_scan_variant(r, strings, ext_count, internal_count, depth + 1)
+			if code != "":
+				return code
+	elif tag == 30:
+		var item_count: int = r.u32() & 2147483647
+		if r.failed or depth >= 128:
+			return "resource.binary_malformed"
+		for _i in range(item_count):
+			var code: String = _binary_scan_variant(r, strings, ext_count, internal_count, depth + 1)
+			if code != "":
+				return code
+	elif tag == 31:
+		var byte_count: int = r.u32()
+		if r.failed:
+			return "resource.binary_malformed"
+		r.skip(byte_count)
+		var rem: int = byte_count % 4
+		if rem != 0:
+			r.skip(4 - rem)
+	elif tag == 32:
+		var count32: int = r.u32()
+		if r.failed or count32 > 1000000:
+			r.failed = true
+		r.skip(count32 * 4)
+	elif tag == 33:
+		var count33: int = r.u32()
+		if r.failed or count33 > 1000000:
+			r.failed = true
+		r.skip(count33 * 4)
+	elif tag == 34:
+		var count34: int = r.u32()
+		if r.failed or count34 > 1000000:
+			r.failed = true
+		else:
+			for _i in range(count34):
+				var _item: String = r.ustr()
+				if r.failed:
+					return "resource.binary_malformed"
+	elif tag == 35:
+		var count35: int = r.u32()
+		if r.failed:
+			return "resource.binary_malformed"
+		_binary_scan_reals(r, count35 * 3)
+	elif tag == 36:
+		var count36: int = r.u32()
+		if r.failed or count36 > 1000000:
+			r.failed = true
+		r.skip(count36 * 16)
+	elif tag == 37:
+		var count37: int = r.u32()
+		if r.failed:
+			return "resource.binary_malformed"
+		_binary_scan_reals(r, count37 * 2)
+	elif tag == 40:
+		r.skip(8)
+	elif tag == 41:
+		r.skip(8)
+	elif tag == 45 or tag == 47:
+		r.skip(8 if tag == 45 else 12)
+	elif tag == 48 or tag == 49:
+		var count48: int = r.u32()
+		if r.failed or count48 > 1000000:
+			r.failed = true
+		r.skip(count48 * 8)
+	elif tag == 50:
+		_binary_scan_reals(r, 4)
+	elif tag == 51:
+		r.skip(16)
+	elif tag == 53:
+		var count53: int = r.u32()
+		if r.failed:
+			return "resource.binary_malformed"
+		_binary_scan_reals(r, count53 * 4)
+	else:
+		return "resource.binary_malformed"
+	if r.failed:
+		return "resource.binary_malformed"
+	return ""
+
+
+func _binary_preflight(path: String, stack: Array = []) -> String:
+	if not path.ends_with(".res") and not path.ends_with(".scn"):
+		return ""
+	if stack.has(path):
+		return "resource.dependency_cycle"
+	if not FileAccess.file_exists(path):
+		return "resource.file_missing"
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return "resource.file_missing"
+	var bytes := file.get_buffer(file.get_length())
+	file.close()
+	if bytes.size() < 4:
+		return "resource.binary_malformed"
+	if bytes[0] == 82 and bytes[1] == 83 and bytes[2] == 67 and bytes[3] == 67:
+		return "resource.binary_compressed"
+	if bytes[0] != 82 or bytes[1] != 83 or bytes[2] != 82 or bytes[3] != 67:
+		return "resource.binary_malformed"
+	var r := BloodotBinaryReader.new(bytes)
+	r.pos = 4
+	r.big_endian = r.u32() != 0
+	r.u32()
+	var major := r.u32()
+	r.u32()
+	var format_version := r.u32()
+	if r.failed:
+		return "resource.binary_malformed"
+	if format_version != 6 or major != 4:
+		return "resource.binary_format_unsupported"
+	var main_type: String = r.ustr()
+	if r.failed or main_type == "":
+		return "resource.binary_malformed"
+	r.u64()
+	var flags := r.u32()
+	if r.failed:
+		return "resource.binary_malformed"
+	if (flags & ~15) != 0:
+		return "resource.binary_flag_unsupported"
+	if (flags & 8) != 0:
+		return "resource.binary_script_unsupported"
+	if (flags & 1) == 0 or (flags & 2) == 0:
+		return "resource.binary_flag_unsupported"
+	r.real_double = (flags & 4) != 0
+	r.u64()
+	for _i in range(11):
+		r.u32()
+	var string_count := r.u32()
+	if r.failed:
+		return "resource.binary_malformed"
+	if string_count > bytes.size() / 4:
+		return "resource.binary_table_invalid"
+	var strings: Array = []
+	for _i in range(string_count):
+		var s: String = r.ustr()
+		if r.failed:
+			return "resource.binary_malformed"
+		strings.append(s)
+	var ext_count := r.u32()
+	if r.failed:
+		return "resource.binary_malformed"
+	if ext_count > bytes.size() / 16:
+		return "resource.binary_table_invalid"
+	var ext_paths: Array = []
+	var ext_types: Array = []
+	for _i in range(ext_count):
+		var ext_type: String = r.ustr()
+		var ext_path: String = r.ustr()
+		r.u64()
+		if r.failed or ext_type == "" or ext_path == "":
+			return "resource.binary_malformed"
+		if ext_paths.has(ext_path):
+			return "resource.binary_duplicate_id"
+		ext_paths.append(ext_path)
+		ext_types.append(ext_type)
+	var internal_count := r.u32()
+	if r.failed:
+		return "resource.binary_malformed"
+	if internal_count == 0:
+		return "resource.binary_malformed"
+	if internal_count > bytes.size() / 12:
+		return "resource.binary_table_invalid"
+	var raw_paths: Array = []
+	var raw_offsets: Array = []
+	for _i in range(internal_count):
+		var resource_path: String = r.ustr()
+		var offset: int = r.u64()
+		if r.failed or resource_path == "":
+			return "resource.binary_malformed"
+		raw_paths.append(resource_path)
+		raw_offsets.append(offset)
+	var table_end := r.pos
+	var seen_ids: Array = []
+	var seen_offsets: Array = []
+	var entry_offsets: Array = []
+	var entry_types: Array = []
+	for i in range(internal_count):
+		var resource_path2: String = str(raw_paths[i])
+		var entry_offset: int = int(raw_offsets[i])
+		var is_main := i == internal_count - 1
+		var unique_id := ""
+		if resource_path2.begins_with("local://"):
+			unique_id = resource_path2.substr(8)
+		if unique_id == "" and not is_main:
+			return "resource.binary_table_invalid"
+		if unique_id != "":
+			if seen_ids.has(unique_id):
+				return "resource.binary_duplicate_id"
+			seen_ids.append(unique_id)
+		if entry_offset < table_end or entry_offset < 0 or entry_offset >= bytes.size():
+			return "resource.binary_table_invalid"
+		if seen_offsets.has(entry_offset):
+			return "resource.binary_table_invalid"
+		seen_offsets.append(entry_offset)
+		var rr := BloodotBinaryReader.new(bytes)
+		rr.pos = entry_offset
+		rr.big_endian = r.big_endian
+		rr.real_double = r.real_double
+		var type_name: String = rr.ustr()
+		if rr.failed or type_name == "":
+			return "resource.binary_malformed"
+		rr.u32()
+		if rr.failed:
+			return "resource.binary_malformed"
+		if is_main and type_name != main_type:
+			return "resource.binary_malformed"
+		entry_offsets.append(entry_offset)
+		entry_types.append(type_name)
+	if path.ends_with(".scn") and main_type != "PackedScene":
+		return "scene.unsupported"
+	var main_class_error := _binary_class_error(main_type)
+	if main_class_error != "":
+		return main_class_error
+	for i in range(internal_count - 1):
+		var sub_error := _binary_class_error(str(entry_types[i]))
+		if sub_error != "":
+			return sub_error
+	for i in range(ext_count):
+		var ext_class_error := _binary_class_error(str(ext_types[i]))
+		if ext_class_error != "":
+			return ext_class_error
+	var next_stack := stack.duplicate()
+	next_stack.append(path)
+	for i in range(ext_count):
+		var resolved_ext := _binary_resolve_path(path, str(ext_paths[i]))
+		if not FileAccess.file_exists(resolved_ext):
+			return "resource.dependency_missing"
+		if resolved_ext.ends_with(".res") or resolved_ext.ends_with(".scn"):
+			var dep_error := _binary_preflight(resolved_ext, next_stack)
+			if dep_error != "":
+				return dep_error
+			var dep = load(resolved_ext)
+			if dep == null:
+				return "resource.dependency_missing"
+			if not dep.is_class(str(ext_types[i])):
+				return "resource.type_mismatch"
+	for i in range(internal_count):
+		var pr := BloodotBinaryReader.new(bytes)
+		pr.pos = int(entry_offsets[i])
+		pr.big_endian = r.big_endian
+		pr.real_double = r.real_double
+		var _type2: String = pr.ustr()
+		var prop_count := pr.u32()
+		if pr.failed:
+			return "resource.binary_malformed"
+		for _p in range(prop_count):
+			var prop_name: String = pr.string_ref(strings)
+			if pr.failed or prop_name == "":
+				return "resource.binary_malformed"
+			var tag: int = pr.u32()
+			if pr.failed:
+				return "resource.binary_malformed"
+			var code: String = _binary_scan_variant_tag(tag, pr, strings, ext_count, internal_count, 0)
+			if code != "":
+				return code
+			if prop_name == "script" and tag != 1:
+				return "resource.binary_script_unsupported"
+	return ""
+
+
+func _binary_header_uid(path: String) -> int:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return -1
+	var bytes := file.get_buffer(file.get_length())
+	file.close()
+	if bytes.size() < 57:
+		return -1
+	if bytes[0] != 82 or bytes[1] != 83 or bytes[2] != 82 or bytes[3] != 67:
+		return -1
+	var r := BloodotBinaryReader.new(bytes)
+	r.pos = 4
+	r.big_endian = r.u32() != 0
+	r.u32()
+	var major := r.u32()
+	r.u32()
+	var format_version := r.u32()
+	if format_version != 6 or major != 4:
+		return -1
+	var _main_type2: String = r.ustr()
+	r.u64()
+	var flags := r.u32()
+	if (flags & 2) == 0:
+		return -1
+	var uid := r.u64()
+	if uid < 0:
+		return -1
+	return uid
+
+
 func _step_load_scene(scene: String):
 	if not _valid_res_path(scene):
 		return _err("scenario.malformed", "scene '" + scene + "' must name a file under res://")
+	var scene_error := _binary_preflight(scene)
+	if scene_error != "":
+		return _err(scene_error, "binary scene '" + scene + "' failed validation")
 	var packed = load(scene)
-	if packed == null or not (packed is PackedScene):
+	if packed == null:
+		if scene.ends_with(".res") or scene.ends_with(".scn"):
+			return _err("resource.file_missing", "resource '" + scene + "' was not found or could not be read")
+		return _err("scene.file_missing", "scene '" + scene + "' not found")
+	if not (packed is PackedScene):
+		if scene.ends_with(".res") or scene.ends_with(".scn"):
+			return _err("scene.unsupported", "scene '" + scene + "' must contain a PackedScene resource")
 		return _err("scene.file_missing", "scene '" + scene + "' not found")
 	var instance = packed.instantiate()
 	if instance == null or not (instance is Node):
@@ -1995,12 +2453,13 @@ func _invoke_callable(target: Callable, args: Array):
 func _step_load_resource(path: String, into):
 	if not _valid_res_path(path):
 		return _err("scenario.malformed", "resource '" + path + "' must name a file under res://")
-	if path.ends_with(".res") or path.ends_with(".scn"):
-		return _err("resource.binary_unsupported", "binary resource '" + path + "' is not supported in this stage")
-	if not path.ends_with(".tres") and not path.ends_with(".tscn"):
-		return _err("resource.type_unsupported", "resource '" + path + "' does not name a text .tres or .tscn file")
+	if not path.ends_with(".tres") and not path.ends_with(".tscn") and not path.ends_with(".res") and not path.ends_with(".scn"):
+		return _err("resource.type_unsupported", "resource '" + path + "' does not name a supported resource file")
 	if not FileAccess.file_exists(path):
 		return _err("resource.file_missing", "resource '" + path + "' was not found or could not be read")
+	var preflight_error := _binary_preflight(path)
+	if preflight_error != "":
+		return _err(preflight_error, "binary resource '" + path + "' failed validation")
 	var resource = load(path)
 	if resource == null or not (resource is Resource):
 		return _err("resource.malformed", "resource '" + path + "' could not be loaded")
@@ -2839,6 +3298,10 @@ func _register_project_uids() -> void:
 				var id := ResourceUID.text_to_id(uid_text)
 				if id != -1 and not ResourceUID.has_id(id):
 					ResourceUID.add_id(id, path)
+		elif rel_text.ends_with(".res") or rel_text.ends_with(".scn"):
+			var bin_uid := _binary_header_uid(path)
+			if bin_uid >= 0 and not ResourceUID.has_id(bin_uid):
+				ResourceUID.add_id(bin_uid, path)
 
 
 func _optional_string(value):
@@ -2872,7 +3335,7 @@ func _err(code: String, message: String) -> Dictionary:
 
 
 func _exit_code_for(code: String) -> int:
-	if code.ends_with("_unsupported"):
+	if code.ends_with("_unsupported") or code == "resource.binary_compressed":
 		return 3
 	if code == "scenario.variable_missing" or code == "scenario.argument_invalid" or code == "scenario.malformed" or code == "scenario.action_unknown":
 		return 2
