@@ -4456,6 +4456,10 @@ func _norm(value):
 		return {"object": str(value.get_class())}
 	if t == TYPE_CALLABLE:
 		return {"callable": {"method": str(value.get_method()), "valid": value.is_valid()}}
+	if t == TYPE_SIGNAL:
+		var signal_object = value.get_object()
+		var signal_valid = signal_object != null and is_instance_valid(signal_object) and str(value.get_name()) != ""
+		return {"signal": {"name": str(value.get_name()), "valid": signal_valid}}
 	return value
 
 

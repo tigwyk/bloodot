@@ -20,6 +20,7 @@ priv enum Expr {
     Call { callee: Box<Expr>, args: Vec<Expr>, span: Span },
     Member { object: Box<Expr>, property: str, span: Span },
     Index { object: Box<Expr>, index: Box<Expr>, span: Span },
+    Lambda { params: Vec<ParamDecl>, return_type: Option<str>, body: Vec<Stmt>, span: Span },
     ArrayLit { items: Vec<Expr>, span: Span },
     DictLit { keys: Vec<Expr>, values: Vec<Expr>, span: Span },
     SuperRef { span: Span },
@@ -137,6 +138,12 @@ priv struct EnumDecl {
     span: Span,
 }
 
+priv struct SignalDecl {
+    name: str,
+    params: Vec<ParamDecl>,
+    span: Span,
+}
+
 priv struct ClassDecl {
     name: str,
     has_name: bool,
@@ -148,6 +155,7 @@ priv struct ClassDecl {
     fields: Vec<FieldDecl>,
     constants: Vec<ConstDecl>,
     enums: Vec<EnumDecl>,
+    signals: Vec<SignalDecl>,
     functions: Vec<FunctionDecl>,
     inner_classes: Vec<ClassDecl>,
     span: Span,
@@ -164,6 +172,7 @@ priv struct Parser {
     depth: u64,
     block_depth: u64,
     nodes: u64,
+    ended_multiline_suite: bool,
 }
 
 priv fn span_join(a: Span, b: Span) -> Span {
@@ -193,6 +202,7 @@ priv fn expr_span(e: view Expr) -> Span {
         .Call { span, .. } => span,
         .Member { span, .. } => span,
         .Index { span, .. } => span,
+        .Lambda { span, .. } => span,
         .ArrayLit { span, .. } => span,
         .DictLit { span, .. } => span,
         .SuperRef { span } => span,
@@ -291,7 +301,7 @@ priv fn is_keyword(text: str) -> bool {
 }
 
 priv fn unsupported_keyword(text: str) -> bool {
-    text == "signal" || text == "await" || text == "preload" || text == "yield"
+    text == "await" || text == "preload" || text == "yield"
         || text == "trait"
 }
 
@@ -321,6 +331,10 @@ priv fn unsupported_error(p: view Parser, span: Span, what: str) -> ScriptError 
 }
 
 priv fn expect_line_end(mut p: Parser, what: str) fails { ScriptError } {
+    if p.ended_multiline_suite {
+        p.ended_multiline_suite = false
+        return
+    }
     let current: Token = peek(p)
     if current.kind == .Newline {
         let _ = advance(mut p)
@@ -552,7 +566,8 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { ScriptError } {
                 let t: Token = advance(mut p)
                 Expr.SuperRef { span: t.span }
             } else if current.text == "func" {
-                fail unsupported_error(p, current.span, "lambda expression")
+                let lambda: Expr = parse_lambda(mut p)?
+                lambda
             } else if unsupported_keyword(current.text) {
                 fail unsupported_error(p, current.span, "'${current.text}'")
             } else if is_keyword(current.text) {
@@ -1086,6 +1101,7 @@ priv fn parse_suite(mut p: Parser, header: str) -> Vec<Stmt> fails { ScriptError
             stmts.push(parse_stmt(mut p)?)
         }
         leave_block(mut p)
+        p.ended_multiline_suite = true
         return stmts
     }
     // Single-line suite: one simple statement after the colon.
@@ -1311,6 +1327,113 @@ priv fn is_assign_op(text: str) -> bool {
         || text == "<<=" || text == ">>=" || text == "**="
 }
 
+priv fn parse_paren_params(mut p: Parser, kind: str) -> Vec<ParamDecl> fails { ScriptError } {
+    let params: Vec<ParamDecl> = Vec.new()
+    let mut_seen_default: bool = false
+    let mut_seen_rest: bool = false
+    if at_text(p, ")") {
+        return params
+    }
+    while true {
+        if mut_seen_rest {
+            fail syntax_error(p, peek(p).span, "Cannot have parameters after the rest parameter.")
+        }
+        let variadic: bool = at_text(p, "...")
+        if variadic {
+            if kind == "signal" {
+                fail syntax_error(p, peek(p).span, "Signal parameters cannot be variadic.")
+            }
+            let _ = advance(mut p)
+        }
+        let param: Token = expect_ident(mut p, "parameter name")?
+        let type_name: Option<str> = if at_text(p, ":") {
+            let _ = advance(mut p)
+            .Some(parse_type_annotation(mut p)?)
+        } else {
+            .None
+        }
+        let default: Option<Expr> = if !variadic && at_text(p, "=") {
+            if kind == "signal" {
+                fail syntax_error(p, peek(p).span, "Signal parameters cannot have a default value.")
+            }
+            let _ = advance(mut p)
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        if variadic {
+            mut_seen_rest = true
+        } else if default.is_some() {
+            mut_seen_default = true
+        } else if mut_seen_default {
+            fail syntax_error(
+                p,
+                param.span,
+                "Cannot have mandatory parameters after optional parameters.",
+            )
+        }
+        params.push(ParamDecl {
+            name: param.text.clone(),
+            type_name,
+            default,
+            variadic,
+            span: span_join(param.span, param.span),
+        })
+        if at_text(p, ",") {
+            let _ = advance(mut p)
+            if at_text(p, ")") {
+                break
+            }
+            continue
+        }
+        break
+    }
+    params
+}
+
+priv fn parse_lambda(mut p: Parser) -> Expr fails { ScriptError } {
+    let keyword: Token = advance(mut p)
+    expect_text(mut p, "(", "after 'func'")?
+    let params: Vec<ParamDecl> = parse_paren_params(mut p, "lambda")?
+    expect_text(mut p, ")", "to close parameter list")?
+    let return_type: Option<str> = if at_text(p, "->") {
+        let _ = advance(mut p)
+        .Some(parse_type_annotation(mut p)?)
+    } else {
+        .None
+    }
+    expect_text(mut p, ":", "after lambda header")?
+    let body: Vec<Stmt> = parse_suite(mut p, "lambda header")?
+    Expr.Lambda {
+        params,
+        return_type,
+        body,
+        span: keyword.span,
+    }
+}
+
+priv fn parse_signal_decl(
+    mut p: Parser,
+    annotations: Vec<Annotation>,
+) -> SignalDecl fails { ScriptError } {
+    let keyword: Token = advance(mut p)
+    let name_token: Token = expect_ident(mut p, "signal name")?
+    let params: Vec<ParamDecl> = Vec.new()
+    let mut_params: Vec<ParamDecl> = params
+    if at_text(p, "(") {
+        let _ = advance(mut p)
+        mut_params = parse_paren_params(mut p, "signal")?
+        expect_text(mut p, ")", "to close signal parameter list")?
+    }
+    let _ = annotations
+    expect_line_end(mut p, "signal declaration")?
+    SignalDecl {
+        name: name_token.text.clone(),
+        params: mut_params,
+        span: span_join(keyword.span, name_token.span),
+    }
+}
+
 priv fn parse_function(
     mut p: Parser,
     is_static: bool,
@@ -1320,59 +1443,7 @@ priv fn parse_function(
     let is_abstract: bool = annotation_named(annotations, "abstract")
     let name_token: Token = expect_ident(mut p, "function name")?
     expect_text(mut p, "(", "after function name")?
-    let params: Vec<ParamDecl> = Vec.new()
-    let seen_default: bool = false
-    let seen_rest: bool = false
-    if !at_text(p, ")") {
-        while true {
-            if seen_rest {
-                fail syntax_error(p, peek(p).span, "Cannot have parameters after the rest parameter.")
-            }
-            let variadic: bool = at_text(p, "...")
-            if variadic {
-                let _ = advance(mut p)
-            }
-            let param: Token = expect_ident(mut p, "parameter name")?
-            let type_name: Option<str> = if at_text(p, ":") {
-                let _ = advance(mut p)
-                .Some(parse_type_annotation(mut p)?)
-            } else {
-                .None
-            }
-            let default: Option<Expr> = if !variadic && at_text(p, "=") {
-                let _ = advance(mut p)
-                .Some(parse_expr(mut p)?)
-            } else {
-                .None
-            }
-            if variadic {
-                seen_rest = true
-            } else if default.is_some() {
-                seen_default = true
-            } else if seen_default {
-                fail syntax_error(
-                    p,
-                    param.span,
-                    "Cannot have mandatory parameters after optional parameters.",
-                )
-            }
-            params.push(ParamDecl {
-                name: param.text.clone(),
-                type_name,
-                default,
-                variadic,
-                span: span_join(param.span, param.span),
-            })
-            if at_text(p, ",") {
-                let _ = advance(mut p)
-                if at_text(p, ")") {
-                    break
-                }
-                continue
-            }
-            break
-        }
-    }
+    let params: Vec<ParamDecl> = parse_paren_params(mut p, "func")?
     expect_text(mut p, ")", "to close parameter list")?
     let return_type: Option<str> = if at_text(p, "->") {
         let arrow: Token = advance(mut p)
@@ -1787,6 +1858,11 @@ priv fn parse_class_member_into(
         c.fields.push(field)
         return
     }
+    if current.text == "signal" {
+        let signal_decl: SignalDecl = parse_signal_decl(mut p, annotations)?
+        c.signals.push(signal_decl)
+        return
+    }
     if current.text == "const" {
         let constant: ConstDecl = parse_const_decl(mut p, annotations)?
         c.constants.push(constant)
@@ -1865,6 +1941,7 @@ priv fn parse_inner_class(
         fields: Vec.new(),
         constants: Vec.new(),
         enums: Vec.new(),
+        signals: Vec.new(),
         functions: Vec.new(),
         inner_classes: Vec.new(),
         span: keyword.span,
@@ -1913,6 +1990,7 @@ priv fn parse_tokens(path: str, tokens: Vec<Token>) -> ScriptAst fails { ScriptE
         depth: 0u64,
         block_depth: 0u64,
         nodes: 0u64,
+        ended_multiline_suite: false,
     }
     let root: ClassDecl = ClassDecl {
         name: "",
@@ -1925,6 +2003,7 @@ priv fn parse_tokens(path: str, tokens: Vec<Token>) -> ScriptAst fails { ScriptE
         fields: Vec.new(),
         constants: Vec.new(),
         enums: Vec.new(),
+        signals: Vec.new(),
         functions: Vec.new(),
         inner_classes: Vec.new(),
         span: Span.point(1u64, 1u64),

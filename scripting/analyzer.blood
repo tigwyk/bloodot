@@ -97,6 +97,7 @@ priv struct AnalyzeCtx {
     static_types: Vec<FieldTypeInfo>,
     const_names: Vec<str>,
     enum_names: Vec<str>,
+    signal_names: Vec<str>,
     function_names: Vec<str>,
     functions: Vec<FunctionSig>,
     base_functions: Vec<FunctionSig>,
@@ -416,7 +417,7 @@ priv fn eval_const_expr(expr: view Expr, consts: view Vec<NamedConst>) -> Option
         },
         .Call { .. } | .SelfRef { .. } | .SuperRef { .. } | .StringNameLit { .. }
             | .NodePathLit { .. } | .Index { .. } | .ArrayLit { .. }
-            | .DictLit { .. } => .None,
+            | .DictLit { .. } | .Lambda { .. } => .None,
     }
 }
 
@@ -440,7 +441,8 @@ priv fn const_type_matches(value: view ConstValue, type_name: str) -> bool {
 }
 
 priv fn is_builtin_type_name(name: str) -> bool {
-    name == "Variant" || bloodot.core.extension_api_builtin_exists(name)
+    name == "Variant" || name == "Callable" || name == "Signal"
+        || bloodot.core.extension_api_builtin_exists(name)
 }
 
 priv fn type_annotation_base(type_name: str) -> str {
@@ -899,6 +901,9 @@ priv fn is_node_derived(base: str) -> bool {
 }
 
 priv fn global_call_return_type(name: str) -> Option<str> {
+    if name == "Callable" || name == "Signal" {
+        return .Some(name.clone())
+    }
     if name == "print" || name == "assert" {
         return .Some("void")
     }
@@ -1047,6 +1052,54 @@ priv fn builtin_member_type(object_type: str, property: str) -> Option<str> {
 
 priv fn builtin_call_return_type(object_type: str, method: str) -> Option<str> {
     let base: str = type_annotation_base(object_type)
+    if base == "Callable" {
+        if method == "bind" || method == "bindv" || method == "unbind" {
+            return .Some("Callable")
+        }
+        if method == "get_method" {
+            return .Some("StringName")
+        }
+        if method == "get_object" {
+            return .Some("Object")
+        }
+        if method == "get_object_id" || method == "get_bound_arguments_count"
+            || method == "get_unbound_arguments_count" || method == "get_argument_count"
+            || method == "hash"
+        {
+            return .Some("int")
+        }
+        if method == "get_bound_arguments" {
+            return .Some("Array")
+        }
+        if method == "is_valid" || method == "is_null" || method == "is_custom"
+            || method == "is_standard"
+        {
+            return .Some("bool")
+        }
+        if method == "call_deferred" {
+            return .Some("void")
+        }
+    }
+    if base == "Signal" {
+        if method == "connect" || method == "get_object_id" {
+            return .Some("int")
+        }
+        if method == "get_name" {
+            return .Some("StringName")
+        }
+        if method == "get_object" {
+            return .Some("Object")
+        }
+        if method == "get_connections" {
+            return .Some("Array")
+        }
+        if method == "has_connections" || method == "is_connected" || method == "is_null" {
+            return .Some("bool")
+        }
+        if method == "disconnect" || method == "emit" {
+            return .Some("void")
+        }
+    }
     if base == "String" || base == "StringName" {
         if method == "length" || method == "size" || method == "count" {
             return .Some("int")
@@ -1663,6 +1716,12 @@ priv fn check_expr(
                 }
                 return field_type_of(ctx.field_types, ident_name)
             }
+            if in_names(ctx.signal_names, ident_name) {
+                return .Some("Signal")
+            }
+            if find_function_sig(ctx.functions, ident_name) is .Some(_) {
+                return .Some("Callable")
+            }
             if class_name_known(ctx, ident_name) {
                 return .None
             }
@@ -1757,6 +1816,95 @@ priv fn check_expr(
             span,
             false,
         )?,
+        .Lambda { params, return_type, body, .. } => {
+            let lambda_ctx: AnalyzeCtx = function_variant(
+                ctx,
+                ctx.function.clone(),
+                ctx.is_static_func,
+            )
+            let mut_lambda_locals: Vec<LocalInfo> = locals.to_owned()
+            let seen_params: Vec<str> = Vec.new()
+            for param in params {
+                if in_names(seen_params, param.name) {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        param.span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Parameter with name \"${param.name}\" was already declared for this function.",
+                        .Project,
+                    )
+                }
+                seen_params.push(param.name.clone())
+                let resolved_type: Option<str> = match param.type_name {
+                    .Some(pt) => {
+                        validate_type_name(lambda_ctx, pt, param.span, false)?
+                        .Some(pt.clone())
+                    },
+                    .None => .None,
+                }
+                match param.default {
+                    .Some(default_expr) => {
+                        let default_type: Option<str> = check_expr(ctx, locals, default_expr)?
+                        match resolved_type {
+                            .Some(pt) => match default_type {
+                                .Some(dt) => if !types_compatible(ctx, dt, pt) {
+                                    fail analyze_error(
+                                        ctx.path.clone(),
+                                        param.span,
+                                        ctx.function.clone(),
+                                        "script.analyze_error",
+                                        "Cannot assign a value of type $dt to parameter \"${param.name}\" with specified type $pt.",
+                                        .Project,
+                                    )
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                        match resolved_type {
+                            .Some(pt) => check_typed_literal(ctx, locals, default_expr, pt)?,
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                mut_lambda_locals.push(LocalInfo {
+                    name: param.name.clone(),
+                    is_const: false,
+                    type_name: resolved_type,
+                })
+            }
+            match return_type {
+                .Some(rt) => validate_type_name(lambda_ctx, rt, expr_span(expr), true)?,
+                .None => (),
+            }
+            let mut_lambda_types: Vec<LocalTypeInfo> = Vec.new()
+            check_stmt_list(
+                lambda_ctx,
+                mut mut_lambda_locals,
+                mut mut_lambda_types,
+                body.clone(),
+                0u64,
+                return_type.clone(),
+            )?
+            match return_type {
+                .Some(rt) => if rt != "void" && rt.len() > 0u64 {
+                    if !stmt_list_always_returns(body.view_of()) {
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            expr_span(expr),
+                            ctx.function.clone(),
+                            "script.analyze_error",
+                            "Not all code paths return a value.",
+                            .Project,
+                        )
+                    }
+                },
+                .None => (),
+            }
+            .Some("Callable")
+        },
         .Member { object, property, .. } => {
             match object.view() {
                 .SuperRef { span } => {
@@ -1793,6 +1941,12 @@ priv fn check_expr(
                             .Some(t) => return .Some(t.clone()),
                             .None => (),
                         }
+                        if bloodot.core.classdb_has_method(base, property) {
+                            return .Some("Callable")
+                        }
+                        if bloodot.core.classdb_find_signal(base, property) is .Some(_) {
+                            return .Some("Signal")
+                        }
                     }
                 },
                 .None => (),
@@ -1817,6 +1971,18 @@ priv fn check_expr(
                     }
                     if in_names(ctx.const_names, property) {
                         return field_type_of(ctx.field_types, property)
+                    }
+                    if in_names(ctx.signal_names, property) {
+                        return .Some("Signal")
+                    }
+                    if find_function_sig(ctx.functions, property) is .Some(_) {
+                        return .Some("Callable")
+                    }
+                    if bloodot.core.classdb_has_method(ctx.base_class, property) {
+                        return .Some("Callable")
+                    }
+                    if bloodot.core.classdb_find_signal(ctx.base_class, property) is .Some(_) {
+                        return .Some("Signal")
                     }
                 },
                 _ => (),
@@ -2468,6 +2634,7 @@ priv fn evaluate_enums_and_constants(
                             static_types: ctx.static_types.clone(),
                             const_names: enum_const_names,
                             enum_names: ctx.enum_names.clone(),
+                            signal_names: ctx.signal_names.clone(),
                             function_names: ctx.function_names.clone(),
                             functions: ctx.functions.clone(),
                             base_functions: ctx.base_functions.clone(),
@@ -3096,6 +3263,7 @@ pub struct AnalyzerResult {
     priv static_vars: Vec<StaticVarMeta>,
     priv properties: Vec<PropertyMeta>,
     priv methods: Vec<MethodMeta>,
+    priv signals_meta: Vec<SignalMeta>,
     priv constants_meta: Vec<ConstantMeta>,
     priv enums_meta: Vec<EnumMeta>,
     priv abstract_methods: Vec<str>,
@@ -3208,6 +3376,7 @@ priv fn static_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
         static_types: ctx.static_types.clone(),
         const_names: ctx.const_names.clone(),
         enum_names: ctx.enum_names.clone(),
+        signal_names: ctx.signal_names.clone(),
         function_names: ctx.function_names.clone(),
         functions: ctx.functions.clone(),
         base_functions: ctx.base_functions.clone(),
@@ -3235,6 +3404,7 @@ priv fn function_variant(
         static_types: ctx.static_types.clone(),
         const_names: ctx.const_names.clone(),
         enum_names: ctx.enum_names.clone(),
+        signal_names: ctx.signal_names.clone(),
         function_names: ctx.function_names.clone(),
         functions: ctx.functions.clone(),
         base_functions: ctx.base_functions.clone(),
@@ -3263,6 +3433,7 @@ priv fn analyze_class(
     let base_static_vars: Vec<StaticVarMeta> = Vec.new()
     let base_consts: Vec<NamedConst> = Vec.new()
     let base_const_names: Vec<str> = Vec.new()
+    let base_signal_names: Vec<str> = Vec.new()
     let base_enums: Vec<EnumInfo> = Vec.new()
     let base_enum_names: Vec<str> = Vec.new()
     let abstract_methods: Vec<str> = Vec.new()
@@ -3332,6 +3503,9 @@ priv fn analyze_class(
                     base_functions.push(function_sig_from_compiled(compiled))
                 }
                 fni += 1u64
+            }
+            for base_signal in base_class.meta.signals {
+                base_signal_names.push(base_signal.name.clone())
             }
             abstract_methods = unresolved_abstracts(base_class.functions)
             if base_class.meta.name.len() > 0u64 {
@@ -3405,6 +3579,24 @@ priv fn analyze_class(
             owner_depth: own_depth,
             span: func.span,
         })
+    }
+    let own_signal_names: Vec<str> = Vec.new()
+    let signal_names: Vec<str> = base_signal_names.clone()
+    for sig_decl in ast.signals {
+        if in_names(own_signal_names, sig_decl.name.clone())
+            || in_names(base_signal_names, sig_decl.name.clone())
+        {
+            fail analyze_error(
+                path,
+                sig_decl.span,
+                "",
+                "script.analyze_error",
+                "Signal with name \"${sig_decl.name}\" was already declared.",
+                .Project,
+            )
+        }
+        own_signal_names.push(sig_decl.name.clone())
+        signal_names.push(sig_decl.name.clone())
     }
     let field_names: Vec<str> = base_field_names.clone()
     let static_names: Vec<str> = base_static_names.clone()
@@ -3491,11 +3683,45 @@ priv fn analyze_class(
         static_types: Vec.new(),
         const_names: base_const_names.clone(),
         enum_names,
+        signal_names: signal_names.clone(),
         function_names,
         functions: all_functions,
         base_functions: base_functions.clone(),
         consts: base_consts.clone(),
         known_classes: known,
+    }
+    let signals_meta: Vec<SignalMeta> = Vec.new()
+    for sig_decl in ast.signals {
+        let meta_params: Vec<str> = Vec.new()
+        let meta_param_types: Vec<str> = Vec.new()
+        let seen_signal_params: Vec<str> = Vec.new()
+        for param in sig_decl.params {
+            if in_names(seen_signal_params, param.name.clone()) {
+                fail analyze_error(
+                    path,
+                    param.span,
+                    "",
+                    "script.analyze_error",
+                    "Parameter with name \"${param.name}\" was already declared for this signal.",
+                    .Project,
+                )
+            }
+            seen_signal_params.push(param.name.clone())
+            let type_text: str = match param.type_name {
+                .Some(pt) => {
+                    validate_type_name(ctx, pt, param.span, false)?
+                    pt.clone()
+                },
+                .None => "",
+            }
+            meta_params.push(param.name.clone())
+            meta_param_types.push(type_text)
+        }
+        signals_meta.push(SignalMeta {
+            name: sig_decl.name.clone(),
+            params: meta_params,
+            param_types: meta_param_types,
+        })
     }
     evaluate_enums_and_constants(ast, path, mut analysis, mut ctx)?
 
@@ -3998,6 +4224,7 @@ priv fn analyze_class(
         static_vars: own_static_vars,
         properties,
         methods: methods_meta,
+        signals_meta,
         constants_meta,
         enums_meta,
         abstract_methods,

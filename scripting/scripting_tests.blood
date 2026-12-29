@@ -10,6 +10,8 @@ priv struct FakeHost {
     statics: Map<str, bloodot.core.Variant>,
     static_ready: Map<str, bool>,
     next_object_id: u64,
+    deferred_callables: Vec<u64>,
+    deferred_arguments: Vec<Vec<bloodot.core.Variant>>,
 }
 
 priv fn fake_host() -> FakeHost {
@@ -23,6 +25,8 @@ priv fn fake_host() -> FakeHost {
         statics: Map.new(),
         static_ready: Map.new(),
         next_object_id: 1000u64,
+        deferred_callables: Vec.new(),
+        deferred_arguments: Vec.new(),
     }
 }
 
@@ -505,8 +509,384 @@ impl ScriptHost for FakeHost {
         match value {
             .Object { id } => h.store.object_is_valid(id),
             .Callable { id } => h.store.callable_is_valid(id),
+            .Signal { id } => h.store.signal_is_valid(id),
             _ => false,
         }
+    }
+
+    fn member_value(
+        mut h: Self,
+        target: bloodot.core.Variant,
+        property: str,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        let .Object { id } = target.clone() else {
+            return h.get_property(target, property)?
+        }
+        if h.store.object_is_valid(id) {
+            if h.store.object_has_signal(id, property.clone()) {
+                let signal_name: bloodot.core.StringName = h.store.intern_name(
+                    bloodot.core.GodotString.from_str(property.clone()),
+                )
+                return h.store.signal_new(id, signal_name)
+            }
+            if h.store.object_has_script_method(id, property.clone()) {
+                let method_name: bloodot.core.StringName = h.store.intern_name(
+                    bloodot.core.GodotString.from_str(property.clone()),
+                )
+                return h.store.callable_new(id, method_name)
+            }
+            match h.store.object_class_name(id) {
+                .Some(class_name) => {
+                    if bloodot.core.classdb_has_method(class_name, property.clone()) {
+                        let method_name: bloodot.core.StringName = h.store.intern_name(
+                            bloodot.core.GodotString.from_str(property.clone()),
+                        )
+                        return h.store.callable_new(id, method_name)
+                    }
+                },
+                .None => (),
+            }
+        }
+        h.get_property(target, property)?
+    }
+
+    fn string_name_text(mut h: Self, name: bloodot.core.StringName) -> str {
+        bloodot.core.GodotString.to_str_lossy(h.store.string_name_text(name))
+    }
+
+    fn callable_view(
+        mut h: Self,
+        id: u64,
+    ) -> Option<bloodot.scripting.CallableView> {
+        let .Some(object) = h.store.callable_object(id) else {
+            return .None
+        }
+        let method: bloodot.core.StringName = match h.store.callable_method(id) {
+            .Some(value) => value,
+            .None => bloodot.core.StringName.empty(),
+        }
+        let bound: Vec<bloodot.core.Variant> = match h.store.callable_bound_arguments(id) {
+            .Some(items) => items,
+            .None => Vec.new(),
+        }
+        let unbound: u64 = match h.store.callable_unbound_count(id) {
+            .Some(count) => count,
+            .None => 0u64,
+        }
+        let captures: Vec<bloodot.core.Variant> = match h.store.callable_captures(id) {
+            .Some(items) => items,
+            .None => Vec.new(),
+        }
+        .Some(bloodot.scripting.CallableView {
+            object,
+            method,
+            bound,
+            unbound,
+            custom_kind: if h.store.callable_is_custom(id) { 1u8 } else { 0u8 },
+            script_kind: h.store.callable_script_kind(id),
+            script_id: 0u64,
+            script_module: h.store.callable_script_module(id),
+            script_module_path: h.store.callable_script_module_path(id),
+            script_class: h.store.callable_script_class(id),
+            script_function: h.store.callable_script_function(id),
+            script_receiver: h.store.callable_script_receiver(id),
+            captures,
+            is_valid: h.store.callable_is_valid(id),
+            is_custom: h.store.callable_is_custom(id),
+            is_standard: h.store.callable_is_standard(id),
+            is_null: h.store.callable_is_null(id),
+        })
+    }
+
+    fn callable_bind(
+        mut h: Self,
+        id: u64,
+        args: Vec<bloodot.core.Variant>,
+    ) -> Option<bloodot.core.Variant> {
+        h.store.callable_bind(id, args)
+    }
+
+    fn callable_unbind(
+        mut h: Self,
+        id: u64,
+        count: u64,
+    ) -> Option<bloodot.core.Variant> {
+        h.store.callable_unbind(id, count)
+    }
+
+    fn callable_apply_args(
+        mut h: Self,
+        id: u64,
+        args: Vec<bloodot.core.Variant>,
+    ) -> Option<Vec<bloodot.core.Variant>> {
+        h.store.callable_apply_args(id, args)
+    }
+
+    fn callable_make_empty(mut h: Self) -> bloodot.core.Variant {
+        h.store.callable_new(0u64, bloodot.core.StringName.empty())
+    }
+
+    fn callable_make_from_object(
+        mut h: Self,
+        target: bloodot.core.Variant,
+        method: str,
+    ) -> Option<bloodot.core.Variant> {
+        let method_name: bloodot.core.StringName = h.store.intern_name(
+            bloodot.core.GodotString.from_str(method),
+        )
+        match target {
+            .Object { id } => {
+                if !h.store.object_is_valid(id) {
+                    return .None
+                }
+                .Some(h.store.callable_new(id, method_name))
+            },
+            .Null => .Some(h.store.callable_new(0u64, method_name)),
+            _ => .None,
+        }
+    }
+
+    fn callable_queue_deferred(
+        mut h: Self,
+        id: u64,
+        args: Vec<bloodot.core.Variant>,
+    ) {
+        h.deferred_callables.push(id)
+        h.deferred_arguments.push(args.clone())
+    }
+
+    fn make_lambda_callable(
+        mut h: Self,
+        path: str,
+        class_index: u64,
+        function_index: u64,
+        receiver: bloodot.core.Variant,
+        captures: Vec<bloodot.core.Variant>,
+    ) -> bloodot.core.Variant {
+        let module_object: u64 = h.store.object_new("GDScript", false)
+        let method_name: bloodot.core.StringName = h.store.intern_name(
+            bloodot.core.GodotString.from_str("<anonymous lambda>"),
+        )
+        let receiver_id: u64 = match receiver {
+            .Object { id } => id,
+            _ => 0u64,
+        }
+        h.store.callable_new_script_lambda(
+            module_object,
+            method_name,
+            0u64,
+            path,
+            class_index,
+            function_index,
+            receiver_id,
+            captures,
+        )
+    }
+
+    fn make_constructor_callable(
+        mut h: Self,
+        path: str,
+        class_index: u64,
+    ) -> bloodot.core.Variant {
+        let module_object: u64 = h.store.object_new("GDScript", false)
+        let method_name: bloodot.core.StringName = h.store.intern_name(
+            bloodot.core.GodotString.from_str("new"),
+        )
+        h.store.callable_new_script_constructor(
+            module_object,
+            method_name,
+            0u64,
+            path,
+            class_index,
+        )
+    }
+
+    fn make_method_callable(
+        mut h: Self,
+        target: bloodot.core.Variant,
+        method: str,
+    ) -> Option<bloodot.core.Variant> {
+        let .Object { id } = target else {
+            return .None
+        }
+        if !h.store.object_is_valid(id) {
+            return .None
+        }
+        let mut_exists: bool = h.store.object_has_script_method(id, method.clone())
+        match h.store.object_class_name(id) {
+            .Some(class_name) => {
+                if bloodot.core.classdb_has_method(class_name, method.clone()) {
+                    mut_exists = true
+                }
+            },
+            .None => (),
+        }
+        if !mut_exists {
+            return .None
+        }
+        let method_name: bloodot.core.StringName = h.store.intern_name(
+            bloodot.core.GodotString.from_str(method),
+        )
+        .Some(h.store.callable_new(id, method_name))
+    }
+
+    fn make_signal_value(
+        mut h: Self,
+        target: bloodot.core.Variant,
+        signal: str,
+    ) -> Option<bloodot.core.Variant> {
+        let .Object { id } = target else {
+            return .None
+        }
+        if !h.store.object_is_valid(id) {
+            return .None
+        }
+        if !h.store.object_has_signal(id, signal.clone()) {
+            return .None
+        }
+        let signal_name: bloodot.core.StringName = h.store.intern_name(
+            bloodot.core.GodotString.from_str(signal),
+        )
+        .Some(h.store.signal_new(id, signal_name))
+    }
+
+    fn signal_view(
+        mut h: Self,
+        id: u64,
+    ) -> Option<bloodot.scripting.SignalView> {
+        let .Some(object) = h.store.signal_object(id) else {
+            return .None
+        }
+        let name: bloodot.core.StringName = match h.store.signal_name(id) {
+            .Some(value) => value,
+            .None => bloodot.core.StringName.empty(),
+        }
+        .Some(bloodot.scripting.SignalView {
+            object,
+            name,
+            is_null: h.store.signal_is_null(id),
+            is_valid: h.store.signal_is_valid(id),
+        })
+    }
+
+    fn signal_make_empty(mut h: Self) -> bloodot.core.Variant {
+        h.store.signal_new(0u64, bloodot.core.StringName.empty())
+    }
+
+    fn signal_make_from_object(
+        mut h: Self,
+        target: bloodot.core.Variant,
+        name: str,
+    ) -> Option<bloodot.core.Variant> {
+        let signal_name: bloodot.core.StringName = h.store.intern_name(
+            bloodot.core.GodotString.from_str(name),
+        )
+        match target {
+            .Object { id } => {
+                if !h.store.object_is_valid(id) {
+                    return .None
+                }
+                .Some(h.store.signal_new(id, signal_name))
+            },
+            .Null => .Some(h.store.signal_new(0u64, signal_name)),
+            _ => .None,
+        }
+    }
+
+    fn signal_store_connect(
+        mut h: Self,
+        object: u64,
+        signal: str,
+        callable_id: u64,
+        flags: i64,
+    ) -> i64 {
+        h.store.object_connect(object, signal, callable_id, flags)
+    }
+
+    fn signal_store_disconnect(
+        mut h: Self,
+        object: u64,
+        signal: str,
+        callable_id: u64,
+    ) -> bool {
+        h.store.object_disconnect(object, signal, callable_id)
+    }
+
+    fn signal_store_is_connected(
+        mut h: Self,
+        object: u64,
+        signal: str,
+        callable_id: u64,
+    ) -> bool {
+        h.store.object_is_connected(object, signal, callable_id)
+    }
+
+    fn signal_store_has_connections(mut h: Self, object: u64, signal: str) -> bool {
+        h.store.object_has_connections(object, signal)
+    }
+
+    fn signal_store_has_signal(mut h: Self, object: u64, signal: str) -> bool {
+        h.store.object_has_signal(object, signal)
+    }
+
+    fn signal_store_has_slot(mut h: Self, object: u64, signal: str) -> bool {
+        h.store.object_has_signal_slot(object, signal)
+    }
+
+    fn signal_store_connections(
+        mut h: Self,
+        object: u64,
+        signal: str,
+    ) -> Vec<bloodot.scripting.ScriptSignalConnection> {
+        let out: Vec<bloodot.scripting.ScriptSignalConnection> = Vec.new()
+        let conns: Vec<bloodot.core.ObjectConnection> = h.store.object_signal_connections(
+            object,
+            signal,
+        )
+        for conn in conns {
+            out.push(bloodot.scripting.ScriptSignalConnection {
+                callable: conn.callable,
+                flags: conn.flags,
+            })
+        }
+        out
+    }
+
+    fn invoke_external_callable(
+        mut h: Self,
+        callable_id: u64,
+        applied_args: Vec<bloodot.core.Variant>,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        let _ = callable_id
+        let _ = applied_args
+        fail bloodot.core.Fault.new(
+            "script.external_unavailable",
+            "external callable invocation is not available in the scripting test host",
+            .Unsupported,
+        )
+    }
+
+    fn has_external_script_object(
+        mut h: Self,
+        target: bloodot.core.Variant,
+    ) -> bool {
+        let _ = target
+        false
+    }
+
+    fn register_script_object(
+        mut h: Self,
+        object: bloodot.core.Variant,
+        path: str,
+        class_index: u64,
+    ) {
+        let _ = object
+        let _ = path
+        let _ = class_index
+    }
+
+    fn object_class_name(mut h: Self, object: u64) -> Option<str> {
+        h.store.object_class_name(object)
     }
 
     fn static_initialized(mut h: Self, key: str) -> bool {

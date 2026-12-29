@@ -70,6 +70,8 @@ pub const OP_LOAD_BUILTIN_CONST: u8 = 65u8;
 pub const OP_LOAD_GLOBAL_CONST: u8 = 66u8;
 pub const OP_CALL_BUILTIN_STATIC: u8 = 67u8;
 pub const OP_SET_MEMBER_VALUE: u8 = 68u8;
+pub const OP_MAKE_LAMBDA: u8 = 69u8;
+pub const OP_MAKE_CONSTRUCTOR: u8 = 70u8;
 
 /// One compiled VM instruction with its source position.
 pub struct Instr {
@@ -165,6 +167,12 @@ pub struct StaticInitUnit {
     pub init_function_index: i64,
 }
 
+pub struct SignalMeta {
+    pub name: str,
+    pub params: Vec<str>,
+    pub param_types: Vec<str>,
+}
+
 pub struct ClassMeta {
     pub name: str,
     pub path: str,
@@ -177,7 +185,7 @@ pub struct ClassMeta {
     pub annotations: Vec<AnnotationMeta>,
     pub methods: Vec<MethodMeta>,
     pub properties: Vec<PropertyMeta>,
-    pub signals: Vec<str>,
+    pub signals: Vec<SignalMeta>,
     pub constants: Vec<ConstantMeta>,
     pub enums: Vec<EnumMeta>,
     pub inner_classes: Vec<str>,
@@ -198,6 +206,8 @@ pub struct CompiledFunction {
     pub local_count: u64,
     pub code: Vec<Instr>,
     pub span: Span,
+    pub is_lambda: bool,
+    pub capture_names: Vec<str>,
 }
 
 /// One compiled class with its inheritance chain flattened in deterministic base-to-derived order.
@@ -294,6 +304,7 @@ pub fn ScriptModule.inner_class_meta(module: view ScriptModule, key: str) -> Opt
 priv struct Emitter {
     code: Vec<Instr>,
     max_locals: u64,
+    lambdas: Vec<CompiledFunction>,
 }
 
 priv struct LoopCtx {
@@ -842,6 +853,53 @@ priv fn compile_expr(
         .StringNameLit { value, span } => emit(mut e, OP_MAKE_STRING_NAME, span, 0, 0.0, false, value),
         .NodePathLit { value, span } => emit(mut e, OP_MAKE_NODE_PATH, span, 0, 0.0, false, value),
         .SelfRef { span } => emit(mut e, OP_LOAD_SELF, span, 0, 0.0, false, ""),
+        .Lambda { params, return_type, body, span } => {
+            let capture_names: Vec<str> = Vec.new()
+            for local_name in locals {
+                if !local_name.starts_with("$$") && !capture_names.contains(local_name.clone()) {
+                    capture_names.push(local_name.clone())
+                }
+            }
+            for capture_name in capture_names.clone() {
+                match locals_index(locals, capture_name.clone()) {
+                    .Some(slot) => emit(
+                        mut e,
+                        OP_LOAD_LOCAL,
+                        span,
+                        slot.to_i64(),
+                        0.0,
+                        false,
+                        "",
+                    ),
+                    .None => (),
+                }
+            }
+            let capture_count: u64 = capture_names.len()
+            let lambda_name: str = "@lambda_${analysis.compile_class_index}_${function}_${e.lambdas.len()}"
+            let compiled = compile_lambda_function(
+                params,
+                return_type.clone(),
+                body,
+                capture_names.clone(),
+                lambda_name.clone(),
+                span,
+                analysis,
+                path,
+                analysis.compile_owner_depth,
+            )?
+            e.lambdas.push(compiled.compiled)
+            for nested in compiled.lambdas.clone() {
+                e.lambdas.push(nested.clone())
+            }
+            emit_aux(
+                mut e,
+                OP_MAKE_LAMBDA,
+                span,
+                capture_count.to_i64(),
+                0,
+                lambda_name,
+            )
+        },
         .Ident { name, span } => match named_const_lookup(analysis, name) {
             .Some(value) => emit_const_value(mut e, value, span),
             .None => match locals_index(locals, name) {
@@ -1172,14 +1230,36 @@ priv fn compile_expr(
                             emit(mut e, OP_LOAD_STATIC, span, 0, 0.0, false, static_key)
                             resolved = true
                         },
-                        .None => fail compile_error(
-                            path,
-                            span,
-                            function,
-                            "script.compile_error",
-                            "unknown static member '$property' on class '${target.name}'",
-                            .Project,
-                        ),
+                        .None => if property == "new" {
+                            if target.is_abstract {
+                                fail compile_error(
+                                    path,
+                                    span,
+                                    function,
+                                    "script.analyze_error",
+                                    "Cannot construct abstract class \"${target.name}\".",
+                                    .Project,
+                                )
+                            }
+                            emit_aux(
+                                mut e,
+                                OP_MAKE_CONSTRUCTOR,
+                                span,
+                                target.index.to_i64(),
+                                0,
+                                target.key.clone(),
+                            )
+                            resolved = true
+                        } else {
+                            fail compile_error(
+                                path,
+                                span,
+                                function,
+                                "script.compile_error",
+                                "unknown static member '$property' on class '${target.name}'",
+                                .Project,
+                            )
+                        },
                     },
                     .None => (),
                 }
@@ -2319,13 +2399,155 @@ priv fn build_known_classes(refs: view Vec<ClassRefEntry>) -> Vec<KnownClass> {
     known
 }
 
+priv struct CompiledLambdaResult {
+    compiled: CompiledFunction,
+    lambdas: Vec<CompiledFunction>,
+}
+
+priv fn compile_lambda_function(
+    params: view Vec<ParamDecl>,
+    return_type: Option<str>,
+    body: view Vec<Stmt>,
+    capture_names: Vec<str>,
+    name: str,
+    span: Span,
+    analysis: view Analysis,
+    path: str,
+    owner_depth: u64,
+) -> CompiledLambdaResult fails { ScriptError } {
+    let param_names: Vec<str> = Vec.new()
+    let param_types: Vec<str> = Vec.new()
+    let required_params: u64 = 0u64
+    let variadic: bool = false
+    let params_owned: Vec<ParamDecl> = params.to_owned()
+    for param in params_owned.clone() {
+        param_names.push(param.name.clone())
+        match param.type_name {
+            .Some(pt) => param_types.push(pt.clone()),
+            .None => param_types.push(if param.variadic { "Array" } else { "" }),
+        }
+        if param.variadic {
+            variadic = true
+        } else if param.default.is_none() {
+            required_params += 1u64
+        }
+    }
+    let capture_count: u64 = capture_names.len()
+    let argc_slot: u64 = capture_count + param_names.len()
+    let body_owned: Vec<Stmt> = body.to_owned()
+    let locals: Vec<str> = Vec.new()
+    for capture_name in capture_names.clone() {
+        locals.push(capture_name.clone())
+    }
+    for param_name in param_names {
+        locals.push(param_name.clone())
+    }
+    locals.push("$$argc")
+    let emitter: Emitter = Emitter {
+        code: Vec.new(),
+        max_locals: locals.len(),
+        lambdas: Vec.new(),
+    }
+    let pi: u64 = 0u64
+    while pi < params_owned.len() {
+        match params_owned[pi].default {
+            .Some(expr) => {
+                emit(
+                    mut emitter,
+                    OP_LOAD_LOCAL,
+                    params_owned[pi].span,
+                    argc_slot.to_i64(),
+                    0.0,
+                    false,
+                    "",
+                )
+                emit(
+                    mut emitter,
+                    OP_PUSH_INT,
+                    params_owned[pi].span,
+                    pi.to_i64(),
+                    0.0,
+                    false,
+                    "",
+                )
+                emit(mut emitter, OP_LE, params_owned[pi].span, 0, 0.0, false, "")
+                let skip: u64 = emit_jump(
+                    mut emitter,
+                    OP_JUMP_IF_FALSE,
+                    params_owned[pi].span,
+                )
+                compile_expr(mut emitter, expr, mut locals, analysis, path, name)?
+                match params_owned[pi].type_name {
+                    .Some(pt) => emit_convert_assign(
+                        mut emitter,
+                        .Some(pt.clone()),
+                        params_owned[pi].span,
+                    ),
+                    .None => (),
+                }
+                emit(
+                    mut emitter,
+                    OP_STORE_LOCAL,
+                    params_owned[pi].span,
+                    capture_count.to_i64() + pi.to_i64(),
+                    0.0,
+                    false,
+                    "",
+                )
+                patch_jump(mut emitter, skip, emitter.code.len())
+            },
+            .None => (),
+        }
+        pi += 1u64
+    }
+    let loops: Vec<LoopCtx> = Vec.new()
+    for stmt in body_owned {
+        compile_stmt(
+            mut emitter,
+            stmt,
+            mut locals,
+            mut loops,
+            analysis,
+            path,
+            name,
+        )?
+    }
+    emit(mut emitter, OP_PUSH_NULL, span, 0, 0.0, false, "")
+    emit(mut emitter, OP_RETURN, span, 0, 0.0, false, "")
+    note_locals(mut emitter, locals)
+    let return_text: str = match return_type {
+        .Some(rt) => rt.clone(),
+        .None => "",
+    }
+    CompiledLambdaResult {
+        compiled: CompiledFunction {
+            name: name.clone(),
+            is_static: false,
+            is_abstract: false,
+            owner_depth,
+            params: param_names,
+            param_types,
+            required_params,
+            variadic,
+            return_type: return_text,
+            annotations: Vec.new(),
+            local_count: emitter.max_locals,
+            code: emitter.code.clone(),
+            span,
+            is_lambda: true,
+            capture_names: capture_names.clone(),
+        },
+        lambdas: emitter.lambdas.clone(),
+    }
+}
+
 priv fn compile_user_function(
     func: view FunctionDecl,
     annotations: Vec<AnnotationMeta>,
     analysis: view Analysis,
     path: str,
     owner_depth: u64,
-) -> CompiledFunction fails { ScriptError } {
+) -> CompiledLambdaResult fails { ScriptError } {
     let param_names: Vec<str> = Vec.new()
     let param_types: Vec<str> = Vec.new()
     let required_params: u64 = 0u64
@@ -2345,7 +2567,11 @@ priv fn compile_user_function(
     let argc_slot: u64 = param_names.len()
     let locals: Vec<str> = param_names.clone()
     locals.push("$$argc")
-    let emitter: Emitter = Emitter { code: Vec.new(), max_locals: param_names.len() + 1u64 }
+    let emitter: Emitter = Emitter {
+        code: Vec.new(),
+        max_locals: param_names.len() + 1u64,
+        lambdas: Vec.new(),
+    }
     if !func.is_abstract {
         let pi: u64 = 0u64
         while pi < func.params.len() {
@@ -2419,20 +2645,25 @@ priv fn compile_user_function(
         .Some(rt) => rt.clone(),
         .None => "",
     }
-    CompiledFunction {
-        name: func.name.clone(),
-        is_static: func.is_static,
-        is_abstract: func.is_abstract,
-        owner_depth,
-        params: param_names,
-        param_types,
-        required_params,
-        variadic,
-        return_type,
-        annotations: annotations.clone(),
-        local_count: emitter.max_locals,
-        code: emitter.code,
-        span: func.span,
+    CompiledLambdaResult {
+        compiled: CompiledFunction {
+            name: func.name.clone(),
+            is_static: func.is_static,
+            is_abstract: func.is_abstract,
+            owner_depth,
+            params: param_names,
+            param_types,
+            required_params,
+            variadic,
+            return_type,
+            annotations: annotations.clone(),
+            local_count: emitter.max_locals,
+            code: emitter.code.clone(),
+            span: func.span,
+            is_lambda: false,
+            capture_names: Vec.new(),
+        },
+        lambdas: emitter.lambdas.clone(),
     }
 }
 
@@ -2447,10 +2678,14 @@ priv fn compile_accessor_function(
     analysis: view Analysis,
     path: str,
     owner_depth: u64,
-) -> CompiledFunction fails { ScriptError } {
+) -> CompiledLambdaResult fails { ScriptError } {
     let locals: Vec<str> = params.clone()
     locals.push("$$argc")
-    let emitter: Emitter = Emitter { code: Vec.new(), max_locals: params.len() + 1u64 }
+    let emitter: Emitter = Emitter {
+        code: Vec.new(),
+        max_locals: params.len() + 1u64,
+        lambdas: Vec.new(),
+    }
     let loops: Vec<LoopCtx> = Vec.new()
     for stmt in body {
         compile_stmt(
@@ -2466,20 +2701,25 @@ priv fn compile_accessor_function(
     emit(mut emitter, OP_PUSH_NULL, span, 0, 0.0, false, "")
     emit(mut emitter, OP_RETURN, span, 0, 0.0, false, "")
     note_locals(mut emitter, locals)
-    CompiledFunction {
-        name: name.clone(),
-        is_static: false,
-        is_abstract: false,
-        owner_depth,
-        params: params.clone(),
-        param_types: param_types.clone(),
-        required_params,
-        variadic: false,
-        return_type: return_type.clone(),
-        annotations: Vec.new(),
-        local_count: emitter.max_locals,
-        code: emitter.code,
-        span,
+    CompiledLambdaResult {
+        compiled: CompiledFunction {
+            name: name.clone(),
+            is_static: false,
+            is_abstract: false,
+            owner_depth,
+            params: params.clone(),
+            param_types: param_types.clone(),
+            required_params,
+            variadic: false,
+            return_type: return_type.clone(),
+            annotations: Vec.new(),
+            local_count: emitter.max_locals,
+            code: emitter.code.clone(),
+            span,
+            is_lambda: false,
+            capture_names: Vec.new(),
+        },
+        lambdas: emitter.lambdas.clone(),
     }
 }
 
@@ -2540,6 +2780,8 @@ priv fn compile_class(
     let static_units: Vec<StaticInitUnit> = Vec.new()
     let constants: Vec<ConstantMeta> = Vec.new()
     let enums: Vec<EnumMeta> = Vec.new()
+    let signals: Vec<SignalMeta> = Vec.new()
+    let pending_lambdas: Vec<CompiledFunction> = Vec.new()
     match base {
         .Some(base_class) => {
             let fi: u64 = 0u64
@@ -2582,10 +2824,17 @@ priv fn compile_class(
                 enums.push(base_class.enums[ei].clone())
                 ei += 1u64
             }
+            for base_signal in base_class.meta.signals {
+                signals.push(base_signal.clone())
+            }
         },
         .None => (),
     }
-    let init_emitter: Emitter = Emitter { code: init_code, max_locals: 0u64 }
+    let init_emitter: Emitter = Emitter {
+        code: init_code,
+        max_locals: 0u64,
+        lambdas: Vec.new(),
+    }
     let no_locals: Vec<str> = Vec.new()
     for field in ast.fields {
         if field.is_static {
@@ -2698,7 +2947,7 @@ priv fn compile_class(
             Vec.new()
         }
         let func_index: u64 = functions.len()
-        let compiled: CompiledFunction = compile_user_function(
+        let compiled_result: CompiledLambdaResult = compile_user_function(
             ast.functions[mi],
             annotations,
             analysis,
@@ -2708,7 +2957,10 @@ priv fn compile_class(
         if ast.functions[mi].name == "_static_init" && ast.functions[mi].is_static {
             mut_static_init_index = func_index.to_i64()
         }
-        functions.push(compiled)
+        functions.push(compiled_result.compiled)
+        for pending in compiled_result.lambdas.clone() {
+            pending_lambdas.push(pending.clone())
+        }
         mi += 1u64
     }
     let afi: u64 = 0u64
@@ -2722,7 +2974,7 @@ priv fn compile_class(
             match field.getter {
                 .Some(getter) => {
                     let getter_name: str = "@get:${field.name}"
-                    let compiled: CompiledFunction = compile_accessor_function(
+                    let compiled_result: CompiledLambdaResult = compile_accessor_function(
                         getter_name,
                         Vec.new(),
                         Vec.new(),
@@ -2734,7 +2986,10 @@ priv fn compile_class(
                         path,
                         owner_depth,
                     )?
-                    functions.push(compiled)
+                    functions.push(compiled_result.compiled)
+                    for pending in compiled_result.lambdas.clone() {
+                        pending_lambdas.push(pending.clone())
+                    }
                 },
                 .None => (),
             }
@@ -2745,7 +3000,7 @@ priv fn compile_class(
                     params.push(setter.param_name.clone())
                     let param_types: Vec<str> = Vec.new()
                     param_types.push(field_type.clone())
-                    let compiled: CompiledFunction = compile_accessor_function(
+                    let compiled_result: CompiledLambdaResult = compile_accessor_function(
                         setter_name,
                         params,
                         param_types,
@@ -2757,7 +3012,10 @@ priv fn compile_class(
                         path,
                         owner_depth,
                     )?
-                    functions.push(compiled)
+                    functions.push(compiled_result.compiled)
+                    for pending in compiled_result.lambdas.clone() {
+                        pending_lambdas.push(pending.clone())
+                    }
                 },
                 .None => (),
             }
@@ -2784,8 +3042,17 @@ priv fn compile_class(
         enums.push(analyzed.enums_meta[own_en].clone())
         own_en += 1u64
     }
+    let own_sig: u64 = 0u64
+    while own_sig < analyzed.signals_meta.len() {
+        signals.push(analyzed.signals_meta[own_sig].clone())
+        own_sig += 1u64
+    }
     let class_owner_key: str = owner_key_for(path, key.clone())
-    let static_emitter: Emitter = Emitter { code: Vec.new(), max_locals: 0u64 }
+    let static_emitter: Emitter = Emitter {
+        code: Vec.new(),
+        max_locals: 0u64,
+        lambdas: Vec.new(),
+    }
     let no_static_locals: Vec<str> = Vec.new()
     for field in ast.fields {
         if field.is_static {
@@ -2819,6 +3086,9 @@ priv fn compile_class(
             )
         }
     }
+    for pending in static_emitter.lambdas.clone() {
+        pending_lambdas.push(pending.clone())
+    }
     if static_emitter.code.len() > 0u64 || mut_static_init_index >= 0i64 {
         static_units.push(StaticInitUnit {
             owner_key: class_owner_key,
@@ -2841,6 +3111,12 @@ priv fn compile_class(
         static_names.push(static_vars[sni].name.clone())
         sni += 1u64
     }
+    for pending in init_emitter.lambdas.clone() {
+        pending_lambdas.push(pending.clone())
+    }
+    for pending in pending_lambdas.clone() {
+        functions.push(pending.clone())
+    }
     let methods_meta: Vec<MethodMeta> = build_method_meta(functions)
     let meta: ClassMeta = ClassMeta {
         name: ast.name.clone(),
@@ -2854,7 +3130,7 @@ priv fn compile_class(
         annotations: analyzed.class_annotations.clone(),
         methods: methods_meta,
         properties: properties.clone(),
-        signals: Vec.new(),
+        signals: signals.clone(),
         constants: constants.clone(),
         enums: enums.clone(),
         inner_classes: inner_keys.clone(),
