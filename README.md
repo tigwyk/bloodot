@@ -1222,19 +1222,34 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   remaining case, and derives the fixture subset. The command requires a built Bloodot binary
   (`--bloodot <path>`) and regenerates (`--write`) or checks (`--check`) the manifest and derived
   fixture files.
-  The included/adapted subset is 119 cases (112 included verbatim, 7 adapted): the original 82
+  The included/adapted subset is 121 cases (114 included verbatim, 7 adapted): the original 82
   cases live in `fixtures/upstream-corpus` and `fixtures/upstream-warnings` across
   `upstream-parser`, `upstream-analyzer-features`, `upstream-analyzer-errors`,
-  `upstream-warnings`, and `upstream-runtime`; 37 additional verbatim cases whose upstream `.out`
+  `upstream-warnings`, and `upstream-runtime`; 39 additional verbatim cases whose upstream `.out`
   matched Bloodot's all-warnings attempt exactly live in `fixtures/upstream-triage` across
   `upstream-triage-parser-errors`, `upstream-triage-parser-features`,
   `upstream-triage-parser-warnings`, `upstream-triage-analyzer-features`,
-  `upstream-triage-analyzer-errors`, and `upstream-triage-runtime`. The remaining 591 excluded
-  entries are 397 concrete test-case mismatches (diagnostic/code/message/count parity, missing
+  `upstream-triage-analyzer-errors`, and `upstream-triage-runtime`. The remaining 589 excluded
+  entries are 395 concrete test-case mismatches (diagnostic/code/message/count parity, missing
   output or engine errors, unsupported native/utility/builtin surface, and deprecated
   compatibility), 42 `.notest.gd` helpers, 140 editor completion fixtures, and 12 LSP fixtures,
   each with the actual Bloodot attempt result and a specific owning follow-up instead of a
-  category blanket. Parser errors, parser/analyzer features, and runtime outputs are captured
+  category blanket.
+
+  **Known upstream corpus divergences** (589 excluded entries, by owning stage and concrete
+  failure kind): Stage 3 parser follow-up (141: 73 compile-ok parse-error mismatches, 47 parser
+  message mismatches, 21 parser-vs-analyzer phase mismatches); Stage 5 authoring completion
+  (140 editor completion fixtures); Stage 3 analyzer follow-up (136: 75 analyze-error
+  compile-ok mismatches, 33 expected failures that compiled, 25 analyzer message/line
+  mismatches, 2 inheritance-cycle mismatches, 1 analyzer error-count mismatch); Stage 3 warning
+  follow-up (58: 33 warning message mismatches, 23 unexpected warnings, 2 missing warnings);
+  `.notest.gd` helpers with no standalone `.out` (42); Stage 3 runtime follow-up (33: 19
+  unexpected runtime errors, 6 unsupported scenario actions, 4 output-text mismatches, 4
+  Bloodot execution failures); post-Stage 3 native surface (17: 8 unsupported builtin-surface
+  members, 6 unsupported native classes/members, 3 unsupported global utilities); Stage 5
+  authoring LSP (12 LSP fixtures); Stage 3 compiler follow-up (6 compile-error divergences);
+  deprecated compatibility (3); Stage 3 annotation follow-up (1 annotation-validation
+  divergence). Parser errors, parser/analyzer features, and runtime outputs are captured
   in-process through Godot's public `Logger`/`OS.add_logger` in `oracle_driver.gd`. Godot's
   template-debug Logger emits analyzer errors as parse-phase `script.parse_error` with column 0,
   normalizes parser annotation errors to `script.parse_error`, and does not emit analyzer
@@ -1449,12 +1464,12 @@ conformance/oracle/build_oracle.sh /path/to/godot-source-checkout   # optional r
 ```
 
 The upstream GDScript corpus manifest and derived fixture scripts can be regenerated or verified
-from a pinned Godot source checkout and a built Bloodot binary (default `/tmp/bloodot-17`, or
-pass `--bloodot <path>`):
+from a pinned Godot source checkout and a built Bloodot binary (default repo-relative
+`./bloodot`, or pass `--bloodot <path>`):
 
 ```sh
-python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot-17 --write
-python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot-17 --check
+python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot ./bloodot --write
+python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot ./bloodot --check
 ```
 
 `conformance/oracle/build_oracle.sh` reproduces the pinned render-capable oracle from an

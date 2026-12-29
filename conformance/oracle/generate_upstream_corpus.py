@@ -3,8 +3,8 @@
 manifest from the pinned Godot source checkout.
 
 Usage:
-  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot --write
-  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot /tmp/bloodot --check
+  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot ./bloodot --write
+  generate_upstream_corpus.py --godot-source /tmp/godot-pinned --bloodot ./bloodot --check
 
 Every upstream .gd corpus file is attempted through Bloodot's scenario compile/analyze/runtime
 path; cases whose output matches upstream .out verbatim are derived into fixture scenarios, and
@@ -1275,7 +1275,7 @@ def apply_adaptations(adaptations, corpus: pathlib.Path):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--godot-source", default="/tmp/godot-pinned")
-    parser.add_argument("--bloodot", default="/tmp/bloodot-17", help="Bloodot binary used to attempt every corpus file")
+    parser.add_argument("--bloodot", default="./bloodot", help="Bloodot binary used to attempt every corpus file")
     parser.add_argument("--out", default=MANIFEST_PATH)
     parser.add_argument("--write", action="store_true", help="write derived fixtures, scenarios, and manifest")
     parser.add_argument("--check", action="store_true", help="verify checked-in derived files and manifest")
@@ -1285,6 +1285,7 @@ def main() -> int:
     bloodot_path = pathlib.Path(args.bloodot)
     if not bloodot_path.is_file():
         raise RuntimeError(f"Bloodot binary not found at {bloodot_path}; pass --bloodot <path>")
+    bloodot_path = bloodot_path.resolve()
     manifest, files = build_manifest(godot_source, str(bloodot_path))
     manifest_text = json.dumps(manifest, indent=2) + "\n"
 
