@@ -60,6 +60,7 @@ priv enum Step {
     WatchSignal { target: Target, signal: str, name: str },
     CaptureFrame { name: str, target: str, target_var: Option<str> },
     CaptureAudio { name: str },
+    InjectInput { payload: std.json.Value },
 }
 
 priv struct Scenario {
@@ -149,6 +150,8 @@ priv struct Execution {
     viewport_targets: Vec<ViewportTarget>,
     viewport_texture_bindings: Vec<(u64, u64)>,
     root_window: u64,
+    input_state: bloodot.scene.InputState,
+    pending_input: Vec<bloodot.presentation.WindowEvent>,
 }
 
 priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -558,6 +561,8 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
             signal: required_str(step, "signal", action)?,
             name: required_str(step, "name", action)?,
         }
+    } else if action == "inject_input" {
+        .InjectInput { payload: step.clone() }
     } else if action == "capture_frame" {
         let name: str = required_str(step, "name", action)?
         validate_capture_name(name)?
@@ -2231,6 +2236,44 @@ priv fn root_window_session(
     session
 }
 
+priv fn build_input_state(settings: view bloodot.formats.ProjectSettings) -> bloodot.scene.InputState {
+    let actions: Vec<bloodot.scene.InputAction> = Vec.new()
+    let i: u64 = 0u64
+    while i < settings.input_actions.len() {
+        let action: view bloodot.formats.ProjectInputAction = settings.input_actions[i]
+        let bindings: Vec<bloodot.scene.InputBinding> = Vec.new()
+        let j: u64 = 0u64
+        while j < action.bindings.len() {
+            let binding: bloodot.formats.ProjectInputBinding = action.bindings[j]
+            let kind: bloodot.scene.InputBindingKind = match binding.kind {
+                .Key => bloodot.scene.InputBindingKind.Key {
+                    keycode: binding.keycode,
+                    physical_keycode: binding.physical_keycode,
+                    key_label: binding.key_label,
+                    location: binding.location,
+                },
+                .MouseButton => bloodot.scene.InputBindingKind.MouseButton {
+                    button: binding.button,
+                },
+                .MouseMotion => bloodot.scene.InputBindingKind.MouseMotion,
+            }
+            bindings.push(bloodot.scene.InputBinding {
+                device: binding.device,
+                modifiers: binding.modifiers,
+                kind,
+            })
+            j += 1u64
+        }
+        actions.push(bloodot.scene.InputAction {
+            name: action.name.clone(),
+            deadzone: action.deadzone,
+            bindings,
+        })
+        i += 1u64
+    }
+    bloodot.scene.InputState.new(actions)
+}
+
 /// Recomputes the root viewport config and canonical frame after a root Window.size change.
 priv fn refresh_root_viewport(mut state: Execution) fails { bloodot.core.Fault } {
     let .Some(index) = window_index(state, state.root_window) else {
@@ -3464,9 +3507,171 @@ priv fn install_scene_node(
     state.trace.push(node_added_events(state.tree.node_summaries()))
 }
 
+priv fn process_pending_input(mut state: Execution) {
+    let events: Vec<bloodot.presentation.WindowEvent> = state.pending_input.clone()
+    state.pending_input = Vec.new()
+    if events.len() == 0u64 {
+        return
+    }
+    let .Some(root_index) = window_index(state, state.root_window) else {
+        return
+    }
+    let frame: u64 = state.frames
+    let frame_delta: f64 = state.services.frame_delta()
+    let now: f64 = frame.to_f64() * frame_delta
+    for event in events {
+        match event {
+            bloodot.presentation.WindowEvent.Key {
+                device,
+                keycode,
+                physical_keycode,
+                key_label,
+                location,
+                pressed,
+                echo,
+                modifiers,
+            } => {
+                state.trace.push(input_event_key(
+                    frame,
+                    pressed,
+                    keycode,
+                    physical_keycode,
+                    key_label,
+                    echo,
+                    modifiers,
+                ))
+                state.trace.push("\n")
+                let key_event = bloodot.scene.KeyInputEvent {
+                    device,
+                    keycode,
+                    physical_keycode,
+                    key_label,
+                    location,
+                    pressed,
+                    echo,
+                    modifiers,
+                }
+                bloodot.scene.InputState.process_key(mut state.input_state, key_event, frame)
+            },
+            bloodot.presentation.WindowEvent.MouseButton {
+                device,
+                button,
+                pressed,
+                double_click,
+                modifiers,
+                x,
+                y,
+            } => {
+                let wx: f64 = x.to_f32().to_f64()
+                let wy: f64 = y.to_f32().to_f64()
+                let session: bloodot.presentation.WindowSession = state.window_objects[root_index].session.clone()
+                let mapped: bloodot.core.Vector2 = bloodot.presentation.WindowSession.window_to_viewport(
+                    session,
+                    wx,
+                    wy,
+                )
+                state.trace.push(input_event_mouse_button(
+                    frame,
+                    pressed,
+                    button,
+                    double_click,
+                    modifiers,
+                    wx,
+                    wy,
+                    mapped.x,
+                    mapped.y,
+                ))
+                state.trace.push("\n")
+                let button_event = bloodot.scene.MouseButtonInputEvent {
+                    device,
+                    button,
+                    pressed,
+                    double_click,
+                    modifiers,
+                    x: wx,
+                    y: wy,
+                }
+                bloodot.scene.InputState.process_mouse_button(
+                    mut state.input_state,
+                    button_event,
+                    frame,
+                )
+            },
+            bloodot.presentation.WindowEvent.MouseMotion {
+                device,
+                modifiers,
+                x,
+                y,
+                relative_x,
+                relative_y,
+            } => {
+                let wx: f64 = x.to_f32().to_f64()
+                let wy: f64 = y.to_f32().to_f64()
+                let rx: f64 = relative_x.to_f32().to_f64()
+                let ry: f64 = relative_y.to_f32().to_f64()
+                let session: bloodot.presentation.WindowSession = state.window_objects[root_index].session.clone()
+                let mapped: bloodot.core.Vector2 = bloodot.presentation.WindowSession.window_to_viewport(
+                    session,
+                    wx,
+                    wy,
+                )
+                let viewport_relative: bloodot.core.Vector2 = bloodot.presentation.WindowSession.window_relative_to_viewport(
+                    session,
+                    rx,
+                    ry,
+                )
+                state.trace.push(input_event_mouse_motion(
+                    frame,
+                    modifiers,
+                    wx,
+                    wy,
+                    mapped.x,
+                    mapped.y,
+                    rx,
+                    ry,
+                    viewport_relative.x,
+                    viewport_relative.y,
+                ))
+                state.trace.push("\n")
+                let motion_event = bloodot.scene.MouseMotionInputEvent {
+                    device,
+                    modifiers,
+                    x: wx,
+                    y: wy,
+                    relative_x: rx,
+                    relative_y: ry,
+                    screen_relative_x: rx,
+                    screen_relative_y: ry,
+                }
+                bloodot.scene.InputState.process_mouse_motion(
+                    mut state.input_state,
+                    motion_event,
+                    now,
+                )
+            },
+            bloodot.presentation.WindowEvent.FocusChanged { focused } => {
+                let current: bloodot.presentation.WindowSession = state.window_objects[root_index].session.clone()
+                current.focused = focused
+                current.display.window_focused = focused
+                state.window_objects[root_index].session = current
+                if !focused {
+                    bloodot.scene.InputState.release_pressed_events(mut state.input_state, frame)
+                }
+                state.trace.push(input_event_focus(frame, focused))
+                state.trace.push("\n")
+            },
+            bloodot.presentation.WindowEvent.Resized { .. }
+                | bloodot.presentation.WindowEvent.Moved { .. }
+                | bloodot.presentation.WindowEvent.CloseRequested
+                | bloodot.presentation.WindowEvent.QuitRequested => (),
+        }
+    }
+}
+
 priv fn advance_one_frame(mut state: Execution) fails { bloodot.core.Fault } {
     let delta: f64 = state.services.frame_delta()
     let frame: u64 = state.frames
+    process_pending_input(mut state)
     state.trace.push(frame_started(frame))
     state.trace.push("\n")
     emit_tree_signal(mut state, "process_frame", Vec.new())?
@@ -8007,10 +8212,303 @@ priv fn window_method(
         ensure_no_args(args, "Window.get_window_id")?
         let index: u64 = window_require_index(state, id)?
         return int_variant(state.window_objects[index].session.window_id)
+    } else if method == "get_mouse_position" {
+        ensure_no_args(args, "Window.get_mouse_position")?
+        let index: u64 = window_require_index(state, id)?
+        if id != state.root_window {
+            return bloodot.core.Variant.Vector2 {
+                value: bloodot.core.Vector2 { x: 0.0f64, y: 0.0f64 },
+            }
+        }
+        let session: bloodot.presentation.WindowSession = state.window_objects[index].session.clone()
+        let raw: bloodot.core.Vector2 = bloodot.scene.InputState.mouse_window_position(state.input_state)
+        let mapped: bloodot.core.Vector2 = bloodot.presentation.WindowSession.window_to_viewport(
+            session,
+            raw.x,
+            raw.y,
+        )
+        return bloodot.core.Variant.Vector2 { value: mapped }
     }
     fail bloodot.core.Fault.new(
         "scenario.method_unsupported",
         "method '$method' is not supported on Window",
+        .Unsupported,
+    )
+}
+
+priv fn input_action_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> str fails { bloodot.core.Fault } {
+    let text: bloodot.core.GodotString = string_arg(args, index, what)?
+    bloodot.core.GodotString.to_str_lossy(text)
+}
+
+priv fn input_int_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> i64 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .Int { value: number } => number,
+        .Float { value: number } => if number.is_finite() && number == std.f64.floor(number) {
+            number.to_i64()
+        } else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what argument ${index} must be an integer",
+                .Cli,
+            )
+        },
+        .Null | .Bool { .. } | .String { .. } | .StringName { .. } | .NodePath { .. }
+            | .Vector2 { .. } | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+            | .Vector4 { .. } | .Vector4i { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what argument ${index} must be an integer",
+                .Cli,
+            ),
+    }
+}
+
+priv fn input_number_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> f64 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .Int { value: number } => number.to_f64(),
+        .Float { value: number } => number,
+        .Null | .Bool { .. } | .String { .. } | .StringName { .. } | .NodePath { .. }
+            | .Vector2 { .. } | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+            | .Vector4 { .. } | .Vector4i { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what argument ${index} must be a number",
+                .Cli,
+            ),
+    }
+}
+
+priv fn optional_exact_match_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bool fails { bloodot.core.Fault } {
+    if args.len() <= index {
+        return false
+    }
+    if args.len() > index + 1u64 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what accepts at most ${index + 1u64} arguments",
+            .Cli,
+        )
+    }
+    bool_arg(args, index, what)?
+}
+
+priv fn input_method(
+    mut state: Execution,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let now: f64 = state.frames.to_f64() * state.services.frame_delta()
+    if method == "is_key_pressed" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "Input.is_key_pressed requires one argument", .Cli)
+        }
+        let keycode: i64 = input_int_arg(args, 0u64, "Input.is_key_pressed")?
+        return bool_variant(bloodot.scene.InputState.is_key_pressed(state.input_state, keycode))
+    } else if method == "is_physical_key_pressed" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "Input.is_physical_key_pressed requires one argument", .Cli)
+        }
+        let keycode: i64 = input_int_arg(args, 0u64, "Input.is_physical_key_pressed")?
+        return bool_variant(bloodot.scene.InputState.is_physical_key_pressed(state.input_state, keycode))
+    } else if method == "is_key_label_pressed" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "Input.is_key_label_pressed requires one argument", .Cli)
+        }
+        let keycode: i64 = input_int_arg(args, 0u64, "Input.is_key_label_pressed")?
+        return bool_variant(bloodot.scene.InputState.is_key_label_pressed(state.input_state, keycode))
+    } else if method == "is_mouse_button_pressed" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "Input.is_mouse_button_pressed requires one argument", .Cli)
+        }
+        let button: i64 = input_int_arg(args, 0u64, "Input.is_mouse_button_pressed")?
+        return bool_variant(bloodot.scene.InputState.is_mouse_button_pressed(state.input_state, button))
+    } else if method == "is_action_pressed" || method == "is_action_just_pressed"
+        || method == "is_action_just_released" || method == "get_action_strength"
+        || method == "get_action_raw_strength"
+    {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Input.$method requires an action name and optional exact_match bool",
+                .Cli,
+            )
+        }
+        let action: str = input_action_arg(args, 0u64, "Input.$method")?
+        let exact: bool = optional_exact_match_arg(args, 1u64, "Input.$method")?
+        if method == "is_action_pressed" {
+            return bool_variant(bloodot.scene.InputState.is_action_pressed(state.input_state, action, exact))
+        }
+        if method == "is_action_just_pressed" {
+            return bool_variant(bloodot.scene.InputState.is_action_just_pressed(state.input_state, action, exact, state.frames))
+        }
+        if method == "is_action_just_released" {
+            return bool_variant(bloodot.scene.InputState.is_action_just_released(state.input_state, action, exact, state.frames))
+        }
+        if method == "get_action_strength" {
+            return float_variant(bloodot.scene.InputState.action_strength(state.input_state, action, exact))
+        }
+        return float_variant(bloodot.scene.InputState.action_raw_strength(state.input_state, action, exact))
+    } else if method == "get_axis" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "Input.get_axis requires two action names", .Cli)
+        }
+        let negative: str = input_action_arg(args, 0u64, "Input.get_axis")?
+        let positive: str = input_action_arg(args, 1u64, "Input.get_axis")?
+        return float_variant(bloodot.scene.InputState.get_axis(state.input_state, negative, positive))
+    } else if method == "get_vector" {
+        if args.len() < 4u64 || args.len() > 5u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Input.get_vector requires four action names and an optional deadzone number",
+                .Cli,
+            )
+        }
+        let negative_x: str = input_action_arg(args, 0u64, "Input.get_vector")?
+        let positive_x: str = input_action_arg(args, 1u64, "Input.get_vector")?
+        let negative_y: str = input_action_arg(args, 2u64, "Input.get_vector")?
+        let positive_y: str = input_action_arg(args, 3u64, "Input.get_vector")?
+        let deadzone: f32 = if args.len() == 5u64 {
+            let value: f64 = input_number_arg(args, 4u64, "Input.get_vector")?
+            if !value.is_finite() {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "Input.get_vector deadzone must be a finite number",
+                    .Cli,
+                )
+            }
+            value.to_f32()
+        } else {
+            -1.0f32
+        }
+        let vector: bloodot.core.Vector2 = bloodot.scene.InputState.get_vector(
+            state.input_state,
+            bloodot.scene.InputVectorActions {
+                negative_x,
+                positive_x,
+                negative_y,
+                positive_y,
+            },
+            deadzone,
+        )
+        return bloodot.core.Variant.Vector2 { value: vector }
+    } else if method == "get_mouse_button_mask" {
+        ensure_no_args(args, "Input.get_mouse_button_mask")?
+        return int_variant(bloodot.scene.InputState.mouse_button_mask(state.input_state).to_i64())
+    } else if method == "get_last_mouse_velocity" {
+        ensure_no_args(args, "Input.get_last_mouse_velocity")?
+        let velocity: bloodot.core.Vector2 = bloodot.scene.InputState.last_mouse_velocity(
+            mut state.input_state,
+            now,
+        )
+        return bloodot.core.Variant.Vector2 { value: velocity }
+    } else if method == "get_last_mouse_screen_velocity" {
+        ensure_no_args(args, "Input.get_last_mouse_screen_velocity")?
+        let velocity: bloodot.core.Vector2 = bloodot.scene.InputState.last_mouse_screen_velocity(
+            mut state.input_state,
+            now,
+        )
+        return bloodot.core.Variant.Vector2 { value: velocity }
+    } else if method == "is_anything_pressed" {
+        ensure_no_args(args, "Input.is_anything_pressed")?
+        return bool_variant(bloodot.scene.InputState.is_anything_pressed(state.input_state))
+    } else if method == "action_press" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Input.action_press requires an action name and optional strength number",
+                .Cli,
+            )
+        }
+        let action: str = input_action_arg(args, 0u64, "Input.action_press")?
+        let strength: f64 = if args.len() == 2u64 {
+            input_number_arg(args, 1u64, "Input.action_press")?
+        } else {
+            1.0f64
+        }
+        if !strength.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Input.action_press strength must be a finite number",
+                .Cli,
+            )
+        }
+        bloodot.scene.InputState.action_press(
+            mut state.input_state,
+            action,
+            strength.to_f32(),
+            state.frames,
+        )
+        return bloodot.core.Variant.nil()
+    } else if method == "action_release" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "Input.action_release requires one argument", .Cli)
+        }
+        let action: str = input_action_arg(args, 0u64, "Input.action_release")?
+        bloodot.scene.InputState.action_release(mut state.input_state, action, state.frames)
+        return bloodot.core.Variant.nil()
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on Input",
+        .Unsupported,
+    )
+}
+
+priv fn input_map_method(
+    mut state: Execution,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "has_action" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "InputMap.has_action requires one argument", .Cli)
+        }
+        let action: str = input_action_arg(args, 0u64, "InputMap.has_action")?
+        return bool_variant(bloodot.scene.InputState.has_action(state.input_state, action))
+    } else if method == "action_get_deadzone" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "InputMap.action_get_deadzone requires one argument", .Cli)
+        }
+        let action: str = input_action_arg(args, 0u64, "InputMap.action_get_deadzone")?
+        return float_variant(bloodot.scene.InputState.action_deadzone(state.input_state, action))
+    } else if method == "action_set_deadzone" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "InputMap.action_set_deadzone requires two arguments", .Cli)
+        }
+        let action: str = input_action_arg(args, 0u64, "InputMap.action_set_deadzone")?
+        let deadzone: f64 = input_number_arg(args, 1u64, "InputMap.action_set_deadzone")?
+        if !deadzone.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "InputMap.action_set_deadzone deadzone must be a finite number",
+                .Cli,
+            )
+        }
+        bloodot.scene.InputState.set_action_deadzone(
+            mut state.input_state,
+            action,
+            deadzone.to_f32(),
+        )
+        return bloodot.core.Variant.nil()
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on InputMap",
         .Unsupported,
     )
 }
@@ -8532,6 +9030,12 @@ priv fn object_method(
     }
     if class_name == "AudioServer" {
         return audio_server_method(mut state, method, args)?
+    }
+    if class_name == "Input" {
+        return input_method(mut state, method, args)?
+    }
+    if class_name == "InputMap" {
+        return input_map_method(mut state, method, args)?
     }
     if class_name == "AudioBusLayout" {
         if method == "set_server_bus_layout" {
@@ -9498,6 +10002,10 @@ priv fn exec_instantiate(
         state.store.object_new("DisplayServer", false)
     } else if class_name == "AudioServer" {
         state.store.object_new("AudioServer", false)
+    } else if class_name == "Input" {
+        state.store.object_new("Input", false)
+    } else if class_name == "InputMap" {
+        state.store.object_new("InputMap", false)
     } else if bloodot.core.surface_node_class_supported(class_name) {
         let node_id: u64 = state.tree.alloc_node_id()
         let detached_node: bloodot.scene.Node = bloodot.scene.Node.new(
@@ -9932,6 +10440,236 @@ priv fn exec_resolve_path(
     store_into(mut state, into, value)
 }
 
+priv fn inject_required_bool(payload: std.json.Value, key: str) -> bool fails { bloodot.core.Fault } {
+    let value: std.json.Value = required_field(payload, key, "inject_input")?
+    match value.as_bool() {
+        .Some(flag) => flag,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "inject_input field '$key' must be a bool",
+            .Cli,
+        ),
+    }
+}
+
+priv fn inject_optional_bool(payload: std.json.Value, key: str, default: bool) -> bool fails { bloodot.core.Fault } {
+    match optional_bool(payload, key, "inject_input")? {
+        .Some(flag) => flag,
+        .None => default,
+    }
+}
+
+priv fn inject_finite_number(payload: std.json.Value, key: str, what: str) -> f64 fails { bloodot.core.Fault } {
+    let value: f64 = required_f64(payload, key, "inject_input")?
+    if !value.is_finite() {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what field '$key' must be a finite number",
+            .Cli,
+        )
+    }
+    value
+}
+
+priv fn inject_optional_number(
+    payload: std.json.Value,
+    key: str,
+    default: f64,
+    what: str,
+) -> f64 fails { bloodot.core.Fault } {
+    match json_field(payload, key) {
+        .None => default,
+        .Some(value) => match value.as_f64() {
+            .Some(number) => {
+                if !number.is_finite() {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "$what field '$key' must be a finite number",
+                        .Cli,
+                    )
+                }
+                number
+            },
+            .None => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what field '$key' must be a number",
+                .Cli,
+            ),
+        },
+    }
+}
+
+priv fn inject_optional_int(
+    payload: std.json.Value,
+    key: str,
+    default: i64,
+    what: str,
+) -> i64 fails { bloodot.core.Fault } {
+    match optional_i64(payload, key, what)? {
+        .Some(number) => number,
+        .None => default,
+    }
+}
+
+priv fn inject_required_int(payload: std.json.Value, key: str, what: str) -> i64 fails { bloodot.core.Fault } {
+    match optional_i64(payload, key, what)? {
+        .Some(number) => number,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$what requires field '$key'",
+            .Cli,
+        ),
+    }
+}
+
+priv fn inject_modifiers(payload: std.json.Value) -> u32 fails { bloodot.core.Fault } {
+    let shift: bool = inject_optional_bool(payload, "shift", false)?
+    let ctrl: bool = inject_optional_bool(payload, "ctrl", false)?
+    let alt: bool = inject_optional_bool(payload, "alt", false)?
+    let meta: bool = inject_optional_bool(payload, "meta", false)?
+    let mask: u32 = 0u32
+    if shift {
+        mask |= bloodot.scene.INPUT_MODIFIER_SHIFT
+    }
+    if ctrl {
+        mask |= bloodot.scene.INPUT_MODIFIER_CTRL
+    }
+    if alt {
+        mask |= bloodot.scene.INPUT_MODIFIER_ALT
+    }
+    if meta {
+        mask |= bloodot.scene.INPUT_MODIFIER_META
+    }
+    mask
+}
+
+priv fn inject_device(payload: std.json.Value, default_device: i32) -> i32 fails { bloodot.core.Fault } {
+    let value: i64 = inject_optional_int(payload, "device", default_device.to_i64(), "inject_input")?
+    if value < -2147483648i64 || value > 2147483647i64 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "inject_input field 'device' is outside the 32-bit device id range",
+            .Cli,
+        )
+    }
+    value.to_i32()
+}
+
+priv fn inject_key_id(payload: std.json.Value, key: str) -> i64 fails { bloodot.core.Fault } {
+    let value: i64 = inject_optional_int(payload, key, 0i64, "inject_input")?
+    if value < 0i64 || value > 2147483647i64 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "inject_input field '$key' must be a non-negative 32-bit integer",
+            .Cli,
+        )
+    }
+    value
+}
+
+priv fn parse_injected_input(
+    payload: std.json.Value,
+) -> bloodot.presentation.WindowEvent fails { bloodot.core.Fault } {
+    let kind: str = required_str(payload, "kind", "inject_input")?
+    if kind == "key" {
+        let pressed: bool = inject_required_bool(payload, "pressed")?
+        let echo: bool = inject_optional_bool(payload, "echo", false)?
+        let keycode: i64 = inject_key_id(payload, "keycode")?
+        let physical_keycode: i64 = inject_key_id(payload, "physical_keycode")?
+        let key_label: i64 = inject_key_id(payload, "key_label")?
+        if keycode == 0i64 && physical_keycode == 0i64 && key_label == 0i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "inject_input key event requires keycode, physical_keycode, or key_label",
+                .Cli,
+            )
+        }
+        let location: i64 = inject_optional_int(payload, "location", 0i64, "inject_input")?
+        if location < 0i64 || location > 2i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "inject_input field 'location' must be between 0 and 2",
+                .Cli,
+            )
+        }
+        let device: i32 = inject_device(payload, bloodot.scene.INPUT_DEVICE_KEYBOARD)?
+        let modifiers: u32 = inject_modifiers(payload)?
+        bloodot.presentation.WindowEvent.Key {
+            device,
+            keycode,
+            physical_keycode,
+            key_label,
+            location,
+            pressed,
+            echo,
+            modifiers,
+        }
+    } else if kind == "mouse_button" {
+        let pressed: bool = inject_required_bool(payload, "pressed")?
+        let button: i64 = inject_required_int(payload, "button", "inject_input")?
+        if button < 1i64 || button > 9i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "inject_input field 'button' must be between 1 and 9",
+                .Cli,
+            )
+        }
+        let double_click: bool = inject_optional_bool(payload, "double_click", false)?
+        let x: f64 = inject_finite_number(payload, "x", "inject_input")?
+        let y: f64 = inject_finite_number(payload, "y", "inject_input")?
+        let device: i32 = inject_device(payload, bloodot.scene.INPUT_DEVICE_MOUSE)?
+        let modifiers: u32 = inject_modifiers(payload)?
+        bloodot.presentation.WindowEvent.MouseButton {
+            device,
+            button,
+            pressed,
+            double_click,
+            modifiers,
+            x,
+            y,
+        }
+    } else if kind == "mouse_motion" {
+        let x: f64 = inject_finite_number(payload, "x", "inject_input")?
+        let y: f64 = inject_finite_number(payload, "y", "inject_input")?
+        let relative_x: f64 = inject_optional_number(payload, "relative_x", 0.0f64, "inject_input")?
+        let relative_y: f64 = inject_optional_number(payload, "relative_y", 0.0f64, "inject_input")?
+        let device: i32 = inject_device(payload, bloodot.scene.INPUT_DEVICE_MOUSE)?
+        let modifiers: u32 = inject_modifiers(payload)?
+        bloodot.presentation.WindowEvent.MouseMotion {
+            device,
+            modifiers,
+            x,
+            y,
+            relative_x,
+            relative_y,
+        }
+    } else if kind == "focus" {
+        let focused: bool = inject_required_bool(payload, "focused")?
+        bloodot.presentation.WindowEvent.FocusChanged { focused }
+    } else {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "unsupported inject_input kind '$kind'",
+            .Cli,
+        )
+    }
+}
+
+priv fn exec_inject_input(
+    payload: std.json.Value,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    if !payload.is_object() {
+        fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "inject_input step must be a JSON object",
+            .Cli,
+        )
+    }
+    let event: bloodot.presentation.WindowEvent = parse_injected_input(payload)?
+    state.pending_input.push(event)
+}
+
 priv fn execute_step(
     move step: Step,
     mut state: Execution,
@@ -10013,6 +10751,7 @@ priv fn execute_step(
             mut state,
         )?,
         .CaptureAudio { name } => exec_capture_audio(name, mut state)?,
+        .InjectInput { payload } => exec_inject_input(payload, mut state)?,
     }
 }
 
@@ -10045,7 +10784,8 @@ priv fn execute_steps(
                                 | .IsInstanceValid { .. } | .ClassExists { .. }
                                 | .ClassParent { .. } | .ClassPropertyDefault { .. }
                                 | .Callable { .. } | .Probe { .. } | .WatchSignal { .. }
-                                | .CaptureFrame { .. } | .CaptureAudio { .. } => .None,
+                                | .CaptureFrame { .. } | .CaptureAudio { .. }
+                                | .InjectInput { .. } => .None,
                         },
                         .None => .None,
                     }
@@ -10177,6 +10917,7 @@ priv fn run_scenario(
         ),
     }
     let audio_mix_rate_u32: u32 = settings.audio_mix_rate.to_u32()
+    let initial_input_state: bloodot.scene.InputState = build_input_state(settings)
     let window_objects: Vec<WindowObject> = Vec.new()
     window_objects.push(WindowObject {
         id: root_window_handle,
@@ -10218,6 +10959,8 @@ priv fn run_scenario(
         viewport_targets: Vec.new(),
         viewport_texture_bindings: Vec.new(),
         root_window: root_window_handle,
+        input_state: initial_input_state,
+        pending_input: Vec.new(),
     }
     load_default_audio_bus_layout(mut state)?
     execute_steps(scenario.steps, mut state)?
@@ -10342,6 +11085,7 @@ pub fn run_project_scene_trace(
         session: session.clone(),
     })
     let audio_mix_rate_u32: u32 = settings.audio_mix_rate.to_u32()
+    let initial_input_state: bloodot.scene.InputState = build_input_state(settings)
     let state = Execution {
         trace,
         vars: Map.new(),
@@ -10378,6 +11122,8 @@ pub fn run_project_scene_trace(
         viewport_targets: Vec.new(),
         viewport_texture_bindings: Vec.new(),
         root_window: root_window_handle,
+        input_state: initial_input_state,
+        pending_input: Vec.new(),
     }
     let sink_requested: bool = windowed && audio_driver == "system"
     state.audio_sink_enabled = sink_requested
@@ -10431,7 +11177,17 @@ pub fn run_project_scene_trace(
                             state.viewport = session.viewport_config()
                             state.window_objects[0u64].session = session.clone()
                         },
-                        .Moved { .. } | .FocusChanged { .. } | .CloseRequested | .QuitRequested => (),
+                        .Moved { .. } => {
+                            state.window_objects[0u64].session = session.clone()
+                        },
+                        .FocusChanged { .. } => {
+                            state.window_objects[0u64].session = session.clone()
+                            state.pending_input.push(event)
+                        },
+                        .Key { .. } | .MouseButton { .. } | .MouseMotion { .. } => {
+                            state.pending_input.push(event)
+                        },
+                        .CloseRequested | .QuitRequested => (),
                     }
                     sync_window_session_to_host(session)
                     if !still_open {

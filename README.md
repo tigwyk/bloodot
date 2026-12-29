@@ -13,7 +13,10 @@ with inherited texture filter/repeat, clipping, and pixel snapping, root stretch
 framing/letterboxing for disabled/`canvas_items`/`viewport` modes and aspect policies,
 WAV/FLAC audio import and deterministic fixed-frame `AudioStreamPlayer` playback with
 `AudioBusLayout`/`AudioServer` named-bus mixing, and asynchronous windowed audio delivery
-through a host sink; it emits a versioned newline-delimited JSON trace.
+through a host sink, keyboard/mouse/focus input queued before frame callbacks with project
+`InputMap` actions, pointer coordinate mapping, deterministic scenario input injection, and
+`Input` pressed/just-state/strength/vector/velocity queries; it emits a versioned
+newline-delimited JSON trace.
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -115,6 +118,17 @@ sidecar; and `fixtures/audio-bad` supplies malformed, unsupported-container/form
 limit-exceeded, and invalid sidecar diagnostics. `fixtures/movie` combines a rendered `Sprite2D`
 with an autoplaying embedded `AudioStreamWAV` resource for PNG+WAV movie capture and CLI
 `--write-movie` parity checks.
+`fixtures/input` supplies a 64x64 `canvas_items`/`keep` project with `move_right`
+(`D` physical + left mouse, deadzone `0.25`), `move_left` (`A` physical, deadzone `0.25`),
+`sprint` (`A` keycode + Shift, deadzone `0.2`), and `fire` (right mouse) actions for
+oracle-compared input conformance. Its scenarios are `input-transitions.json` (key/mouse
+press/release and action transitions, just-state timing, modifier subset/exact matching,
+`get_action_strength`/`get_action_raw_strength`, `get_vector`/`get_axis`, deadzone updates,
+`action_press`/`action_release`, focus-loss release, queued-before-frame and event ordering
+before process callbacks), `input-pointer-mapping.json` (initial mouse position, velocity
+queries, motion relative mapping, resize margins, and `canvas_items` scaling through the root
+window), and `input-diagnostics.json` (malformed/invalid `inject_input` payloads and
+unsupported Input/InputMap members).
 `fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
 resource and composed-scene surface, including binary external dependencies, UIDs, real-double
 and big-endian payload variants, a binary main scene, and a rejection corpus.
@@ -430,6 +444,18 @@ line applies. Stable codes in Stage 1:
   `audio/` setting that could affect output fails with `project.setting_unsupported` (exit 3).
   Unknown settings outside those namespaces, such as the oracle fixture's
   `[editor] movie_writer/mix_rate`, remain available through lookup.
+- Project `[input]` sections define `InputMap` actions. Each action dictionary may carry a
+  finite `deadzone` (default `0.2`) and an `events` array of `Object(InputEvent...)` entries;
+  actions without `events` are skipped, matching Godot. `InputEventKey` supports `device`
+  (default `16`; `0` normalizes to the keyboard device), `keycode`, `physical_keycode`,
+  `key_label`, `location`, and `shift_pressed`/`alt_pressed`/`ctrl_pressed`/`meta_pressed`
+  modifier flags (bit masks `1<<25`, `1<<26`, `1<<28`, `1<<27`). `InputEventMouseButton` supports
+  `device` (default `32`; `0` normalizes to the mouse device), `button_index` (`1..9`), and the
+  modifier flags. `InputEventMouseMotion` supports `device`/modifiers. Other `InputEvent`
+  classes fail project load with `project.input_event_unsupported` (exit 3), and malformed
+  actions, deadzones, or event properties fail with `project.setting_invalid`. Only
+  project-defined actions are loaded; built-in `ui_*` actions and `InputEvent` resources are not
+  synthesized.
 
 ## Text scenes, resources, and UIDs
 
@@ -703,12 +729,13 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"AudioServer"`, `"AudioBusLayout"`, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
 | `capture_frame` | `name` (safe file stem), optional `target` (`/root`, a scene-root-relative node name/path, or an absolute `/root/...` path), or optional `target_var` (scenario variable holding a root `Window` or `SubViewport` object) | Renders the selected viewport (root or `SubViewport` render target) and emits `frame_captured` with the resolved target path, actual render-target `width` and `height`, `name`, `frame`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success. Missing paths/non-Viewport targets fail `capture.target_unsupported`; freed/non-Viewport object targets fail `capture.target_invalid` |
 | `capture_audio` | `name` (safe file stem) | Emits `audio_captured` with `name`, `frame`, `sample_rate`, `channels: 2`, `sample_count`, and `format: "wav_pcm_s32le"` (no sample payload); with `--capture-dir`, writes the cumulative stereo 32-bit PCM WAV prefix `<name>.wav` atomically after success |
+| `inject_input` | `kind` plus kind fields (see Input contract) | Queues one deterministic input event in the same host queue as window events; events are applied in order at the input point at the start of the next advanced frame, with no trace event until applied |
 
 Value conventions:
 
@@ -728,6 +755,51 @@ Value conventions:
   `duplicate()` allocates independent storage. Typed containers validate writes through Godot
   strict conversion and reject incompatible writes with `container.type_mismatch`; invalid
   indices fail with `container.index_out_of_range`.
+- Input contract: windowed hosts queue key press/release, mouse button press/release, mouse
+  motion, focus changes, resize/move, and close/quit events; the live host decodes key/mouse
+  window events and ignores unsupported device/event families (gamepad, touch, tablet, IME
+  text, scroll wheel and other unknown window events are not queued; pointer button mapping is
+  left/right/middle to Godot buttons `1`/`2`/`3`). Input `x`/`y` coordinates are window-space
+  pixels; the root window maps them through the active viewport/stretch transform
+  (`content = (window - letterbox_margin) / window_scale`, matching `Window.get_mouse_position`)
+  and trace records both `window_position` and mapped `position`; mouse motion also records raw
+  `relative` and transformed `viewport_relative`. Queued events are applied in FIFO order at a
+  deterministic input point at the very start of each advanced frame, before `frame_started` and
+  process/physics callbacks; events are not visible before a frame starts. Applied events emit
+  normalized `input_event` trace lines with `kind` `"key"` (`frame`, `pressed`, `keycode`,
+  `physical_keycode`, `key_label`, `echo`, `modifiers`), `"mouse_button"` (`pressed`, `button`,
+  `double_click`, `modifiers`, `window_position`, `position`), `"mouse_motion"` (`modifiers`,
+  `window_position`, `position`, `relative`, `viewport_relative`), or `"focus"` (`focused`).
+  Focus loss releases pressed keys and pressed actions and clears just-state like Godot; focus
+  gain does not restore keys. `Input` supports `is_key_pressed`, `is_physical_key_pressed`,
+  `is_key_label_pressed`, `is_mouse_button_pressed`, `is_action_pressed` (with optional exact
+  modifier match), `is_action_just_pressed`, `is_action_just_released`,
+  `get_action_strength` (deadzone-adjusted), `get_action_raw_strength`, `get_axis`,
+  `get_vector` (circular deadzone and normalization), `get_mouse_button_mask`,
+  `get_last_mouse_velocity`, `get_last_mouse_screen_velocity`, `is_anything_pressed`,
+  `action_press`, and `action_release`; `InputMap` supports `has_action`,
+  `action_get_deadzone`, and `action_set_deadzone`. Just-pressed/just-released states are
+  frame-stamped and clear at the next frame boundary (same-frame `action_press`/`action_release`
+  report true immediately and false after the next frame; queued host/injected events report
+  false when queried after their frame has advanced). Modifier matching uses Godot's subset rule
+  on press and equality for exact queries; bindings match device, keycode/physical/label and
+  location, and mouse button index. Mouse position is queried through the root `Window`'s
+  `get_mouse_position` (the `Input` singleton has no `get_mouse_position` method in Godot's
+  ClassDB; detached windows report `(0, 0)`). Mouse velocity tracking is deterministic in the
+  fixed-frame runtime: it uses the logical clock `frames * 1/fixed_fps`, resets on the first
+  motion, and accumulates until at least `0.1` seconds have elapsed (capped at `3` seconds);
+  oracle-compared goldens therefore avoid wall-clock velocity assertions and deterministic
+  velocity behavior is covered by offline tests. `inject_input` payloads use `kind` `"key"`
+  (`pressed`, optional `keycode`/`physical_keycode`/`key_label`/`location`/`device`/`echo` and
+  modifier booleans `shift`/`ctrl`/`alt`/`meta`; at least one non-zero key identifier is
+  required), `"mouse_button"` (`pressed`, `button` `1..9`, `x`, `y`, optional
+  `double_click`/`device`/modifiers), `"mouse_motion"` (`x`, `y`, optional
+  `relative_x`/`relative_y`/`device`/modifiers), or `"focus"` (`focused`). Missing or
+  wrong-typed fields report `scenario.malformed`; unknown kinds or out-of-range/invalid values
+  report `scenario.argument_invalid`. Input/InputMap methods and properties outside the listed
+  surface fail `scenario.method_unsupported`/`scenario.property_unsupported` (for example
+  `Input.parse_input_event`, `InputMap.action_add_event`, and `Input.mouse_mode`); other
+  unsupported host/device events are ignored without diagnostics.
 - Supported node properties: `name` (read returns `StringName`; writes require a non-empty
   `String` and rename the node and update paths), `unique_name_in_owner`, `scene_file_path`,
   `owner` (read returns the owner node or null), `process_mode` (0 inherit, 1 pausable, 2 when
@@ -1206,6 +1278,12 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
 - `conformance/scenarios/window-display-reflection.json` (fixture `fixtures/window-settings`)
   covers the new project window settings and the supported `Window`/`DisplayServer` members
   through the oracle-compared trace, including explicit unsupported-member diagnostics.
+- `conformance/scenarios/input-transitions.json`, `input-pointer-mapping.json`, and
+  `input-diagnostics.json` (fixture `fixtures/input`) cover the keyboard/mouse/focus input
+  queue, `Input`/`InputMap` state, project `[input]` actions, pointer mapping across resize and
+  stretch, deterministic `inject_input` payloads, and input diagnostics through the
+  oracle-compared trace. Their oracle runs are headless and deterministic; the oracle driver
+  flushes injected events immediately before each `frame_started` like Bloodot.
 - `conformance/cases.json` entries may carry an optional `scene_override`, recorded in the
   golden's `scenario` object as `scene_override`; regeneration passes it to the oracle driver as
   `--scene-override` and tests pass it to Bloodot as `--scene`.
@@ -1237,7 +1315,7 @@ trace, and capture paths, then requires the oracle version to match the golden, 
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-  `ok <case>` line per case and a summary such as `verified 66 conformance cases against oracle
+  `ok <case>` line per case and a summary such as `verified 70 conformance cases against oracle
   4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
@@ -1261,20 +1339,28 @@ require `.Process`; release verification is the offline `--verify-release` comma
   `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `camera2d-framing`,
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-streams`, `audio-capture`,
   `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`, `write-movie`,
-  `capture-output-safety`, and the earlier surface flags). Supported classes include `Object`, `RefCounted`, `Resource`, `Gradient`,
-  `PackedScene`, `ConfigFile`, `WeakRef`, `Node`, `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`,
-  `CanvasLayer`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, `DisplayServer`,
+  `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
+  `scenario-input-injection`, and the earlier surface flags). Supported classes include
+  `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
+  `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
+  `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
   `AudioServer`, `AudioBusLayout`,
   `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every
   supported class's ancestors are also required to be present in the manifest. Audio formats
   are `wav_source`, `flac_source`, `audio_import_sidecar`, `audio_import_cache`, and
-  `audio_bus_layout`; unsupported
+  `audio_bus_layout`; `input_map_project_settings` records project `[input]` action/binding
+  support; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
   `AudioStreamWAV.load_from_file`, `Camera2D.limit_enabled`, `Camera2D.get_limit`,
   `CanvasLayer.custom_viewport`, `CanvasLayer.get_canvas`, and `AudioStream.can_be_sampled` are
   reported as unsupported. `SceneTree.get_root` and root `Window` size resizing expose root
   viewport framing; `Window` also exposes size, position, mode, title, visibility, borderless,
-  always-on-top, unresizable, current-screen, focus, centering, attention, and window-id members;
+  always-on-top, unresizable, current-screen, focus, centering, attention, window-id, and
+  pointer-position members (`get_mouse_position` returns the mapped root viewport pointer
+  position); `Input` exposes the keyboard/mouse/action state, strength, axis/vector, mask,
+  velocity, `is_anything_pressed`, and action press/release methods listed in the input contract;
+  `InputMap` exposes `has_action`, `action_get_deadzone`, and `action_set_deadzone`; all other
+  Input/InputMap members are reported unsupported;
   `DisplayServer` exposes the deterministic headless screen/window metadata and control methods
   (`get_name`, `has_feature`, screen queries, window size/position/mode/title/focus/can-draw/
   attention), while unsupported members such as `screen_get_usable_rect` fail with
@@ -1282,8 +1368,15 @@ require `.Process`; release verification is the offline `--verify-release` comma
   `core/surface_generated.blood` embeds the self-contained capability report;
   `bloodot-conformance --generate-surface` regenerates it from the manifest and API dump.
   `bloodot capabilities` prints that report without reading host metadata files.
+- Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
+  `InputEvent` resources, scripts, `Input.set_mouse_mode`/`warp_mouse`/emulation, and
+  `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
+  members) are not supported in this stage; project `[input]` actions with unsupported event
+  classes fail explicitly at load, and scenario access to unsupported members reports the
+  documented diagnostics.
 - Unsupported classes (everything in ClassDB not claimed by the manifest) and unsupported
-  direct members of supported classes (including signals and methods like
+  direct members of supported classes, including unsupported `Input`/`InputMap` members and
+  other `InputEvent` classes in project `[input]` actions, signals, and methods like
   `Gradient.add_point` or `Resource.changed`) are listed in the capability report. Runtime
   loading of an unsupported resource class, scenario `instantiate` of an unsupported class,
   calls to unsupported methods, and reflection access to unsupported properties fail with

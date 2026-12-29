@@ -25,6 +25,7 @@ var _wait_signal_initial: int = 0
 var _capture_dir: String = ""
 var _capture_names: Dictionary = {}
 var _audio_resources: Dictionary = {}
+var _pending_inputs: Array = []
 
 
 class WatchSink extends RefCounted:
@@ -166,6 +167,7 @@ func _process(delta: float) -> bool:
 			_waiting_signal = ""
 			_run_until_block()
 			return _finished
+		_flush_pending_inputs()
 		_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
 		return false
 	if _pending_frames > 0:
@@ -173,6 +175,7 @@ func _process(delta: float) -> bool:
 		_frames += 1
 		_pending_frames -= 1
 		if _pending_frames > 0:
+			_flush_pending_inputs()
 			_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
 			return false
 		_run_until_block()
@@ -230,6 +233,7 @@ func _run_until_block() -> void:
 			_step_index += 1
 			if count > 0:
 				_pending_frames = count
+				_flush_pending_inputs()
 				_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
 				return
 			continue
@@ -242,6 +246,7 @@ func _run_until_block() -> void:
 			var wait_frames := _wait_timer_frames(float(seconds))
 			if wait_frames > 0:
 				_pending_frames = wait_frames
+				_flush_pending_inputs()
 				_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
 				return
 			continue
@@ -266,6 +271,7 @@ func _run_until_block() -> void:
 			_step_index += 1
 			_waiting_signal = label
 			_wait_signal_initial = int(_signal_counts[label])
+			_flush_pending_inputs()
 			_trace_lines.append('{"v":1,"event":"frame_started","frame":' + str(_frames) + "}")
 			return
 		var err = _execute_step(step, action)
@@ -280,6 +286,8 @@ func _run_until_block() -> void:
 func _execute_step(step: Dictionary, action: String):
 	if action == "capture_frame":
 		return _step_capture_frame(step)
+	if action == "inject_input":
+		return _step_inject_input(step)
 	if action == "capture_audio":
 		return _step_capture_audio(step)
 	if action == "load_scene":
@@ -418,6 +426,14 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "AudioServer":
 			if into != null:
 				_vars[str(into)] = Engine.get_singleton("AudioServer")
+			return null
+		if cls_name == "Input":
+			if into != null:
+				_vars[str(into)] = Input
+			return null
+		if cls_name == "InputMap":
+			if into != null:
+				_vars[str(into)] = InputMap
 			return null
 		if cls_name == "AudioBusLayout":
 			if into != null:
@@ -2693,7 +2709,102 @@ func _window_method_allowed(method: String) -> bool:
 		or method == "show" or method == "hide" \
 		or method == "has_focus" or method == "grab_focus" \
 		or method == "move_to_center" or method == "request_attention" \
-		or method == "get_window_id"
+		or method == "get_window_id" or method == "get_mouse_position"
+
+
+func _input_method_allowed(method: String) -> bool:
+	return method == "is_key_pressed" or method == "is_physical_key_pressed" \
+		or method == "is_key_label_pressed" or method == "is_mouse_button_pressed" \
+		or method == "is_action_pressed" or method == "is_action_just_pressed" \
+		or method == "is_action_just_released" or method == "get_action_strength" \
+		or method == "get_action_raw_strength" or method == "get_axis" \
+		or method == "get_vector" or method == "get_mouse_button_mask" \
+		or method == "get_last_mouse_velocity" \
+		or method == "get_last_mouse_screen_velocity" or method == "is_anything_pressed" \
+		or method == "action_press" or method == "action_release"
+
+
+func _input_map_method_allowed(method: String) -> bool:
+	return method == "has_action" or method == "action_get_deadzone" \
+		or method == "action_set_deadzone"
+
+
+func _input_strict_string(value) -> bool:
+	return typeof(value) == TYPE_STRING
+
+
+func _input_strict_bool(value) -> bool:
+	return typeof(value) == TYPE_BOOL
+
+
+func _input_args_error(method: String, args: Array):
+	if method == "is_anything_pressed" or method == "get_mouse_button_mask" \
+			or method == "get_last_mouse_velocity" \
+			or method == "get_last_mouse_screen_velocity":
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "Input." + method + " takes no arguments")
+		return null
+	if method == "is_key_pressed" or method == "is_physical_key_pressed" \
+			or method == "is_key_label_pressed" or method == "is_mouse_button_pressed":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return _err("scenario.argument_invalid", "Input." + method + " requires one integer argument")
+		return null
+	if method == "is_action_pressed" or method == "is_action_just_pressed" \
+			or method == "is_action_just_released" or method == "get_action_strength" \
+			or method == "get_action_raw_strength":
+		if args.size() < 1 or args.size() > 2:
+			return _err("scenario.argument_invalid", "Input." + method + " requires an action name and optional exact_match bool")
+		if not _input_strict_string(args[0]):
+			return _err("scenario.argument_invalid", "Input." + method + " argument 0 must be a string")
+		if args.size() == 2 and not _input_strict_bool(args[1]):
+			return _err("scenario.argument_invalid", "Input." + method + " argument 1 must be a bool")
+		return null
+	if method == "get_axis":
+		if args.size() != 2 or not _input_strict_string(args[0]) or not _input_strict_string(args[1]):
+			return _err("scenario.argument_invalid", "Input.get_axis requires two action names")
+		return null
+	if method == "get_vector":
+		if args.size() < 4 or args.size() > 5:
+			return _err("scenario.argument_invalid", "Input.get_vector requires four action names and an optional deadzone number")
+		for i in range(0, 4):
+			if not _input_strict_string(args[i]):
+				return _err("scenario.argument_invalid", "Input.get_vector argument " + str(i) + " must be a string")
+		if args.size() == 5:
+			if not _is_number(args[4]):
+				return _err("scenario.argument_invalid", "Input.get_vector argument 4 must be a number")
+			if not is_finite(float(args[4])):
+				return _err("scenario.argument_invalid", "Input.get_vector deadzone must be a finite number")
+		return null
+	if method == "action_press":
+		if args.size() < 1 or args.size() > 2:
+			return _err("scenario.argument_invalid", "Input.action_press requires an action name and optional strength number")
+		if not _input_strict_string(args[0]):
+			return _err("scenario.argument_invalid", "Input.action_press argument 0 must be a string")
+		if args.size() == 2:
+			if not _is_number(args[1]):
+				return _err("scenario.argument_invalid", "Input.action_press argument 1 must be a number")
+			if not is_finite(float(args[1])):
+				return _err("scenario.argument_invalid", "Input.action_press strength must be a finite number")
+		return null
+	if method == "action_release":
+		if args.size() != 1 or not _input_strict_string(args[0]):
+			return _err("scenario.argument_invalid", "Input.action_release requires one string argument")
+		return null
+	return null
+
+
+func _input_map_args_error(method: String, args: Array):
+	if method == "has_action" or method == "action_get_deadzone":
+		if args.size() != 1 or not _input_strict_string(args[0]):
+			return _err("scenario.argument_invalid", "InputMap." + method + " requires one string argument")
+		return null
+	if method == "action_set_deadzone":
+		if args.size() != 2 or not _input_strict_string(args[0]) or not _is_number(args[1]):
+			return _err("scenario.argument_invalid", "InputMap.action_set_deadzone requires an action name and a number")
+		if not is_finite(float(args[1])):
+			return _err("scenario.argument_invalid", "InputMap.action_set_deadzone deadzone must be a finite number")
+		return null
+	return null
 
 
 func _audio_server_method_allowed(method: String) -> bool:
@@ -2829,6 +2940,18 @@ func _object_method_args_ok(target, method: String, args: Array):
 		pass
 	elif target is Window and _window_method_allowed(method):
 		pass
+	elif str(target.get_class()) == "Input":
+		if not _input_method_allowed(method):
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on Input")}
+		var input_error = _input_args_error(method, args)
+		if input_error != null:
+			return {"error": input_error}
+	elif str(target.get_class()) == "InputMap":
+		if not _input_map_method_allowed(method):
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on InputMap")}
+		var map_error = _input_map_args_error(method, args)
+		if map_error != null:
+			return {"error": map_error}
 	elif str(target.get_class()) == "AudioServer" and _audio_server_method_allowed(method):
 		var audio_error = _audio_server_args_error(method, args)
 		if audio_error != null:
@@ -3503,6 +3626,302 @@ func _call_node_path(value: NodePath, method: String, args: Array):
 			return {"error": _err("scenario.argument_invalid", "NodePath.get_as_property_path takes no arguments")}
 		return {"value": value.get_as_property_path()}
 	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on NodePath")}
+
+
+func _inject_read_bool(step: Dictionary, key: String, required: bool, default_value: bool):
+	if not step.has(key):
+		if required:
+			return {"error": _err("scenario.malformed", "inject_input requires field '" + key + "'")}
+		return {"value": default_value}
+	var value = step.get(key)
+	if typeof(value) != TYPE_BOOL:
+		return {"error": _err("scenario.malformed", "inject_input field '" + key + "' must be a bool")}
+	return {"value": bool(value)}
+
+
+func _inject_read_int(step: Dictionary, key: String, required: bool, default_value: int):
+	if not step.has(key):
+		if required:
+			return {"error": _err("scenario.malformed", "inject_input requires field '" + key + "'")}
+		return {"value": default_value}
+	var value = step.get(key)
+	if not _is_integer(value):
+		return {"error": _err("scenario.malformed", "inject_input field '" + key + "' must be an integer")}
+	return {"value": int(value)}
+
+
+func _inject_read_number(step: Dictionary, key: String, required: bool, default_value: float):
+	if not step.has(key):
+		if required:
+			return {"error": _err("scenario.malformed", "inject_input requires field '" + key + "'")}
+		return {"value": default_value}
+	var value = step.get(key)
+	if not _is_number(value):
+		return {"error": _err("scenario.malformed", "inject_input field '" + key + "' must be a number")}
+	if not is_finite(float(value)):
+		return {"error": _err("scenario.argument_invalid", "inject_input field '" + key + "' must be a finite number")}
+	return {"value": float(value)}
+
+
+func _inject_read_modifiers(step: Dictionary):
+	var mask := 0
+	var shift = _inject_read_bool(step, "shift", false, false)
+	if shift.has("error"):
+		return shift
+	if bool(shift["value"]):
+		mask |= 1 << 25
+	var ctrl = _inject_read_bool(step, "ctrl", false, false)
+	if ctrl.has("error"):
+		return ctrl
+	if bool(ctrl["value"]):
+		mask |= 1 << 28
+	var alt = _inject_read_bool(step, "alt", false, false)
+	if alt.has("error"):
+		return alt
+	if bool(alt["value"]):
+		mask |= 1 << 26
+	var meta = _inject_read_bool(step, "meta", false, false)
+	if meta.has("error"):
+		return meta
+	if bool(meta["value"]):
+		mask |= 1 << 27
+	return {"value": mask}
+
+
+func _inject_read_device(step: Dictionary, default_device: int):
+	var read = _inject_read_int(step, "device", false, default_device)
+	if read.has("error"):
+		return read
+	var device = int(read["value"])
+	if device < -2147483648 or device > 2147483647:
+		return {"error": _err("scenario.argument_invalid", "inject_input field 'device' is outside the 32-bit device id range")}
+	return {"value": device}
+
+
+func _step_inject_input(step: Dictionary):
+	var kind_value = step.get("kind")
+	if typeof(kind_value) != TYPE_STRING or str(kind_value) == "":
+		return _err("scenario.malformed", "inject_input requires field 'kind'")
+	var kind := str(kind_value)
+	if kind == "key":
+		var pressed = _inject_read_bool(step, "pressed", true, false)
+		if pressed.has("error"):
+			return pressed["error"]
+		var echo = _inject_read_bool(step, "echo", false, false)
+		if echo.has("error"):
+			return echo["error"]
+		var keycode = _inject_read_int(step, "keycode", false, 0)
+		if keycode.has("error"):
+			return keycode["error"]
+		var physical = _inject_read_int(step, "physical_keycode", false, 0)
+		if physical.has("error"):
+			return physical["error"]
+		var label = _inject_read_int(step, "key_label", false, 0)
+		if label.has("error"):
+			return label["error"]
+		for pair in [["keycode", int(keycode["value"])], ["physical_keycode", int(physical["value"])], ["key_label", int(label["value"])]]:
+			if int(pair[1]) < 0 or int(pair[1]) > 2147483647:
+				return _err("scenario.argument_invalid", "inject_input field '" + str(pair[0]) + "' must be a non-negative 32-bit integer")
+		if int(keycode["value"]) == 0 and int(physical["value"]) == 0 and int(label["value"]) == 0:
+			return _err("scenario.argument_invalid", "inject_input key event requires keycode, physical_keycode, or key_label")
+		var location = _inject_read_int(step, "location", false, 0)
+		if location.has("error"):
+			return location["error"]
+		if int(location["value"]) < 0 or int(location["value"]) > 2:
+			return _err("scenario.argument_invalid", "inject_input field 'location' must be between 0 and 2")
+		var device = _inject_read_device(step, 16)
+		if device.has("error"):
+			return device["error"]
+		var modifiers = _inject_read_modifiers(step)
+		if modifiers.has("error"):
+			return modifiers["error"]
+		_pending_inputs.append({
+			"type": "key",
+			"device": int(device["value"]),
+			"keycode": int(keycode["value"]),
+			"physical_keycode": int(physical["value"]),
+			"key_label": int(label["value"]),
+			"location": int(location["value"]),
+			"pressed": bool(pressed["value"]),
+			"echo": bool(echo["value"]),
+			"modifiers": int(modifiers["value"]),
+		})
+		return null
+	if kind == "mouse_button":
+		var pressed = _inject_read_bool(step, "pressed", true, false)
+		if pressed.has("error"):
+			return pressed["error"]
+		var button = _inject_read_int(step, "button", true, 0)
+		if button.has("error"):
+			return button["error"]
+		if int(button["value"]) < 1 or int(button["value"]) > 9:
+			return _err("scenario.argument_invalid", "inject_input field 'button' must be between 1 and 9")
+		var double_click = _inject_read_bool(step, "double_click", false, false)
+		if double_click.has("error"):
+			return double_click["error"]
+		var x = _inject_read_number(step, "x", true, 0.0)
+		if x.has("error"):
+			return x["error"]
+		var y = _inject_read_number(step, "y", true, 0.0)
+		if y.has("error"):
+			return y["error"]
+		var device = _inject_read_device(step, 32)
+		if device.has("error"):
+			return device["error"]
+		var modifiers = _inject_read_modifiers(step)
+		if modifiers.has("error"):
+			return modifiers["error"]
+		_pending_inputs.append({
+			"type": "mouse_button",
+			"device": int(device["value"]),
+			"button": int(button["value"]),
+			"pressed": bool(pressed["value"]),
+			"double_click": bool(double_click["value"]),
+			"modifiers": int(modifiers["value"]),
+			"x": float(x["value"]),
+			"y": float(y["value"]),
+		})
+		return null
+	if kind == "mouse_motion":
+		var x = _inject_read_number(step, "x", true, 0.0)
+		if x.has("error"):
+			return x["error"]
+		var y = _inject_read_number(step, "y", true, 0.0)
+		if y.has("error"):
+			return y["error"]
+		var relative_x = _inject_read_number(step, "relative_x", false, 0.0)
+		if relative_x.has("error"):
+			return relative_x["error"]
+		var relative_y = _inject_read_number(step, "relative_y", false, 0.0)
+		if relative_y.has("error"):
+			return relative_y["error"]
+		var device = _inject_read_device(step, 32)
+		if device.has("error"):
+			return device["error"]
+		var modifiers = _inject_read_modifiers(step)
+		if modifiers.has("error"):
+			return modifiers["error"]
+		_pending_inputs.append({
+			"type": "mouse_motion",
+			"device": int(device["value"]),
+			"modifiers": int(modifiers["value"]),
+			"x": float(x["value"]),
+			"y": float(y["value"]),
+			"relative_x": float(relative_x["value"]),
+			"relative_y": float(relative_y["value"]),
+		})
+		return null
+	if kind == "focus":
+		var focused = _inject_read_bool(step, "focused", true, false)
+		if focused.has("error"):
+			return focused["error"]
+		_pending_inputs.append({
+			"type": "focus",
+			"focused": bool(focused["value"]),
+		})
+		return null
+	return _err("scenario.argument_invalid", "unsupported inject_input kind '" + kind + "'")
+
+
+func _apply_event_modifiers(ev: InputEvent, mask: int) -> void:
+	if (mask & (1 << 25)) != 0:
+		ev.shift_pressed = true
+	if (mask & (1 << 28)) != 0:
+		ev.ctrl_pressed = true
+	if (mask & (1 << 26)) != 0:
+		ev.alt_pressed = true
+	if (mask & (1 << 27)) != 0:
+		ev.meta_pressed = true
+
+
+func _trace_vec_json(v: Vector2) -> String:
+	return "[" + _js(v.x) + "," + _js(v.y) + "]"
+
+
+func _flush_pending_inputs() -> void:
+	if _pending_inputs.is_empty():
+		return
+	var pending = _pending_inputs
+	_pending_inputs = []
+	for item in pending:
+		var kind := str(item["type"])
+		if kind == "key":
+			var ev := InputEventKey.new()
+			ev.device = int(item["device"])
+			ev.keycode = int(item["keycode"])
+			ev.physical_keycode = int(item["physical_keycode"])
+			ev.key_label = int(item["key_label"])
+			ev.location = int(item["location"])
+			ev.pressed = bool(item["pressed"])
+			ev.echo = bool(item["echo"])
+			_apply_event_modifiers(ev, int(item["modifiers"]))
+			Input.parse_input_event(ev)
+			Input.flush_buffered_events()
+			_trace_lines.append(
+				'{"v":1,"event":"input_event","kind":"key","frame":' + str(_frames)
+				+ ',"pressed":' + _js(bool(item["pressed"]))
+				+ ',"keycode":' + str(int(item["keycode"]))
+				+ ',"physical_keycode":' + str(int(item["physical_keycode"]))
+				+ ',"key_label":' + str(int(item["key_label"]))
+				+ ',"echo":' + _js(bool(item["echo"]))
+				+ ',"modifiers":' + str(int(item["modifiers"]))
+				+ "}"
+			)
+		elif kind == "mouse_button":
+			var ev := InputEventMouseButton.new()
+			ev.device = int(item["device"])
+			ev.button_index = int(item["button"])
+			ev.pressed = bool(item["pressed"])
+			ev.double_click = bool(item["double_click"])
+			ev.position = Vector2(float(item["x"]), float(item["y"]))
+			ev.global_position = ev.position
+			_apply_event_modifiers(ev, int(item["modifiers"]))
+			Input.parse_input_event(ev)
+			Input.flush_buffered_events()
+			var mapped := root.get_mouse_position()
+			_trace_lines.append(
+				'{"v":1,"event":"input_event","kind":"mouse_button","frame":' + str(_frames)
+				+ ',"pressed":' + _js(bool(item["pressed"]))
+				+ ',"button":' + str(int(item["button"]))
+				+ ',"double_click":' + _js(bool(item["double_click"]))
+				+ ',"modifiers":' + str(int(item["modifiers"]))
+				+ ',"window_position":' + _trace_vec_json(ev.position)
+				+ ',"position":' + _trace_vec_json(mapped)
+				+ "}"
+			)
+		elif kind == "mouse_motion":
+			var ev := InputEventMouseMotion.new()
+			ev.device = int(item["device"])
+			ev.position = Vector2(float(item["x"]), float(item["y"]))
+			ev.global_position = ev.position
+			var relative := Vector2(float(item["relative_x"]), float(item["relative_y"]))
+			ev.relative = relative
+			ev.screen_relative = relative
+			_apply_event_modifiers(ev, int(item["modifiers"]))
+			Input.parse_input_event(ev)
+			Input.flush_buffered_events()
+			var mapped := root.get_mouse_position()
+			var viewport_relative := root.get_final_transform().affine_inverse().basis_xform(ev.relative)
+			_trace_lines.append(
+				'{"v":1,"event":"input_event","kind":"mouse_motion","frame":' + str(_frames)
+				+ ',"modifiers":' + str(int(item["modifiers"]))
+				+ ',"window_position":' + _trace_vec_json(ev.position)
+				+ ',"position":' + _trace_vec_json(mapped)
+				+ ',"relative":' + _trace_vec_json(ev.relative)
+				+ ',"viewport_relative":' + _trace_vec_json(viewport_relative)
+				+ "}"
+			)
+		elif kind == "focus":
+			var focused := bool(item["focused"])
+			if focused:
+				notification(Node.NOTIFICATION_APPLICATION_FOCUS_IN)
+			else:
+				notification(Node.NOTIFICATION_APPLICATION_FOCUS_OUT)
+			_trace_lines.append(
+				'{"v":1,"event":"input_event","kind":"focus","frame":' + str(_frames)
+				+ ',"focused":' + _js(focused)
+				+ "}"
+			)
 
 
 func _step_snapshot(name: String, step: Dictionary):
