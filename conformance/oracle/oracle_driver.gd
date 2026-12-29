@@ -392,6 +392,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Timer.new()
 			return null
+		if cls_name == "Window":
+			if into != null:
+				_vars[str(into)] = Window.new()
+			return null
+		if cls_name == "DisplayServer":
+			if into != null:
+				_vars[str(into)] = Engine.get_singleton("DisplayServer")
+			return null
 		return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
 	if action == "read_text":
 		var path = step.get("path")
@@ -985,6 +993,22 @@ func _step_get_property(target: Dictionary, prop: String, into):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	if not is_instance_valid(target_value):
 		return _err("scenario.target_invalid", "scenario object is no longer valid")
+	if target_value is Window:
+		if not _window_property_allowed(prop):
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on Window")
+		var window_raw = target_value.get(prop)
+		if into != null:
+			_vars[str(into)] = window_raw
+		_trace_lines.append(
+			'{"v":1,"event":"property_read","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(window_raw))
+			+ "}"
+		)
+		return null
 	if target_value is Node:
 		var read = _node_property_read(target_value, prop)
 		if read.has("error"):
@@ -1082,6 +1106,41 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	if not is_instance_valid(target_value):
 		return _err("scenario.target_invalid", "scenario object is no longer valid")
+	if target_value is Window:
+		if not _window_property_allowed(prop):
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on Window")
+		if prop == "current_screen":
+			return _err("scenario.property_unsupported", "property 'current_screen' is read-only on Window")
+		var evaluated = _eval_expr(expr)
+		if evaluated == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw = evaluated["value"]
+		if prop == "size" or prop == "position":
+			if typeof(raw) != TYPE_VECTOR2I:
+				return _err("scenario.argument_invalid", "Window." + prop + " requires a Vector2i value")
+			if prop == "size" and (raw.x < 0 or raw.y < 0):
+				return _err("scenario.argument_invalid", "Window.size dimensions must be non-negative")
+		elif prop == "mode":
+			if typeof(raw) != TYPE_INT:
+				return _err("scenario.argument_invalid", "Window.mode requires an int value")
+		elif prop == "title":
+			if typeof(raw) != TYPE_STRING:
+				return _err("scenario.argument_invalid", "Window.title requires a String value")
+		else:
+			if typeof(raw) != TYPE_BOOL:
+				return _err("scenario.argument_invalid", "Window." + prop + " requires a bool value")
+		target_value.set(prop, raw)
+		var written_value = target_value.get(prop)
+		_trace_lines.append(
+			'{"v":1,"event":"property_written","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(written_value))
+			+ "}"
+		)
+		return null
 	if target_value is Node:
 		var evaluated = _eval_expr(expr)
 		if evaluated == null:
@@ -1724,6 +1783,14 @@ func _object_var_call(name: String, method: String, args: Array):
 	if not is_instance_valid(target):
 		_vars[name] = target
 		return {"error": _err("scenario.target_invalid", "scenario object is no longer valid")}
+	if target is Window:
+		var arg_error = _object_method_args_ok(target, method, args)
+		if arg_error != null:
+			_vars[name] = target
+			return arg_error
+		var window_result = target.callv(method, args)
+		_vars[name] = target
+		return {"value": window_result}
 	if target is Node:
 		var node_call = _node_call(target, method, args)
 		_vars[name] = target
@@ -1768,11 +1835,46 @@ func _object_generic_method(method: String) -> bool:
 		or method == "is_queued_for_deletion" or method == "free"
 
 
+func _window_property_allowed(prop: String) -> bool:
+	return prop == "size" or prop == "position" or prop == "mode" \
+		or prop == "title" or prop == "visible" or prop == "borderless" \
+		or prop == "always_on_top" or prop == "unresizable" or prop == "current_screen"
+	return false
+
+
+func _window_method_allowed(method: String) -> bool:
+	return method == "get_size" or method == "set_size" \
+		or method == "get_position" or method == "set_position" \
+		or method == "get_mode" or method == "set_mode" \
+		or method == "get_title" or method == "set_title" \
+		or method == "get_current_screen" or method == "is_visible" \
+		or method == "show" or method == "hide" \
+		or method == "has_focus" or method == "grab_focus" \
+		or method == "move_to_center" or method == "request_attention" \
+		or method == "get_window_id"
+
+
+func _display_server_method_allowed(method: String) -> bool:
+	return method == "get_name" or method == "has_feature" \
+		or method == "get_primary_screen" or method == "get_screen_count" \
+		or method == "screen_get_size" or method == "screen_get_position" \
+		or method == "screen_get_scale" or method == "window_get_size" \
+		or method == "window_set_size" or method == "window_get_position" \
+		or method == "window_set_position" or method == "window_get_mode" \
+		or method == "window_set_mode" or method == "window_set_title" \
+		or method == "window_get_current_screen" or method == "window_is_focused" \
+		or method == "window_can_draw" or method == "window_request_attention"
+
+
 func _reflection_property_allowed(target, prop: String) -> bool:
 	if prop.begins_with("metadata/"):
 		return prop.length() > 9
 	if target is SceneTree:
 		return prop == "paused"
+	if target is Window:
+		return _window_property_allowed(prop)
+	if str(target.get_class()) == "DisplayServer":
+		return false
 	if not (target is Resource):
 		return false
 	var cls_name := str(target.get_class())
@@ -1812,6 +1914,10 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is ConfigFile:
 		pass
 	elif target is WeakRef and weak_only:
+		pass
+	elif target is Window and _window_method_allowed(method):
+		pass
+	elif str(target.get_class()) == "DisplayServer" and _display_server_method_allowed(method):
 		pass
 	elif target is Resource and resource_only:
 		pass

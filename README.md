@@ -20,7 +20,11 @@ SceneTree frame signals, `free`/`queue_free`, deferred calls, and frame flush po
 Godot's object lifetime and processing order. Frame captures render the root viewport to
 canonical RGBA8 PNG sidecars from project viewport dimensions, clear color, and transparent
 background settings, compare through exact-or-tolerance image policies, and enforce capture
-path safety without modifying project files.
+path safety without modifying project files. Windowed `run` opens one main window through Blood's
+`ui`/`gpu` desktop packages, honors project window settings and documented CLI overrides, uploads
+and presents the canonical root-viewport frame, handles close/quit and resize events, and exposes
+minimal `Window`/`DisplayServer` members through the same scenario reflection surface; headless
+runs keep using no display server.
 Generated `ClassDB` descriptors cover the pinned engine classes, reflection exposes property
 defaults/conversion, methods, and `Callable` dispatch for the supported surface, and
 `bloodot capabilities` prints the machine-readable supported/unsupported surface report. The
@@ -155,7 +159,9 @@ oracle jobs below.
 ## Command line
 
 ```text
-bloodot run --headless --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
+bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
+  [--windowed|--fullscreen|--maximized|--minimized] [--resolution <W>x<H>] [--position <X>,<Y>]
+  [--borderless] [--always-on-top] [--rendering-driver software] [--audio-driver dummy|system]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
 bloodot capabilities
 ```
@@ -174,14 +180,28 @@ bloodot capabilities
   and symlink-resolved targets/parents are checked so a link cannot redirect cache writes into
   the project. Without it, the cache defaults to `<OS cache root>/bloodot`; an unavailable OS
   cache directory reports `cache.dir_unavailable` instead of writing into the project.
-- `--headless` is required in Stage 1. A run without it reports that display support is not yet
-  implemented instead of silently running headless.
-- Display/window options (`--windowed`, `--fullscreen`, `--maximized`, `--minimized`,
-  `--borderless`, `--always-on-top`, `--transparent`, `--disable-vsync`, `--single-window`,
-  `--display-driver`, `--rendering-driver`, `--rendering-method`, `--audio-driver`,
-  `--resolution`, `--position`, `--screen`, including `=value` forms) fail immediately with
-  `cli.display_unsupported` (exit 3) before reading the project or emitting a trace; Stage 1 is
-  explicitly headless-only.
+- `--headless` keeps the run display-free: no window is opened, presented, or closed. Without
+  `--headless`, `run` opens one main window through the live `WindowHost` layer (`ui.Window` and
+  `ui.Scene`), uploads each canonical root-viewport RGBA8 frame as an image, presents it, applies
+  host close/quit and resize events (resize updates the root viewport and later capture
+  dimensions), and closes cleanly; the trace starts with `"mode":"windowed"` instead of
+  `"mode":"headless"`. `scenario` still requires `--headless` and rejects display options with
+  `cli.display_unsupported`.
+- Window overrides are parsed and validated before reading the project: `--windowed`,
+  `--fullscreen`, `--maximized`, and `--minimized` select the window mode; `--resolution <W>x<H>`
+  or `--resolution=<W>x<H>` overrides the window size (positive dimensions, max `16384` per axis
+  and `32,000,000` pixels); `--position <X>,<Y>` or `--position=<X>,<Y>` overrides the window
+  position (signed 32-bit integers); `--borderless` and `--always-on-top` enable those flags;
+  `--rendering-driver software` and `--audio-driver dummy|system` are accepted. Invalid
+  resolution/position values fail with `cli.invalid_value` (exit 2).
+- Other display, rendering, and window options (`--transparent`, `--disable-vsync`,
+  `--single-window`, `--display-driver`, other `--rendering-driver`/`--rendering-method` values,
+  other `--audio-driver` values, `--screen`, and `=value` forms of flag-only options) fail with
+  `cli.display_unsupported` (exit 3) before reading the project or emitting a trace. The live UI
+  window layer explicitly reports `window.setting_unsupported` (exit 3) for output-affecting
+  settings the pinned `ui` package cannot express (borderless, non-resizable, explicit position,
+  maximized, minimized); the deterministic memory host used by headless contract tests supports
+  all of them, and exclusive fullscreen (project mode `4`) is rejected during project parsing.
 - `--fixed-fps <n>` or `--fixed-fps=<n>` injects the fixed frame rate used by scenario frame
   deltas (`1 / fixed_fps` seconds); default `60`. The value must be a positive decimal integer;
   zero, non-decimal, negative, or out-of-range values report `cli.invalid_value` (exit 2).
@@ -217,7 +237,7 @@ bloodot capabilities
 | `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); I/O failure |
 | `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation setting (`project.setting_unsupported`), unsupported capture target (`capture.target_unsupported`) |
+| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported config_version or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`) |
 
 ## Diagnostics
 
@@ -231,6 +251,8 @@ line applies. Stable codes in Stage 1:
 - `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
   `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
   `project.setting_unsupported`
+- `window.open_failed`, `window.present_failed`, `window.render_failed`,
+  `window.setting_unsupported`, `window.mode_unsupported`, `window.size_invalid`
 - `path.invalid`, `path.unsupported`
 - `cache.dir_invalid`, `cache.dir_unavailable`
 - `scene.file_missing`, `scene.malformed`, `scene.unsupported`, `scene.property_unsupported`,
@@ -301,9 +323,14 @@ line applies. Stable codes in Stage 1:
   `1152x648` and must be positive within dimension/pixel limits (`project.setting_invalid`);
   `rendering/environment/defaults/default_clear_color` defaults to `Color(0.3, 0.3, 0.3, 1)` and
   requires finite channels in `0..1`; `rendering/viewport/transparent_background` defaults false.
-  Supported settings are `display/window/size/viewport_width`,
-  `display/window/size/viewport_height`,
-  `rendering/environment/defaults/default_clear_color`, and
+  Supported display/window settings are `display/window/size/viewport_width` and
+  `viewport_height`, `display/window/size/window_width_override` and `window_height_override`
+  (non-negative, at most `16384` per axis, and falling back to the viewport size when `0`;
+  resolved window dimensions obey the same pixel cap), `display/window/size/mode` (`0..3`,
+  default `0`; exclusive fullscreen `4` fails `project.setting_unsupported`), and boolean
+  `display/window/size/resizable` (`true` default), `borderless` (`false` default), and
+  `always_on_top` (`false` default). The window title comes from `application/config/name`.
+  Supported rendering settings remain `rendering/environment/defaults/default_clear_color` and
   `rendering/viewport/transparent_background`. Any other explicit `display/`, `rendering/`, or
   `audio/` setting that could affect output fails with `project.setting_unsupported` (exit 3).
 
@@ -762,6 +789,9 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `conformance/cases.json`, checks the pinned upstream commit/version and oracle version, and
   compares the trace byte-for-byte, so tampering with or removing provenance from a golden
   fails comparison.
+- `conformance/scenarios/window-display-reflection.json` (fixture `fixtures/window-settings`)
+  covers the new project window settings and the supported `Window`/`DisplayServer` members
+  through the oracle-compared trace, including explicit unsupported-member diagnostics.
 - `conformance/cases.json` entries may carry an optional `scene_override`, recorded in the
   golden's `scenario` object as `scene_override`; regeneration passes it to the oracle driver as
   `--scene-override` and tests pass it to Bloodot as `--scene`.
@@ -792,7 +822,7 @@ trace, and capture paths, then requires the oracle version to match the golden, 
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-`ok <case>` line per case and a summary such as `verified 28 conformance cases against oracle
+`ok <case>` line per case and a summary such as `verified 29 conformance cases against oracle
 4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
@@ -814,8 +844,14 @@ require `.Process`; release verification is the offline `--verify-release` comma
   built-ins (`Callable`), formats, and flags (`headless`, `timers`, `node2d-state`,
   `deterministic-runs`, and the earlier surface flags). Supported classes include `Object`,
   `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
-  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, and `SceneTree`; every supported class's
-  ancestors are also required to be present in the manifest.
+  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, and
+  `DisplayServer`; every supported class's ancestors are also required to be present in the
+  manifest. `Window` exposes size, position, mode, title, visibility, borderless, always-on-top,
+  unresizable, current-screen, focus, centering, attention, and window-id members;
+  `DisplayServer` exposes the deterministic headless screen/window metadata and control methods
+  (`get_name`, `has_feature`, screen queries, window size/position/mode/title/focus/can-draw/
+  attention), while unsupported members such as `screen_get_usable_rect` fail with
+  `scenario.method_unsupported`.
   `core/surface_generated.blood` embeds the self-contained capability report;
   `bloodot-conformance --generate-surface` regenerates it from the manifest and API dump.
   `bloodot capabilities` prints that report without reading host metadata files.
