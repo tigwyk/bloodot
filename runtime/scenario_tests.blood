@@ -971,3 +971,75 @@ test "scenario root window resize updates stretch framing and capture dimensions
         assert large.width == 128u32 && large.height == 128u32
     }
 }
+
+priv fn run_subviewport_scenario(
+    scene_text: str,
+    scenario_text: str,
+) -> (u8, str, str) fails { std.sys.IoError, std.Malformed } {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write(
+            "/project/project.godot",
+            std.bytes.of_str("config_version=5\n[application]\nconfig/name=\"SubViewport\"\nrun/main_scene=\"res://main.tscn\"\n[display]\nwindow/size/viewport_width=64\nwindow/size/viewport_height=64\n"),
+        )?
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(scene_text))?
+        std.sys.Fs.write("/scenario.json", std.bytes.of_str(scenario_text))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
+test "SubViewport unsupported members and invalid texture bindings fail explicitly" {
+    let scene: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"View\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(8, 8)\nrender_target_update_mode = 0\n"
+    let property_scenario: str = "{\"schema\":1,\"name\":\"sv-prop\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"get_property\",\"target\":\"/root/Main/View\",\"property\":\"render_target_clear_mode\"}]}"
+    let property_result = run_subviewport_scenario(scene, property_scenario)?
+    assert property_result.0 == 3u8
+    assert property_result.1 == ""
+    assert property_result.2.contains("bloodot: scenario.property_unsupported:")
+    let method_scenario: str = "{\"schema\":1,\"name\":\"sv-method\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"call\",\"target\":\"/root/Main/View\",\"method\":\"get_clear_mode\"}]}"
+    let method_result = run_subviewport_scenario(scene, method_scenario)?
+    assert method_result.0 == 3u8
+    assert method_result.1 == ""
+    assert method_result.2.contains("bloodot: scenario.method_unsupported:")
+
+    let missing_scene: str = "[gd_scene format=3]\n\n[sub_resource type=\"ViewportTexture\" id=\"VT\"]\nviewport_path = NodePath(\"Missing\")\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"Display\" type=\"Sprite2D\" parent=\".\"]\ntexture = SubResource(\"VT\")\n"
+    let load_scenario: str = "{\"schema\":1,\"name\":\"sv-missing\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"}]}"
+    let missing_result = run_subviewport_scenario(missing_scene, load_scenario)?
+    assert missing_result.0 == 1u8
+    assert missing_result.1 == ""
+    assert missing_result.2.contains("bloodot: scene.reference_invalid:")
+
+    let non_viewport_scene: str = "[gd_scene format=3]\n\n[sub_resource type=\"ViewportTexture\" id=\"VT\"]\nviewport_path = NodePath(\"Mark\")\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"Mark\" type=\"Sprite2D\" parent=\".\"]\n\n[node name=\"Display\" type=\"Sprite2D\" parent=\".\"]\ntexture = SubResource(\"VT\")\n"
+    let non_viewport_result = run_subviewport_scenario(non_viewport_scene, load_scenario)?
+    assert non_viewport_result.0 == 1u8
+    assert non_viewport_result.1 == ""
+    assert non_viewport_result.2.contains("bloodot: scene.reference_invalid:")
+}
+
+test "SubViewport composition cycles and freed capture targets fail with stable diagnostics" {
+    let cycle_scene: str = "[gd_scene format=3]\n\n[sub_resource type=\"ViewportTexture\" id=\"VT_A\"]\nviewport_path = NodePath(\"ViewB\")\n\n[sub_resource type=\"ViewportTexture\" id=\"VT_B\"]\nviewport_path = NodePath(\"ViewA\")\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"ViewA\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(8, 8)\nrender_target_update_mode = 4\n\n[node name=\"DisplayA\" type=\"Sprite2D\" parent=\"ViewA\"]\ntexture = SubResource(\"VT_A\")\n\n[node name=\"ViewB\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(8, 8)\nrender_target_update_mode = 4\n\n[node name=\"DisplayB\" type=\"Sprite2D\" parent=\"ViewB\"]\ntexture = SubResource(\"VT_B\")\n"
+    let cycle_scenario: str = "{\"schema\":1,\"name\":\"sv-cycle\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"advance_frames\",\"count\":1}]}"
+    let cycle_result = run_subviewport_scenario(cycle_scene, cycle_scenario)?
+    assert cycle_result.0 == 3u8
+    assert cycle_result.1 == ""
+    assert cycle_result.2.contains("bloodot: viewport.composition_cycle:")
+
+    let free_scene: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"View\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(8, 8)\nrender_target_update_mode = 0\n"
+    let free_scenario: str = "{\"schema\":1,\"name\":\"sv-free\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"call\",\"target\":\"/root/Main\",\"method\":\"get_node\",\"args\":[\"View\"],\"into\":\"view_obj\"},{\"action\":\"call\",\"target\":\"/root/Main/View\",\"method\":\"free\"},{\"action\":\"capture_frame\",\"name\":\"after\",\"target_var\":\"view_obj\"}]}"
+    let free_result = run_subviewport_scenario(free_scene, free_scenario)?
+    assert free_result.0 == 1u8
+    assert free_result.1 == ""
+    assert free_result.2.contains("bloodot: capture.target_invalid:")
+}
