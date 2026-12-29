@@ -4,8 +4,9 @@ A Godot runtime in Blood. It loads a Godot project's settings and main composed 
 instantiates nested/instanced `PackedScene` trees with subresources, overrides, owners, groups,
 unique names, and stored connections, starts a `SceneTree` with Godot-ordered enter/ready/exit/
 free lifecycles, process modes, pause state, priorities, and idle/physics frame phases, advances
-deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes and
-`Node2D`/`CanvasItem` state without drawing, and emits a versioned newline-delimited JSON trace.
+deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
+`Node2D`/`CanvasItem` state, and `Sprite2D` textured quad rendering, and emits a versioned
+newline-delimited JSON trace.
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -80,7 +81,9 @@ stored lifecycle signal loggers for enter/ready/exit/reparent/queue-free probing
 `fixtures/timers` supplies a Timer fixture with autostart, one-shot, paused, physics-callback,
 and manual timers plus stored `timeout` loggers. `fixtures/node2d` supplies nested `Node2D` and
 `Node` nodes with transform, skew, visibility, modulate, z-order, top-level, and stored
-`visibility_changed`/`hidden` loggers.
+`visibility_changed`/`hidden` loggers. `fixtures/sprite2d` and `fixtures/sprite2d-transformed`
+supply embedded `ImageTexture` resources and `Sprite2D` scene nodes for textured capture and
+reflection conformance.
 `fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
 resource and composed-scene surface, including binary external dependencies, UIDs, real-double
 and big-endian payload variants, a binary main scene, and a rejection corpus.
@@ -353,14 +356,18 @@ line applies. Stable codes in Stage 1:
 - `.tscn` documents use `[gd_scene format=3|4]`, a root `[node name="..." type="Node"]` section,
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
-  `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, and `Timer`.
+  `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, `Sprite2D`,
+  and `Timer`.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
   `process_priority`, `process_physics_priority`), `CanvasItem` visibility/modulate/ordering
   properties, the `Node2D` position/rotation/rotation_degrees/scale/skew and global transform
-  properties, and the `Timer` wait_time/autostart/one_shot/paused/process_callback/
-  ignore_time_scale properties. Numeric and vector node values are quantized to Godot's f32
-  `real_t` precision. Nested scenes
+  properties, the `Sprite2D` texture/centered/offset/flip_h/flip_v/hframes/vframes/frame/
+  frame_coords/region_enabled/region_rect/region_filter_clip_enabled properties, and the
+  `Timer` wait_time/autostart/one_shot/paused/process_callback/ignore_time_scale properties.
+  Numeric and vector node values are quantized to Godot's f32 `real_t` precision. Embedded
+  `Image.data` dictionaries and `ImageTexture.image` resources load and save through
+  resource property reflection. Nested scenes
   instantiate with local property/metadata/name overrides, default ownership (outer root for
   top-level nodes, nested root for inner nodes), explicit owner validation, group unions,
   first-wins owner-scoped unique names, instantiation order/index moves, and `scene_file_path`
@@ -502,7 +509,7 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, and detached `"Node"`, `"Node2D"`, and `"Timer"` objects; other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, and detached `"Node"`, `"Node2D"`, `"Sprite2D"`, and `"Timer"` objects; other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -577,6 +584,16 @@ Value conventions:
   `get_scale`/`set_scale`, `get_skew`/`set_skew`, all five `get_global_*`/`set_global_*`
   pairs, `translate`, `global_translate`, `rotate`, `apply_scale`, `move_local_x`,
   `move_local_y`, `to_local`, and `to_global`.
+- `Sprite2D` matches Godot's frame/region geometry and rendering: properties `texture`,
+  `centered`, `offset`, `flip_h`, `flip_v`, `hframes`, `vframes`, `frame`, `frame_coords`,
+  `region_enabled`, `region_rect`, and `region_filter_clip_enabled` round-trip through
+  reflection; methods cover the matching getters/setters plus `get_rect` and `is_pixel_opaque`.
+  `set_frame` ignores out-of-range frames, `set_frame_coords` bounds-checks, and
+  `set_hframes`/`set_vframes` remap or reset the active frame like Godot. Canonical root
+  viewport rendering draws visible textured frames/regions as straight-alpha textured quads
+  through the inherited `Node2D` transform, using linear (default) or nearest filtering,
+  centered/offset placement, frame grids, regions, and flips; missing, cleared, empty, or
+  zero-sized region textures draw nothing without partial output.
 - `Timer` state and behavior match Godot: properties `wait_time` (default 1.0),
   `autostart`, `one_shot`, `paused`, `process_callback` (`0` physics, `1` idle, default idle),
   `ignore_time_scale`, and read-only `time_left`; methods `start([time_sec])`, `stop`,
@@ -685,7 +702,7 @@ generation counters never appear.
 | --- | --- |
 | `run_started` | `mode` (`"headless"`) |
 | `project_loaded` | `project` (project name, `""` if unset), `main_scene` (effective `res://...` main scene, including a `--scene` override) |
-| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, or `"Timer"`) |
+| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, or `"Timer"`) |
 | `frame_started` | `frame` (0-based) |
 | `frame_finished` | `frame` (same index as its start) |
 | `property_read` | `target`, `property`, `value` (normalized value) |
@@ -793,6 +810,13 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   tolerance image policy (`max_channel_delta`, `max_mismatch_ratio`), profile, origin,
   generator, and license. Sidecars live under `conformance/captures/<case>/<name>.png` and are
   covered by the provenance manifest as `capture_sidecar` entries.
+- `fixtures/sprite2d` and `fixtures/sprite2d-transformed` cover `Sprite2D` textured rendering
+  against the pinned Godot oracle: `sprite2d-render.json` captures centered, flipped, framed,
+  region, uncentered/offset, scaled, alpha-blended, missing/invisible/empty-region, and
+  nearest-filtered sprites with exact pixel policy; `sprite2d-transformed.json` captures a
+  rotated/scaled parent transform with a declared tolerance policy (`max_channel_delta` 1,
+  `max_mismatch_ratio` 0.005); `sprite2d-reflection.json` exercises property/method
+  round-trips, invalid frame no-ops, texture clear/restore, and unsupported-member diagnostics.
 - `fixtures/node2d` covers `Node2D`/`CanvasItem` state without drawing; the scenario
   `node2d-state.json` exercises nested transforms, global transform extraction/setters,
   `translate`/`global_translate`/`rotate`/`apply_scale`/`move_local_x`/`move_local_y`,
