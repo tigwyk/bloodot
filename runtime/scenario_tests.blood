@@ -489,3 +489,238 @@ test "invalid tree operations fail with scenario.tree_invalid and emit no trace"
     assert result.1 == ""
     assert result.2.contains("bloodot: scenario.tree_invalid:")
 }
+
+priv fn run_capture_scenario(
+    project_text: str,
+    scenario_text: str,
+    extra_args: Vec<str>,
+) -> (u8, str, str) fails { std.sys.IoError, std.Malformed } {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(project_text))?
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(SCENARIO_SCENE))?
+        std.sys.Fs.write("/scenario.json", std.bytes.of_str(scenario_text))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let args: Vec<str> = Vec.new()
+        args.push("scenario")
+        args.push("--headless")
+        args.push("--path")
+        args.push("/project")
+        args.push("--scenario")
+        args.push("/scenario.json")
+        for arg in extra_args {
+            args.push(arg.clone())
+        }
+        let code: u8 = execute(args.view_of())
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
+const CAPTURE_PROJECT: str = "config_version=5\n[application]\nconfig/name=\"Capture\"\nrun/main_scene=\"res://main.tscn\"\n[display]\nwindow/size/viewport_width=3\nwindow/size/viewport_height=2\n[rendering]\nenvironment/defaults/default_clear_color=Color(0.3, 0.3, 0.3, 1)\n"
+
+const TRANSPARENT_CAPTURE_PROJECT: str = "config_version=5\n[application]\nconfig/name=\"Capture Transparent\"\nrun/main_scene=\"res://main.tscn\"\n[display]\nwindow/size/viewport_width=2\nwindow/size/viewport_height=2\n[rendering]\nviewport/transparent_background=true\n"
+
+const CAPTURE_SCENARIO: str = """
+{
+  "schema": 1,
+  "name": "capture",
+  "steps": [
+    {"action": "load_scene", "scene": "res://main.tscn"},
+    {"action": "capture_frame", "name": "clear-frame", "target": "root"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "frame-1"}
+  ]
+}
+"""
+
+test "scenario frame capture writes canonical PNG sidecars and normalized trace events deterministically" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(CAPTURE_PROJECT))?
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(SCENARIO_SCENE))?
+        std.sys.Fs.write("/scenario.json", std.bytes.of_str(CAPTURE_SCENARIO))?
+        let project_before: Vec<u8> = std.sys.Fs.read("/project/project.godot")?
+        let scene_before: Vec<u8> = std.sys.Fs.read("/project/main.tscn")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--capture-dir",
+            "/captures-one",
+        ])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let trace: str = std.sys.Stdio.Capture.stdout_text()?
+        let expected_trace: str = "{\"v\":1,\"event\":\"run_started\",\"mode\":\"headless\"}\n{\"v\":1,\"event\":\"project_loaded\",\"project\":\"Capture\",\"main_scene\":\"res://main.tscn\"}\n{\"v\":1,\"event\":\"node_added\",\"path\":\"/root/Main\",\"class\":\"Node\"}\n{\"v\":1,\"event\":\"frame_captured\",\"name\":\"clear-frame\",\"frame\":0,\"target\":\"/root\",\"width\":3,\"height\":2,\"format\":\"png\",\"pixel_format\":\"rgba8\"}\n{\"v\":1,\"event\":\"frame_started\",\"frame\":0}\n{\"v\":1,\"event\":\"frame_finished\",\"frame\":0}\n{\"v\":1,\"event\":\"frame_captured\",\"name\":\"frame-1\",\"frame\":1,\"target\":\"/root\",\"width\":3,\"height\":2,\"format\":\"png\",\"pixel_format\":\"rgba8\"}\n{\"v\":1,\"event\":\"run_finished\",\"frames\":1}\n"
+        assert trace == expected_trace
+        let first_bytes: Vec<u8> = std.sys.Fs.read("/captures-one/clear-frame.png")?
+        let second_bytes: Vec<u8> = std.sys.Fs.read("/captures-one/frame-1.png")?
+        assert first_bytes == second_bytes
+        let decoded = bloodot.presentation.decode_png(first_bytes.view_of())?
+        assert decoded.width == 3u32
+        assert decoded.height == 2u32
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let at: u64 = i * 4u64
+            assert decoded.pixels[at] == 77u8
+            assert decoded.pixels[at + 1u64] == 77u8
+            assert decoded.pixels[at + 2u64] == 77u8
+            assert decoded.pixels[at + 3u64] == 255u8
+            i += 1u64
+        }
+        assert std.sys.Fs.read("/project/project.godot")? == project_before
+        assert std.sys.Fs.read("/project/main.tscn")? == scene_before
+        assert std.sys.Fs.list("/project")?.len() == 2u64
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let repeat_code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--capture-dir",
+            "/captures-two",
+        ])
+        assert repeat_code == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()? == expected_trace
+        assert std.sys.Fs.read("/captures-two/clear-frame.png")? == first_bytes
+        assert std.sys.Fs.read("/captures-two/frame-1.png")? == second_bytes
+    }
+}
+
+test "scenario frame capture honors transparent background and works without a capture directory" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(TRANSPARENT_CAPTURE_PROJECT))?
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(SCENARIO_SCENE))?
+        std.sys.Fs.write(
+            "/scenario.json",
+            std.bytes.of_str("{\"schema\":1,\"name\":\"t\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"capture_frame\",\"name\":\"alpha\"}]}"),
+        )?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--capture-dir",
+            "/captures-alpha",
+        ])
+        assert code == 0u8
+        let trace: str = std.sys.Stdio.Capture.stdout_text()?
+        assert trace.contains("{\"v\":1,\"event\":\"frame_captured\",\"name\":\"alpha\",\"frame\":0,\"target\":\"/root\",\"width\":2,\"height\":2,\"format\":\"png\",\"pixel_format\":\"rgba8\"}")
+        let bytes: Vec<u8> = std.sys.Fs.read("/captures-alpha/alpha.png")?
+        let decoded = bloodot.presentation.decode_png(bytes.view_of())?
+        let i: u64 = 0u64
+        while i < decoded.pixels.len() {
+            assert decoded.pixels[i] == 0u8
+            i += 1u64
+        }
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let no_dir: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])
+        assert no_dir == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"event\":\"frame_captured\"")
+    }
+}
+
+test "scenario capture rejects invalid names, targets, duplicates, paths, and writes transactionally" {
+    let bad_name: str = "{\"schema\":1,\"name\":\"n\",\"steps\":[{\"action\":\"capture_frame\",\"name\":\"../escape\"}]}"
+    let name_result = run_capture_scenario(CAPTURE_PROJECT, bad_name, Vec.new())?
+    assert name_result.0 == 2u8
+    assert name_result.1 == ""
+    assert name_result.2.contains("bloodot: capture.name_invalid:")
+
+    let bad_target: str = "{\"schema\":1,\"name\":\"t\",\"steps\":[{\"action\":\"capture_frame\",\"name\":\"frame\",\"target\":\"/root/Main/SubViewport\"}]}"
+    let target_result = run_capture_scenario(CAPTURE_PROJECT, bad_target, Vec.new())?
+    assert target_result.0 == 3u8
+    assert target_result.1 == ""
+    assert target_result.2.contains("bloodot: capture.target_unsupported:")
+
+    let duplicate: str = "{\"schema\":1,\"name\":\"d\",\"steps\":[{\"action\":\"capture_frame\",\"name\":\"same\"},{\"action\":\"capture_frame\",\"name\":\"same\"}]}"
+    let duplicate_args: Vec<str> = Vec.new()
+    duplicate_args.push("--capture-dir")
+    duplicate_args.push("/captures-dup")
+    let duplicate_result = run_capture_scenario(CAPTURE_PROJECT, duplicate, duplicate_args)?
+    assert duplicate_result.0 == 2u8
+    assert duplicate_result.1 == ""
+    assert duplicate_result.2.contains("bloodot: capture.name_duplicate:")
+
+    let virtual_path: str = "{\"schema\":1,\"name\":\"v\",\"steps\":[{\"action\":\"capture_frame\",\"name\":\"frame\"}]}"
+    let res_args: Vec<str> = Vec.new()
+    res_args.push("--capture-dir")
+    res_args.push("res://captures")
+    let res_result = run_capture_scenario(CAPTURE_PROJECT, virtual_path, res_args)?
+    assert res_result.0 == 2u8
+    assert res_result.2.contains("bloodot: cli.capture_invalid:")
+    let user_args: Vec<str> = Vec.new()
+    user_args.push("--capture-dir")
+    user_args.push("user://captures")
+    let user_result = run_capture_scenario(CAPTURE_PROJECT, virtual_path, user_args)?
+    assert user_result.0 == 2u8
+    assert user_result.2.contains("bloodot: cli.capture_invalid:")
+    let inside_args: Vec<str> = Vec.new()
+    inside_args.push("--capture-dir")
+    inside_args.push("/project/captures")
+    let inside_result = run_capture_scenario(CAPTURE_PROJECT, virtual_path, inside_args)?
+    assert inside_result.0 == 2u8
+    assert inside_result.2 == "bloodot: cli.capture_invalid: --capture-dir path must not be the project directory or inside it\n"
+
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(CAPTURE_PROJECT))?
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(SCENARIO_SCENE))?
+        std.sys.Fs.write(
+            "/scenario.json",
+            std.bytes.of_str("{\"schema\":1,\"name\":\"f\",\"steps\":[{\"action\":\"capture_frame\",\"name\":\"first\"},{\"action\":\"capture_frame\",\"name\":\"second\"}]}"),
+        )?
+        std.sys.Fs.write("/blocked", std.bytes.of_str("not a directory"))?
+        let project_before: Vec<u8> = std.sys.Fs.read("/project/project.godot")?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--capture-dir",
+            "/blocked",
+            "--trace",
+            "/trace-capture.jsonl",
+        ])
+        assert code == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: capture.write_failed: could not create capture directory '/blocked'\n"
+        assert !std.sys.Fs.exists("/trace-capture.jsonl")?
+        assert std.sys.Fs.read("/project/project.godot")? == project_before
+        assert std.sys.Fs.list("/project")?.len() == 2u64
+    }
+}

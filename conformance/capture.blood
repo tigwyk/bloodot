@@ -1,0 +1,372 @@
+namespace bloodot.conformance
+
+/// Godot capture profile mirrored by Bloodot frame captures.
+pub const CAPTURE_PROFILE_NAME: str = "godot_png_wav_movie"
+pub const CAPTURE_DIR_PREFIX: str = "conformance/captures"
+pub const CAPTURE_MIX_RATE: u64 = 44_100u64
+
+@derive(Copy)
+priv enum ImagePolicy {
+    Exact,
+    Tolerance { max_channel_delta: u8, max_mismatch_ratio: f64 },
+}
+
+priv fn capture_object_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(value) => .Some(value.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn capture_required_field(obj: std.json.Value, key: str, what: str) -> std.json.Value fails { HarnessFailure } {
+    match capture_object_field(obj, key) {
+        .Some(value) => value,
+        .None => fail HarnessFailure { message: "$what requires field '$key'" },
+    }
+}
+
+priv fn capture_str_field(obj: std.json.Value, key: str, what: str) -> str fails { HarnessFailure } {
+    let value: std.json.Value = capture_required_field(obj, key, what)?
+    match value.as_str() {
+        .Some(text) => text,
+        .None => fail HarnessFailure { message: "$what field '$key' must be a string" },
+    }
+}
+
+priv fn capture_u64_field(obj: std.json.Value, key: str, what: str) -> u64 fails { HarnessFailure } {
+    let value: std.json.Value = capture_required_field(obj, key, what)?
+    match value.as_u64() {
+        .Some(number) => number,
+        .None => fail HarnessFailure { message: "$what field '$key' must be a non-negative integer" },
+    }
+}
+
+priv fn capture_f64_field(obj: std.json.Value, key: str, what: str) -> f64 fails { HarnessFailure } {
+    let value: std.json.Value = capture_required_field(obj, key, what)?
+    match value.as_f64() {
+        .Some(number) => number,
+        .None => fail HarnessFailure { message: "$what field '$key' must be a number" },
+    }
+}
+
+/// Returns capture entries recorded in a golden document; an absent `captures` key is empty.
+priv fn golden_capture_entries(golden: std.json.Value) -> Vec<std.json.Value> fails { HarnessFailure } {
+    let out: Vec<std.json.Value> = Vec.new()
+    let captures_value: std.json.Value = match capture_object_field(golden, "captures") {
+        .Some(value) => value,
+        .None => return out,
+    }
+    match captures_value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let entry: std.json.Value = items.get(i).clone()
+                if !entry.is_object() {
+                    fail HarnessFailure { message: "golden capture entry ${i} is not an object" }
+                }
+                out.push(entry)
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {
+            fail HarnessFailure { message: "golden field 'captures' must be an array" }
+        },
+    }
+    out
+}
+
+priv fn parse_image_policy(entry: std.json.Value) -> ImagePolicy fails { HarnessFailure } {
+    let policy: std.json.Value = capture_required_field(entry, "policy", "capture entry")?
+    let mode: str = capture_str_field(policy, "mode", "capture policy")?
+    if mode == "exact" {
+        return .Exact
+    }
+    if mode == "tolerance" {
+        let delta: u64 = capture_u64_field(policy, "max_channel_delta", "capture tolerance policy")?
+        if delta > 255u64 {
+            fail HarnessFailure { message: "capture tolerance max_channel_delta must be in 0..255" }
+        }
+        let ratio: f64 = capture_f64_field(policy, "max_mismatch_ratio", "capture tolerance policy")?
+        if !ratio.is_finite() || ratio < 0.0 || ratio > 1.0 {
+            fail HarnessFailure { message: "capture tolerance max_mismatch_ratio must be in 0..1" }
+        }
+        return .Tolerance { max_channel_delta: delta.to_u8(), max_mismatch_ratio: ratio }
+    }
+    fail HarnessFailure { message: "unsupported capture image policy '$mode'" }
+}
+
+priv fn sidecar_path(case_name: str, capture_name: str) -> str {
+    "${CAPTURE_DIR_PREFIX}/${case_name}/${capture_name}.png"
+}
+
+priv fn describe_capture_diff(
+    expected_path: str,
+    actual_path: str,
+    expected: view bloodot.presentation.Frame,
+    actual: view bloodot.presentation.Frame,
+    diff: view bloodot.presentation.FrameDiff,
+    tolerance: u8,
+    max_ratio: f64,
+) -> str {
+    let dirty_text: str = match diff.dirty {
+        .Some(rect) => "(${rect.x},${rect.y},${rect.width}x${rect.height})",
+        .None => "none",
+    }
+    let channels: [u8; 4] = diff.max_channel_delta
+    let ratio: f64 = diff.mismatch_ratio()
+    "image mismatch between '$expected_path' and '$actual_path': expected ${expected.width}x${expected.height} actual ${actual.width}x${actual.height}; max_channel_delta [${channels[0u64]},${channels[1u64]},${channels[2u64]},${channels[3u64]}] (limit ${tolerance}); mismatched ${diff.mismatched_pixels}/${diff.total_pixels} pixels (ratio ${ratio}, limit ${max_ratio}); dirty_rect $dirty_text"
+}
+
+/// Decodes golden and actual sidecars and compares them with the capture entry's declared policy.
+/// On failure the returned message includes dimensions, per-channel deltas, mismatch counts, and
+/// the dirty rectangle.
+priv fn compare_capture_files(
+    entry: std.json.Value,
+    actual_path: str,
+    golden_path: str,
+) -> (bool, str) needs { std.sys.Fs } fails { std.sys.IoError, HarnessFailure } {
+    let expected_bytes: Vec<u8> = std.sys.Fs.read(golden_path)?
+    let actual_bytes: Vec<u8> = std.sys.Fs.read(actual_path)?
+    let expected: bloodot.presentation.Frame = try {
+        bloodot.presentation.decode_png(expected_bytes.view_of())?
+    } catch {
+        _ => fail HarnessFailure { message: "could not decode golden capture sidecar '$golden_path'" },
+    }
+    let actual: bloodot.presentation.Frame = try {
+        bloodot.presentation.decode_png(actual_bytes.view_of())?
+    } catch {
+        _ => fail HarnessFailure { message: "could not decode capture sidecar '$actual_path'" },
+    }
+    let policy: ImagePolicy = parse_image_policy(entry)?
+    let tolerance: u8 = match policy {
+        .Exact => 0u8,
+        .Tolerance { max_channel_delta, max_mismatch_ratio: _ } => max_channel_delta,
+    }
+    let max_ratio: f64 = match policy {
+        .Exact => 0.0,
+        .Tolerance { max_channel_delta: _, max_mismatch_ratio } => max_mismatch_ratio,
+    }
+    let diff: bloodot.presentation.FrameDiff = try {
+        bloodot.presentation.diff_frames(expected, actual, tolerance)?
+    } catch {
+        _ => fail HarnessFailure { message: "could not compare capture images '$golden_path' and '$actual_path'" },
+    }
+    let summary: str = describe_capture_diff(
+        golden_path,
+        actual_path,
+        expected,
+        actual,
+        diff,
+        tolerance,
+        max_ratio,
+    )
+    let passed: bool = diff.dimensions_match
+        && diff.mismatch_ratio() <= max_ratio + 0.000000000001
+    if passed {
+        return (true, summary)
+    }
+    (false, summary)
+}
+
+priv fn scenario_is_capture(scenario_path: str) -> bool needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(scenario_path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let steps: std.json.Value = match capture_object_field(root, "steps") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    match steps {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let step: std.json.Value = items.get(i).clone()
+                match capture_object_field(step, "action") {
+                    .Some(action_value) => match action_value.as_str() {
+                        .Some(action) => {
+                            if action == "capture_frame" || action == "capture_audio" {
+                                return true
+                            }
+                        },
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => {},
+    }
+    false
+}
+
+priv fn capture_profile_json(
+    width: u64,
+    height: u64,
+    fixed_fps: u64,
+    generator: str,
+) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("name")
+    values.push(.Str { value: CAPTURE_PROFILE_NAME })
+    keys.push("fixed_fps")
+    values.push(std.json.Value.from_u64(fixed_fps))
+    keys.push("resolution_width")
+    values.push(std.json.Value.from_u64(width))
+    keys.push("resolution_height")
+    values.push(std.json.Value.from_u64(height))
+    keys.push("mix_rate")
+    values.push(std.json.Value.from_u64(CAPTURE_MIX_RATE))
+    keys.push("frame_format")
+    values.push(.Str { value: "png" })
+    keys.push("pixel_format")
+    values.push(.Str { value: "rgba8" })
+    keys.push("audio_format")
+    values.push(.Str { value: "wav_pcm_s32le" })
+    keys.push("oracle_commit")
+    values.push(.Str { value: GODOT_REFERENCE_COMMIT })
+    keys.push("oracle_version")
+    values.push(.Str { value: GODOT_ORACLE_VERSION })
+    keys.push("license")
+    values.push(.Str { value: "MIT" })
+    keys.push("digest_algorithm")
+    values.push(.Str { value: "blake3" })
+    keys.push("generator")
+    values.push(.Str { value: generator.clone() })
+    .Object { keys, values }
+}
+
+priv fn capture_exact_policy_json() -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("mode")
+    values.push(.Str { value: "exact" })
+    .Object { keys, values }
+}
+
+priv struct CaptureMeta {
+    name: str,
+    frame: u64,
+    target: str,
+    width: u64,
+    height: u64,
+    format: str,
+    pixel_format: str,
+}
+
+/// Extracts normalized frame capture metadata from trace lines.
+priv fn trace_frame_captures(lines: Vec<str>) -> Vec<CaptureMeta> fails { HarnessFailure } {
+    let out: Vec<CaptureMeta> = Vec.new()
+    for line in lines {
+        let value: std.json.Value = try {
+            std.json.Value.parse(line)?
+        } catch {
+            std.json.Bad { .. } => fail HarnessFailure { message: "trace line is not valid JSON" },
+        }
+        let event: str = match capture_object_field(value, "event") {
+            .Some(event_value) => match event_value.as_str() {
+                .Some(text) => text,
+                .None => "",
+            },
+            .None => "",
+        }
+        if event != "frame_captured" {
+            continue
+        }
+        let pixel_format: str = match capture_object_field(value, "pixel_format") {
+            .Some(value) => match value.as_str() {
+                .Some(text) => text,
+                .None => "rgba8",
+            },
+            .None => "rgba8",
+        }
+        out.push(CaptureMeta {
+            name: capture_str_field(value, "name", "frame_captured event")?,
+            frame: capture_u64_field(value, "frame", "frame_captured event")?,
+            target: capture_str_field(value, "target", "frame_captured event")?,
+            width: capture_u64_field(value, "width", "frame_captured event")?,
+            height: capture_u64_field(value, "height", "frame_captured event")?,
+            format: capture_str_field(value, "format", "frame_captured event")?,
+            pixel_format,
+        })
+    }
+    out
+}
+
+priv fn build_capture_entry(
+    meta: CaptureMeta,
+    file_path: str,
+    digest: str,
+    policy: std.json.Value,
+    origin: str,
+    generator: str,
+) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    keys.push("name")
+    values.push(.Str { value: meta.name.clone() })
+    keys.push("kind")
+    values.push(.Str { value: "frame" })
+    keys.push("frame")
+    values.push(std.json.Value.from_u64(meta.frame))
+    keys.push("target")
+    values.push(.Str { value: meta.target.clone() })
+    keys.push("width")
+    values.push(std.json.Value.from_u64(meta.width))
+    keys.push("height")
+    values.push(std.json.Value.from_u64(meta.height))
+    keys.push("format")
+    values.push(.Str { value: meta.format.clone() })
+    keys.push("pixel_format")
+    values.push(.Str { value: meta.pixel_format.clone() })
+    keys.push("file")
+    values.push(.Str { value: file_path.clone() })
+    keys.push("blake3")
+    values.push(.Str { value: digest.clone() })
+    keys.push("policy")
+    values.push(policy.clone())
+    keys.push("profile")
+    values.push(.Str { value: CAPTURE_PROFILE_NAME })
+    keys.push("origin")
+    values.push(.Str { value: origin.clone() })
+    keys.push("generator")
+    values.push(.Str { value: generator.clone() })
+    keys.push("license")
+    values.push(.Str { value: "MIT" })
+    .Object { keys, values }
+}
+
+priv fn find_capture_entry(entries: Vec<std.json.Value>, name: str) -> Option<std.json.Value> {
+    for entry in entries {
+        match capture_object_field(entry, "name") {
+            .Some(value) => match value.as_str() {
+                .Some(text) => if text == name {
+                    return .Some(entry.clone())
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn capture_meta_matches_entry(meta: view CaptureMeta, entry: std.json.Value) -> bool fails { HarnessFailure } {
+    let name: str = capture_str_field(entry, "name", "golden capture entry")?
+    let frame: u64 = capture_u64_field(entry, "frame", "golden capture entry")?
+    let target: str = capture_str_field(entry, "target", "golden capture entry")?
+    let width: u64 = capture_u64_field(entry, "width", "golden capture entry")?
+    let height: u64 = capture_u64_field(entry, "height", "golden capture entry")?
+    let format: str = capture_str_field(entry, "format", "golden capture entry")?
+    name == meta.name && frame == meta.frame && target == meta.target
+        && width == meta.width && height == meta.height && format == meta.format
+}

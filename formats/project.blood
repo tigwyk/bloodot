@@ -1,12 +1,21 @@
 namespace bloodot.formats
 
-/// The project.godot settings consumed by Stage 1, backed by the parsed ConfigFile.
+/// Maximum root viewport side length accepted from project settings.
+pub const MAX_VIEWPORT_DIMENSION: u64 = 16_384u64
+/// Maximum root viewport pixel count accepted from project settings.
+pub const MAX_VIEWPORT_PIXELS: u64 = 32_000_000u64
+
+/// The project.godot settings consumed by Stage 1 and Stage 2 headless rendering.
 pub struct ProjectSettings {
     pub project_name: str,
     pub main_scene: str,
     pub main_scene_path: str,
     pub use_custom_user_dir: bool,
     pub custom_user_dir_name: str,
+    pub viewport_width: u64,
+    pub viewport_height: u64,
+    pub default_clear_color: bloodot.core.Color,
+    pub transparent_background: bool,
     priv config: ConfigFile,
 }
 
@@ -180,6 +189,105 @@ priv fn setting_bool(config: view ConfigFile, key: str, default: bool) -> bool f
     }
 }
 
+priv fn setting_int(config: view ConfigFile, key: str, default: i64) -> i64 fails { bloodot.core.Fault } {
+    let wanted: bloodot.core.GodotString = project_gs(key)
+    match config_lookup(config, wanted, false) {
+        .None => default,
+        .Some(value) => match value {
+            .Int { value: number } => number,
+            .Null | .Bool { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+                | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+                | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+                | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                    "project.setting_invalid",
+                    "project setting '$key' must be an integer",
+                    .Project,
+                ),
+        },
+    }
+}
+
+priv fn setting_color(
+    config: view ConfigFile,
+    key: str,
+    default: bloodot.core.Color,
+) -> bloodot.core.Color fails { bloodot.core.Fault } {
+    let wanted: bloodot.core.GodotString = project_gs(key)
+    match config_lookup(config, wanted, false) {
+        .None => default,
+        .Some(value) => match value {
+            .Color { value: color } => {
+                let valid: bool = color.r.is_finite() && color.g.is_finite()
+                    && color.b.is_finite() && color.a.is_finite()
+                    && color.r >= 0.0 && color.r <= 1.0
+                    && color.g >= 0.0 && color.g <= 1.0
+                    && color.b >= 0.0 && color.b <= 1.0
+                    && color.a >= 0.0 && color.a <= 1.0
+                if !valid {
+                    fail bloodot.core.Fault.new(
+                        "project.setting_invalid",
+                        "project setting '$key' must be a Color with finite channels in 0..1",
+                        .Project,
+                    )
+                }
+                color
+            },
+            .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+                | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+                | .Object { .. } | .Callable { .. } | .Array { .. }
+                | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                | .PackedVector4Array { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                    "project.setting_invalid",
+                    "project setting '$key' must be a Color",
+                    .Project,
+                ),
+        },
+    }
+}
+
+priv fn presentation_key_supported(key: str) -> bool {
+    key == "display/window/size/viewport_width"
+        || key == "display/window/size/viewport_height"
+        || key == "rendering/environment/defaults/default_clear_color"
+        || key == "rendering/viewport/transparent_background"
+}
+
+/// Rejects explicit presentation settings this stage does not implement instead of silently
+/// ignoring output-affecting display, rendering, or audio configuration.
+priv fn validate_presentation_settings(config: view ConfigFile) fails { bloodot.core.Fault } {
+    let s: u64 = 0u64
+    while s < config.sections.len() {
+        let section: bloodot.core.GodotString = config.sections[s].name
+        let entries: Vec<CfgEntry> = config.sections[s].entries.clone()
+        let e: u64 = 0u64
+        while e < entries.len() {
+            let full: bloodot.core.GodotString = full_setting_key(section, entries[e].key)
+            let key: str = bloodot.core.GodotString.to_str_lossy(full)
+            if (key.starts_with("display/") || key.starts_with("rendering/") || key.starts_with("audio/"))
+                && !presentation_key_supported(key)
+            {
+                fail bloodot.core.Fault.new(
+                    "project.setting_unsupported",
+                    "project setting '$key' is not supported in this stage",
+                    .Unsupported,
+                )
+            }
+            e += 1u64
+        }
+        s += 1u64
+    }
+}
+
 priv fn parse_feature_version(tag: str) -> Option<(u64, u64)> {
     if tag.len() == 0u64 || !(tag.byte(0u64) >= 48u8 && tag.byte(0u64) <= 57u8) {
         return .None
@@ -337,6 +445,42 @@ pub fn parse_project(
         },
     }
     validate_project_features(store, config)?
+    validate_presentation_settings(config)?
+    let viewport_width_value: i64 = setting_int(config, "display/window/size/viewport_width", 1152i64)?
+    let viewport_height_value: i64 = setting_int(config, "display/window/size/viewport_height", 648i64)?
+    if viewport_width_value <= 0i64 || viewport_height_value <= 0i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "display/window/size/viewport_width and viewport_height must be positive integers",
+            .Project,
+        )
+    }
+    let viewport_width: u64 = viewport_width_value.to_u64()
+    let viewport_height: u64 = viewport_height_value.to_u64()
+    if viewport_width > MAX_VIEWPORT_DIMENSION || viewport_height > MAX_VIEWPORT_DIMENSION {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "viewport dimensions must not exceed ${MAX_VIEWPORT_DIMENSION}",
+            .Project,
+        )
+    }
+    if viewport_width * viewport_height > MAX_VIEWPORT_PIXELS {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "viewport pixel count must not exceed ${MAX_VIEWPORT_PIXELS}",
+            .Project,
+        )
+    }
+    let default_clear_color: bloodot.core.Color = setting_color(
+        config,
+        "rendering/environment/defaults/default_clear_color",
+        bloodot.core.Color.new(0.3, 0.3, 0.3, 1.0),
+    )?
+    let transparent_background: bool = setting_bool(
+        config,
+        "rendering/viewport/transparent_background",
+        false,
+    )?
     let project_name: str = setting_string(config, "application/config/name", "", "string")?
     let use_custom_user_dir: bool = setting_bool(config, "application/config/use_custom_user_dir", false)?
     let custom_user_dir_name: str = setting_string(
@@ -370,6 +514,10 @@ pub fn parse_project(
         main_scene_path,
         use_custom_user_dir,
         custom_user_dir_name,
+        viewport_width,
+        viewport_height,
+        default_clear_color,
+        transparent_background,
         config,
     }
 }
