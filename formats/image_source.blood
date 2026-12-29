@@ -1,0 +1,600 @@
+namespace bloodot.formats
+
+/// Maximum decoded pixel count accepted from a source image.
+pub const IMAGE_MAX_PIXELS: u64 = 32_000_000
+/// Maximum encoded byte length accepted for a source image.
+pub const IMAGE_MAX_SOURCE_BYTES: u64 = 32_777_216
+
+/// Decoded RGBA8 pixels plus dimensions.
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Normalized texture import options that affect Bloodot's importer output.
+@derive(Copy)
+pub struct ImageImportOptions {
+    pub fix_alpha_border: bool,
+    pub premult_alpha: bool,
+    pub mipmaps: bool,
+}
+
+pub fn ImageImportOptions.default() -> ImageImportOptions {
+    ImageImportOptions { fix_alpha_border: true, premult_alpha: false, mipmaps: false }
+}
+
+/// Normalized option identity used in import cache keys.
+pub fn ImageImportOptions.key_text(o: view ImageImportOptions) -> str {
+    let fix: str = if o.fix_alpha_border { "1" } else { "0" }
+    let premult: str = if o.premult_alpha { "1" } else { "0" }
+    let mip: str = if o.mipmaps { "1" } else { "0" }
+    "fix_alpha_border=${fix};premult_alpha=${premult};mipmaps=${mip}"
+}
+
+priv fn image_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ends_with_ascii_ci(text: str, suffix: str) -> bool {
+    if suffix.len() > text.len() {
+        return false
+    }
+    let start: u64 = text.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if ascii_lower_byte(text.byte(start + i)) != suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the lowercase source extension (without dot) for supported image source paths.
+pub fn image_source_extension(path: str) -> Option<str> {
+    if ends_with_ascii_ci(path, ".png") {
+        .Some("png")
+    } else if ends_with_ascii_ci(path, ".jpg") || ends_with_ascii_ci(path, ".jpeg") {
+        .Some("jpg")
+    } else if ends_with_ascii_ci(path, ".bmp") {
+        .Some("bmp")
+    } else if ends_with_ascii_ci(path, ".webp") {
+        .Some("webp")
+    } else {
+        .None
+    }
+}
+
+pub fn is_image_source_path(path: str) -> bool {
+    image_source_extension(path) is .Some(_)
+}
+
+priv fn expected_format_code(ext: str) -> u8 {
+    if ext == "png" {
+        1u8
+    } else if ext == "jpg" || ext == "jpeg" {
+        2u8
+    } else if ext == "webp" {
+        4u8
+    } else if ext == "bmp" {
+        5u8
+    } else {
+        0u8
+    }
+}
+
+priv fn read_u32_le(bytes: [u8], offset: u64) -> u32 {
+    bytes[offset].to_u32()
+        | (bytes[offset + 1u64].to_u32() << 8u32)
+        | (bytes[offset + 2u64].to_u32() << 16u32)
+        | (bytes[offset + 3u64].to_u32() << 24u32)
+}
+
+priv fn fourcc_at(bytes: [u8], offset: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if offset + 4u64 > bytes.len() {
+        return false
+    }
+    bytes[offset] == a && bytes[offset + 1u64] == b && bytes[offset + 2u64] == c
+        && bytes[offset + 3u64] == d
+}
+
+/// Detects animated WebP containers before decoding so animation is rejected rather than
+/// silently reduced to its first frame.
+priv fn webp_is_animated(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 || !fourcc_at(bytes, 0u64, 82u8, 73u8, 70u8, 70u8)
+        || !fourcc_at(bytes, 8u64, 87u8, 69u8, 66u8, 80u8)
+    {
+        return false
+    }
+    let offset: u64 = 12u64
+    while offset + 8u64 <= bytes.len() {
+        let size: u64 = read_u32_le(bytes, offset + 4u64).to_u64()
+        let payload: u64 = offset + 8u64
+        if fourcc_at(bytes, offset, 65u8, 78u8, 73u8, 77u8) {
+            return true
+        }
+        if fourcc_at(bytes, offset, 65u8, 78u8, 77u8, 70u8) {
+            return true
+        }
+        if fourcc_at(bytes, offset, 86u8, 80u8, 56u8, 88u8)
+            && size >= 1u64 && payload < bytes.len()
+            && (bytes[payload] & 2u8) != 0u8
+        {
+            return true
+        }
+        let next: u64 = payload + size + (size & 1u64)
+        if next <= offset {
+            break
+        }
+        offset = next
+    }
+    false
+}
+
+priv fn has_unsupported_container_magic(bytes: [u8]) -> bool {
+    if bytes.len() >= 4u64 && bytes[0] == 71u8 && bytes[1] == 73u8 && bytes[2] == 70u8 && bytes[3] == 56u8 {
+        return true
+    }
+    if bytes.len() >= 4u64 && bytes[0] == 113u8 && bytes[1] == 111u8 && bytes[2] == 105u8 && bytes[3] == 102u8 {
+        return true
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 80u8 && (bytes[1] == 51u8 || bytes[1] == 54u8) {
+        return true
+    }
+    false
+}
+
+priv fn image_error_fault(err: image.Error, source: str) -> bloodot.core.Fault {
+    match err {
+        .Malformed => bloodot.core.Fault.new(
+            "image.malformed",
+            "image '$source' is malformed or truncated",
+            .Project,
+        ),
+        .Unsupported => bloodot.core.Fault.new(
+            "image.unsupported",
+            "image '$source' uses an unsupported format or feature",
+            .Unsupported,
+        ),
+        .PixelLimit { w, h } => bloodot.core.Fault.new(
+            "image.limit_exceeded",
+            "image '$source' (${w}x${h}) exceeds the maximum of ${IMAGE_MAX_PIXELS} pixels",
+            .Project,
+        ),
+    }
+}
+
+/// Decodes a PNG, JPEG, BMP, or WebP source into tightly packed RGBA8 pixels.
+/// `expected` optionally constrains the detected container (for example `png`).
+pub fn decode_image_bytes(
+    bytes: [u8],
+    expected: Option<str>,
+    source: str,
+) -> DecodedImage fails { bloodot.core.Fault } {
+    if bytes.len() > IMAGE_MAX_SOURCE_BYTES {
+        fail bloodot.core.Fault.new(
+            "image.limit_exceeded",
+            "image '$source' exceeds the maximum source size of ${IMAGE_MAX_SOURCE_BYTES} bytes",
+            .Project,
+        )
+    }
+    if has_unsupported_container_magic(bytes) {
+        fail bloodot.core.Fault.new(
+            "image.unsupported",
+            "image '$source' uses an unsupported format",
+            .Unsupported,
+        )
+    }
+    if webp_is_animated(bytes) {
+        fail bloodot.core.Fault.new(
+            "image.animated",
+            "image '$source' is an animated WebP, which is not supported",
+            .Unsupported,
+        )
+    }
+    let record: [u8; 16] = [0u8; 16]
+    let status: i32 = image.abi.c_probe(bytes, IMAGE_MAX_PIXELS.to_u32(), mut record)
+    if status == image.abi.UNSUPPORTED {
+        fail bloodot.core.Fault.new(
+            "image.unsupported",
+            "image '$source' uses an unsupported format",
+            .Unsupported,
+        )
+    }
+    if status == image.abi.SIZE_ERROR {
+        let w: u32 = read_u32_le(record, 0u64)
+        let h: u32 = read_u32_le(record, 4u64)
+        fail bloodot.core.Fault.new(
+            "image.limit_exceeded",
+            "image '$source' (${w}x${h}) exceeds the maximum of ${IMAGE_MAX_PIXELS} pixels",
+            .Project,
+        )
+    }
+    if status != image.abi.OK {
+        fail bloodot.core.Fault.new(
+            "image.malformed",
+            "image '$source' is malformed or truncated",
+            .Project,
+        )
+    }
+    let code: u8 = record[8]
+    if code != 1u8 && code != 2u8 && code != 4u8 && code != 5u8 {
+        fail bloodot.core.Fault.new(
+            "image.unsupported",
+            "image '$source' uses an unsupported format",
+            .Unsupported,
+        )
+    }
+    match expected {
+        .Some(ext) => {
+            let want: u8 = expected_format_code(ext)
+            if want != 0u8 && code != want {
+                fail bloodot.core.Fault.new(
+                    "image.malformed",
+                    "image '$source' does not match its '${ext}' source type",
+                    .Project,
+                )
+            }
+        },
+        .None => (),
+    }
+    let w: u32 = read_u32_le(record, 0u64)
+    let h: u32 = read_u32_le(record, 4u64)
+    if w == 0u32 || h == 0u32 {
+        fail bloodot.core.Fault.new(
+            "image.malformed",
+            "image '$source' has zero dimensions",
+            .Project,
+        )
+    }
+    let pixels: Vec<u8> = Vec.new()
+    let decoded: Result<image.Header, image.Error> = try {
+        .Ok(image.decode_into(
+            bytes,
+            image.Caps { max_pixels: IMAGE_MAX_PIXELS },
+            mut pixels,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+    match decoded {
+        .Err(err) => fail image_error_fault(err, source),
+        .Ok(_) => (),
+    }
+    let expected_len: u64 = w.to_u64() * h.to_u64() * 4u64
+    if pixels.len() != expected_len {
+        fail bloodot.core.Fault.new(
+            "image.malformed",
+            "image '$source' decoded to an invalid pixel count",
+            .Project,
+        )
+    }
+    DecodedImage { width: w, height: h, pixels }
+}
+
+/// Encodes tightly packed RGBA8 pixels as a PNG file.
+pub fn encode_png_rgba(width: u32, height: u32, move pixels: Vec<u8>) -> Vec<u8> fails { bloodot.core.Fault } {
+    let encoded: Result<Vec<u8>, image.Error> = try {
+        .Ok(image.png_encode(image.Image { w: width, h: height, pixels })?)
+    } catch {
+        err => .Err(err),
+    }
+    match encoded {
+        .Ok(bytes) => bytes,
+        .Err(err) => match err {
+            .Malformed => fail bloodot.core.Fault.new(
+                "image.encode_failed",
+                "PNG encoding failed for malformed pixel data",
+                .Project,
+            ),
+            .Unsupported => fail bloodot.core.Fault.new(
+                "image.encode_failed",
+                "PNG encoding is unsupported for this image",
+                .Unsupported,
+            ),
+            .PixelLimit { w, h } => fail bloodot.core.Fault.new(
+                "image.limit_exceeded",
+                "image (${w}x${h}) cannot be encoded",
+                .Project,
+            ),
+        },
+    }
+}
+
+priv fn params_allowed_key(key: str) -> bool {
+    key == "compress/mode" || key == "compress/high_quality"
+        || key == "compress/high_quality_mode" || key == "compress/lossy_quality"
+        || key == "compress/uastc_level" || key == "compress/rdo_quality_loss"
+        || key == "compress/hdr_compression" || key == "compress/normal_map"
+        || key == "compress/channel_pack" || key == "mipmaps/generate"
+        || key == "mipmaps/limit" || key == "mipmaps/preserve_alpha_test_coverage"
+        || key == "mipmaps/alpha_test_threshold" || key == "roughness/mode"
+        || key == "roughness/src_normal" || key == "process/channel_remap/red"
+        || key == "process/channel_remap/green" || key == "process/channel_remap/blue"
+        || key == "process/channel_remap/alpha" || key == "process/fix_alpha_border"
+        || key == "process/premult_alpha" || key == "process/normal_map_invert_y"
+        || key == "process/hdr_as_srgb" || key == "process/hdr_clamp_exposure"
+        || key == "process/size_limit" || key == "detect_3d/compress_to"
+}
+
+fn option_unsupported(key: str, why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "import.option_unsupported",
+        "import option '$key' is not supported: $why",
+        .Unsupported,
+    )
+}
+
+priv fn sidecar_malformed(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("import.sidecar_malformed", message, .Project)
+}
+
+priv fn config_bool(value: bloodot.core.Variant, key: str) -> bool fails { bloodot.core.Fault } {
+    match value {
+        .Bool { value: flag } => flag,
+        _ => fail sidecar_malformed("import option '$key' must be a bool"),
+    }
+}
+
+priv fn config_int(value: bloodot.core.Variant, key: str) -> i64 fails { bloodot.core.Fault } {
+    match value {
+        .Int { value: number } => number,
+        _ => fail sidecar_malformed("import option '$key' must be an integer"),
+    }
+}
+
+priv fn read_bool(
+    cf: view ConfigFile,
+    store: view bloodot.core.ValueStore,
+    key: str,
+    default: bool,
+) -> bool fails { bloodot.core.Fault } {
+    let _ = store
+    let value: bloodot.core.Variant = cf.get_value(image_gs("params"), image_gs(key), bloodot.core.Variant.from_bool(default))
+    config_bool(value, key)?
+}
+
+priv fn read_int(
+    cf: view ConfigFile,
+    store: view bloodot.core.ValueStore,
+    key: str,
+    default: i64,
+) -> i64 fails { bloodot.core.Fault } {
+    let _ = store
+    let value: bloodot.core.Variant = cf.get_value(image_gs("params"), image_gs(key), bloodot.core.Variant.from_int(default))
+    config_int(value, key)?
+}
+
+/// Parses and validates a Godot `.import` sidecar for a texture source. Unsupported
+/// output-affecting options fail instead of being silently ignored.
+pub fn parse_image_import_sidecar(text: str) -> ImageImportOptions fails { bloodot.core.Fault } {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let cf: ConfigFile = ConfigFile.new()
+    let parsed = try {
+        cf.parse(mut store, image_gs(text))?
+        true
+    } catch {
+        bloodot.core.Fault { code, .. } => {
+            if code == "config.malformed" {
+                fail sidecar_malformed("import sidecar is not valid Godot config text")
+            }
+            fail sidecar_malformed("import sidecar could not be parsed")
+        },
+    }
+    let _ = parsed
+    let sections_variant: bloodot.core.Variant = cf.get_sections(mut store)
+    let sections: Vec<bloodot.core.GodotString> = match sections_variant {
+        .PackedStringArray { id } => store.packed_string_items(id),
+        _ => Vec.new(),
+    }
+    for section in sections {
+        let name: str = bloodot.core.GodotString.to_str_lossy(section)
+        if name != "remap" && name != "deps" && name != "params" {
+            fail option_unsupported(name, "unknown sidecar section")
+        }
+    }
+
+    if cf.has_section(image_gs("remap")) {
+        let importer: bloodot.core.Variant = cf.get_value(image_gs("remap"), image_gs("importer"), bloodot.core.Variant.from_string(image_gs("texture")))
+        match importer {
+            .String { value } => {
+                if bloodot.core.GodotString.to_str_lossy(value) != "texture" {
+                    fail option_unsupported("remap/importer", "only the built-in texture importer is supported")
+                }
+            },
+            _ => fail sidecar_malformed("import remap importer must be a string"),
+        }
+        let kind: bloodot.core.Variant = cf.get_value(image_gs("remap"), image_gs("type"), bloodot.core.Variant.from_string(image_gs("CompressedTexture2D")))
+        match kind {
+            .String { value } => {
+                if bloodot.core.GodotString.to_str_lossy(value) != "CompressedTexture2D" {
+                    fail option_unsupported("remap/type", "only CompressedTexture2D output is supported")
+                }
+            },
+            _ => fail sidecar_malformed("import remap type must be a string"),
+        }
+    }
+
+    let keys_variant: bloodot.core.Variant = cf.get_section_keys(mut store, image_gs("params"))
+    let keys: Vec<bloodot.core.GodotString> = match keys_variant {
+        .PackedStringArray { id } => store.packed_string_items(id),
+        _ => Vec.new(),
+    }
+    for key in keys {
+        let name: str = bloodot.core.GodotString.to_str_lossy(key)
+        if !params_allowed_key(name) {
+            fail option_unsupported(name, "unknown texture import parameter")
+        }
+    }
+
+    if read_int(cf, store, "compress/mode", 0i64)? != 0i64 {
+        fail option_unsupported("compress/mode", "only lossless compression is supported")
+    }
+    if read_bool(cf, store, "compress/high_quality", false)? {
+        fail option_unsupported("compress/high_quality", "high quality compression is not supported")
+    }
+    let _ = read_int(cf, store, "compress/high_quality_mode", 0i64)?
+    let lossy: bloodot.core.Variant = cf.get_value(image_gs("params"), image_gs("compress/lossy_quality"), bloodot.core.Variant.from_float(0.7))
+    match lossy {
+        .Float { .. } | .Int { .. } => (),
+        _ => fail sidecar_malformed("import option 'compress/lossy_quality' must be a number"),
+    }
+    let _ = read_int(cf, store, "compress/uastc_level", 2i64)?
+    let rdo: bloodot.core.Variant = cf.get_value(image_gs("params"), image_gs("compress/rdo_quality_loss"), bloodot.core.Variant.from_float(0.0))
+    match rdo {
+        .Float { .. } | .Int { .. } => (),
+        _ => fail sidecar_malformed("import option 'compress/rdo_quality_loss' must be a number"),
+    }
+    let _ = read_int(cf, store, "compress/hdr_compression", 1i64)?
+    if read_int(cf, store, "compress/normal_map", 0i64)? != 0i64 {
+        fail option_unsupported("compress/normal_map", "normal map processing is not supported")
+    }
+    if read_int(cf, store, "compress/channel_pack", 0i64)? != 0i64 {
+        fail option_unsupported("compress/channel_pack", "channel packing is not supported")
+    }
+    if read_bool(cf, store, "mipmaps/generate", false)? {
+        fail option_unsupported("mipmaps/generate", "import-time mipmap generation is not supported")
+    }
+    if read_int(cf, store, "mipmaps/limit", -1i64)? != -1i64 {
+        fail option_unsupported("mipmaps/limit", "mipmap limits are not supported")
+    }
+    if read_bool(cf, store, "mipmaps/preserve_alpha_test_coverage", false)? {
+        fail option_unsupported(
+            "mipmaps/preserve_alpha_test_coverage",
+            "alpha test coverage preservation is not supported",
+        )
+    }
+    let threshold: bloodot.core.Variant = cf.get_value(image_gs("params"), image_gs("mipmaps/alpha_test_threshold"), bloodot.core.Variant.from_float(0.5))
+    match threshold {
+        .Float { .. } | .Int { .. } => (),
+        _ => fail sidecar_malformed("import option 'mipmaps/alpha_test_threshold' must be a number"),
+    }
+    if read_int(cf, store, "roughness/mode", 0i64)? != 0i64 {
+        fail option_unsupported("roughness/mode", "roughness map processing is not supported")
+    }
+    let roughness_normal: bloodot.core.Variant = cf.get_value(image_gs("params"), image_gs("roughness/src_normal"), bloodot.core.Variant.from_string(image_gs("")))
+    match roughness_normal {
+        .String { .. } => (),
+        _ => fail sidecar_malformed("import option 'roughness/src_normal' must be a string"),
+    }
+    if read_int(cf, store, "process/channel_remap/red", 0i64)? != 0i64
+        || read_int(cf, store, "process/channel_remap/green", 1i64)? != 1i64
+        || read_int(cf, store, "process/channel_remap/blue", 2i64)? != 2i64
+        || read_int(cf, store, "process/channel_remap/alpha", 3i64)? != 3i64
+    {
+        fail option_unsupported("process/channel_remap", "channel remapping is not supported")
+    }
+    let fix_alpha_border: bool = read_bool(cf, store, "process/fix_alpha_border", true)?
+    let premult_alpha: bool = read_bool(cf, store, "process/premult_alpha", false)?
+    if read_bool(cf, store, "process/normal_map_invert_y", false)? {
+        fail option_unsupported("process/normal_map_invert_y", "normal map inversion is not supported")
+    }
+    if read_bool(cf, store, "process/hdr_as_srgb", false)? {
+        fail option_unsupported("process/hdr_as_srgb", "HDR source conversion is not supported")
+    }
+    if read_bool(cf, store, "process/hdr_clamp_exposure", false)? {
+        fail option_unsupported("process/hdr_clamp_exposure", "HDR exposure clamping is not supported")
+    }
+    if read_int(cf, store, "process/size_limit", 0i64)? != 0i64 {
+        fail option_unsupported("process/size_limit", "import size limits are not supported")
+    }
+    let detect: i64 = read_int(cf, store, "detect_3d/compress_to", 1i64)?
+    if detect != 0i64 && detect != 1i64 {
+        fail option_unsupported("detect_3d/compress_to", "only editor 2D/3D hints are accepted")
+    }
+    ImageImportOptions { fix_alpha_border, premult_alpha, mipmaps: false }
+}
+
+/// Applies supported import processing in Godot's importer order: alpha border fixing,
+/// then alpha premultiplication.
+pub fn apply_image_import_options(
+    move image: DecodedImage,
+    options: view ImageImportOptions,
+) -> DecodedImage {
+    let pixels: Vec<u8> = image.pixels
+    let w: u32 = image.width
+    let h: u32 = image.height
+    if options.fix_alpha_border {
+        fix_alpha_edges(w, h, mut pixels)
+    }
+    if options.premult_alpha {
+        premultiply_alpha(mut pixels)
+    }
+    DecodedImage { width: w, height: h, pixels }
+}
+
+priv fn fix_alpha_edges(w: u32, h: u32, mut pixels: Vec<u8>) {
+    if w == 0u32 || h == 0u32 || pixels.len() == 0u64 {
+        return
+    }
+    let src: Vec<u8> = pixels.clone()
+    let max_radius: i32 = 4
+    let alpha_threshold: u8 = 20u8
+    let y: u32 = 0u32
+    while y < h {
+        let x: u32 = 0u32
+        while x < w {
+            let at: u64 = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            if src[at + 3u64] >= alpha_threshold {
+                x += 1u32
+                continue
+            }
+            let xi: i32 = x.to_i32()
+            let yi: i32 = y.to_i32()
+            let best_dist: i32 = 2_147_483_647
+            let best_r: u8 = 0u8
+            let best_g: u8 = 0u8
+            let best_b: u8 = 0u8
+            let from_x: i32 = if xi - max_radius < 0i32 { 0i32 } else { xi - max_radius }
+            let to_x: i32 = if xi + max_radius >= w.to_i32() { w.to_i32() - 1i32 } else { xi + max_radius }
+            let from_y: i32 = if yi - max_radius < 0i32 { 0i32 } else { yi - max_radius }
+            let to_y: i32 = if yi + max_radius >= h.to_i32() { h.to_i32() - 1i32 } else { yi + max_radius }
+            let ky: i32 = from_y
+            while ky <= to_y {
+                let lx: i32 = from_x
+                while lx <= to_x {
+                    let dy: i32 = yi - ky
+                    let dx: i32 = xi - lx
+                    let dist: i32 = dy * dy + dx * dx
+                    if dist < best_dist {
+                        let other: u64 = (ky.to_u32().to_u64() * w.to_u64() + lx.to_u32().to_u64()) * 4u64
+                        if src[other + 3u64] >= alpha_threshold {
+                            best_dist = dist
+                            best_r = src[other]
+                            best_g = src[other + 1u64]
+                            best_b = src[other + 2u64]
+                        }
+                    }
+                    lx += 1i32
+                }
+                ky += 1i32
+            }
+            if best_dist != 2_147_483_647 {
+                pixels[at] = best_r
+                pixels[at + 1u64] = best_g
+                pixels[at + 2u64] = best_b
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+}
+
+priv fn premultiply_alpha(mut pixels: Vec<u8>) {
+    let i: u64 = 0u64
+    while i + 4u64 <= pixels.len() {
+        let alpha: u32 = pixels[i + 3u64].to_u32()
+        let r: u32 = (pixels[i].to_u32() * alpha + 255u32) >> 8u32
+        let g: u32 = (pixels[i + 1u64].to_u32() * alpha + 255u32) >> 8u32
+        let b: u32 = (pixels[i + 2u64].to_u32() * alpha + 255u32) >> 8u32
+        pixels[i] = r.to_u8()
+        pixels[i + 1u64] = g.to_u8()
+        pixels[i + 2u64] = b.to_u8()
+        i += 4u64
+    }
+}
