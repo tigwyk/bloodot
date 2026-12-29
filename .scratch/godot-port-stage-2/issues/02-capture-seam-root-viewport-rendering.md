@@ -17,3 +17,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-2`: canonical RGBA8 software root-viewport rendering with maintained pre-frame/frame surface state, `capture_frame` PNG sidecars and trace metadata, golden capture sidecars with BLAKE3/profile/exact-or-tolerance diffing, isolated atomic capture paths, and oracle-derived captures using the render-capable pinned Godot binary. Capture goldens match the pinned Godot `4.9.dev.custom_build.b729a56c8` oracle.
+- Stage 1 trace content remained unchanged; the later oracle-provenance follow-up rewrote the `godot` provenance metadata block of goldens and capture goldens were regenerated as oracle-derived.

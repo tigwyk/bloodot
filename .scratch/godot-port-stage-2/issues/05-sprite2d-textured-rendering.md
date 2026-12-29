@@ -16,3 +16,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-2`: `Sprite2D` reflection/geometry/frame/region/flip/offset rules and canonical textured-quad software rendering match oracle-derived captures, with safe invalid/missing texture handling and provenance/surface metadata.
+- Existing Stage 1 traces/goldens are unchanged apart from the later oracle-provenance metadata block and the former Sprite2D-unsupported test/scenario moving to `Sprite3D` because `Sprite2D` is now supported; trace content did not change.

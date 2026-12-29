@@ -16,4 +16,4 @@
 
 ## Comments
 
-- Resolved on `integration/godot-stage-2`: `run --write-movie <base>.png` emits deterministic numbered root-viewport PNG frames plus canonical stereo WAV in headless and windowed runs, shares atomic capture path validation/writer with scenarios, rejects unsupported containers/invalid paths transactionally, and matches oracle-derived movie captures.
+- Resolved on `integration/godot-stage-2`: `run --write-movie <base>.png` emits deterministic numbered root-viewport PNG frames plus canonical stereo WAV in headless and windowed runs, shares atomic capture path validation/writer with scenarios, rejects unsupported containers/invalid paths transactionally, and matches oracle-derived movie captures. Movie frames are staged in memory before atomic publication, so very long recordings are memory-bound (documented caveat).

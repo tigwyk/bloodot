@@ -16,3 +16,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-2`: `Camera2D` selection/framing, `CanvasLayer` ordering/transforms/follow-viewport, root stretch mode/aspect/scale, transparent background, and root `Window` resize/capture framing match oracle-derived scenarios; invalid configurations fail explicitly.
+- Existing Stage 1 trace content and goldens are unchanged apart from the later oracle-provenance metadata block.

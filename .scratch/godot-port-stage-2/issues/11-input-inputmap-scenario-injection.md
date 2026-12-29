@@ -16,4 +16,4 @@
 
 ## Comments
 
-- Resolved on `integration/godot-stage-2`: keyboard/mouse host queueing and deterministic `inject_input`, normalized input trace events, `Input`/`InputMap` state/actions/deadzones/just-state timing, stretch-aware pointer coordinate mapping, `Input.mouse_mode` state/reflection, and oracle-compared transition/pointer scenarios. Host cursor hide/confine is documented as limited by the pinned UI package.
+- Resolved on `integration/godot-stage-2`: keyboard/mouse host queueing and deterministic `inject_input`, normalized input trace events, `Input`/`InputMap` state/actions/deadzones/just-state timing, stretch-aware pointer coordinate mapping, `Input.mouse_mode` state/reflection, and oracle-compared transition/pointer scenarios. Host cursor hide/confine is documented as limited by the pinned UI package. Only project-defined InputMap actions are loaded; built-in `ui_*` actions and `InputEvent` resources are explicitly not synthesized and are documented in README.

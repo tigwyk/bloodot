@@ -17,3 +17,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-2`: transactional uncompressed Godot 4.9 RSRC loading for Stage 1 resources/scenes/Variants and binary main scenes, shared dependency/UID/validation semantics, rejection diagnostics for compressed/encrypted/newer/unknown/scripted content, malformed corpus tests, and oracle-derived goldens.
+- Stage 1 text trace content remained unchanged; later presentation tickets substituted two unsupported binary rejection fixture classes (`unsupported_class.res` Texture2D→Animation and `unsupported_variant.res` Rect2→Plane) and updated fixture hashes/golden provenance metadata. Rejection trace content and existing text scenarios/tests are otherwise unchanged.

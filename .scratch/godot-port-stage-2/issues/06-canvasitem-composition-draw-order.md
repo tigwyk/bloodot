@@ -17,3 +17,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-2`: visibility, modulate/self-modulate, behind-parent, top-level, z ordering, y-sort, clipping groups, pixel snapping, and inherited texture filter/repeat modes match oracle-derived multi-sprite captures; unsupported canvas members fail explicitly.
+- The software renderer supports nearest/linear filtering; mipmap/anisotropic `texture_filter` values are accepted as property values but collapse to nearest/linear sampling (documented in README, not claimed as GPU mipmap parity). Existing traces/golden content is unchanged apart from oracle-provenance metadata.

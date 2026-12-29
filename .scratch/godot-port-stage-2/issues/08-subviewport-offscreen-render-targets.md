@@ -17,3 +17,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-2`: `Viewport`/`SubViewport` offscreen rendering with size/transparency/update modes, independent camera/canvas subtrees, viewport textures and composition ordering/cycle diagnostics, targeted capture, resize/lifecycle invalidation, and oracle-derived captures.
+- Existing trace content and goldens are unchanged apart from the later oracle-provenance metadata block. Known presentation notes (documented in README): nested composition captures settle after advancing frames because the oracle can show a one-frame transient, and after freeing a displayed SubViewport Bloodot clears the texture/exposes capture diagnostics rather than drawing Godot's white placeholder.

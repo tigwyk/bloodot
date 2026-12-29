@@ -16,3 +16,4 @@
 ## Comments
 
 - Resolved on `integration/godot-stage-2`: binary RSRC presentation Variant/class/resource support (`Rect2`/`Transform2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `SubViewport`/`ViewportTexture`, image/texture, WAV/FLAC audio, `AudioBusLayout`, `AudioStreamPlayer`), text/binary parity scenarios and capture/audio goldens, malformed/unsupported diagnostics, and transactional project immutability. Bloodot-only cases are explicitly labeled runtime goldens.
+- Existing Stage 1 binary/text trace content remained unchanged; two rejection fixture inputs were substituted (`unsupported_class.res` Texture2D→Animation, `unsupported_variant.res` Rect2→Plane) with updated fixture hashes and oracle-provenance metadata.

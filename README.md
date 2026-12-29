@@ -901,7 +901,9 @@ Value conventions:
   parent to the root viewport's project-derived defaults; transform/vertex snapping rounds
   origins, Sprite2D destination offsets, transforms, and quad corners to pixels, and the
   software renderer supports nearest/linear filtering with disabled/clamped, repeat, and
-  mirror wrapping. `clip_children` nested on a descendant is composed recursively through
+  mirror wrapping; mipmap/anisotropic `texture_filter` enum values are accepted as property
+  values but collapse to nearest/linear sampling (mipmap/anisotropic GPU filtering is not
+  claimed). `clip_children` nested on a descendant is composed recursively through
   clip-group layers. Unsupported drawing/material/shader/lighting members (for example
   `material`, `shader_parameter/*`, `queue_redraw`, and `draw_rect`) remain explicit
   `scenario.property_unsupported`/`scenario.method_unsupported` failures.
@@ -1250,6 +1252,10 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `get_texture()` assignment, `ViewportTexture` path property/method reflection, unsupported
   viewport member diagnostics, and post-free target/texture invalidation diagnostics. Its
   golden captures include 64x64 root frames and smaller SubViewport target frames.
+  Known presentation divergences: nested `ViewportTexture` composition samples settle after
+  advancing frames (the oracle can show a one-frame transient), and after freeing a displayed
+  `SubViewport` Bloodot clears the texture and reports capture invalidation diagnostics rather
+  than drawing Godot's white placeholder.
 - `fixtures/camera2d` covers `Camera2D` framing and selection against the pinned oracle:
   `camera2d.json` exercises default, zoom/offset/anchor, rotated, and ignore-rotation captures,
   property/method round-trips, current-camera selection across enable/disable/`make_current`
