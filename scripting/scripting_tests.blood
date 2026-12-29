@@ -7,6 +7,9 @@ priv struct FakeHost {
     property_writes: Vec<str>,
     fail_unsupported_property: str,
     child_position: bloodot.core.Vector2,
+    statics: Map<str, bloodot.core.Variant>,
+    static_ready: Map<str, bool>,
+    next_object_id: u64,
 }
 
 priv fn fake_host() -> FakeHost {
@@ -17,6 +20,9 @@ priv fn fake_host() -> FakeHost {
         property_writes: Vec.new(),
         fail_unsupported_property: "",
         child_position: bloodot.core.Vector2.new(12.0, 34.0),
+        statics: Map.new(),
+        static_ready: Map.new(),
+        next_object_id: 1000u64,
     }
 }
 
@@ -279,6 +285,34 @@ impl ScriptHost for FakeHost {
     ) -> bloodot.core.Variant {
         bloodot.scripting.script_store_cast_value(h.store, value, type_name)
     }
+
+    fn allocate_script_object(mut h: Self, base_class: str) -> bloodot.core.Variant {
+        let id: u64 = h.next_object_id
+        h.next_object_id += 1u64
+        bloodot.core.Variant.from_object(id)
+    }
+
+    fn static_initialized(mut h: Self, key: str) -> bool {
+        match h.static_ready.lookup(key) {
+            .Some(value) => value,
+            .None => false,
+        }
+    }
+
+    fn mark_static_initialized(mut h: Self, key: str) {
+        let _ = h.static_ready.insert(key.clone(), true)
+    }
+
+    fn static_get(mut h: Self, key: str) -> bloodot.core.Variant {
+        match h.statics.lookup(key) {
+            .Some(value) => value.clone(),
+            .None => bloodot.core.Variant.nil(),
+        }
+    }
+
+    fn static_set(mut h: Self, key: str, value: bloodot.core.Variant) {
+        let _ = h.statics.insert(key.clone(), value.clone())
+    }
 }
 
 priv fn supported_bases() -> Vec<str> {
@@ -298,9 +332,7 @@ priv fn compile_or_fail(path: str, source: str) -> ScriptModule {
             ScriptModule {
                 path: "",
                 base_class: "",
-                fields: Vec.new(),
-                init_code: Vec.new(),
-                functions: Vec.new(),
+                classes: Vec.new(),
             }
         },
     }
@@ -799,4 +831,78 @@ test "scripting typed members self dispatch and uninitialized defaults" {
     assert host.outputs[0u64] == "self 5 5"
     assert host.outputs[1u64] == "defaults 0 0.0 false  [] true"
     assert host.outputs[2u64] == "str abc a/b abc!"
+}
+
+test "scripting classes inheritance properties statics inner and annotations execute" {
+    let source: str = "extends Node\n\n@abstract\nclass Shape extends Node:\n\tvar label: String = \"shape\"\n\t@export var size: int = 1:\n\t\tget:\n\t\t\treturn size * 2\n\t\tset(value):\n\t\t\tsize = value + 1\n\tfunc _init():\n\t\tprint(\"shape init\")\n\t@abstract func area() -> int\n\tfunc kind() -> String:\n\t\treturn \"Shape:\" + label\n\nclass Circle extends Shape:\n\tstatic var count: int = 0\n\tvar radius: int = 2\n\tfunc _init():\n\t\tsuper()\n\t\tcount += 1\n\t\tlabel = \"circle\"\n\tfunc area() -> int:\n\t\treturn 3 * radius * radius\n\tfunc kind() -> String:\n\t\treturn super.kind() + \"/Circle\"\n\tstatic func bump(n: int) -> int:\n\t\tcount += n\n\t\treturn count\n\tclass Deeper extends Node:\n\t\tvar tag: String = \"deep\"\n\t\tfunc show() -> String:\n\t\t\treturn tag\n\nfunc _ready():\n\tvar c = Circle.new()\n\tprint(\"c \", c.kind(), \" \", c.area(), \" \", c.label, \" \", c.size)\n\tc.size = 4\n\tprint(\"size \", c.size)\n\tprint(\"static \", Circle.count, \" \", Circle.bump(2), \" \", c.count, \" \", Circle.bump(1))\n\tvar d = Circle.Deeper.new()\n\tprint(\"inner \", d.show())\n"
+    let module: ScriptModule = compile_or_fail("res://classes.gd", source)
+    let host: FakeHost = fake_host()
+    let self_ref: bloodot.core.Variant = bloodot.core.Variant.from_object(10u64)
+    let instance: ScriptInstance = instantiate(mut host, module, self_ref.clone())?
+    let _ = call_function(mut host, module, mut instance, self_ref, "_ready", Vec.new())?
+    assert host.diagnostics.len() == 0u64
+    assert host.outputs.len() == 5u64
+    assert host.outputs[0u64] == "shape init"
+    assert host.outputs[1u64] == "c Shape:circle/Circle 12 circle 2"
+    assert host.outputs[2u64] == "size 10"
+    assert host.outputs[3u64] == "static 1 3 3 4"
+    assert host.outputs[4u64] == "inner deep"
+}
+
+test "scripting annotations validate and static init runs once base first" {
+    let annotated: str = "@tool\n@icon(\"res://icon.svg\")\nextends Node\n\n@export_range(0, 10) var amount: int = 3\n@onready var ready_label: String = \"r\"\n\nfunc run():\n\tprint(amount, \" \", ready_label)\n"
+    let module: ScriptModule = compile_or_fail("res://annotated.gd", annotated)
+    assert module.classes[0u64].is_tool
+    assert module.classes[0u64].meta.icon == "res://icon.svg"
+    assert module.classes[0u64].properties.len() == 2u64
+    assert module.classes[0u64].properties[0u64].exported
+    assert module.classes[0u64].properties[0u64].export_annotation == "export_range"
+    assert module.classes[0u64].properties[1u64].onready
+
+    let bad_static_export: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\n@export\nstatic var n: int = 1\n",
+    )
+    assert bad_static_export.phase is .Analyze
+    assert bad_static_export.code == "script.annotation_inapplicable"
+
+    let bad_static_onready: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\n@onready\nstatic var n: int = 1\n",
+    )
+    assert bad_static_onready.code == "script.annotation_inapplicable"
+
+    let bad_member: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\n@unknown_thing\nvar n: int = 1\n",
+    )
+    assert bad_member.code == "script.annotation_unknown"
+
+    let static_source: str = "extends Node\n\nclass Base extends Node:\n\tstatic var base_value: int = 1\n\tstatic func _static_init():\n\t\tprint(\"base static \", base_value)\n\t\tbase_value = 5\n\nclass Derived extends Base:\n\tstatic var derived_value: int = base_value + 1\n\tstatic func _static_init():\n\t\tprint(\"derived static \", derived_value)\n\nfunc run():\n\tprint(\"run \", Base.base_value, \" \", Derived.derived_value)\n"
+    let static_module: ScriptModule = compile_or_fail("res://static.gd", static_source)
+    let host: FakeHost = fake_host()
+    initialize_module(mut host, static_module)?
+    assert host.outputs.len() == 2u64
+    assert host.outputs[0u64] == "base static 1"
+    assert host.outputs[1u64] == "derived static 6"
+    let instance: ScriptInstance = instantiate(mut host, static_module, bloodot.core.Variant.from_object(10u64))?
+    let _ = call_function(
+        mut host,
+        static_module,
+        mut instance,
+        bloodot.core.Variant.from_object(10u64),
+        "run",
+        Vec.new(),
+    )?
+    let _ = call_function(
+        mut host,
+        static_module,
+        mut instance,
+        bloodot.core.Variant.from_object(10u64),
+        "run",
+        Vec.new(),
+    )?
+    assert host.outputs.len() == 4u64
+    assert host.outputs[2u64] == "run 5 6"
+    assert host.outputs[3u64] == "run 5 6"
 }

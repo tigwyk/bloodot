@@ -103,9 +103,14 @@ pub trait ScriptHost {
         value: bloodot.core.Variant,
         type_name: str,
     ) -> bloodot.core.Variant;
+    fn allocate_script_object(mut host: Self, base_class: str) -> bloodot.core.Variant;
+    fn static_initialized(mut host: Self, key: str) -> bool;
+    fn mark_static_initialized(mut host: Self, key: str) -> ();
+    fn static_get(mut host: Self, key: str) -> bloodot.core.Variant;
+    fn static_set(mut host: Self, key: str, value: bloodot.core.Variant) -> ();
 }
 
-/// Per-instance script member storage.
+/// Per-object script member storage. Keys are `${object_id}::${name}`.
 pub struct ScriptInstance {
     priv fields: Map<str, bloodot.core.Variant>,
 }
@@ -1689,9 +1694,13 @@ priv fn default_value_for_type<H: ScriptHost>(
 }
 
 priv fn find_function_index(module: view ScriptModule, name: str) -> Option<u64> {
+    if module.classes.len() == 0u64 {
+        return .None
+    }
+    let funcs: view Vec<CompiledFunction> = module.classes[0u64].functions
     let i: u64 = 0u64
-    while i < module.functions.len() {
-        if module.functions[i].name == name {
+    while i < funcs.len() {
+        if funcs[i].name == name {
             return .Some(i)
         }
         i += 1u64
@@ -1699,11 +1708,291 @@ priv fn find_function_index(module: view ScriptModule, name: str) -> Option<u64>
     .None
 }
 
+priv fn find_function_in_class(
+    module: view ScriptModule,
+    class_index: u64,
+    name: str,
+) -> Option<u64> {
+    if class_index >= module.classes.len() {
+        return .None
+    }
+    let funcs: view Vec<CompiledFunction> = module.classes[class_index].functions
+    let best: i64 = -1i64
+    let best_depth: i64 = -1i64
+    let i: u64 = 0u64
+    while i < funcs.len() {
+        if funcs[i].name == name {
+            let depth: i64 = funcs[i].owner_depth.to_i64()
+            if depth > best_depth {
+                best = i.to_i64()
+                best_depth = depth
+            }
+        }
+        i += 1u64
+    }
+    if best >= 0i64 {
+        return .Some(best.to_u64())
+    }
+    .None
+}
+
+priv fn find_function_below(
+    module: view ScriptModule,
+    class_index: u64,
+    name: str,
+    owner_depth: u64,
+) -> Option<u64> {
+    if class_index >= module.classes.len() {
+        return .None
+    }
+    let funcs: view Vec<CompiledFunction> = module.classes[class_index].functions
+    let best: i64 = -1i64
+    let best_depth: i64 = -1i64
+    let i: u64 = 0u64
+    while i < funcs.len() {
+        if funcs[i].name == name && funcs[i].owner_depth < owner_depth {
+            let depth: i64 = funcs[i].owner_depth.to_i64()
+            if depth > best_depth {
+                best = i.to_i64()
+                best_depth = depth
+            }
+        }
+        i += 1u64
+    }
+    if best >= 0i64 {
+        return .Some(best.to_u64())
+    }
+    .None
+}
+
+priv fn find_static_function_in_class(
+    module: view ScriptModule,
+    class_index: u64,
+    name: str,
+) -> Option<u64> {
+    if class_index >= module.classes.len() {
+        return .None
+    }
+    let funcs: view Vec<CompiledFunction> = module.classes[class_index].functions
+    let best: i64 = -1i64
+    let best_depth: i64 = -1i64
+    let i: u64 = 0u64
+    while i < funcs.len() {
+        if funcs[i].name == name && funcs[i].is_static {
+            let depth: i64 = funcs[i].owner_depth.to_i64()
+            if depth > best_depth {
+                best = i.to_i64()
+                best_depth = depth
+            }
+        }
+        i += 1u64
+    }
+    if best >= 0i64 {
+        return .Some(best.to_u64())
+    }
+    .None
+}
+
+priv fn find_property_index(
+    module: view ScriptModule,
+    class_index: u64,
+    name: str,
+) -> Option<u64> {
+    if class_index >= module.classes.len() {
+        return .None
+    }
+    let props: view Vec<PropertyMeta> = module.classes[class_index].properties
+    let count: u64 = props.len()
+    let i: u64 = 0u64
+    while i < count {
+        let index: u64 = count - 1u64 - i
+        if props[index].name == name {
+            return .Some(index)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn has_field_meta(
+    module: view ScriptModule,
+    class_index: u64,
+    name: str,
+) -> bool {
+    if class_index >= module.classes.len() {
+        return false
+    }
+    let fields: view Vec<FieldMeta> = module.classes[class_index].fields
+    let i: u64 = 0u64
+    while i < fields.len() {
+        if fields[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_static_var(
+    module: view ScriptModule,
+    class_index: u64,
+    name: str,
+) -> Option<StaticVarMeta> {
+    if class_index >= module.classes.len() {
+        return .None
+    }
+    let vars: view Vec<StaticVarMeta> = module.classes[class_index].static_vars
+    let i: u64 = 0u64
+    while i < vars.len() {
+        if vars[i].name == name {
+            return .Some(vars[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn object_field_key(object: bloodot.core.Variant, name: str) -> str {
+    let id: u64 = match object {
+        .Object { id: value } => value,
+        _ => 0u64,
+    }
+    "${id}::${name}"
+}
+
+priv fn object_class_key(object: bloodot.core.Variant) -> str {
+    let id: u64 = match object {
+        .Object { id: value } => value,
+        _ => 0u64,
+    }
+    "${id}::__script_class__"
+}
+
+priv fn object_marker_key(object: bloodot.core.Variant) -> str {
+    let id: u64 = match object {
+        .Object { id: value } => value,
+        _ => 0u64,
+    }
+    "${id}::__script_object__"
+}
+
+priv fn script_object_class(
+    instance: view ScriptInstance,
+    object: bloodot.core.Variant,
+) -> Option<u64> {
+    match instance.fields.lookup(object_class_key(object.clone())) {
+        .Some(value) => match value {
+            .Int { value: cid } => if cid >= 0i64 {
+                .Some(cid.to_u64())
+            } else {
+                .None
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn instance_has_field(
+    instance: view ScriptInstance,
+    object: bloodot.core.Variant,
+    name: str,
+) -> bool {
+    instance.fields.contains(object_field_key(object, name))
+}
+
+priv fn instance_get_field(
+    instance: view ScriptInstance,
+    object: bloodot.core.Variant,
+    name: str,
+) -> bloodot.core.Variant {
+    match instance.fields.lookup(object_field_key(object, name)) {
+        .Some(value) => value.clone(),
+        .None => bloodot.core.Variant.nil(),
+    }
+}
+
+priv fn instance_set_field(
+    mut instance: ScriptInstance,
+    object: bloodot.core.Variant,
+    name: str,
+    value: bloodot.core.Variant,
+) {
+    let _ = instance.fields.insert(object_field_key(object, name), value.clone())
+}
+
+priv fn mark_script_object(
+    mut instance: ScriptInstance,
+    object: bloodot.core.Variant,
+    class_index: u64,
+) {
+    let _ = instance.fields.insert(
+        object_marker_key(object.clone()),
+        bloodot.core.Variant.from_bool(true),
+    )
+    let _ = instance.fields.insert(
+        object_class_key(object),
+        bloodot.core.Variant.from_int(class_index.to_i64()),
+    )
+}
+
+priv fn initialize_class_statics<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    class_index: u64,
+    mut instance: ScriptInstance,
+    depth: u64,
+) fails { VmAbort } {
+    if class_index >= module.classes.len() {
+        return
+    }
+    let units: Vec<StaticInitUnit> = module.classes[class_index].static_units.clone()
+    for unit in units {
+        if host.static_initialized(unit.owner_key.clone()) {
+            continue
+        }
+        host.mark_static_initialized(unit.owner_key.clone())
+        let empty_locals: Vec<bloodot.core.Variant> = Vec.new()
+        let self_none: bloodot.core.Variant = bloodot.core.Variant.nil()
+        if unit.code.len() > 0u64 {
+            let _ = exec_code(
+                mut host,
+                module,
+                mut instance,
+                self_none.clone(),
+                class_index,
+                0u64,
+                "__static_init__",
+                "",
+                unit.code.view_of(),
+                mut empty_locals,
+                depth,
+            )?
+        }
+        if unit.init_function_index >= 0i64 {
+            let _ = call_script_function(
+                mut host,
+                module,
+                mut instance,
+                self_none,
+                class_index,
+                unit.init_function_index.to_u64(),
+                Vec.new(),
+                depth + 1u64,
+                module.path,
+                "_static_init",
+                Span.point(1u64, 1u64),
+            )?
+        }
+    }
+}
+
 priv fn call_script_function<H: ScriptHost>(
     mut host: H,
     module: view ScriptModule,
     mut instance: ScriptInstance,
     self_object: bloodot.core.Variant,
+    class_index: u64,
     function_index: u64,
     args: Vec<bloodot.core.Variant>,
     depth: u64,
@@ -1720,7 +2009,7 @@ priv fn call_script_function<H: ScriptHost>(
             ),
         }
     }
-    let func: CompiledFunction = module.functions[function_index].clone()
+    let func: CompiledFunction = module.classes[class_index].functions[function_index].clone()
     let argc: u64 = args.len()
     let fixed_count: u64 = if func.variadic {
         func.params.len() - 1u64
@@ -1800,6 +2089,8 @@ priv fn call_script_function<H: ScriptHost>(
             module,
             mut instance,
             self_object,
+            class_index,
+            func.owner_depth,
             func.name.clone(),
             func.return_type.clone(),
             func.code.view_of(),
@@ -1849,11 +2140,213 @@ priv fn execute_binary_numeric<H: ScriptHost>(
     }
 }
 
+priv fn class_of_object(
+    instance: view ScriptInstance,
+    object: bloodot.core.Variant,
+    fallback: u64,
+) -> u64 {
+    match script_object_class(instance, object) {
+        .Some(value) => value,
+        .None => fallback,
+    }
+}
+
+priv fn get_script_member<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    mut instance: ScriptInstance,
+    object: bloodot.core.Variant,
+    target_class: u64,
+    name: str,
+    depth: u64,
+    path: str,
+    function: str,
+    span: Span,
+) -> Option<bloodot.core.Variant> fails { VmAbort } {
+    match find_property_index(module, target_class, name.clone()) {
+        .Some(prop_index) => {
+            let prop: PropertyMeta = module.classes[target_class].properties[prop_index].clone()
+            if prop.has_getter {
+                match find_function_in_class(module, target_class, prop.getter_name.clone()) {
+                    .Some(getter_index) => {
+                        return .Some(
+                            call_script_function(
+                                mut host,
+                                module,
+                                mut instance,
+                                object,
+                                target_class,
+                                getter_index,
+                                Vec.new(),
+                                depth + 1u64,
+                                path,
+                                function,
+                                span,
+                            )?,
+                        )
+                    },
+                    .None => (),
+                }
+            }
+            return .Some(instance_get_field(instance, object, name))
+        },
+        .None => (),
+    }
+    if has_field_meta(module, target_class, name.clone())
+        || instance_has_field(instance, object.clone(), name.clone())
+    {
+        return .Some(instance_get_field(instance, object, name))
+    }
+    match find_static_var(module, target_class, name.clone()) {
+        .Some(meta) => {
+            return .Some(host.static_get("${meta.owner_key}::${name}"))
+        },
+        .None => (),
+    }
+    .None
+}
+
+priv fn set_script_member<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    mut instance: ScriptInstance,
+    object: bloodot.core.Variant,
+    target_class: u64,
+    name: str,
+    value: bloodot.core.Variant,
+    depth: u64,
+    path: str,
+    function: str,
+    span: Span,
+) -> bool fails { VmAbort } {
+    match find_property_index(module, target_class, name.clone()) {
+        .Some(prop_index) => {
+            let prop: PropertyMeta = module.classes[target_class].properties[prop_index].clone()
+            if prop.has_setter {
+                match find_function_in_class(module, target_class, prop.setter_name.clone()) {
+                    .Some(setter_index) => {
+                        let mut_args: Vec<bloodot.core.Variant> = Vec.new()
+                        mut_args.push(value.clone())
+                        let _ = call_script_function(
+                            mut host,
+                            module,
+                            mut instance,
+                            object,
+                            target_class,
+                            setter_index,
+                            mut_args,
+                            depth + 1u64,
+                            path,
+                            function,
+                            span,
+                        )?
+                        return true
+                    },
+                    .None => (),
+                }
+            }
+            instance_set_field(mut instance, object, name, value)
+            return true
+        },
+        .None => (),
+    }
+    if has_field_meta(module, target_class, name.clone())
+        || instance_has_field(instance, object.clone(), name.clone())
+    {
+        instance_set_field(mut instance, object, name, value)
+        return true
+    }
+    match find_static_var(module, target_class, name.clone()) {
+        .Some(meta) => {
+            host.static_set("${meta.owner_key}::${name}", value)
+            return true
+        },
+        .None => (),
+    }
+    false
+}
+
+priv fn construct_object<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    mut instance: ScriptInstance,
+    class_index: u64,
+    self_object: bloodot.core.Variant,
+    args: Vec<bloodot.core.Variant>,
+    depth: u64,
+    path: str,
+    function: str,
+    span: Span,
+) -> bloodot.core.Variant fails { VmAbort } {
+    if class_index >= module.classes.len() {
+        fail runtime_abort(path, function, span, "script class index out of range")
+    }
+    let cls: CompiledClass = module.classes[class_index].clone()
+    if cls.is_abstract {
+        fail VmAbort.Fault {
+            fault: bloodot.core.Fault.at(
+                "script.abstract_instantiation",
+                "Cannot construct abstract class \"${cls.name}\".",
+                span.line,
+                .Project,
+            ),
+        }
+    }
+    initialize_class_statics(mut host, module, class_index, mut instance, depth)?
+    let existing_fields: Vec<FieldMeta> = cls.fields.clone()
+    for field in existing_fields {
+        instance_set_field(
+            mut instance,
+            self_object,
+            field.name,
+            bloodot.core.Variant.nil(),
+        )
+    }
+    mark_script_object(mut instance, self_object, class_index)
+    let empty_locals: Vec<bloodot.core.Variant> = Vec.new()
+    if cls.init_code.len() > 0u64 {
+        let _ = exec_code(
+            mut host,
+            module,
+            mut instance,
+            self_object.clone(),
+            class_index,
+            cls.functions.len(),
+            "__init_fields__",
+            "",
+            cls.init_code.view_of(),
+            mut empty_locals,
+            depth,
+        )?
+    }
+    match find_function_in_class(module, class_index, "_init") {
+        .Some(init_index) => {
+            let _ = call_script_function(
+                mut host,
+                module,
+                mut instance,
+                self_object.clone(),
+                class_index,
+                init_index,
+                args,
+                depth + 1u64,
+                path,
+                function,
+                span,
+            )?
+        },
+        .None => (),
+    }
+    self_object.clone()
+}
+
 priv fn exec_code<H: ScriptHost>(
     mut host: H,
     module: view ScriptModule,
     mut instance: ScriptInstance,
     self_object: bloodot.core.Variant,
+    class_index: u64,
+    current_owner_depth: u64,
     function: str,
     return_type: str,
     instructions: [Instr],
@@ -1924,31 +2417,61 @@ priv fn exec_code<H: ScriptHost>(
             }
             locals[instr.int_arg.to_u64()] = value
         } else if instr.op == OP_LOAD_NAME {
-            if instance.has_field(instr.text) {
-                match instance.fields.lookup(instr.text.clone()) {
-                    .Some(value) => stack.push(value.clone()),
-                    .None => stack.push(bloodot.core.Variant.nil()),
-                }
-            } else {
-                let value: bloodot.core.Variant = try {
-                    host.get_property(self_object, instr.text.clone())?
-                } catch {
-                    bloodot.core.Fault { code, message, line, class } => {
-                        fail host_fault_abort(
-                            path,
-                            function,
-                            span,
-                            bloodot.core.Fault { code, message, line, class },
-                        )
-                    },
-                }
-                stack.push(value)
+            let target_class: u64 = class_of_object(
+                instance,
+                self_object,
+                class_index,
+            )
+            match get_script_member(
+                mut host,
+                module,
+                mut instance,
+                self_object,
+                target_class,
+                instr.text,
+                depth,
+                path,
+                function,
+                span,
+            )? {
+                .Some(value) => stack.push(value),
+                .None => {
+                    let value: bloodot.core.Variant = try {
+                        host.get_property(self_object, instr.text.clone())?
+                    } catch {
+                        bloodot.core.Fault { code, message, line, class } => {
+                            fail host_fault_abort(
+                                path,
+                                function,
+                                span,
+                                bloodot.core.Fault { code, message, line, class },
+                            )
+                        },
+                    }
+                    stack.push(value)
+                },
             }
         } else if instr.op == OP_STORE_NAME {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            if instance.has_field(instr.text) {
-                let _ = instance.fields.insert(instr.text.clone(), value)
-            } else {
+            let target_class: u64 = class_of_object(
+                instance,
+                self_object,
+                class_index,
+            )
+            let handled: bool = set_script_member(
+                mut host,
+                module,
+                mut instance,
+                self_object,
+                target_class,
+                instr.text,
+                value.clone(),
+                depth,
+                path,
+                function,
+                span,
+            )?
+            if !handled {
                 try {
                     let _ = host.set_property(self_object, instr.text.clone(), value)?
                 } catch {
@@ -1964,15 +2487,57 @@ priv fn exec_code<H: ScriptHost>(
             }
         } else if instr.op == OP_STORE_FIELD {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            let _ = instance.fields.insert(instr.text.clone(), value)
+            instance_set_field(mut instance, self_object, instr.text, value)
+        } else if instr.op == OP_LOAD_FIELD_RAW {
+            stack.push(instance_get_field(instance, self_object, instr.text))
+        } else if instr.op == OP_STORE_FIELD_RAW {
+            let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
+            instance_set_field(mut instance, self_object, instr.text, value)
+        } else if instr.op == OP_LOAD_STATIC {
+            stack.push(host.static_get(instr.text))
+        } else if instr.op == OP_STORE_STATIC {
+            let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
+            host.static_set(instr.text, value)
         } else if instr.op == OP_GET_MEMBER {
             let target: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            if same_object(target, self_object) && instance.has_field(instr.text) {
-                let value: bloodot.core.Variant = match instance.fields.lookup(instr.text.clone()) {
-                    .Some(found) => found.clone(),
-                    .None => bloodot.core.Variant.nil(),
+            if script_object_class(instance, target.clone()).is_some() {
+                let target_class: u64 = class_of_object(instance, target, class_index)
+                match get_script_member(
+                    mut host,
+                    module,
+                    mut instance,
+                    target,
+                    target_class,
+                    instr.text,
+                    depth,
+                    path,
+                    function,
+                    span,
+                )? {
+                    .Some(value) => stack.push(value),
+                    .None => if target is .Object {
+                        let value: bloodot.core.Variant = try {
+                            host.get_property(target, instr.text.clone())?
+                        } catch {
+                            bloodot.core.Fault { code, message, line, class } => {
+                                fail host_fault_abort(
+                                    path,
+                                    function,
+                                    span,
+                                    bloodot.core.Fault { code, message, line, class },
+                                )
+                            },
+                        }
+                        stack.push(value)
+                    } else {
+                        fail runtime_abort(
+                            path,
+                            function,
+                            span,
+                            "Invalid access to property or key '${instr.text}' on a base object of type '${script_runtime_type_name(target)}'.",
+                        )
+                    },
                 }
-                stack.push(value)
             } else if target is .Dictionary {
                 let key: bloodot.core.Variant = bloodot.core.Variant.from_string(
                     bloodot.core.GodotString.from_str(instr.text),
@@ -2018,8 +2583,44 @@ priv fn exec_code<H: ScriptHost>(
         } else if instr.op == OP_SET_MEMBER {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
             let target: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            if same_object(target, self_object) && instance.has_field(instr.text) {
-                let _ = instance.fields.insert(instr.text.clone(), value)
+            if script_object_class(instance, target.clone()).is_some() {
+                let target_class: u64 = class_of_object(instance, target, class_index)
+                let handled: bool = set_script_member(
+                    mut host,
+                    module,
+                    mut instance,
+                    target,
+                    target_class,
+                    instr.text,
+                    value.clone(),
+                    depth,
+                    path,
+                    function,
+                    span,
+                )?
+                if !handled {
+                    if target is .Object {
+                        try {
+                            let _ = host.set_property(target, instr.text.clone(), value)?
+                        } catch {
+                            bloodot.core.Fault { code, message, line, class } => {
+                                fail host_fault_abort(
+                                    path,
+                                    function,
+                                    span,
+                                    bloodot.core.Fault { code, message, line, class },
+                                )
+                            },
+                        }
+                    } else {
+                        fail runtime_abort(
+                            path,
+                            function,
+                            span,
+                            "Invalid assignment to property '${instr.text}'.",
+                        )
+                    }
+                }
             } else if target is .Dictionary {
                 let key: bloodot.core.Variant = bloodot.core.Variant.from_string(
                     bloodot.core.GodotString.from_str(instr.text),
@@ -2120,12 +2721,134 @@ priv fn exec_code<H: ScriptHost>(
                 module,
                 mut instance,
                 self_object,
+                class_index,
                 instr.text.clone(),
                 args,
                 path,
                 function,
                 span,
                 depth,
+            )?
+            stack.push(result)
+        } else if instr.op == OP_CALL_STATIC {
+            let argc: u64 = if instr.int_arg2 < 0i64 { 0u64 } else { instr.int_arg2.to_u64() }
+            if argc > stack.len() {
+                fail runtime_abort(path, function, span, "call argument stack underflow")
+            }
+            let start: u64 = stack.len() - argc
+            let args: Vec<bloodot.core.Variant> = stack.slice(start, stack.len())
+            stack.truncate(start)
+            let target_class: u64 = if instr.int_arg < 0i64 {
+                fail runtime_abort(path, function, span, "script class index out of range")
+            } else {
+                instr.int_arg.to_u64()
+            }
+            if target_class >= module.classes.len() {
+                fail runtime_abort(path, function, span, "script class index out of range")
+            }
+            initialize_class_statics(
+                mut host,
+                module,
+                target_class,
+                mut instance,
+                depth,
+            )?
+            let .Some(fn_index) = find_static_function_in_class(
+                module,
+                target_class,
+                instr.text,
+            ) else {
+                fail runtime_abort(
+                    path,
+                    function,
+                    span,
+                    "Invalid call. Nonexistent static function '${instr.text}'.",
+                )
+            }
+            let result: bloodot.core.Variant = call_script_function(
+                mut host,
+                module,
+                mut instance,
+                bloodot.core.Variant.nil(),
+                target_class,
+                fn_index,
+                args,
+                depth + 1u64,
+                path,
+                function,
+                span,
+            )?
+            stack.push(result)
+        } else if instr.op == OP_NEW_OBJECT {
+            let argc: u64 = if instr.int_arg2 < 0i64 { 0u64 } else { instr.int_arg2.to_u64() }
+            if argc > stack.len() {
+                fail runtime_abort(path, function, span, "call argument stack underflow")
+            }
+            let start: u64 = stack.len() - argc
+            let args: Vec<bloodot.core.Variant> = stack.slice(start, stack.len())
+            stack.truncate(start)
+            let target_class: u64 = if instr.int_arg < 0i64 {
+                fail runtime_abort(path, function, span, "script class index out of range")
+            } else {
+                instr.int_arg.to_u64()
+            }
+            if target_class >= module.classes.len() {
+                fail runtime_abort(path, function, span, "script class index out of range")
+            }
+            let new_object: bloodot.core.Variant = host.allocate_script_object(
+                module.classes[target_class].base_class.clone(),
+            )
+            let _ = construct_object(
+                mut host,
+                module,
+                mut instance,
+                target_class,
+                new_object,
+                args,
+                depth + 1u64,
+                path,
+                function,
+                span,
+            )?
+            stack.push(new_object)
+        } else if instr.op == OP_CALL_SUPER {
+            let argc: u64 = if instr.int_arg < 0i64 { 0u64 } else { instr.int_arg.to_u64() }
+            if argc > stack.len() {
+                fail runtime_abort(path, function, span, "call argument stack underflow")
+            }
+            let start: u64 = stack.len() - argc
+            let args: Vec<bloodot.core.Variant> = stack.slice(start, stack.len())
+            stack.truncate(start)
+            let method_name: str = if instr.text.len() > 0u64 {
+                instr.text.clone()
+            } else {
+                ""
+            }
+            let super_lookup: Option<u64> = if method_name.len() > 0u64 {
+                find_function_below(module, class_index, instr.text, current_owner_depth)
+            } else {
+                find_function_below(module, class_index, function, current_owner_depth)
+            }
+            let .Some(fn_index) = super_lookup else {
+                fail runtime_abort(
+                    path,
+                    function,
+                    span,
+                    "Invalid call. Nonexistent super function '${method_name}'.",
+                )
+            }
+            let result: bloodot.core.Variant = call_script_function(
+                mut host,
+                module,
+                mut instance,
+                self_object,
+                class_index,
+                fn_index,
+                args,
+                depth + 1u64,
+                path,
+                function,
+                span,
             )?
             stack.push(result)
         } else if instr.op == OP_CALL_MEMBER {
@@ -2137,28 +2860,48 @@ priv fn exec_code<H: ScriptHost>(
             let args: Vec<bloodot.core.Variant> = stack.slice(start, stack.len())
             stack.truncate(start)
             let target: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            if same_object(target, self_object) && module.has_function(instr.text) {
-                let .Some(fn_index) = find_function_index(module, instr.text) else {
-                    fail runtime_abort(
-                        path,
-                        function,
-                        span,
-                        "script function '${instr.text}' was not found",
-                    )
+            if script_object_class(instance, target.clone()).is_some() {
+                let target_class: u64 = class_of_object(instance, target, class_index)
+                match find_function_in_class(module, target_class, instr.text) {
+                    .Some(fn_index) => {
+                        let result: bloodot.core.Variant = call_script_function(
+                            mut host,
+                            module,
+                            mut instance,
+                            target,
+                            target_class,
+                            fn_index,
+                            args,
+                            depth + 1u64,
+                            path,
+                            function,
+                            span,
+                        )?
+                        stack.push(result)
+                    },
+                    .None => if target is .Object {
+                        let result: bloodot.core.Variant = try {
+                            host.call_method(target, instr.text.clone(), args)?
+                        } catch {
+                            bloodot.core.Fault { code, message, line, class } => {
+                                fail host_fault_abort(
+                                    path,
+                                    function,
+                                    span,
+                                    bloodot.core.Fault { code, message, line, class },
+                                )
+                            },
+                        }
+                        stack.push(result)
+                    } else {
+                        fail runtime_abort(
+                            path,
+                            function,
+                            span,
+                            "Invalid call. Nonexistent function '${instr.text}' in base '${script_runtime_type_name(target)}'.",
+                        )
+                    },
                 }
-                let result: bloodot.core.Variant = call_script_function(
-                    mut host,
-                    module,
-                    mut instance,
-                    self_object,
-                    fn_index,
-                    args,
-                    depth + 1u64,
-                    path,
-                    function,
-                    span,
-                )?
-                stack.push(result)
             } else if target is .Object {
                 let result: bloodot.core.Variant = try {
                     host.call_method(target, instr.text.clone(), args)?
@@ -2685,6 +3428,7 @@ priv fn call_name<H: ScriptHost>(
     module: view ScriptModule,
     mut instance: ScriptInstance,
     self_object: bloodot.core.Variant,
+    class_index: u64,
     name: str,
     args: Vec<bloodot.core.Variant>,
     path: str,
@@ -2696,22 +3440,23 @@ priv fn call_name<H: ScriptHost>(
         .Some(value) => return value,
         .None => (),
     }
-    if module.has_function(name) {
-        let .Some(index) = find_function_index(module, name) else {
-            fail runtime_abort(path, function, span, "script function '$name' was not found")
-        }
-        return call_script_function(
-            mut host,
-            module,
-            mut instance,
-            self_object,
-            index,
-            args,
-            depth + 1u64,
-            path.clone(),
-            function.clone(),
-            span,
-        )?
+    match find_function_in_class(module, class_index, name.clone()) {
+        .Some(index) => {
+            return call_script_function(
+                mut host,
+                module,
+                mut instance,
+                self_object,
+                class_index,
+                index,
+                args,
+                depth + 1u64,
+                path.clone(),
+                function.clone(),
+                span,
+            )?
+        },
+        .None => (),
     }
     try {
         host.call_method(self_object, name, args)?
@@ -2727,28 +3472,54 @@ priv fn call_name<H: ScriptHost>(
     }
 }
 
-/// Creates a script instance and executes field default initializers.
+/// Runs static field initializers and `_static_init` once per class chain.
+pub fn initialize_module<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+) -> () fails { bloodot.core.Fault } {
+    if module.classes.len() == 0u64 {
+        return
+    }
+    let instance: ScriptInstance = ScriptInstance.new()
+    let outcome: Result<(), bloodot.core.Fault> = try {
+        let ci: u64 = 0u64
+        while ci < module.classes.len() {
+            let _ = initialize_class_statics(mut host, module, ci, mut instance, 0u64)?
+            ci += 1u64
+        }
+        .Ok(())
+    } catch {
+        VmAbort.Fault { fault } => .Err(fault),
+        VmAbort.Runtime { diagnostic } => {
+            host.report_diagnostic(diagnostic)
+            .Ok(())
+        },
+    }
+    match outcome {
+        .Ok { .. } => (),
+        .Err { error } => fail error,
+    }
+}
+
+/// Creates a script instance, executes field defaults and `_init`, and runs class static init.
 pub fn instantiate<H: ScriptHost>(
     mut host: H,
     module: view ScriptModule,
     self_object: bloodot.core.Variant,
 ) -> ScriptInstance fails { bloodot.core.Fault } {
     let instance: ScriptInstance = ScriptInstance.new()
-    for field in module.fields {
-        let _ = instance.fields.insert(field.clone(), bloodot.core.Variant.nil())
-    }
-    let empty_locals: Vec<bloodot.core.Variant> = Vec.new()
     let outcome: Result<(), bloodot.core.Fault> = try {
-        let _ = exec_code(
+        let _ = construct_object(
             mut host,
             module,
             mut instance,
-            self_object,
-            "__init_fields__",
-            "",
-            module.init_code.view_of(),
-            mut empty_locals,
             0u64,
+            self_object.clone(),
+            Vec.new(),
+            0u64,
+            module.path.clone(),
+            "__init__",
+            Span.point(1u64, 1u64),
         )?
         .Ok(())
     } catch {
@@ -2774,17 +3545,21 @@ pub fn call_function<H: ScriptHost>(
     name: str,
     args: Vec<bloodot.core.Variant>,
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
-    let .Some(index) = find_function_index(module, name) else {
+    if module.classes.len() == 0u64 {
         return bloodot.core.Variant.nil()
     }
-    let return_type: str = module.functions[index].return_type.clone()
-    let func_span: Span = module.functions[index].span
+    let .Some(index) = find_function_in_class(module, 0u64, name.clone()) else {
+        return bloodot.core.Variant.nil()
+    }
+    let return_type: str = module.classes[0u64].functions[index].return_type.clone()
+    let func_span: Span = module.classes[0u64].functions[index].span
     try {
         call_script_function(
             mut host,
             module,
             mut instance,
             self_object,
+            0u64,
             index,
             args,
             0u64,

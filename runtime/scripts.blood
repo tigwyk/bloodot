@@ -19,12 +19,18 @@ pub struct ScriptInstanceEntry {
 pub struct ScriptRuntime {
     pub modules: Vec<ScriptModuleEntry>,
     pub instances: Vec<ScriptInstanceEntry>,
+    pub statics: Map<str, bloodot.core.Variant>,
+    pub static_ready: Map<str, bool>,
+    pub compiling: Vec<str>,
 }
 
 pub fn ScriptRuntime.new() -> ScriptRuntime {
     ScriptRuntime {
         modules: Vec.new(),
         instances: Vec.new(),
+        statics: Map.new(),
+        static_ready: Map.new(),
+        compiling: Vec.new(),
     }
 }
 
@@ -246,6 +252,33 @@ impl bloodot.scripting.ScriptHost for Execution {
     ) -> bloodot.core.Variant {
         bloodot.scripting.script_store_cast_value(host.native.store, value, type_name)
     }
+
+    fn allocate_script_object(mut host: Self, base_class: str) -> bloodot.core.Variant {
+        let id: u64 = host.native.store.object_new(base_class, false)
+        bloodot.core.Variant.from_object(id)
+    }
+
+    fn static_initialized(mut host: Self, key: str) -> bool {
+        match host.scripts.static_ready.lookup(key) {
+            .Some(value) => value,
+            .None => false,
+        }
+    }
+
+    fn mark_static_initialized(mut host: Self, key: str) {
+        let _ = host.scripts.static_ready.insert(key.clone(), true)
+    }
+
+    fn static_get(mut host: Self, key: str) -> bloodot.core.Variant {
+        match host.scripts.statics.lookup(key) {
+            .Some(value) => value.clone(),
+            .None => bloodot.core.Variant.nil(),
+        }
+    }
+
+    fn static_set(mut host: Self, key: str, value: bloodot.core.Variant) {
+        let _ = host.scripts.statics.insert(key.clone(), value.clone())
+    }
 }
 
 priv fn script_supported_bases() -> Vec<str> {
@@ -436,14 +469,38 @@ pub fn ensure_script_compiled(mut state: Execution, path: str) -> u64 needs { st
             .Project,
         )
     }
+    if state.scripts.compiling.contains(path.clone()) {
+        fail bloodot.core.Fault.new(
+            "script.inheritance_cycle",
+            "Inheritance cycle detected involving script '$path'.",
+            .Project,
+        )
+    }
+    state.scripts.compiling.push(path.clone())
     let source: str = read_text(
         full,
         "script.file_missing",
         "script '$path' was not found or could not be read",
     )?
-    let source_hash: str = script_source_hash(path, source)
+    let source_hash: str = script_source_hash(path, source.clone())
+    let mut_base_module: Option<bloodot.scripting.ScriptModule> = .None
+    let mut_effective_hash: str = source_hash
+    match bloodot.scripting.script_base_path(source.clone()) {
+        .Some(base_path) => {
+            let base_index: u64 = ensure_script_compiled(mut state, base_path.clone())?
+            let base_entry: ScriptModuleEntry = state.scripts.modules[base_index].clone()
+            let material: str = "${mut_effective_hash}\n${base_entry.source_hash}"
+            let bytes: Vec<u8> = std.bytes.of_str(material)
+            mut_effective_hash = bloodot.runtime.blake3_hex_bytes(bytes.view_of())
+            mut_base_module = .Some(base_entry.module)
+        },
+        .None => (),
+    }
+    let source_hash_final: str = mut_effective_hash
     if script_module_index(state, path) is .Some(existing) {
-        if state.scripts.modules[existing].source_hash == source_hash {
+        if state.scripts.modules[existing].source_hash == source_hash_final {
+            let top: u64 = state.scripts.compiling.len() - 1u64
+            state.scripts.compiling.truncate(top)
             return existing
         }
     }
@@ -451,20 +508,21 @@ pub fn ensure_script_compiled(mut state: Execution, path: str) -> u64 needs { st
     let cached: Option<bloodot.scripting.ScriptModule> = script_cache_load(
         cache_dir,
         path,
-        source_hash,
+        source_hash_final.clone(),
     )
     let module: bloodot.scripting.ScriptModule = match cached {
         .Some(found) => found,
         .None => {
             let bases: Vec<str> = script_supported_bases()
-            let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script(
+            let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_base(
                 path,
                 source,
                 bases,
+                mut_base_module,
             )
             match outcome {
                 .Ok { module } => {
-                    script_cache_store(cache_dir, path, source_hash, module)?
+                    script_cache_store(cache_dir, path, source_hash_final.clone(), module)?
                     module
                 },
                 .Err { diagnostics } => {
@@ -478,9 +536,10 @@ pub fn ensure_script_compiled(mut state: Execution, path: str) -> u64 needs { st
             }
         },
     }
-    match script_module_index(state, path) {
+    bloodot.scripting.initialize_module(mut state, module)?
+    let result_index: u64 = match script_module_index(state, path) {
         .Some(index) => {
-            state.scripts.modules[index].source_hash = source_hash
+            state.scripts.modules[index].source_hash = source_hash_final
             state.scripts.modules[index].module = module
             index
         },
@@ -488,12 +547,15 @@ pub fn ensure_script_compiled(mut state: Execution, path: str) -> u64 needs { st
             let index: u64 = state.scripts.modules.len()
             state.scripts.modules.push(ScriptModuleEntry {
                 path: path.clone(),
-                source_hash,
+                source_hash: source_hash_final,
                 module,
             })
             index
         },
     }
+    let top: u64 = state.scripts.compiling.len() - 1u64
+    state.scripts.compiling.truncate(top)
+    result_index
 }
 
 priv fn collect_attached_paths(
