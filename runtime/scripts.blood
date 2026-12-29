@@ -33,6 +33,7 @@ pub struct ScriptRuntime {
     pub module_objects: Map<str, u64>,
     pub coroutines: Vec<CoroutineEntry>,
     pub next_coroutine_id: u64,
+    pub preloaded: Map<str, u64>,
 }
 
 pub fn ScriptRuntime.new() -> ScriptRuntime {
@@ -45,6 +46,7 @@ pub fn ScriptRuntime.new() -> ScriptRuntime {
         module_objects: Map.new(),
         coroutines: Vec.new(),
         next_coroutine_id: 1u64,
+        preloaded: Map.new(),
     }
 }
 
@@ -952,6 +954,69 @@ impl bloodot.scripting.ScriptHost for Execution {
     ) -> () fails { bloodot.core.Fault } {
         resume_runtime_coroutine(mut host, coroutine_id, args)?
     }
+
+    fn load_resource(
+        mut host: Self,
+        path: str,
+        from_path: str,
+    ) -> Option<bloodot.core.Variant> {
+        let resolved: Option<str> = host.loader.resolve_script_reference_loaded(
+            from_path,
+            path.clone(),
+        )
+        let key: str = match resolved {
+            .Some(target) => target,
+            .None => path,
+        }
+        match host.scripts.preloaded.lookup(key) {
+            .Some(handle) => if host.native.store.object_is_valid(handle) {
+                .Some(bloodot.core.Variant.from_object(handle))
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    }
+
+    fn preload_resource(
+        mut host: Self,
+        path: str,
+        from_path: str,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        let resolved: Option<str> = host.loader.resolve_script_reference_loaded(
+            from_path,
+            path.clone(),
+        )
+        let target: str = match resolved {
+            .Some(value) => value,
+            .None => path.clone(),
+        }
+        match host.scripts.preloaded.lookup(target) {
+            .Some(handle) => if host.native.store.object_is_valid(handle) {
+                bloodot.core.Variant.from_object(handle)
+            } else {
+                fail bloodot.core.Fault.new(
+                    "script.parse_error",
+                    "Preload file \"${path}\" does not exist.",
+                    .Project,
+                )
+            },
+            .None => fail bloodot.core.Fault.new(
+                "script.parse_error",
+                "Preload file \"${path}\" does not exist.",
+                .Project,
+            ),
+        }
+    }
+}
+
+/// Emits and clears script diagnostics buffered by the resource loader.
+pub fn drain_loader_diagnostics(mut state: Execution) {
+    let diagnostics: Vec<bloodot.scripting.ScriptDiagnostic> = state.loader.take_diagnostics()
+    for diagnostic in diagnostics {
+        state.native.trace.push(script_diagnostic_event(diagnostic))
+        state.native.trace.push("\n")
+    }
 }
 
 priv fn coroutine_owner_handle(state: view Execution, owner: view bloodot.core.Variant) -> u64 {
@@ -1539,6 +1604,83 @@ pub fn ensure_script_compiled(mut state: Execution, path: str) -> u64 needs { st
         "script '$path' was not found or could not be read",
     )?
     let source_hash: str = script_source_hash(path, source.clone())
+    let preload_refs: Vec<bloodot.scripting.ScriptPreloadRef> = bloodot.scripting.script_preload_refs(source.clone())
+    for ref in preload_refs {
+        let resolved_opt: Option<str> = state.loader.resolve_script_reference(
+            state.project_path.clone(),
+            path.clone(),
+            ref.path.clone(),
+        )
+        let .Some(resolved) = resolved_opt else {
+            let diagnostic: bloodot.scripting.ScriptDiagnostic = bloodot.scripting.ScriptDiagnostic.error(
+                .Parse,
+                "script.parse_error",
+                path.clone(),
+                bloodot.scripting.Span.point(ref.line, ref.column),
+                "",
+                "Preload file \"${ref.path}\" does not exist.",
+                .Project,
+            )
+            state.native.trace.push(script_diagnostic_event(diagnostic.clone()))
+            state.native.trace.push("\n")
+            fail bloodot.scripting.ScriptDiagnostic.to_fault(diagnostic)
+        }
+        let supported: bool = resolved.ends_with(".gd") || resolved.ends_with(".tres")
+            || resolved.ends_with(".tscn") || resolved.ends_with(".res")
+            || resolved.ends_with(".scn")
+            || bloodot.formats.is_image_source_path(resolved.clone())
+            || bloodot.formats.is_audio_source_path(resolved.clone())
+        let exists: bool = match bloodot.formats.res_file_path(resolved.clone()) {
+            .Some(relative) => try {
+                std.sys.Fs.exists(join_path(state.project_path.clone(), relative))?
+            } catch {
+                std.sys.IoError { .. } => false,
+            },
+            .None => false,
+        }
+        if !exists || !supported {
+            let message: str = if exists {
+                "Preload file \"${resolved}\" has no resource loaders (unrecognized file extension)."
+            } else {
+                "Preload file \"${resolved}\" does not exist."
+            }
+            let diagnostic: bloodot.scripting.ScriptDiagnostic = bloodot.scripting.ScriptDiagnostic.error(
+                .Parse,
+                "script.parse_error",
+                path.clone(),
+                bloodot.scripting.Span.point(ref.line, ref.column),
+                "",
+                message,
+                .Project,
+            )
+            state.native.trace.push(script_diagnostic_event(diagnostic.clone()))
+            state.native.trace.push("\n")
+            fail bloodot.scripting.ScriptDiagnostic.to_fault(diagnostic)
+        }
+        match state.scripts.preloaded.lookup(resolved.clone()) {
+            .Some(_) => (),
+            .None => {
+                let loaded: Result<u64, bloodot.core.Fault> = try {
+                    .Ok(state.loader.load_resource(
+                        mut state.native.store,
+                        state.project_path.clone(),
+                        resolved.clone(),
+                    )?)
+                } catch {
+                    bloodot.core.Fault { code, message, line, class } => .Err(
+                        bloodot.core.Fault { code, message, line, class },
+                    ),
+                }
+                drain_loader_diagnostics(mut state)
+                match loaded {
+                    .Ok(handle) => {
+                        let _ = state.scripts.preloaded.insert(resolved.clone(), handle)
+                    },
+                    .Err(fault) => fail fault,
+                }
+            },
+        }
+    }
     let mut_base_module: Option<bloodot.scripting.ScriptModule> = .None
     let mut_effective_hash: str = source_hash
     match bloodot.scripting.script_base_path(source.clone()) {

@@ -22,6 +22,10 @@ priv fn resource_type_is_script(name: str) -> bool {
         || name == "ScriptExtension"
 }
 
+priv fn script_decl_supported(name: str) -> bool {
+    name == "GDScript" || name == "Script"
+}
+
 priv struct StagedProperty {
     name: str,
     value: bloodot.core.Variant,
@@ -71,6 +75,7 @@ pub struct ResourceLoaderState {
     priv templates: Vec<bloodot.scene.SceneTemplateEntry>,
     priv cache_dir: Option<str>,
     priv import_reports: Vec<ImageImportReport>,
+    priv diagnostics: Vec<bloodot.scripting.ScriptDiagnostic>,
 }
 
 pub fn ResourceLoaderState.new() -> ResourceLoaderState {
@@ -80,6 +85,7 @@ pub fn ResourceLoaderState.new() -> ResourceLoaderState {
         templates: Vec.new(),
         cache_dir: .None,
         import_reports: Vec.new(),
+        diagnostics: Vec.new(),
     }
 }
 
@@ -99,6 +105,21 @@ pub fn ResourceLoaderState.take_import_reports(
 /// Cache directory configured for this run, or none when the loader has no import/script cache.
 pub fn ResourceLoaderState.cache_dir_path(loader: view ResourceLoaderState) -> Option<str> {
     loader.cache_dir.clone()
+}
+
+/// Appends a script diagnostic observed during resource loading.
+pub fn ResourceLoaderState.push_diagnostic(
+    mut loader: ResourceLoaderState,
+    diagnostic: bloodot.scripting.ScriptDiagnostic,
+) {
+    loader.diagnostics.push(diagnostic.clone())
+}
+
+/// Takes and clears the script diagnostics observed since the previous drain.
+pub fn ResourceLoaderState.take_diagnostics(
+    mut loader: ResourceLoaderState,
+) -> Vec<bloodot.scripting.ScriptDiagnostic> {
+    std.mem.take<Vec<bloodot.scripting.ScriptDiagnostic>>(mut loader.diagnostics)
 }
 
 priv fn find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
@@ -395,6 +416,37 @@ priv fn normalize_reference_path(current_res_path: str, raw_path: str) -> Option
     res_path_from_relative(joined)
 }
 
+/// Resolves a script-referenced path without filesystem access using the loaded UID index.
+pub fn ResourceLoaderState.resolve_script_reference_loaded(
+    loader: view ResourceLoaderState,
+    from_res_path: str,
+    raw_path: str,
+) -> Option<str> {
+    if raw_path.starts_with("uid://") {
+        let .Some(uid) = bloodot.formats.canonical_uid(raw_path) else {
+            return .None
+        }
+        match loader.uid_index {
+            .Some(index) => return uid_path_lookup(index, uid),
+            .None => return .None,
+        }
+    }
+    normalize_reference_path(from_res_path, raw_path)
+}
+
+/// Resolves a script-referenced resource path (`res://`, `uid://`, or relative) from `from_res_path`.
+pub fn ResourceLoaderState.resolve_script_reference(
+    mut loader: ResourceLoaderState,
+    project_path: str,
+    from_res_path: str,
+    raw_path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if raw_path.starts_with("uid://") {
+        ensure_uid_index(mut loader, project_path)
+    }
+    loader.resolve_script_reference_loaded(from_res_path, raw_path)
+}
+
 priv fn resolve_ext_path(
     loader: view ResourceLoaderState,
     current_res_path: str,
@@ -641,6 +693,37 @@ priv fn stage_resource_property_value(
     line: Option<u64>,
 ) -> StagedProperty fails { bloodot.core.Fault } {
     reject_audio_effect_property(class_name, name, line)?
+    if name == "script" {
+        match parsed {
+            .Null => return StagedProperty { name: name.clone(), value: bloodot.core.Variant.nil() },
+            .Object { id } => {
+                if store.object_class_name(id) == .Some("GDScript") {
+                    return StagedProperty { name: name.clone(), value: parsed.clone() }
+                }
+                fail fault_at_opt(
+                    "resource.script_unsupported",
+                    "resource 'script' property on '$class_name' must reference a GDScript resource",
+                    line,
+                    .Unsupported,
+                )
+            },
+            .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                | .Vector4i { .. } | .Color { .. } | .Callable { .. } | .Signal { .. }
+                | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => fail fault_at_opt(
+                    "resource.property_invalid",
+                    "property 'script' on '$class_name' must reference a Script resource or null",
+                    line,
+                    .Project,
+                ),
+        }
+    }
     match bloodot.scene.resource_check_value(mut store, class_name, name, parsed) {
         .Ok { value } => StagedProperty { name: name.clone(), value },
         .Unknown => fail fault_at_opt(
@@ -691,11 +774,21 @@ priv fn stage_binary_resource_properties(
                 .Null => {
                     continue
                 },
+                .Object { id } => {
+                    let external_script: bool = store.object_class_name(id) == .Some("GDScript")
+                    if !external_script {
+                        fail bloodot.core.Fault.new(
+                            "resource.binary_script_unsupported",
+                            "embedded scripts in binary resources are not supported in this stage",
+                            .Unsupported,
+                        )
+                    }
+                },
                 .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
                     | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
                     | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
                     | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
-                    | .Object { .. } | .Callable { .. } | .Signal { .. } | .Array { .. }
+                    | .Callable { .. } | .Signal { .. } | .Array { .. }
                     | .Dictionary { .. } | .PackedByteArray { .. }
                     | .PackedInt32Array { .. } | .PackedInt64Array { .. }
                     | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
