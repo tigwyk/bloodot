@@ -1828,7 +1828,11 @@ priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sy
     write_output_files(state.project_path, files, "capture", "capture sidecar")?
 }
 
-priv fn exec_load_scene(scene: str, mut state: Execution) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+priv fn exec_load_scene(
+    scene: str,
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
     let relative: str = scenario_res_relative(scene)?
     let .Some(path) = contained_project_path(state.project_path, relative) else {
         fail bloodot.core.Fault.new(
@@ -1871,12 +1875,13 @@ priv fn exec_load_scene(scene: str, mut state: Execution) needs { std.sys.Fs } f
         .Err(fault) => fail fault,
     }
     emit_import_reports(mut state)
-    install_scene_node(move node, mut state)?
+    install_scene_node(move node, mut state, load_miss)?
 }
 
 priv fn install_scene_node(
     move node: bloodot.scene.Node,
     mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
 ) needs { std.sys.Fs } fails { bloodot.core.Fault } {
     compile_scene_scripts(mut state, node)?
     invalidate_all_viewport_targets(mut state)
@@ -1885,9 +1890,9 @@ priv fn install_scene_node(
     state.native.tree = tree
     state.native.loaded = true
     let _root_path: str = state.native.tree.start()
-    create_scene_script_instances(mut state)?
+    create_scene_script_instances(mut state, load_miss)?
     attach_stored_connections(mut state)?
-    start_tree_lifecycle(mut state)?
+    start_tree_lifecycle(mut state, load_miss)?
     let _ = ensure_subviewport_targets(mut state)?
     resolve_viewport_texture_bindings(mut state)?
     state.native.trace.push(node_added_events(state.native.tree.node_summaries()))
@@ -2054,20 +2059,23 @@ priv fn process_pending_input(mut state: Execution) {
     }
 }
 
-priv fn advance_one_frame(mut state: Execution) fails { bloodot.core.Fault } {
+priv fn advance_one_frame(
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
     let delta: f64 = state.services.frame_delta()
     let frame: u64 = state.native.frames
     process_pending_input(mut state)
     state.native.trace.push(frame_started(frame))
     state.native.trace.push("\n")
-    emit_tree_signal(mut state, "process_frame", Vec.new())?
-    flush_deferred(mut state)
-    process_phase(mut state, false, delta)?
-    flush_deferred(mut state)
+    emit_tree_signal(mut state, "process_frame", Vec.new(), load_miss)?
+    flush_deferred(mut state, load_miss)
+    process_phase(mut state, false, delta, load_miss)?
+    flush_deferred(mut state, load_miss)
     flush_pending_free(mut state)?
-    emit_tree_signal(mut state, "physics_frame", Vec.new())?
-    process_phase(mut state, true, delta)?
-    flush_deferred(mut state)
+    emit_tree_signal(mut state, "physics_frame", Vec.new(), load_miss)?
+    process_phase(mut state, true, delta, load_miss)?
+    flush_deferred(mut state, load_miss)
     flush_pending_free(mut state)?
     let _ = state.native.tree.advance_frame()
     render_all_viewports(mut state)?
@@ -2088,15 +2096,23 @@ priv fn advance_one_frame(mut state: Execution) fails { bloodot.core.Fault } {
     state.native.trace.push("\n")
 }
 
-priv fn exec_advance_frames(count: u64, mut state: Execution) fails { bloodot.core.Fault } {
+priv fn exec_advance_frames(
+    count: u64,
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
     let i: u64 = 0u64
     while i < count {
-        advance_one_frame(mut state)?
+        advance_one_frame(mut state, load_miss)?
         i += 1u64
     }
 }
 
-priv fn exec_wait_signal(signal: str, mut state: Execution) fails { bloodot.core.Fault } {
+priv fn exec_wait_signal(
+    signal: str,
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
     let initial: u64 = match state.native.signal_counts.get_view(signal) {
         .Some(count) => count.to_owned(),
         .None => fail bloodot.core.Fault.new(
@@ -2106,7 +2122,7 @@ priv fn exec_wait_signal(signal: str, mut state: Execution) fails { bloodot.core
         ),
     }
     while true {
-        advance_one_frame(mut state)?
+        advance_one_frame(mut state, load_miss)?
         let seen: u64 = match state.native.signal_counts.get_view(signal) {
             .Some(count) => count.to_owned(),
             .None => initial,
@@ -3320,7 +3336,10 @@ priv fn string_name_method(
 
 
 
-priv fn flush_deferred(mut state: Execution) {
+priv fn flush_deferred(
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) {
     let i: u64 = 0u64
     while i < state.native.deferred_calls.len() {
         let callable_id: u64 = state.native.deferred_calls[i].callable
@@ -3328,7 +3347,7 @@ priv fn flush_deferred(mut state: Execution) {
         i += 1u64
         if state.native.store.callable_is_valid(callable_id) {
             let _ok: bool = try {
-                let _ = invoke_callable_now(mut state, callable_id, args)?
+                let _ = invoke_callable_now(mut state, callable_id, args, load_miss)?
                 true
             } catch {
                 bloodot.core.Fault { .. } => true,
@@ -3346,6 +3365,7 @@ priv fn callable_method(
     id: u64,
     method: str,
     args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
     if method == "is_valid" {
         ensure_no_args(args, "Callable.is_valid")?
@@ -3528,7 +3548,7 @@ priv fn callable_method(
     let called: str = state.native.store.string_name_text(method_name).to_str_lossy()
     let _ = called
     if method == "call" {
-        return invoke_callable_now(mut state, id, args)?
+        return invoke_callable_now(mut state, id, args, load_miss)?
     }
     if method == "callv" {
         if args.len() != 1u64 {
@@ -3539,7 +3559,7 @@ priv fn callable_method(
             fail bloodot.core.Fault.new("scenario.argument_invalid", "Callable.callv requires an Array argument", .Cli)
         }
         let items: Vec<bloodot.core.Variant> = state.native.store.array_items(array_id)
-        return invoke_callable_now(mut state, id, items)?
+        return invoke_callable_now(mut state, id, items, load_miss)?
     }
     fail bloodot.core.Fault.new(
         "scenario.method_unsupported",
@@ -3553,6 +3573,7 @@ priv fn dispatch_method(
     target_value: bloodot.core.Variant,
     method: str,
     args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
     match target_value {
         .Array { id } => array_method(mut state.native.store, id, method, args)?,
@@ -3570,8 +3591,8 @@ priv fn dispatch_method(
         .String { value } => string_method(value, method, args, mut state.native.store)?,
         .StringName { value } => string_name_method(mut state.native.store, value, method, args)?,
         .NodePath { value } => node_path_method(value, method, args, mut state.native.store)?,
-        .Callable { id } => callable_method(mut state, id, method, args)?,
-        .Object { id } => invoke_object_method(mut state, id, method, args)?,
+        .Callable { id } => callable_method(mut state, id, method, args, load_miss)?,
+        .Object { id } => invoke_object_method(mut state, id, method, args, load_miss)?,
         .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .Vector2 { .. }
             | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
             | .Vector4 { .. } | .Vector4i { .. } | .Color { .. } | .Signal { .. } => fail bloodot.core.Fault.new(
@@ -3588,6 +3609,7 @@ priv fn exec_call(
     exprs: Vec<Expr>,
     into: Option<str>,
     mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
 ) fails { bloodot.core.Fault } {
     let display: str = target_display(target)
     let trace_args: Vec<bloodot.core.Variant> = Vec.new()
@@ -3601,14 +3623,14 @@ priv fn exec_call(
                 )
             }
             let args: Vec<bloodot.core.Variant> = eval_args(exprs, mut state)?
-            let value: bloodot.core.Variant = node_method(.Some(path.clone()), node, method, args, mut state)?
+            let value: bloodot.core.Variant = node_method(.Some(path.clone()), node, method, args, mut state, load_miss)?
             trace_args = args
             value
         },
         .Variable { name } => {
             let target_value: bloodot.core.Variant = lookup_var(state, name)?
             let args: Vec<bloodot.core.Variant> = eval_args(exprs, mut state)?
-            let value: bloodot.core.Variant = dispatch_method(mut state, target_value, method, args)?
+            let value: bloodot.core.Variant = dispatch_method(mut state, target_value, method, args, load_miss)?
             trace_args = args
             value
         },
@@ -4413,11 +4435,11 @@ priv fn execute_step(
     mut state: Execution,
 ) needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
     match step {
-        .LoadScene { scene } => exec_load_scene(scene, mut state)?,
-        .AdvanceFrames { count } => exec_advance_frames(count, mut state)?,
+        .LoadScene { scene } => exec_load_scene(scene, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
+        .AdvanceFrames { count } => exec_advance_frames(count, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .GetProperty { target, property, into } => exec_get_property(target, property, into, mut state)?,
         .SetProperty { target, property, value } => exec_set_property(target, property, value, mut state)?,
-        .Call { target, method, args, into } => exec_call(target, method, args, into, mut state)?,
+        .Call { target, method, args, into } => exec_call(target, method, args, into, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .Alias { from, into } => {
             let value: bloodot.core.Variant = lookup_var(state, from)?
             vars_set(mut state, into, value)
@@ -4432,10 +4454,10 @@ priv fn execute_step(
             "expect_diagnostic must immediately follow a failing step",
             .Cli,
         ),
-        .WaitSignal { signal } => exec_wait_signal(signal, mut state)?,
+        .WaitSignal { signal } => exec_wait_signal(signal, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .WaitTimer { seconds } => {
             let frames: u64 = state.services.wait_frame_count(seconds)
-            exec_advance_frames(frames, mut state)?
+            exec_advance_frames(frames, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?
         },
         .Instantiate { class_name, into } => exec_instantiate(class_name, into, mut state)?,
         .ReadText { path, into } => exec_read_text(path, into, mut state)?,
@@ -4444,7 +4466,7 @@ priv fn execute_step(
         .Convert { value, target, into } => exec_convert(value, target, into, mut state)?,
         .LoadMainScene => {
             let scene: str = state.main_scene.clone()
-            exec_load_scene(scene, mut state)?
+            exec_load_scene(scene, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?
         },
         .ProjectSetting { key, into } => exec_project_setting(key, into, mut state),
         .ResolvePath { path, into } => exec_resolve_path(path, into, mut state)?,
@@ -4887,12 +4909,12 @@ pub fn run_project_scene_trace(
     load_default_audio_bus_layout(mut state)?
     let movie_files: Vec<OutputFile> = Vec.new()
     if !windowed {
-        install_scene_node(move loaded_node, mut state)?
+        install_scene_node(move loaded_node, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?
         match movie_base {
             .Some(base) => {
                 let i: u64 = 0u64
                 while i < quit_after {
-                    advance_one_frame(mut state)?
+                    advance_one_frame(mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?
                     stage_movie_frame(base, i, state.native.viewport_frame, mut movie_files)?
                     i += 1u64
                 }
@@ -4903,7 +4925,7 @@ pub fn run_project_scene_trace(
                     state.audio_capture,
                 )?
             },
-            .None => exec_advance_frames(quit_after, mut state)?,
+            .None => exec_advance_frames(quit_after, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         }
         state.native.trace.push(run_finished(state.native.frames))
         state.native.trace.push("\n")
@@ -4918,7 +4940,7 @@ pub fn run_project_scene_trace(
     }
     defer WindowHost.close()
     apply_window_config_to_host(window_config)
-    install_scene_node(move loaded_node, mut state)?
+    install_scene_node(move loaded_node, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?
     let running: bool = true
     while running && state.native.frames < quit_after {
         loop {
@@ -4954,7 +4976,7 @@ pub fn run_project_scene_trace(
         if !running {
             break
         }
-        exec_advance_frames(1u64, mut state)?
+        exec_advance_frames(1u64, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?
         match movie_base {
             .Some(base) => {
                 stage_movie_frame(
