@@ -69,6 +69,7 @@ priv enum Step {
 priv struct Scenario {
     name: str,
     steps: Vec<Step>,
+    expect_startup_diagnostic: Option<str>,
 }
 
 priv struct PendingCapture {
@@ -587,6 +588,25 @@ priv fn parse_scenario(text: str) -> Scenario fails { bloodot.core.Fault } {
         )
     }
     let name: str = required_str(root, "name", "scenario")?
+    let expect_startup_diagnostic: Option<str> = match json_field(root, "expect_startup_diagnostic") {
+        .Some(value) => match value.as_str() {
+            .Some(text) => if text.len() == 0u64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "scenario field 'expect_startup_diagnostic' must not be empty",
+                    .Cli,
+                )
+            } else {
+                .Some(text)
+            },
+            .None => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "scenario field 'expect_startup_diagnostic' must be a string",
+                .Cli,
+            ),
+        },
+        .None => .None,
+    }
     let steps_value: std.json.Value = required_field(root, "steps", "scenario")?
     let steps: Vec<Step> = Vec.new()
     match steps_value {
@@ -603,7 +623,7 @@ priv fn parse_scenario(text: str) -> Scenario fails { bloodot.core.Fault } {
             .Cli,
         ),
     }
-    Scenario { name, steps }
+    Scenario { name, steps, expect_startup_diagnostic }
 }
 
 priv fn res_relative(path: str, what: str) -> str fails { bloodot.core.Fault } {
@@ -4719,7 +4739,65 @@ priv fn run_scenario(
     move capture_dir: Option<str>,
     move services: RuntimeServices,
 ) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
-    let scenario: Scenario = parse_scenario(scenario_text)?
+    let scenario: Scenario = parse_scenario(scenario_text.clone())?
+    let expected: Option<str> = scenario.expect_startup_diagnostic.clone()
+    let started: Result<Execution, bloodot.core.Fault> = try {
+        .Ok(start_scenario_execution(
+            project_path,
+            scenario_text,
+            scene_override,
+            cache_dir_opt,
+            move capture_dir,
+            move services,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    let state: Execution = match started {
+        .Ok(started_state) => {
+            match expected {
+                .Some(code) => fail bloodot.core.Fault.new(
+                    "scenario.startup_expected",
+                    "scenario expected startup diagnostic '${code}' but startup succeeded",
+                    .Cli,
+                ),
+                .None => (),
+            }
+            started_state
+        },
+        .Err(fault) => match expected {
+            .Some(code) => if fault.code == code {
+                let trace: str = ""
+                trace.push(run_started())
+                trace.push("\n")
+                trace.push(diagnostic_event(code.clone()))
+                trace.push("\n")
+                trace.push(run_finished(0u64))
+                trace.push("\n")
+                return trace
+            } else {
+                fail fault
+            },
+            .None => fail fault,
+        },
+    }
+    execute_steps(scenario.steps, mut state)?
+    write_capture_sidecars(state)?
+    state.native.trace.push(run_finished(state.native.frames))
+    state.native.trace.push("\n")
+    state.native.trace
+}
+
+priv fn start_scenario_execution(
+    project_path: str,
+    scenario_text: str,
+    scene_override: Option<str>,
+    cache_dir_opt: Option<str>,
+    move capture_dir: Option<str>,
+    move services: RuntimeServices,
+) -> Execution needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
     let settings_path: str = match contained_project_path(project_path, "project.godot") {
         .Some(path) => path,
         .None => fail bloodot.core.Fault.new(
@@ -4882,11 +4960,7 @@ priv fn run_scenario(
             { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
         )?
     }
-    execute_steps(scenario.steps, mut state)?
-    write_capture_sidecars(state)?
-    state.native.trace.push(run_finished(state.native.frames))
-    state.native.trace.push("\n")
-    state.native.trace
+    state
 }
 
 priv fn stage_movie_frame(
