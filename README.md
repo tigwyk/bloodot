@@ -1497,9 +1497,17 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `script.warning_<setting>` and escalate to fatal load errors when configured as errors.
   Deterministic limits report `script.limit_exceeded` for source/token/AST/dependency/class/
   diagnostic/call-depth/coroutine/instruction budgets without partial script publication.
-  Warning settings configured on `fixtures/script-warnings-config` and
-  `fixtures/script-warnings-error` are covered by the runtime-only goldens
-  `script-warnings-config.json` and `script-warnings-error.json`.
+  Runtime script errors emit the normalized `script_diagnostic` event plus a deterministic
+  `script_backtrace` event whose `frames` are ordered innermost first with `res://` paths,
+  line, column, and function names. Nested calls and resumed coroutines capture caller frames;
+  invalid coroutine state and freed-object access abort only the active call/coroutine, return
+  the Godot default result, and continue engine execution. Godot's `ScriptBacktrace` exposes
+  file/function/line but no source column, so oracle comparisons normalize diagnostic columns
+  to 0; Bloodot keeps exact columns in its own diagnostics and traces. Warning settings
+  configured on `fixtures/script-warnings-config` and `fixtures/script-warnings-error` are
+  covered by the runtime-only goldens `script-warnings-config.json` and
+  `script-warnings-error.json`; nested and freed-object backtraces are covered by the
+  runtime-only golden `script-runtime-backtrace.json`.
 - `metadata/supported_surface.json` is the checked-in supported-surface manifest. It links each
   supported class and member to conformance or metadata evidence and records supported
   built-ins, supported global utilities, formats, and flags (`headless`, `timers`, `node2d-state`,
@@ -1508,8 +1516,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-streams`, `audio-capture`,
   `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`, `write-movie`,
   `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
-  `scenario-input-injection`, `gdscript-warning-config`, `gdscript-warning-as-error`, and the
-  earlier surface flags). Supported classes include
+  `scenario-input-injection`, `gdscript-warning-config`, `gdscript-warning-as-error`,
+  `script-runtime-backtrace`, and the earlier surface flags). Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
   `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
   `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,

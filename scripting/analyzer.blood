@@ -85,6 +85,7 @@ priv struct KnownClass {
     is_abstract: bool,
     base_native: str,
     is_inner: bool,
+    methods: Vec<FunctionSig>,
 }
 
 priv struct AnalyzeCtx {
@@ -951,6 +952,12 @@ priv fn known_class_from_global(binding: view GlobalClassBinding) -> Option<Know
     } else {
         root.base_class.clone()
     }
+    let methods: Vec<FunctionSig> = Vec.new()
+    for method in root.functions {
+        if !method.name.starts_with("@") {
+            methods.push(function_sig_from_compiled(method))
+        }
+    }
     .Some(KnownClass {
         name: binding.entry.name.clone(),
         key: binding.entry.name.clone(),
@@ -959,6 +966,7 @@ priv fn known_class_from_global(binding: view GlobalClassBinding) -> Option<Know
         is_abstract: root.is_abstract,
         base_native: root.base_class.clone(),
         is_inner: false,
+        methods,
     })
 }
 
@@ -1368,6 +1376,95 @@ priv fn builtin_call_return_type(object_type: str, method: str) -> Option<str> {
     .None
 }
 
+priv fn check_builtin_method_call(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    builtin_base: str,
+    method: str,
+    args: [Expr],
+    span: Span,
+) fails { ScriptError } {
+    let .Some(method_def) = bloodot.core.extension_api_builtin_find_method(
+        builtin_base.clone(),
+        method.clone(),
+    ) else {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Function \"$method()\" not found in base \"$builtin_base\".",
+            .Project,
+        )
+    }
+    let required: u64 = 0u64
+    for arg in method_def.args {
+        if arg.default_value.len() == 0u64 {
+            required += 1u64
+        }
+    }
+    if args.len() < required {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Too few arguments for \"$method()\" call. Expected at least $required but received ${args.len()}.",
+            .Project,
+        )
+    }
+    if !method_def.is_vararg && args.len() > method_def.args.len() {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Too many arguments for \"$method()\" call. Expected at most ${method_def.args.len()} but received ${args.len()}.",
+            .Project,
+        )
+    }
+    let arg_types: Vec<Option<str>> = Vec.new()
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        arg_types.push(check_expr(ctx, locals, args[ai])?)
+        ai += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < arg_types.len() && pi < method_def.args.len() {
+        let expected: str = method_def.args[pi].type_name.clone()
+        if expected.len() > 0u64 && expected != "Variant" {
+            match arg_types[pi] {
+                .Some(actual) => if !builtin_arg_compatible(ctx, actual.clone(), expected.clone()) {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Invalid argument for \"$method()\" function: argument ${pi + 1u64} should be \"$expected\" but is \"$actual\".",
+                        .Project,
+                    )
+                },
+                .None => (),
+            }
+        }
+        pi += 1u64
+    }
+}
+
+priv fn builtin_arg_compatible(
+    ctx: view AnalyzeCtx,
+    actual: str,
+    expected: str,
+) -> bool {
+    let actual_base: str = type_annotation_base(actual)
+    if expected.starts_with("Packed")
+        && (actual_base == "Array" || actual_base.starts_with("Packed"))
+    {
+        return true
+    }
+    types_compatible(ctx, actual, expected)
+}
+
 priv fn binary_result_type(op: str, left: Option<str>, right: Option<str>) -> Option<str> {
     if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
         || op == "and" || op == "or" || op == "in" || op == "not in"
@@ -1541,6 +1638,51 @@ priv fn check_typed_literal(
                         .None => (),
                     }
                     check_typed_literal(ctx, locals, item, elem_type)?
+                }
+            },
+            _ => (),
+        }
+    }
+    if base == "Dictionary" && targs.len() == 2u64 {
+        match expr {
+            .DictLit { keys, values, .. } => {
+                let key_type: str = targs[0u64].clone()
+                let value_type: str = targs[1u64].clone()
+                let di: u64 = 0u64
+                while di < keys.len() && di < values.len() {
+                    let key_expr: view Expr = keys[di]
+                    let value_expr: view Expr = values[di]
+                    let actual_key: Option<str> = check_expr(ctx, locals, key_expr)?
+                    match actual_key {
+                        .Some(kt) => if !types_compatible(ctx, kt, key_type) {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(key_expr),
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot have a key of type \"$kt\" in a dictionary of type \"$target_type\".",
+                                .Project,
+                            )
+                        },
+                        .None => (),
+                    }
+                    let actual_value: Option<str> = check_expr(ctx, locals, value_expr)?
+                    match actual_value {
+                        .Some(vt) => if !types_compatible(ctx, vt, value_type) {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(value_expr),
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot have an element of type \"$vt\" in a dictionary of type \"$target_type\".",
+                                .Project,
+                            )
+                        },
+                        .None => (),
+                    }
+                    check_typed_literal(ctx, locals, key_expr, key_type)?
+                    check_typed_literal(ctx, locals, value_expr, value_type)?
+                    di += 1u64
                 }
             },
             _ => (),
@@ -1921,6 +2063,18 @@ priv fn check_call_expr(
                         return .None
                     }
                     if known_class_of(ctx, class_name_text) is .Some(known) {
+                        if property != "new" {
+                            if find_function_sig(known.methods, property) is .Some(sig) {
+                                return check_script_call(
+                                    ctx,
+                                    locals,
+                                    sig,
+                                    args,
+                                    span,
+                                    allow_void_result,
+                                )?
+                            }
+                        }
                         if property == "new" {
                             if known.is_abstract {
                                 fail analyze_error(
@@ -2034,6 +2188,17 @@ priv fn check_call_expr(
             }
             match object_type {
                 .Some(ot) => {
+                    let builtin_base: str = type_annotation_base(ot)
+                    if bloodot.core.extension_api_builtin_exists(builtin_base.clone()) {
+                        check_builtin_method_call(
+                            ctx,
+                            locals,
+                            builtin_base,
+                            property.clone(),
+                            args,
+                            span,
+                        )?
+                    }
                     match builtin_call_return_type(ot, property) {
                         .Some(ret) => {
                             if ret == "void" {
@@ -2052,6 +2217,18 @@ priv fn check_call_expr(
                             return .Some(ret.clone())
                         },
                         .None => (),
+                    }
+                    if known_class_of(ctx, type_annotation_base(ot)) is .Some(known) {
+                        if find_function_sig(known.methods, property) is .Some(sig) {
+                            return check_script_call(
+                                ctx,
+                                locals,
+                                sig,
+                                args,
+                                span,
+                                allow_void_result,
+                            )?
+                        }
                     }
                     if is_object_type_name(type_annotation_base(ot)) {
                         return classdb_method_return_type(type_annotation_base(ot), property)
@@ -4274,6 +4451,7 @@ priv fn analyze_class(
                     is_abstract: base_class.is_abstract,
                     base_native: base_class.base_class.clone(),
                     is_inner: false,
+                    methods: base_functions.clone(),
                 }
                 known.push(base_alias)
             }

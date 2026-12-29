@@ -121,10 +121,14 @@ pub struct CoroutineFrame {
 /// Per-object script member storage. Keys are `${object_id}::${name}`.
 pub struct ScriptInstance {
     priv fields: Map<str, bloodot.core.Variant>,
+    pub call_frames: Vec<ScriptBacktraceFrame>,
 }
 
 pub fn ScriptInstance.new() -> ScriptInstance {
-    ScriptInstance { fields: Map.new() }
+    ScriptInstance {
+        fields: Map.new(),
+        call_frames: Vec.new(),
+    }
 }
 
 pub fn ScriptInstance.has_field(instance: view ScriptInstance, name: str) -> bool {
@@ -1083,6 +1087,84 @@ priv enum VmAbort {
 priv enum ExecOutcome {
     Value { value: bloodot.core.Variant },
     Suspend { frames: Vec<CoroutineFrame>, wait: Option<SignalWait> },
+}
+
+priv fn script_frame(
+    path: str,
+    function: str,
+    span: Span,
+) -> ScriptBacktraceFrame {
+    ScriptBacktraceFrame {
+        path: path.clone(),
+        line: span.line,
+        column: span.column,
+        function: function.clone(),
+    }
+}
+
+priv fn diagnostic_with_backtrace(
+    diagnostic: view ScriptDiagnostic,
+    call_frames: view Vec<ScriptBacktraceFrame>,
+) -> ScriptDiagnostic {
+    let frames: Vec<ScriptBacktraceFrame> = Vec.new()
+    if diagnostic.backtrace.len() == 0u64 {
+        frames.push(script_frame(
+            diagnostic.path.clone(),
+            diagnostic.function.clone(),
+            diagnostic.span,
+        ))
+    } else {
+        let existing: u64 = 0u64
+        while existing < diagnostic.backtrace.len() {
+            frames.push(diagnostic.backtrace[existing].clone())
+            existing += 1u64
+        }
+    }
+    let i: u64 = call_frames.len()
+    while i > 0u64 {
+        i -= 1u64
+        let frame: ScriptBacktraceFrame = call_frames[i].clone()
+        if frames.len() == 0u64
+            || frames[frames.len() - 1u64].path != frame.path
+            || frames[frames.len() - 1u64].line != frame.line
+            || frames[frames.len() - 1u64].column != frame.column
+            || frames[frames.len() - 1u64].function != frame.function
+        {
+            frames.push(frame)
+        }
+    }
+    let out: ScriptDiagnostic = diagnostic.to_owned()
+    out.backtrace = frames
+    out
+}
+
+priv fn coroutine_backtrace_frame(
+    module: view ScriptModule,
+    frame: view CoroutineFrame,
+) -> ScriptBacktraceFrame {
+    let mut_line: u64 = 1u64
+    let mut_column: u64 = 1u64
+    if frame.class_index < module.classes.len() {
+        let cls: view CompiledClass = module.classes[frame.class_index]
+        if frame.function_index < cls.functions.len() {
+            let func: view CompiledFunction = cls.functions[frame.function_index]
+            let code: [Instr] = func.code.view_of()
+            if frame.ip > 0u64 && frame.ip - 1u64 < code.len() {
+                let instr: view Instr = code[frame.ip - 1u64]
+                mut_line = instr.line
+                mut_column = instr.column
+            } else {
+                mut_line = func.span.line
+                mut_column = func.span.column
+            }
+        }
+    }
+    ScriptBacktraceFrame {
+        path: frame.module_path.clone(),
+        line: mut_line,
+        column: mut_column,
+        function: frame.function.clone(),
+    }
 }
 
 priv fn runtime_abort(
@@ -2926,6 +3008,14 @@ priv fn call_script_function_captures_outcome<H: ScriptHost>(
         locals[capture_count + fixed_count] = host.make_array(rest_items)
     }
     locals[capture_count + func.params.len()] = bloodot.core.Variant.from_int(argc.to_i64())
+    let pushed_call_frame: bool = depth > 0u64
+    if pushed_call_frame {
+        instance.call_frames.push(script_frame(
+            call_path,
+            call_function,
+            call_span,
+        ))
+    }
     let initial_stack: Vec<bloodot.core.Variant> = Vec.new()
     let initial_ip: u64 = 0u64
     let outcome: Result<ExecOutcome, VmAbort> = try {
@@ -2952,11 +3042,28 @@ priv fn call_script_function_captures_outcome<H: ScriptHost>(
         VmAbort.Runtime { diagnostic } => .Err(VmAbort.Runtime { diagnostic }),
     }
     match outcome {
-        .Ok { value } => value,
+        .Ok { value } => {
+            if pushed_call_frame {
+                instance.call_frames.truncate(instance.call_frames.len() - 1u64)
+            }
+            value
+        },
         .Err { error } => match error {
-            VmAbort.Fault { fault } => fail VmAbort.Fault { fault },
+            VmAbort.Fault { fault } => {
+                if pushed_call_frame {
+                    instance.call_frames.truncate(instance.call_frames.len() - 1u64)
+                }
+                fail VmAbort.Fault { fault }
+            },
             VmAbort.Runtime { diagnostic } => {
-                host.report_diagnostic(diagnostic)
+                let enriched: ScriptDiagnostic = diagnostic_with_backtrace(
+                    diagnostic,
+                    instance.call_frames,
+                )
+                if pushed_call_frame {
+                    instance.call_frames.truncate(instance.call_frames.len() - 1u64)
+                }
+                host.report_diagnostic(enriched)
                 ExecOutcome.Value {
                     value: default_value_for_type(mut host, func.return_type.clone()),
                 }
@@ -3595,7 +3702,7 @@ priv fn emit_signal_object<H: ScriptHost>(
                     } catch {
                         VmAbort.Fault { fault } => fail VmAbort.Fault { fault },
                         VmAbort.Runtime { diagnostic } => {
-                            host.report_diagnostic(diagnostic)
+                            host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new()))
                             true
                         },
                     }
@@ -4455,7 +4562,7 @@ pub fn call_callable_value_with_loader<H: ScriptHost>(
     } catch {
         VmAbort.Fault { fault } => fail fault,
         VmAbort.Runtime { diagnostic } => {
-            host.report_diagnostic(diagnostic)
+            host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new()))
             bloodot.core.Variant.nil()
         },
     }
@@ -6180,7 +6287,7 @@ priv fn call_global<H: ScriptHost>(
                 .Project,
             )
         }
-        host.report_diagnostic(diagnostic)
+        host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new()))
         return .Some(bloodot.core.Variant.nil())
     }
     if name == "str" {
@@ -6605,7 +6712,7 @@ pub fn initialize_module_with_loader<H: ScriptHost>(
     } catch {
         VmAbort.Fault { fault } => .Err(fault),
         VmAbort.Runtime { diagnostic } => {
-            host.report_diagnostic(diagnostic)
+            host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new()))
             .Ok(())
         },
     }
@@ -6654,7 +6761,7 @@ pub fn instantiate_with_loader<H: ScriptHost>(
     } catch {
         VmAbort.Fault { fault } => .Err(fault),
         VmAbort.Runtime { diagnostic } => {
-            host.report_diagnostic(diagnostic)
+            host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new()))
             .Ok(())
         },
     }
@@ -6727,7 +6834,7 @@ pub fn run_ready_initializers_with_loader<H: ScriptHost>(
         .Ok { .. } => (),
         .Err { error } => match error {
             VmAbort.Fault { fault } => fail fault,
-            VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic),
+            VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new())),
         },
     }
 }
@@ -6789,14 +6896,14 @@ pub fn call_notification_with_loader<H: ScriptHost>(
                             .Ok { .. } => (),
                             .Err { error } => match error {
                                 VmAbort.Fault { fault } => fail fault,
-                                VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic),
+                                VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new())),
                             },
                         }
                     },
                 },
                 .Err(error) => match error {
                     VmAbort.Fault { fault } => fail fault,
-                    VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic),
+                    VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new())),
                 },
             }
         }
@@ -6909,7 +7016,7 @@ pub fn call_function_with_loader<H: ScriptHost>(
     } catch {
         VmAbort.Fault { fault } => fail fault,
         VmAbort.Runtime { diagnostic } => {
-            host.report_diagnostic(diagnostic)
+            host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new()))
             ExecOutcome.Value { value: bloodot.core.Variant.nil() }
         },
     }
@@ -6936,7 +7043,7 @@ pub fn call_function_with_loader<H: ScriptHost>(
                 .Ok { .. } => (),
                 .Err { error } => match error {
                     VmAbort.Fault { fault } => fail fault,
-                    VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic),
+                    VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new())),
                 },
             }
             bloodot.core.Variant.nil()
@@ -6972,6 +7079,16 @@ pub fn resume_coroutine_with_loader<H: ScriptHost>(
     load_miss: (mut H, str, str) -> u64,
 ) -> CoroutineResumeOutcome fails { bloodot.core.Fault } {
     if state.frames.len() == 0u64 {
+        let diagnostic: ScriptDiagnostic = ScriptDiagnostic.error(
+            .Runtime,
+            "script.runtime_error",
+            module.path.clone(),
+            Span.point(1u64, 1u64),
+            "",
+            "Invalid coroutine state: no suspended frames to resume.",
+            .Project,
+        )
+        host.report_diagnostic(diagnostic_with_backtrace(diagnostic, Vec.new()))
         return CoroutineResumeOutcome.Completed { value: bloodot.core.Variant.nil() }
     }
     let resolved: bloodot.core.Variant = if signal_args.len() == 0u64 {
@@ -6988,23 +7105,42 @@ pub fn resume_coroutine_with_loader<H: ScriptHost>(
         let top_index: u64 = state.frames.len() - 1u64
         let frame: CoroutineFrame = state.frames[top_index].clone()
         state.frames.truncate(top_index)
+        let outer_frames: Vec<ScriptBacktraceFrame> = Vec.new()
+        let ofi: u64 = 0u64
+        while ofi < state.frames.len() {
+            outer_frames.push(coroutine_backtrace_frame(module, state.frames[ofi]))
+            ofi += 1u64
+        }
         if frame.class_index >= module.classes.len() {
-            fail bloodot.core.Fault.new(
+            let diagnostic: ScriptDiagnostic = ScriptDiagnostic.error(
+                .Runtime,
                 "script.runtime_error",
-                "script class index out of range",
+                module.path,
+                Span.point(1u64, 1u64),
+                frame.function,
+                "Invalid coroutine state: script class index out of range.",
                 .Project,
             )
+            host.report_diagnostic(diagnostic_with_backtrace(diagnostic, outer_frames))
+            return CoroutineResumeOutcome.Completed { value: bloodot.core.Variant.nil() }
         }
         let cls: CompiledClass = module.classes[frame.class_index].clone()
         if frame.function_index >= cls.functions.len() {
-            fail bloodot.core.Fault.new(
+            let diagnostic: ScriptDiagnostic = ScriptDiagnostic.error(
+                .Runtime,
                 "script.runtime_error",
-                "script function index out of range",
+                module.path,
+                Span.point(1u64, 1u64),
+                frame.function,
+                "Invalid coroutine state: script function index out of range.",
                 .Project,
             )
+            host.report_diagnostic(diagnostic_with_backtrace(diagnostic, outer_frames))
+            return CoroutineResumeOutcome.Completed { value: bloodot.core.Variant.nil() }
         }
         let func: CompiledFunction = cls.functions[frame.function_index].clone()
         let frame_instance: ScriptInstance = state.instance.clone()
+        frame_instance.call_frames = outer_frames
         let frame_locals: Vec<bloodot.core.Variant> = frame.locals.clone()
         let frame_stack: Vec<bloodot.core.Variant> = frame.stack.clone()
         let frame_ip: u64 = frame.ip
@@ -7059,7 +7195,11 @@ pub fn resume_coroutine_with_loader<H: ScriptHost>(
             .Err { error } => match error {
                 VmAbort.Fault { fault } => fail fault,
                 VmAbort.Runtime { diagnostic } => {
-                    host.report_diagnostic(diagnostic)
+                    let enriched: ScriptDiagnostic = diagnostic_with_backtrace(
+                        diagnostic,
+                        frame_instance.call_frames,
+                    )
+                    host.report_diagnostic(enriched)
                     let fallback: bloodot.core.Variant = default_value_for_type(
                         mut host,
                         frame.return_type.clone(),

@@ -2484,3 +2484,222 @@ priv fn compile_outcome_message_contains(outcome: CompileOutcome, needle: str) -
         },
     }
 }
+
+test "scripting runtime errors capture normalized nested and coroutine backtraces" {
+    let source: str = "extends Node\nfunc leaf():\n\tvar values = [1]\n\treturn values[4]\nfunc middle():\n\treturn leaf()\nfunc run():\n\treturn middle()\n"
+    let module: ScriptModule = compile_or_fail("res://backtrace.gd", source)
+    let host: FakeHost = fake_host()
+    let self_ref: bloodot.core.Variant = bloodot.core.Variant.from_object(10u64)
+    let instance: ScriptInstance = instantiate(mut host, module, self_ref.clone())?
+    let _ = call_function(mut host, module, mut instance, self_ref, "run", Vec.new())?
+    assert host.diagnostics.len() == 1u64
+    let diagnostic: ScriptDiagnostic = host.diagnostics[0u64].clone()
+    assert diagnostic.backtrace.len() == 3u64
+    assert diagnostic.backtrace[0u64].function == "leaf"
+    assert diagnostic.backtrace[0u64].path == "res://backtrace.gd"
+    assert diagnostic.backtrace[0u64].line == 4u64
+    assert diagnostic.backtrace[0u64].column > 0u64
+    assert diagnostic.backtrace[1u64].function == "middle"
+    assert diagnostic.backtrace[1u64].line == 6u64
+    assert diagnostic.backtrace[2u64].function == "run"
+    assert diagnostic.backtrace[2u64].line == 8u64
+    let bi: u64 = 0u64
+    while bi < diagnostic.backtrace.len() {
+        assert diagnostic.backtrace[bi].path.starts_with("res://")
+        assert !diagnostic.backtrace[bi].path.contains("/Users/")
+        bi += 1u64
+    }
+
+    let coroutine_source: str = "extends Node\nsignal gate\nfunc inner():\n\tawait gate\n\tvar values = [1]\n\treturn values[4]\nfunc outer():\n\treturn await inner()\nfunc run():\n\treturn await outer()\n"
+    let coroutine_module: ScriptModule = compile_or_fail("res://backtrace_coroutine.gd", coroutine_source)
+    let coroutine_host: FakeHost = fake_host()
+    let handle: u64 = coroutine_host.store.object_new("Node", false)
+    let coroutine_self: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    let _ = coroutine_host.store.object_add_user_signal(handle, "gate")
+    let coroutine_instance: ScriptInstance = instantiate(mut coroutine_host, coroutine_module, coroutine_self.clone())?
+    let _ = call_function(
+        mut coroutine_host,
+        coroutine_module,
+        mut coroutine_instance,
+        coroutine_self,
+        "run",
+        Vec.new(),
+    )?
+    assert coroutine_host.coroutines.len() == 1u64
+    let suspended: CoroutineState = coroutine_host.coroutines[0u64].clone()
+    let resumed: CoroutineResumeOutcome = resume_coroutine(
+        mut coroutine_host,
+        coroutine_module,
+        mut suspended,
+        Vec.new(),
+    )?
+    assert resumed is .Completed
+    assert coroutine_host.diagnostics.len() == 1u64
+    let resumed_diagnostic: ScriptDiagnostic = coroutine_host.diagnostics[0u64].clone()
+    assert resumed_diagnostic.function == "inner"
+    assert resumed_diagnostic.backtrace.len() == 3u64
+    assert resumed_diagnostic.backtrace[0u64].function == "inner"
+    assert resumed_diagnostic.backtrace[1u64].function == "outer"
+    assert resumed_diagnostic.backtrace[2u64].function == "run"
+    assert resumed_diagnostic.backtrace[1u64].line == 8u64
+    assert resumed_diagnostic.backtrace[2u64].line == 10u64
+    assert resumed_diagnostic.backtrace[2u64].path == "res://backtrace_coroutine.gd"
+}
+
+test "scripting analyzer rejects static cast dictionary and builtin method incompatibilities" {
+    let dict_value: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nvar d: Dictionary[String, int] = {\"a\": \"bad\"}\n",
+    )
+    assert dict_value.phase is .Analyze
+    assert dict_value.code == "script.analyze_error"
+    assert dict_value.message.contains("Cannot have an element of type \"String\" in a dictionary")
+    let dict_key: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nvar d: Dictionary[String, int] = {1: 2}\n",
+    )
+    assert dict_key.message.contains("Cannot have a key of type \"int\" in a dictionary")
+    let cast_assign: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nfunc run():\n\tvar s: String = (1 as int)\n",
+    )
+    assert cast_assign.message == "Cannot assign a value of type int to variable \"s\" with specified type String."
+    let cast_call: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nfunc need_text(s: String):\n\tpass\nfunc run():\n\tneed_text(1 as int)\n",
+    )
+    assert cast_call.message == "Invalid argument for \"need_text()\" function: argument 1 should be \"String\" but is \"int\"."
+    let cast_return: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nfunc text() -> String:\n\treturn 1 as int\n",
+    )
+    assert cast_return.message == "Cannot return value of type \"int\" because the function return type is \"String\"."
+    let builtin_arg: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nfunc run():\n\tvar s: String = \"abc\"\n\ts.substr(1, \"bad\")\n",
+    )
+    assert builtin_arg.phase is .Analyze
+    assert builtin_arg.message.contains("Invalid argument for \"substr()\" function: argument 2 should be \"int\" but is \"String\".")
+    let builtin_unknown: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nfunc run():\n\tvar s: String = \"abc\"\n\ts.not_a_method()\n",
+    )
+    assert builtin_unknown.message == "Function \"not_a_method()\" not found in base \"String\"."
+    let builtin_too_many: ScriptDiagnostic = compile_diagnostic(
+        "res://bad.gd",
+        "extends Node\nfunc run():\n\tvar s: String = \"abc\"\n\ts.to_upper(1)\n",
+    )
+    assert builtin_too_many.message.contains("Too many arguments for \"to_upper()\" call")
+    let dep_module: ScriptModule = compile_or_fail(
+        "res://dep.gd",
+        "class_name Dep\nextends Node\nfunc need(value: int) -> String:\n\treturn str(value)\nstatic func need_static(value: int) -> String:\n\treturn str(value)\n",
+    )
+    let binding: GlobalClassBinding = GlobalClassBinding {
+        entry: GlobalClassEntry {
+            name: "Dep",
+            path: "res://dep.gd",
+            base: "Node",
+            language: "GDScript",
+            icon: "",
+            is_abstract: false,
+            is_tool: false,
+        },
+        state: .Resolved,
+        module: .Some(dep_module),
+        source_hash: "",
+    }
+    let globals: Vec<GlobalClassBinding> = Vec.new()
+    globals.push(binding)
+    let instance_outcome: CompileOutcome = compile_script_with_globals(
+        "res://use.gd",
+        "extends Node\nfunc run():\n\tvar d: Dep = Dep.new()\n\td.need(\"bad\")\n",
+        supported_bases(),
+        .None,
+        globals.clone(),
+    )
+    match instance_outcome {
+        .Ok { .. } => assert false,
+        .Err { diagnostics } => {
+            assert diagnostics.len() == 1u64
+            assert diagnostics[0u64].message == "Invalid argument for \"need()\" function: argument 1 should be \"int\" but is \"String\"."
+        },
+    }
+    let static_outcome: CompileOutcome = compile_script_with_globals(
+        "res://use.gd",
+        "extends Node\nfunc run():\n\tDep.need_static(\"bad\")\n",
+        supported_bases(),
+        .None,
+        globals,
+    )
+    match static_outcome {
+        .Ok { .. } => assert false,
+        .Err { diagnostics } => {
+            assert diagnostics.len() == 1u64
+            assert diagnostics[0u64].message == "Invalid argument for \"need_static()\" function: argument 1 should be \"int\" but is \"String\"."
+        },
+    }
+}
+
+test "scripting invalid coroutine states report nonfatal runtime diagnostics" {
+    let module: ScriptModule = compile_or_fail(
+        "res://coroutine_state.gd",
+        "extends Node\nfunc run():\n\tpass\n",
+    )
+    let host: FakeHost = fake_host()
+    let empty: CoroutineState = CoroutineState {
+        module_path: "res://coroutine_state.gd",
+        instance: ScriptInstance.new(),
+        owner: bloodot.core.Variant.nil(),
+        frames: Vec.new(),
+        wait: .None,
+    }
+    let empty_outcome: CoroutineResumeOutcome = resume_coroutine(
+        mut host,
+        module,
+        mut empty,
+        Vec.new(),
+    )?
+    assert empty_outcome is .Completed
+    assert host.diagnostics.len() == 1u64
+    assert host.diagnostics[0u64].phase is .Runtime
+    assert host.diagnostics[0u64].code == "script.runtime_error"
+    assert host.diagnostics[0u64].message == "Invalid coroutine state: no suspended frames to resume."
+    assert host.diagnostics[0u64].backtrace.len() == 1u64
+    assert host.diagnostics[0u64].backtrace[0u64].path == "res://coroutine_state.gd"
+
+    let bad_frame: CoroutineFrame = CoroutineFrame {
+        module_path: "res://coroutine_state.gd",
+        class_index: 99u64,
+        function_index: 0u64,
+        owner_depth: 0u64,
+        function: "ghost",
+        return_type: "",
+        ip: 0u64,
+        stack: Vec.new(),
+        locals: Vec.new(),
+        self_object: bloodot.core.Variant.nil(),
+        depth: 0u64,
+    }
+    let bad_frames: Vec<CoroutineFrame> = Vec.new()
+    bad_frames.push(bad_frame)
+    let bad_state: CoroutineState = CoroutineState {
+        module_path: "res://coroutine_state.gd",
+        instance: ScriptInstance.new(),
+        owner: bloodot.core.Variant.nil(),
+        frames: bad_frames,
+        wait: .None,
+    }
+    let host2: FakeHost = fake_host()
+    let bad_outcome: CoroutineResumeOutcome = resume_coroutine(
+        mut host2,
+        module,
+        mut bad_state,
+        Vec.new(),
+    )?
+    assert bad_outcome is .Completed
+    assert host2.diagnostics.len() == 1u64
+    assert host2.diagnostics[0u64].function == "ghost"
+    assert host2.diagnostics[0u64].message == "Invalid coroutine state: script class index out of range."
+    assert host2.diagnostics[0u64].backtrace.len() == 1u64
+    assert host2.diagnostics[0u64].backtrace[0u64].function == "ghost"
+}
