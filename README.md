@@ -6,7 +6,9 @@ unique names, and stored connections, starts a `SceneTree` with Godot-ordered en
 free lifecycles, process modes, pause state, priorities, and idle/physics frame phases, advances
 deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
 `Node2D`/`CanvasItem` composition and draw order, `Camera2D` framing and selection,
-`CanvasLayer` layer ordering/transforms/viewport following, `Sprite2D` textured quad rendering
+`CanvasLayer` layer ordering/transforms/viewport following, `Viewport`/`SubViewport` offscreen
+render targets with independent child scenes/cameras, update modes, transparent backgrounds,
+nested composition, and `ViewportTexture` display, `Sprite2D` textured quad rendering
 with inherited texture filter/repeat, clipping, and pixel snapping, root stretch
 framing/letterboxing for disabled/`canvas_items`/`viewport` modes and aspect policies,
 WAV/FLAC audio import and deterministic fixed-frame `AudioStreamPlayer` playback with
@@ -73,8 +75,12 @@ blood build bloodot.runtime.main -o ./bloodot
   --scenario conformance/scenarios/timer-behavior.json --fixed-fps 60 --seed 0
 ./bloodot scenario --headless --path fixtures/root-viewport \
   --scenario conformance/scenarios/root-viewport-capture.json --capture-dir /tmp/captures
+./bloodot scenario --headless --path fixtures/subviewport \
+  --scenario conformance/scenarios/subviewport-render.json --capture-dir /tmp/subviewport-captures
 ./bloodot scenario --headless --path fixtures/audio \
   --scenario conformance/scenarios/audio-capture.json --capture-dir /tmp/audio-captures
+./bloodot run --headless --path fixtures/movie \
+  --fixed-fps 60 --quit-after 2 --write-movie /tmp/movie.png
 ```
 
 `fixtures/hello` is the minimal walking-skeleton fixture: a `project.godot` selecting
@@ -96,13 +102,18 @@ and manual timers plus stored `timeout` loggers. `fixtures/node2d` supplies nest
 `Node` nodes with transform, skew, visibility, modulate, z-order, top-level, and stored
 `visibility_changed`/`hidden` loggers. `fixtures/sprite2d` and `fixtures/sprite2d-transformed`
 supply embedded `ImageTexture` resources and `Sprite2D` scene nodes for textured capture and
-reflection conformance. `fixtures/audio` supplies stereo 44.1 kHz WAV sources and an
+reflection conformance. `fixtures/subviewport` supplies nested and sibling `SubViewport`
+targets, `ViewportTexture` subresources, transparent and update-mode targets, and root/camera
+displays for offscreen rendering, composition, capture, and invalidation conformance.
+`fixtures/audio` supplies stereo 44.1 kHz WAV sources and an
 `AudioStreamPlayer` scene for oracle-compared streaming, loop, volume/pitch, pause, and capture
 conformance; `fixtures/audio-buses` adds a project `audio/buses/default_bus_layout` layout and
 named `Music`/`Effects` bus players for oracle-compared bus mixing, mute, solo, volume, fallback,
 and unsupported-layout diagnostics; `fixtures/audio-flac` supplies a FLAC source with a `.import`
 sidecar; and `fixtures/audio-bad` supplies malformed, unsupported-container/format,
-limit-exceeded, and invalid sidecar diagnostics.
+limit-exceeded, and invalid sidecar diagnostics. `fixtures/movie` combines a rendered `Sprite2D`
+with an autoplaying embedded `AudioStreamWAV` resource for PNG+WAV movie capture and CLI
+`--write-movie` parity checks.
 `fixtures/input` supplies a 64x64 `canvas_items`/`keep` project with `move_right`
 (`D` physical + left mouse, deadzone `0.25`), `move_left` (`A` physical, deadzone `0.25`),
 `sprint` (`A` keycode + Shift, deadzone `0.2`), and `fire` (right mouse) actions for
@@ -113,8 +124,8 @@ press/release and action transitions, just-state timing, modifier subset/exact m
 before process callbacks), `input-pointer-mapping.json` (initial mouse position, velocity
 queries, motion relative mapping, resize margins, and `canvas_items` scaling through the root
 window), and `input-diagnostics.json` (malformed/invalid `inject_input` payloads and
-unsupported Input/InputMap members). `fixtures/binary` supplies uncompressed binary
-`.res`/`.scn` equivalents for the same supported
+unsupported Input/InputMap members).
+`fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
 resource and composed-scene surface, including binary external dependencies, UIDs, real-double
 and big-endian payload variants, a binary main scene, and a rejection corpus.
 
@@ -200,6 +211,7 @@ oracle jobs below.
 bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
   [--windowed|--fullscreen|--maximized|--minimized] [--resolution <W>x<H>] [--position <X>,<Y>]
   [--borderless] [--always-on-top] [--rendering-driver software] [--audio-driver dummy|system]
+  [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
 bloodot capabilities
 ```
@@ -248,6 +260,26 @@ bloodot capabilities
 - `--fixed-fps <n>` or `--fixed-fps=<n>` injects the fixed frame rate used by scenario frame
   deltas (`1 / fixed_fps` seconds); default `60`. The value must be a positive decimal integer;
   zero, non-decimal, negative, or out-of-range values report `cli.invalid_value` (exit 2).
+- `--write-movie <base>.png` or `--write-movie=<base>.png` records a `run` as a Godot PNG+WAV
+  movie from the root viewport: each executed frame writes a canonical RGBA8 PNG named
+  `<base-without-.png><8-digit-frame>.png` (`00000000`, `00000001`, …) and the run writes a
+  matching canonical 32-bit stereo PCM WAV named `<base-without-.png>.wav`. Each fixed frame
+  mixes exactly `audio/driver/mix_rate / fixed_fps` sample frames (integer division), so the WAV
+  sample budget and rate follow the project mix rate and effective fixed fps. Movie recording
+  uses the fixed clock rather than wall time: `fixed_fps` defaults to `60` (also the movie
+  default) and `--fixed-fps <n>` may override it in either option order; invalid fixed-fps
+  values still fail `cli.invalid_value` (exit 2). Both headless and windowed runs record movies
+  through the same canonical renderer and deterministic audio mixer as scenario captures, with
+  deterministic file naming/order and byte-identical output across repeated runs. Only the
+  `.png` extension is supported (case-insensitive); other containers such as `.avi` or `.ogv`
+  fail with `cli.movie_unsupported` (exit 3). The base path must be a filesystem path outside
+  the project; `res://`, `user://`, and paths equal to or inside the project fail with
+  `cli.movie_invalid` (exit 2). Missing parent directories are created recursively; all frames
+  and the WAV are staged in memory and published atomically with temporary sibling files and
+  rename only after the run succeeds, rolling back already written files on failure
+  (`capture.write_failed`, exit 1) so a failed recording leaves no partial movie or trace. The
+  project tree remains byte-for-byte unchanged; movie and scenario capture output share capture
+  path validation and atomic batch writing. `--write-movie` is accepted by `run` only.
 - `--quit-after <frames>` or `--quit-after=<frames>` sets how many frames `run` advances before
   quitting; default `1`, positive decimal integer, `run` only (the `scenario` command rejects it
   as `cli.unknown_option`). The trace ends with `run_finished` carrying the advanced frame count.
@@ -279,9 +311,9 @@ bloodot capabilities
 | Status | Meaning | Examples |
 | --- | --- | --- |
 | `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
-| `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); I/O failure |
-| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`) |
+| `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); I/O failure |
+| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
+| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`) |
 
 ## Diagnostics
 
@@ -290,8 +322,8 @@ line applies. Stable codes in Stage 1:
 
 - `cli.missing_command`, `cli.unknown_command`, `cli.unknown_option`, `cli.missing_value`,
   `cli.missing_path`, `cli.missing_scenario`, `cli.unexpected_argument`,
-  `cli.invalid_value`, `cli.trace_invalid`, `cli.capture_invalid`, `cli.display_unsupported`,
-  `cli.scene_invalid`, `cli.scene_unsupported`
+  `cli.invalid_value`, `cli.trace_invalid`, `cli.capture_invalid`, `cli.movie_invalid`,
+  `cli.movie_unsupported`, `cli.display_unsupported`, `cli.scene_invalid`, `cli.scene_unsupported`
 - `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
   `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
   `project.setting_unsupported`
@@ -317,8 +349,9 @@ line applies. Stable codes in Stage 1:
   `scenario.argument_invalid`, `scenario.class_unsupported`,
   `scenario.tree_invalid`, `scenario.internal`
 - `capture.name_invalid`, `capture.name_duplicate`, `capture.target_unsupported`,
-  `capture.path_invalid`, `capture.render_failed`, `capture.encode_failed`,
-  `capture.write_failed`
+  `capture.target_invalid`, `capture.path_invalid`, `capture.render_failed`,
+  `capture.encode_failed`, `capture.write_failed` (shared by scenario capture sidecars and CLI movie output)
+- `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
   `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
   `import.sidecar_malformed`, and `audio.effect_unsupported` (unsupported `AudioEffect*`
@@ -419,14 +452,15 @@ line applies. Stable codes in Stage 1:
 
 - `.tres` documents use `[gd_resource type="..." format=3|4]` (format 3 and 4 are accepted;
   other versions report `resource.format_unsupported`). The resource type must be non-empty and
-  supported: `Resource`, `Gradient`, or `PackedScene`. Header `uid="..."` values are
+  supported; supported resource classes include `Resource`, `Gradient`, `PackedScene`,
+  `ViewportTexture`, images/textures, and audio stream/layout resources. Header `uid="..."` values are
   canonicalized with Godot's historical base-34 UID encoding (including the `z`/`9` digit
   overlap); malformed UID text is ignored as absent for fallback purposes.
 - `.tscn` documents use `[gd_scene format=3|4]`, a root `[node name="..." type="Node"]` section,
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
   `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, `Sprite2D`,
-  `Camera2D`, `CanvasLayer`, `Timer`, and `AudioStreamPlayer`.
+  `Camera2D`, `CanvasLayer`, `SubViewport`, `Timer`, and `AudioStreamPlayer`.
   Supported audio stream properties and methods are listed under "Audio streams" below.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
@@ -435,7 +469,9 @@ line applies. Stable codes in Stage 1:
   properties, the `Sprite2D` texture/centered/offset/flip_h/flip_v/hframes/vframes/frame/
   frame_coords/region_enabled/region_rect/region_filter_clip_enabled properties, the `Camera2D`
   enabled/zoom/offset/anchor_mode/ignore_rotation properties, the `CanvasLayer` layer/visible/
-  offset/rotation/scale/transform/follow_viewport_enabled/follow_viewport_scale properties, the `Timer`
+  offset/rotation/scale/transform/follow_viewport_enabled/follow_viewport_scale properties, the
+  `Viewport` `transparent_bg` and `SubViewport` `size`/
+  `render_target_update_mode` properties, the `Timer`
   wait_time/autostart/one_shot/paused/process_callback/ignore_time_scale properties, and the
   `AudioStreamPlayer` stream/volume_db/volume_linear/pitch_scale/playing/autoplay/stream_paused/
   bus/max_polyphony/mix_target/playback_type properties. Numeric and vector node values are
@@ -675,18 +711,20 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
-| `capture_frame` | `name` (safe file stem), optional `target` (`root` or `/root`) | Renders the root viewport from project presentation/stretch settings and current root window size, and emits `frame_captured` with the actual render-target `width` and `height`, `name`, `frame`, `target`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success |
+| `capture_frame` | `name` (safe file stem), optional `target` (`/root`, a scene-root-relative node name/path, or an absolute `/root/...` path), or optional `target_var` (scenario variable holding a root `Window` or `SubViewport` object) | Renders the selected viewport (root or `SubViewport` render target) and emits `frame_captured` with the resolved target path, actual render-target `width` and `height`, `name`, `frame`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success. Missing paths/non-Viewport targets fail `capture.target_unsupported`; freed/non-Viewport object targets fail `capture.target_invalid` |
 | `capture_audio` | `name` (safe file stem) | Emits `audio_captured` with `name`, `frame`, `sample_rate`, `channels: 2`, `sample_count`, and `format: "wav_pcm_s32le"` (no sample payload); with `--capture-dir`, writes the cumulative stereo 32-bit PCM WAV prefix `<name>.wav` atomically after success |
 | `inject_input` | `kind` plus kind fields (see Input contract) | Queues one deterministic input event in the same host queue as window events; events are applied in order at the input point at the start of the next advanced frame, with no trace event until applied |
 
 Value conventions:
 
 - `target` is a node path such as `/root/Main`; `target_var` names a scenario variable holding a
-  value. `args` elements and `value` fields may be inline JSON literals or variable references of
+  value. `capture_frame` also accepts a viewport name/path relative to the scene root (for
+  example `View` or `NestedParent/NestedChild`) or a `target_var` holding a viewport node.
+  `args` elements and `value` fields may be inline JSON literals or variable references of
   the form `{"$$var":"name"}`; `*_var` fields are the equivalent named form.
 - Scenario locals hold Godot values only; JSON literals become Godot `Variant` values (JSON
   arrays and dictionaries become untyped Godot containers, and integers and floats stay
@@ -813,6 +851,39 @@ Value conventions:
   `get_scale`/`set_scale`, `get_skew`/`set_skew`, all five `get_global_*`/`set_global_*`
   pairs, `translate`, `global_translate`, `rotate`, `apply_scale`, `move_local_x`,
   `move_local_y`, `to_local`, and `to_global`.
+- `Viewport`/`SubViewport` and `ViewportTexture`: supported scene node classes include
+  `SubViewport` (parent `Viewport`, inherits `Node`) and supported resource classes include
+  `ViewportTexture` (parent `Texture2D`). `NodePath`-typed properties are supported through
+  `SurfacePropertyKind.NodePath` scene/reflection checks and conversion. `Viewport` exposes
+  `transparent_bg`, `get_texture`, `has_transparent_background`, and
+  `set_transparent_background`; `SubViewport` additionally exposes `size` and
+  `render_target_update_mode` (and `get_size`/`set_size`, `get_update_mode`/`set_update_mode`);
+  `ViewportTexture` exposes `viewport_path` and `get_viewport_path_in_scene`/
+  `set_viewport_path_in_scene`. Other `Viewport`/`SubViewport` members such as
+  `render_target_clear_mode`, `size_2d_override`, `view_count`, `get_clear_mode`, and
+  `get_world_2d` remain explicit `property_unsupported`/`method_unsupported` failures.
+- `Viewport`/`SubViewport` render targets are independent offscreen viewports. Each in-tree
+  `SubViewport` owns a canonical RGBA8 render target sized by `size` (default `512x512`,
+  positive dimensions within the frame pixel cap), cleared each rendered frame with the
+  project's `default_clear_color` (or transparent black when `transparent_bg` is true), and
+  composed from its own descendant `CanvasItem`/`CanvasLayer` tree with its own active
+  `Camera2D` selection and viewport dimensions. Root rendering skips `SubViewport` subtrees.
+  `render_target_update_mode` supports `0` disabled (retain last frame), `1` once (render the
+  next frame then stay unchanged until `set_update_mode(1)`/property write re-arms it), `2`
+  when-visible (no automatic render without a supported container), `3` when-parent-visible
+  (render), and `4` always (render every frame); out-of-range values fail
+  `scenario.argument_invalid`. Resizing a target immediately allocates a fresh initial frame at
+  the new size and syncs bound textures. `ViewportTexture` resources resolve `viewport_path`
+  relative to the scene root (or absolute `/root/...`), bind to the target's frame, and are
+  re-synced on every target render/resize; `SubViewport.get_texture()` returns a
+  `ViewportTexture` bound directly to that node. A `SubViewport` target renders before any
+  viewport whose `Sprite2D` displays its texture (and before the root viewport), supporting
+  sibling cross-display and nested parent/child composition; unresolved paths, non-Viewport
+  targets, and dependency cycles fail explicitly (`scene.reference_invalid`,
+  `viewport.composition_cycle`) instead of drawing partial content. Freeing a `SubViewport`
+  invalidates its render target and bound textures (width/height become zero); capturing a freed
+  object target fails `capture.target_invalid`, and capturing a missing path fails
+  `capture.target_unsupported`.
 - `Camera2D` emits and reflects `enabled`, `zoom`, `offset`, `anchor_mode` (`0` fixed top-left,
   `1` drag center), and `ignore_rotation`, plus matching getters/setters and
   `make_current`/`is_current`. Entering the tree makes the first enabled camera current when the
@@ -897,7 +968,8 @@ Value conventions:
   nodes render as `{"object":"Node"}`). Freed node handles become tombstones: `is_instance_valid`
   is false, `WeakRef.get_ref` returns null, and callables targeting them are invalid.
 - Supported resource properties: `resource_local_to_scene`, `resource_path`, `resource_name`,
-  `resource_scene_unique_id`, `metadata/<key>`, and for `Gradient` `offsets`, `colors`,
+  `resource_scene_unique_id`, `metadata/<key>`, `ViewportTexture.viewport_path`, and for
+  `Gradient` `offsets`, `colors`,
   `interpolation_mode`, and `interpolation_color_space`; loading validates resource property
   types, while reflection writes convert with Godot-style rules. Supported object/resource
   methods: `Object.get_class`, `is_class`, `has_method`, `get`, `set`, `call`, `callv`,
@@ -907,7 +979,9 @@ Value conventions:
   `is_connected`, `has_connections`, and `emit_signal`; `Resource.get_path`, `get_name`,
   `set_path`, `set_name`, `is_built_in`, `is_local_to_scene`, `set_local_to_scene`,
   `get_scene_unique_id`, shallow `duplicate([false])` (deep `true` is unsupported), and
-  `emit_changed` (emits the `changed` signal); `Gradient.get_offsets`, `set_offsets`,
+  `emit_changed` (emits the `changed` signal); `ViewportTexture.get_viewport_path_in_scene`,
+  `set_viewport_path_in_scene`, and inherited `Texture2D` size/format/image getters;
+  `Gradient.get_offsets`, `set_offsets`,
   `get_colors`, `set_colors`, `get_interpolation_mode`, `set_interpolation_mode`,
   `get_interpolation_color_space`, and `set_interpolation_color_space`; `WeakRef.get_ref()`
   returns the target object or null when freed. Signal connections compare callables by base
@@ -964,7 +1038,7 @@ generation counters never appear.
 | --- | --- |
 | `run_started` | `mode` (`"headless"`) |
 | `project_loaded` | `project` (project name, `""` if unset), `main_scene` (effective `res://...` main scene, including a `--scene` override) |
-| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"Timer"`, or `"AudioStreamPlayer"`) |
+| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, or `"AudioStreamPlayer"`) |
 | `frame_started` | `frame` (0-based) |
 | `frame_finished` | `frame` (same index as its start) |
 | `property_read` | `target`, `property`, `value` (normalized value) |
@@ -1097,6 +1171,14 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   rounding); `canvasitem-pixel-snap.json` exercises transform and vertex snapping on rotated,
   skewed, fractional, and textured sprites (also `max_channel_delta` 1,
   `max_mismatch_ratio` 0.005).
+- `fixtures/subviewport` covers `Viewport`/`SubViewport` offscreen render targets and
+  `ViewportTexture` against the pinned oracle: `subviewport-render.json` captures root displays
+  and direct target captures by name, absolute path, and object variable; exercises always/once/
+  disabled/re-armed update modes, resize/set_size, transparent-background toggling, independent
+  root and subviewport camera transforms, nested `SubViewport` composition, runtime
+  `get_texture()` assignment, `ViewportTexture` path property/method reflection, unsupported
+  viewport member diagnostics, and post-free target/texture invalidation diagnostics. Its
+  golden captures include 64x64 root frames and smaller SubViewport target frames.
 - `fixtures/camera2d` covers `Camera2D` framing and selection against the pinned oracle:
   `camera2d.json` exercises default, zoom/offset/anchor, rotated, and ignore-rotation captures,
   property/method round-trips, current-camera selection across enable/disable/`make_current`
@@ -1130,6 +1212,16 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `audio-bus-fallback.json` routing cases, plus the runtime-generated `audio-bus-diagnostics.json`
   for unsupported layout effects and unknown bus properties. All audio capture sidecars use
   exact policies; repeated runs produce byte-identical traces and WAV sidecars.
+- `fixtures/movie` covers the PNG+WAV movie workflow against the pinned oracle:
+  `movie-capture.json` loads a `Sprite2D` plus autoplaying embedded `AudioStreamWAV` scene,
+  advances two fixed frames, and captures both root-viewport frames and cumulative stereo audio.
+  The golden `captures` sidecars (`frame-0.png`, `frame-1.png`, `audio-0.wav`, `audio-1.wav`) are
+  oracle-derived through Godot's PNG+WAV movie profile and covered by the provenance manifest.
+  Offline `blood test` also runs `run --headless --write-movie` twice on this fixture, checks
+  numbered frame naming/count, WAV sample count and stereo rate/budget, byte-identical repeated
+  output, and compares the CLI movie frames and WAV against the oracle-derived golden sidecars;
+  `--verify-release` repeats the CLI movie parity probe through the release binary and checks
+  `cli.movie_unsupported`/`cli.movie_invalid` statuses.
 - `fixtures/node2d` covers `Node2D`/`CanvasItem` state without drawing; the scenario
   `node2d-state.json` exercises nested transforms, global transform extraction/setters,
   `translate`/`global_translate`/`rotate`/`apply_scale`/`move_local_x`/`move_local_y`,
@@ -1139,13 +1231,16 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   scenarios (with explicit `--fixed-fps` and `--seed`) are checked for byte-identical traces.
 - `conformance/oracle/oracle_driver.gd` is the GDScript oracle driver. It uses only public Godot
   APIs, extends `SceneTree`, writes the same normalized JSONL trace to an output file, and lives
-  outside the Blood runtime packages. Regeneration runs the oracle with `--fixed-fps 60` so
+  outside the Blood runtime packages. It mirrors `SubViewport` properties/methods,
+  `ViewportTexture` path reflection, and capture target resolution by root, relative/absolute
+  node path, or object variable. Regeneration runs the oracle with `--fixed-fps 60` so
   exactly one physics tick occurs per scenario frame; probe and `watch_signal` instrumentation
   emit `probe` and `signal_emitted` events at real engine lifecycle/phase points. The driver's
   JSON writer normalizes finite non-integral floats identically to Bloodot (fixed 18-decimal
   rounding with trailing-zero trimming). For capture scenarios it accepts `--capture-dir`;
-  `capture_frame` reads the root viewport texture and saves PNG sidecars (reporting the actual
-  image dimensions after root resize/stretch), while `capture_audio`
+  `capture_frame` resolves root, scene-relative/absolute `SubViewport` paths, and viewport
+  object variables, reads the selected viewport texture, and saves PNG sidecars (reporting the
+  actual image dimensions after root resize/stretch), while `capture_audio`
   records `audio_captured` metadata and the harness extracts the canonical WAV prefix from the
   movie writer's `movie.wav` (with `--write-movie`). It loads WAV resources via
   `AudioStreamWAV.load_from_file`, restricts audio properties/methods to the supported surface,
@@ -1202,7 +1297,7 @@ trace, and capture paths, then requires the oracle version to match the golden, 
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-  `ok <case>` line per case and a summary such as `verified 65 conformance cases against oracle
+  `ok <case>` line per case and a summary such as `verified 70 conformance cases against oracle
   4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
@@ -1225,12 +1320,13 @@ require `.Process`; release verification is the offline `--verify-release` comma
   `deterministic-runs`, `canvasitem-composition`, `canvasitem-clipping`,
   `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `camera2d-framing`,
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-streams`, `audio-capture`,
-  `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`,
-  `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`, `scenario-input-injection`,
-  and the earlier surface flags). Supported classes include `Object`, `RefCounted`, `Resource`,
-  `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`, `CanvasItem`, `Node2D`,
-  `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`,
-  `Input`, `InputMap`, `DisplayServer`, `AudioServer`, `AudioBusLayout`,
+  `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`, `write-movie`,
+  `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
+  `scenario-input-injection`, and the earlier surface flags). Supported classes include
+  `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
+  `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
+  `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
+  `AudioServer`, `AudioBusLayout`,
   `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every
   supported class's ancestors are also required to be present in the manifest. Audio formats
   are `wav_source`, `flac_source`, `audio_import_sidecar`, `audio_import_cache`, and

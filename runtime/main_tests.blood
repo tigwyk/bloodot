@@ -73,7 +73,7 @@ test "malformed scene data and unsupported classes exit with distinct statuses" 
         std.sys.Fs.write("/bad/main.tscn", std.bytes.of_str("[gd_scene format=3]\n[node name=\"Main\" type=\"Sprite3D\"]\n"))?
         let unsupported: u8 = execute(["run", "--headless", "--path", "/bad"])
         assert unsupported == 3u8
-        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: scene.unsupported: node class 'Sprite3D' is not supported (expected Node, Node2D, Sprite2D, Camera2D, CanvasLayer, Timer, or AudioStreamPlayer) (line 2)\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: scene.unsupported: node class 'Sprite3D' is not supported (expected Node, Node2D, Sprite2D, Camera2D, CanvasLayer, SubViewport, Timer, or AudioStreamPlayer) (line 2)\n"
     }
 }
 
@@ -506,4 +506,184 @@ test "runtime services inject fixed frame delta and deterministic seeded randomn
     assert a.wait_frame_count(0.05) == 2u64
     assert c.wait_frame_count(0.05) == 3u64
     assert a.wait_frame_count(0.0001) == 1u64
+}
+
+priv const MOVIE_PROJECT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Bloodot Movie\"\nrun/main_scene=\"res://main.tscn\"\n\n[audio]\n\ndriver/mix_rate=44100\n\n[display]\n\nwindow/size/viewport_width=4\nwindow/size/viewport_height=3\n\n[rendering]\n\nenvironment/defaults/default_clear_color=Color(0.3, 0.3, 0.3, 1)\n"
+
+priv fn movie_setup_project() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/movie-project")?
+    std.sys.Fs.write("/movie-project/project.godot", std.bytes.of_str(MOVIE_PROJECT))?
+    std.sys.Fs.write("/movie-project/main.tscn", std.bytes.of_str(SCENE_TEXT))?
+}
+
+priv fn movie_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+test "run write-movie records numbered PNG frames and matching stereo WAV deterministically" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        movie_setup_project()?
+        main_clear_capture()
+        let code: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--fixed-fps",
+            "30",
+            "--quit-after",
+            "2",
+            "--write-movie",
+            "/out/movie.png",
+        ])
+        assert code == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let trace: str = std.sys.Stdio.Capture.stdout_text()?
+        assert trace.contains("{\"v\":1,\"event\":\"frame_started\",\"frame\":0}")
+        assert trace.contains("{\"v\":1,\"event\":\"frame_started\",\"frame\":1}")
+        assert !trace.contains("\"frame\":2}")
+        assert trace.contains("{\"v\":1,\"event\":\"run_finished\",\"frames\":2}")
+        assert std.sys.Fs.list("/out")?.len() == 3u64
+        let frame0: Vec<u8> = std.sys.Fs.read("/out/movie00000000.png")?
+        let frame1: Vec<u8> = std.sys.Fs.read("/out/movie00000001.png")?
+        assert frame0 == frame1
+        let decoded = bloodot.presentation.decode_png(frame0.view_of())?
+        assert decoded.width == 4u32
+        assert decoded.height == 3u32
+        assert decoded.pixels[0u64] == 77u8
+        assert decoded.pixels[1u64] == 77u8
+        assert decoded.pixels[2u64] == 77u8
+        assert decoded.pixels[3u64] == 255u8
+        let wav: Vec<u8> = std.sys.Fs.read("/out/movie.wav")?
+        let budget: u64 = 44100u64 / 30u64
+        assert wav.len() == 44u64 + 2u64 * budget * 8u64
+        assert movie_u32_le(wav.view_of(), 24u64) == 44100u32
+        assert wav[22u64].to_u32() | (wav[23u64].to_u32() << 8u32) == 2u32
+        assert wav[34u64].to_u32() | (wav[35u64].to_u32() << 8u32) == 32u32
+        assert movie_u32_le(wav.view_of(), 40u64) == (2u64 * budget * 8u64).to_u32()
+        assert std.sys.Fs.read_text("/movie-project/project.godot")? == MOVIE_PROJECT
+        assert std.sys.Fs.list("/movie-project")?.len() == 2u64
+
+        main_clear_capture()
+        let repeat_code: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--write-movie",
+            "/out-two/movie.png",
+            "--fixed-fps=30",
+            "--quit-after",
+            "2",
+        ])
+        assert repeat_code == 0u8
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        assert std.sys.Fs.read("/out-two/movie00000000.png")? == frame0
+        assert std.sys.Fs.read("/out-two/movie00000001.png")? == frame1
+        assert std.sys.Fs.read("/out-two/movie.wav")? == wav
+
+        main_clear_capture()
+        let default_fps_code: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--quit-after",
+            "2",
+            "--write-movie",
+            "/out-default/movie.png",
+        ])
+        assert default_fps_code == 0u8
+        let default_wav: Vec<u8> = std.sys.Fs.read("/out-default/movie.wav")?
+        assert default_wav.len() == 44u64 + 2u64 * 735u64 * 8u64
+        assert movie_u32_le(default_wav.view_of(), 24u64) == 44100u32
+    }
+}
+
+test "run write-movie rejects unsafe paths and rolls back partial output" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        movie_setup_project()?
+        main_clear_capture()
+        let inside: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--write-movie",
+            "/movie-project/out.png",
+        ])
+        assert inside == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.movie_invalid: --write-movie path must not be the project directory or inside it\n"
+        assert std.sys.Fs.list("/movie-project")?.len() == 2u64
+
+        main_clear_capture()
+        let nested_inside: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--write-movie=/movie-project/out/movie.png",
+            "--trace",
+            "/trace-movie.jsonl",
+        ])
+        assert nested_inside == 2u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.movie_invalid: --write-movie path must not be the project directory or inside it\n"
+        assert !std.sys.Fs.exists("/movie-project/out")?
+        assert !std.sys.Fs.exists("/trace-movie.jsonl")?
+
+        main_clear_capture()
+        let avi: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--write-movie",
+            "/tmp/movie.avi",
+        ])
+        assert avi == 3u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: cli.movie_unsupported: --write-movie supports only PNG+WAV movie output with a .png base path, got '/tmp/movie.avi'\n"
+
+        main_clear_capture()
+        std.sys.Fs.write("/blocked", std.bytes.of_str("not a directory"))?
+        let blocked: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--write-movie",
+            "/blocked/movie.png",
+            "--trace",
+            "/trace-blocked.jsonl",
+        ])
+        assert blocked == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: capture.write_failed: could not create movie output directory '/blocked'\n"
+        assert !std.sys.Fs.exists("/trace-blocked.jsonl")?
+
+        main_clear_capture()
+        std.sys.Fs.make_dir_all("/rollback/movie.wav")?
+        let rollback: u8 = execute([
+            "run",
+            "--headless",
+            "--path",
+            "/movie-project",
+            "--quit-after",
+            "2",
+            "--write-movie",
+            "/rollback/movie.png",
+        ])
+        assert rollback == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bloodot: capture.write_failed: could not write movie output '/rollback/movie.wav'\n"
+        assert !std.sys.Fs.exists("/rollback/movie00000000.png")?
+        assert !std.sys.Fs.exists("/rollback/movie00000001.png")?
+        assert std.sys.Fs.read_text("/movie-project/project.godot")? == MOVIE_PROJECT
+        assert std.sys.Fs.list("/movie-project")?.len() == 2u64
+    }
 }

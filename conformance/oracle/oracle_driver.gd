@@ -439,6 +439,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = AudioBusLayout.new()
 			return null
+		if cls_name == "SubViewport":
+			if into != null:
+				_vars[str(into)] = SubViewport.new()
+			return null
+		if cls_name == "ViewportTexture":
+			if into != null:
+				_vars[str(into)] = ViewportTexture.new()
+			return null
 		return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
 	if action == "read_text":
 		var path = step.get("path")
@@ -1423,6 +1431,17 @@ func _timer_property_kind(prop: String) -> String:
 	return ""
 
 
+func _viewport_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "SubViewport":
+		if prop == "transparent_bg":
+			return "bool"
+		if prop == "size":
+			return "vector2i"
+		if prop == "render_target_update_mode":
+			return "int"
+	return ""
+
+
 func _audio_player_property_kind(prop: String) -> String:
 	if prop in ["playing", "autoplay", "stream_paused"]:
 		return "bool"
@@ -1460,6 +1479,8 @@ func _node_property_read(node, prop: String):
 	if cls_name == "Timer" and (prop == "time_left" or _timer_property_kind(prop) != ""):
 		return {"value": node.get(prop)}
 	if cls_name == "AudioStreamPlayer" and _audio_player_property_kind(prop) != "":
+		return {"value": node.get(prop)}
+	if cls_name == "SubViewport" and _viewport_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
@@ -1509,7 +1530,23 @@ func _node_property_write(node, prop: String, raw):
 		kind = _timer_property_kind(prop)
 	elif kind == "" and cls_name == "AudioStreamPlayer":
 		kind = _audio_player_property_kind(prop)
+	elif kind == "" and cls_name == "SubViewport":
+		kind = _viewport_property_kind(cls_name, prop)
 	if kind != "":
+		if cls_name == "SubViewport" and prop == "size":
+			if typeof(raw) != TYPE_VECTOR2I:
+				return {"error": _err("scenario.argument_invalid", "property 'size' has an invalid value type")}
+			if raw.x < 1 or raw.y < 1 or raw.x > 16384 or raw.y > 16384 or raw.x * raw.y > 32000000:
+				return {"error": _err("scenario.argument_invalid", "property 'size' must be a positive Vector2i within 16384")}
+			node.set(prop, raw)
+			return {"value": node.get(prop)}
+		if cls_name == "SubViewport" and prop == "render_target_update_mode":
+			if typeof(raw) != TYPE_INT:
+				return {"error": _err("scenario.argument_invalid", "property 'render_target_update_mode' has an invalid value type")}
+			if int(raw) < 0 or int(raw) > 4:
+				return {"error": _err("scenario.argument_invalid", "property 'render_target_update_mode' must be between 0 and 4")}
+			node.set(prop, raw)
+			return {"value": node.get(prop)}
 		if kind == "bool":
 			if typeof(raw) != TYPE_BOOL:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
@@ -1689,6 +1726,8 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "data" or prop == "format" or prop == "loop_begin" \
 			or prop == "loop_end" or prop == "loop_mode" \
 			or prop == "mix_rate" or prop == "stereo"
+	if cls_name == "ViewportTexture":
+		return prop == "viewport_path"
 	if cls_name == "AudioBusLayout":
 		if not prop.begins_with("bus/"):
 			return false
@@ -1706,7 +1745,7 @@ func _resource_class_supported(cls_name: String) -> bool:
 	return cls_name == "Resource" or cls_name == "Gradient" \
 		or cls_name == "PackedScene" or cls_name == "AudioStream" \
 		or cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC" \
-		or cls_name == "AudioBusLayout"
+		or cls_name == "AudioBusLayout" or cls_name == "ViewportTexture"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -1913,7 +1952,8 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		"is_enabled", "is_current", "make_current", "is_ignoring_rotation",
 		"get_zoom", "get_anchor_mode", "is_following_viewport",
 		"get_layer", "get_transform", "get_final_transform",
-		"get_follow_viewport_scale",
+		"get_follow_viewport_scale", "get_size", "get_update_mode",
+		"get_texture", "has_transparent_background",
 	]
 	var one_bool := [
 		"set_visible", "set_draw_behind_parent", "set_as_top_level",
@@ -1921,7 +1961,7 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		"set_paused", "set_one_shot", "set_autostart", "set_ignore_time_scale",
 		"set_centered", "set_flip_h", "set_flip_v", "set_region_enabled",
 		"set_region_filter_clip_enabled", "set_enabled", "set_ignore_rotation",
-		"set_follow_viewport",
+		"set_follow_viewport", "set_transparent_background",
 	]
 	var one_int := [
 		"set_z_index", "set_light_mask", "set_visibility_layer",
@@ -2067,7 +2107,22 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		if args.size() != 0:
 			return _err("scenario.argument_invalid", "AudioStreamPlayer." + method + " takes no arguments")
 		return null
+	if method == "set_size":
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2I:
+			return _err("scenario.argument_invalid", "SubViewport.set_size requires a Vector2i argument")
+		var size_arg = args[0]
+		if size_arg.x < 1 or size_arg.y < 1 or size_arg.x > 16384 or size_arg.y > 16384 or size_arg.x * size_arg.y > 32000000:
+			return _err("scenario.argument_invalid", "SubViewport.set_size requires a positive size within 16384")
+		return null
+	if method == "set_update_mode":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "SubViewport.set_update_mode requires an integer argument")
+		if int(args[0]) < 0 or int(args[0]) > 4:
+			return _err("scenario.argument_invalid", "SubViewport.set_update_mode must be between 0 and 4")
+		return null
 	if _is_node2d_cls(cls_name) or cls_name == "Timer" or cls_name == "CanvasLayer":
+		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
+	if cls_name == "SubViewport":
 		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
 	return null
 
@@ -2097,6 +2152,11 @@ func _audio_stream_method_supported(method: String) -> bool:
 
 
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "SubViewport":
+		return method in [
+			"get_texture", "has_transparent_background", "set_transparent_background",
+			"get_size", "set_size", "get_update_mode", "set_update_mode",
+		]
 	if cls_name == "AudioStreamPlayer":
 		return _audio_player_method_supported(method)
 	if cls_name == "Sprite2D":
@@ -2888,6 +2948,12 @@ func _object_method_args_ok(target, method: String, args: Array):
 			return {"error": _err("scenario.argument_invalid", "AudioBusLayout." + method + " takes no arguments")}
 	elif str(target.get_class()) == "DisplayServer" and _display_server_method_allowed(method):
 		pass
+	elif target is ViewportTexture and (method == "get_width" or method == "get_height" or method == "get_size" or method == "get_viewport_path_in_scene"):
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "ViewportTexture." + method + " takes no arguments")}
+	elif target is ViewportTexture and method == "set_viewport_path_in_scene":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_NODE_PATH and typeof(args[0]) != TYPE_STRING):
+			return {"error": _err("scenario.argument_invalid", "ViewportTexture.set_viewport_path_in_scene requires a NodePath argument")}
 	elif target is Resource and resource_only:
 		pass
 	elif target is AudioStream and _audio_stream_method_supported(method):
@@ -4284,29 +4350,63 @@ func _step_capture_frame(step: Dictionary):
 			"capture_frame requires a safe name containing only letters, digits, '.', '_' or '-'"
 		)
 	var name := str(raw_name)
-	var raw_target = step.get("target")
-	var target := "/root"
-	if raw_target != null:
-		if typeof(raw_target) != TYPE_STRING:
+	var has_target := step.has("target")
+	var has_target_var := step.has("target_var")
+	if has_target and has_target_var:
+		return _err("scenario.malformed", "capture_frame accepts only one of 'target' or 'target_var'")
+	var target_node = null
+	var target_path := "/root"
+	if has_target_var:
+		if typeof(step.get("target_var")) != TYPE_STRING or str(step.get("target_var")) == "":
+			return _err("scenario.malformed", "capture_frame field 'target_var' must be a string")
+		var variable := str(step.get("target_var"))
+		if not _vars.has(variable):
+			return _err("scenario.variable_missing", "scenario variable '" + variable + "' is not defined")
+		var value = _vars[variable]
+		if typeof(value) != TYPE_OBJECT or not is_instance_valid(value):
+			return _err("capture.target_invalid", "capture target '" + variable + "' is no longer valid")
+		if value is Window:
+			if value != get_root():
+				return _err("capture.target_unsupported", "capture target '" + variable + "' is not the root Window")
+		elif value is SubViewport:
+			target_node = value
+			target_path = str(value.get_path())
+		else:
+			return _err("capture.target_unsupported", "capture target '" + variable + "' is not a supported Viewport")
+	elif has_target:
+		if typeof(step.get("target")) != TYPE_STRING:
 			return _err("scenario.malformed", "capture_frame field 'target' must be a string")
-		var target_text := str(raw_target)
+		var target_text := str(step.get("target"))
 		if target_text != "root" and target_text != "/root":
-			return _err("capture.target_unsupported", "capture target '" + target_text + "' is not supported")
+			var node = null
+			if target_text.begins_with("/"):
+				node = root.get_node_or_null(NodePath(target_text))
+			elif _root_node != null:
+				node = _root_node.get_node_or_null(NodePath(target_text))
+			if node == null or not (node is SubViewport):
+				return _err("capture.target_unsupported", "viewport capture target '" + target_text + "' is not a supported Viewport")
+			target_node = node
+			target_path = str(node.get_path())
 	if _capture_names.has(name):
 		return _err("capture.name_duplicate", "capture name '" + name + "' is already used")
 	_capture_names[name] = true
 	var width := int(ProjectSettings.get_setting("display/window/size/viewport_width", 1152))
 	var height := int(ProjectSettings.get_setting("display/window/size/viewport_height", 648))
+	if target_node != null:
+		width = target_node.size.x
+		height = target_node.size.y
 	if _capture_dir != "":
-		var root := get_root()
-		if root == null:
-			return _err("capture.render_failed", "root viewport is unavailable")
-		var texture := root.get_texture()
+		var target_viewport: Viewport = get_root()
+		if target_node != null:
+			target_viewport = target_node
+		if target_viewport == null:
+			return _err("capture.render_failed", "capture target viewport is unavailable")
+		var texture := target_viewport.get_texture()
 		if texture == null:
-			return _err("capture.render_failed", "root viewport texture is unavailable")
-		var image := texture.get_image()
+			return _err("capture.render_failed", "capture target texture is unavailable")
+		var image = texture.get_image()
 		if image == null or image.is_empty():
-			return _err("capture.render_failed", "could not read root viewport image")
+			return _err("capture.render_failed", "could not read capture target image")
 		width = image.get_width()
 		height = image.get_height()
 		var dir_err := DirAccess.make_dir_recursive_absolute(_capture_dir)
@@ -4319,7 +4419,7 @@ func _step_capture_frame(step: Dictionary):
 	_trace_lines.append(
 		'{"v":1,"event":"frame_captured","name":' + _js(name)
 		+ ',"frame":' + str(_frames)
-		+ ',"target":"/root"'
+		+ ',"target":' + _js(target_path)
 		+ ',"width":' + str(width)
 		+ ',"height":' + str(height)
 		+ ',"format":"png"'

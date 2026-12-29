@@ -58,7 +58,7 @@ priv enum Step {
         physics_priority: Option<i64>,
     },
     WatchSignal { target: Target, signal: str, name: str },
-    CaptureFrame { name: str, target: str },
+    CaptureFrame { name: str, target: str, target_var: Option<str> },
     CaptureAudio { name: str },
     InjectInput { payload: std.json.Value },
 }
@@ -106,6 +106,14 @@ priv struct PendingCapture {
     extension: str,
 }
 
+priv struct ViewportTarget {
+    node_id: u64,
+    width: u32,
+    height: u32,
+    frame: bloodot.presentation.Frame,
+    once_pending: bool,
+}
+
 priv struct Execution {
     trace: str,
     vars: Map<str, bloodot.core.Variant>,
@@ -138,7 +146,9 @@ priv struct Execution {
     audio_sink_enabled: bool,
     window_objects: Vec<WindowObject>,
     display_server: bloodot.presentation.DisplayServerState,
-    current_camera: Option<u64>,
+    current_cameras: Vec<(u64, u64)>,
+    viewport_targets: Vec<ViewportTarget>,
+    viewport_texture_bindings: Vec<(u64, u64)>,
     root_window: u64,
     input_state: bloodot.scene.InputState,
     pending_input: Vec<bloodot.presentation.WindowEvent>,
@@ -556,11 +566,20 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
     } else if action == "capture_frame" {
         let name: str = required_str(step, "name", action)?
         validate_capture_name(name)?
-        let target: str = match optional_str(step, "target", action)? {
-            .Some(value) => normalize_capture_target(value)?,
+        let target_opt: Option<str> = optional_str(step, "target", action)?
+        let target_var: Option<str> = optional_str(step, "target_var", action)?
+        if target_opt.is_some() && target_var.is_some() {
+            fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "capture_frame accepts only one of 'target' or 'target_var'",
+                .Cli,
+            )
+        }
+        let target: str = match target_opt {
+            .Some(value) => normalize_capture_target(value),
             .None => "/root",
         }
-        .CaptureFrame { name, target }
+        .CaptureFrame { name, target, target_var }
     } else if action == "capture_audio" {
         let name: str = required_str(step, "name", action)?
         validate_capture_name(name)?
@@ -1076,6 +1095,19 @@ priv fn node_property_variant(
             return bloodot.core.Variant.from_float(node.layer_follow_viewport_scale)
         }
     }
+    if bloodot.core.surface_class_inherits(node.class, "Viewport") {
+        if property == "transparent_bg" {
+            return bloodot.core.Variant.from_bool(node.viewport_transparent_bg)
+        }
+        if bloodot.core.surface_class_inherits(node.class, "SubViewport") {
+            if property == "size" {
+                return bloodot.core.Variant.Vector2i { value: node.viewport_size }
+            }
+            if property == "render_target_update_mode" {
+                return bloodot.core.Variant.from_int(node.viewport_update_mode)
+            }
+        }
+    }
     if bloodot.core.surface_class_inherits(node.class, "Sprite2D") {
         if property == "texture" {
             return sprite_texture_variant(state, node)
@@ -1291,6 +1323,54 @@ priv fn node_apply_class_property(
         let _ = install_node_update(mut state, updated)
         return read_fresh_node_property(mut state, node.id, property)?
     }
+    if bloodot.core.surface_class_inherits(class_name, "Viewport") {
+        if property == "size" {
+            match value {
+                .Vector2i { value: vec } => {
+                    if vec.x < 1i32 || vec.y < 1i32 || vec.x > 16384i32 || vec.y > 16384i32 {
+                        fail bloodot.core.Fault.new(
+                            "scenario.argument_invalid",
+                            "property 'size' must be a positive Vector2i within 16384",
+                            .Cli,
+                        )
+                    }
+                    let pixels: u64 = vec.x.to_u64() * vec.y.to_u64()
+                    if pixels > bloodot.presentation.MAX_FRAME_PIXELS {
+                        fail bloodot.core.Fault.new(
+                            "scenario.argument_invalid",
+                            "property 'size' exceeds the render target pixel limit",
+                            .Cli,
+                        )
+                    }
+                },
+                _ => (),
+            }
+        }
+        if property == "render_target_update_mode" {
+            match value {
+                .Int { value: number } => if number < 0i64 || number > 4i64 {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "property 'render_target_update_mode' must be between 0 and 4",
+                        .Cli,
+                    )
+                },
+                _ => (),
+            }
+        }
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.apply_property(property, value)
+        let _ = install_node_update(mut state, updated)
+        let in_tree: bool = state.loaded && state.tree.find_node_by_id(node.id) is .Some(_)
+        if in_tree && bloodot.core.surface_class_inherits(class_name, "SubViewport") {
+            if property == "size" {
+                on_subviewport_size_changed(mut state, updated)?
+            } else if property == "render_target_update_mode" {
+                on_subviewport_update_mode_changed(mut state, updated)?
+            }
+        }
+        return read_fresh_node_property(mut state, node.id, property)?
+    }
     if bloodot.core.surface_class_inherits(class_name, "Sprite2D") && property == "texture" {
         let next: Option<u64> = sprite_texture_from_variant(state, value)?
         let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
@@ -1308,6 +1388,7 @@ priv fn node_apply_class_property(
             ),
             .None => (),
         }
+        let _ = resolve_viewport_texture_bindings(mut state)?
         return read_fresh_node_property(mut state, node.id, property)?
     }
     if property == "visible" {
@@ -2063,15 +2144,28 @@ priv fn validate_capture_name(name: str) fails { bloodot.core.Fault } {
     }
 }
 
-priv fn normalize_capture_target(target: str) -> str fails { bloodot.core.Fault } {
+priv fn normalize_capture_target(target: str) -> str {
     if target == "/root" || target == "root" {
         return "/root"
     }
-    fail bloodot.core.Fault.new(
-        "capture.target_unsupported",
-        "viewport capture target '$target' is not supported in this stage (only the root viewport)",
-        .Unsupported,
-    )
+    target.clone()
+}
+
+priv fn resolve_capture_target_node(
+    state: view Execution,
+    target: str,
+) -> Option<bloodot.scene.Node> {
+    if !state.loaded {
+        return .None
+    }
+    if target.starts_with("/") {
+        return state.tree.find_node(target)
+    }
+    let base: str = state.tree.root_path()
+    match state.tree.resolve_path(base, target) {
+        .Some(resolved) => state.tree.find_node(resolved),
+        .None => .None,
+    }
 }
 
 priv fn project_canvas_filter(value: i64) -> i64 {
@@ -2208,6 +2302,7 @@ priv fn refresh_root_viewport(mut state: Execution) fails { bloodot.core.Fault }
 priv fn exec_capture_frame(
     name: str,
     target: str,
+    target_var: Option<str>,
     mut state: Execution,
 ) fails { bloodot.core.Fault } {
     if state.capture_names.contains(name) {
@@ -2217,12 +2312,130 @@ priv fn exec_capture_frame(
             .Cli,
         )
     }
+    let target_label: str = ""
+    let frame: bloodot.presentation.Frame = match target_var {
+        .Some(variable) => {
+            let value: bloodot.core.Variant = lookup_var(state, variable)?
+            match value {
+                .Object { id } => {
+                    if !state.store.object_is_valid(id) {
+                        fail bloodot.core.Fault.new(
+                            "capture.target_invalid",
+                            "capture target '$variable' is no longer valid",
+                            .Project,
+                        )
+                    }
+                    if state.store.object_is_node(id) {
+                        let .Some(node_id) = state.store.object_node_id(id) else {
+                            fail bloodot.core.Fault.new(
+                                "capture.target_invalid",
+                                "capture target '$variable' is no longer valid",
+                                .Project,
+                            )
+                        }
+                        let .Some(node) = find_node_anywhere(state, node_id) else {
+                            fail bloodot.core.Fault.new(
+                                "capture.target_invalid",
+                                "capture target '$variable' is no longer valid",
+                                .Project,
+                            )
+                        }
+                        if !bloodot.core.surface_class_inherits(node.class, "Viewport") {
+                            fail bloodot.core.Fault.new(
+                                "capture.target_unsupported",
+                                "capture target '$variable' is not a supported Viewport",
+                                .Unsupported,
+                            )
+                        }
+                        let _ = ensure_viewport_target(mut state, node)?
+                        let path: str = match state.tree.node_path_by_id(node.id) {
+                            .Some(text) => text,
+                            .None => target.clone(),
+                        }
+                        let .Some(resolved) = viewport_target_frame(state, node.id) else {
+                            fail bloodot.core.Fault.new(
+                                "capture.render_failed",
+                                "capture target '$variable' has no render target",
+                                .Project,
+                            )
+                        }
+                        target_label = path
+                        resolved
+                    } else if state.store.object_class_name(id) == .Some("Window") {
+                        if id != state.root_window {
+                            fail bloodot.core.Fault.new(
+                                "capture.target_unsupported",
+                                "capture target '$variable' is not the root Window",
+                                .Unsupported,
+                            )
+                        }
+                        target_label = "/root"
+                        state.viewport_frame.clone()
+                    } else {
+                        fail bloodot.core.Fault.new(
+                            "capture.target_unsupported",
+                            "capture target '$variable' is not a supported Viewport",
+                            .Unsupported,
+                        )
+                    }
+                },
+                .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                    | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                    | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                    | .Vector4i { .. } | .Color { .. } | .Callable { .. } | .Array { .. }
+                    | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                    | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                    | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                    | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                    | .PackedVector4Array { .. } | .Rect2 { .. } | .Transform2D { .. }
+                    | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                        "capture.target_invalid",
+                        "capture target '$variable' is not a Viewport object",
+                        .Project,
+                    ),
+            }
+        },
+        .None => {
+            if target == "/root" {
+                target_label = "/root"
+                state.viewport_frame.clone()
+            } else {
+                let .Some(node) = resolve_capture_target_node(state, target) else {
+                    fail bloodot.core.Fault.new(
+                        "capture.target_unsupported",
+                        "viewport capture target '$target' was not found",
+                        .Unsupported,
+                    )
+                }
+                if !bloodot.core.surface_class_inherits(node.class, "Viewport") {
+                    fail bloodot.core.Fault.new(
+                        "capture.target_unsupported",
+                        "viewport capture target '$target' is not a supported Viewport",
+                        .Unsupported,
+                    )
+                }
+                let _ = ensure_viewport_target(mut state, node)?
+                let path: str = match state.tree.node_path_by_id(node.id) {
+                    .Some(text) => text,
+                    .None => target.clone(),
+                }
+                let .Some(resolved) = viewport_target_frame(state, node.id) else {
+                    fail bloodot.core.Fault.new(
+                        "capture.render_failed",
+                        "capture target '$target' has no render target",
+                        .Project,
+                    )
+                }
+                target_label = path
+                resolved
+            }
+        },
+    }
     let _ = state.capture_names.insert(name.clone(), 1u64)
-    let frame: bloodot.presentation.Frame = state.viewport_frame.clone()
     state.trace.push(frame_captured_event(
         name,
         state.frames,
-        target,
+        target_label,
         frame.width,
         frame.height,
     ))
@@ -2234,7 +2447,7 @@ priv fn exec_capture_frame(
             } catch {
                 _ => fail bloodot.core.Fault.new(
                     "capture.encode_failed",
-                    "could not encode the root viewport frame as PNG",
+                    "could not encode the capture frame as PNG",
                     .Project,
                 ),
             }
@@ -3224,18 +3437,6 @@ priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
     state.last_audio_block = out
 }
 
-priv fn rollback_captures(written: [str]) needs { std.sys.Fs, std.sys.Stdio } {
-    for path in written {
-        try {
-            std.sys.Fs.remove(path)?
-        } catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln(
-                "bloodot: warning: could not remove partially written capture sidecar '$path'",
-            ),
-        }
-    }
-}
-
 priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
     let .Some(capture_dir) = state.capture_dir else {
         return
@@ -3243,42 +3444,15 @@ priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sy
     if state.captures.len() == 0u64 {
         return
     }
-    try {
-        std.sys.Fs.make_dir_all(capture_dir)?
-    } catch {
-        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
-            "capture.write_failed",
-            "could not create capture directory '$capture_dir'",
-            .Project,
-        ),
-    }
-    let written: Vec<str> = Vec.new()
+    ensure_output_dir(capture_dir, "capture directory")?
+    let files: Vec<OutputFile> = Vec.new()
     for capture in state.captures {
-        let path: str = join_path(capture_dir, "${capture.name}.${capture.extension}")
-        if project_path_write_forbidden(state.project_path, path) {
-            rollback_captures(written.view_of())
-            fail bloodot.core.Fault.new(
-                "capture.path_invalid",
-                "capture path '$path' must be outside the project directory",
-                .Project,
-            )
-        }
-        let write_failed: bool = try {
-            std.sys.Fs.write_atomic(path, capture.bytes.view_of())?
-            false
-        } catch {
-            std.sys.IoError { .. } => true,
-        }
-        if write_failed {
-            rollback_captures(written.view_of())
-            fail bloodot.core.Fault.new(
-                "capture.write_failed",
-                "could not write capture sidecar '$path'",
-                .Project,
-            )
-        }
-        written.push(path)
+        files.push(OutputFile {
+            path: join_path(capture_dir, "${capture.name}.${capture.extension}"),
+            bytes: capture.bytes.clone(),
+        })
     }
+    write_output_files(state.project_path, files, "capture", "capture sidecar")?
 }
 
 priv fn exec_load_scene(scene: str, mut state: Execution) needs { std.sys.Fs } fails { bloodot.core.Fault } {
@@ -3320,6 +3494,7 @@ priv fn install_scene_node(
     move node: bloodot.scene.Node,
     mut state: Execution,
 ) fails { bloodot.core.Fault } {
+    invalidate_all_viewport_targets(mut state)
     release_tree_metadata(mut state)
     let tree: bloodot.scene.SceneTree = bloodot.scene.SceneTree.new(move node)
     state.tree = tree
@@ -3327,6 +3502,8 @@ priv fn install_scene_node(
     let _root_path: str = state.tree.start()
     attach_stored_connections(mut state)?
     start_tree_lifecycle(mut state)?
+    let _ = ensure_subviewport_targets(mut state)?
+    resolve_viewport_texture_bindings(mut state)?
     state.trace.push(node_added_events(state.tree.node_summaries()))
 }
 
@@ -3507,6 +3684,7 @@ priv fn advance_one_frame(mut state: Execution) fails { bloodot.core.Fault } {
     flush_deferred(mut state)
     flush_pending_free(mut state)?
     let _ = state.tree.advance_frame()
+    render_all_viewports(mut state)?
     let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(state)
     let next_frame: bloodot.presentation.Frame = try {
         bloodot.presentation.render_root_viewport_scene_draws(state.viewport, draws)?
@@ -3813,6 +3991,9 @@ priv fn exec_set_property(
                             property,
                             value,
                         )
+                        if class_name == "ViewportTexture" && property == "viewport_path" {
+                            bind_viewport_texture_by_path(mut state, target_id)?
+                        }
                         let stored: bloodot.core.Variant = match bloodot.scene.resource_get_property(
                             mut state.store,
                             target_id,
@@ -5715,6 +5896,12 @@ priv fn node_method(
             .None => (),
         }
     }
+    if bloodot.core.surface_class_inherits(node.class, "Viewport") {
+        match viewport_node_method(mut state, node, method, args)? {
+            .Some(value) => return value,
+            .None => (),
+        }
+    }
     fail bloodot.core.Fault.new(
         "scenario.method_unsupported",
         "method '$method' is not supported on Node",
@@ -5761,6 +5948,94 @@ priv fn transform2d_arg_value(
     }
 }
 
+priv fn viewport_node_method(
+    mut state: Execution,
+    node: view bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if method == "get_texture" {
+        ensure_no_args(args, "Viewport.get_texture")?
+        let _ = ensure_viewport_target(mut state, node)?
+        let .Some(texture_id) = bloodot.scene.resource_create(mut state.store, "ViewportTexture") else {
+            fail bloodot.core.Fault.new(
+                "scenario.method_unsupported",
+                "Viewport.get_texture could not create a ViewportTexture",
+                .Unsupported,
+            )
+        }
+        bind_viewport_texture(mut state, texture_id, node.id)?
+        return .Some(bloodot.core.Variant.from_object(texture_id))
+    }
+    if method == "has_transparent_background" {
+        ensure_no_args(args, "Viewport.has_transparent_background")?
+        return .Some(bool_variant(node.viewport_transparent_bg))
+    }
+    if method == "set_transparent_background" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Viewport.set_transparent_background requires one argument",
+                .Cli,
+            )
+        }
+        let flag: bool = bool_arg(args, 0u64, "Viewport.set_transparent_background")?
+        let _ = node_set_property_for_node(
+            mut state,
+            .None,
+            node,
+            "transparent_bg",
+            bool_variant(flag),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if !bloodot.core.surface_class_inherits(node.class, "SubViewport") {
+        .None
+    } else if method == "get_size" {
+        ensure_no_args(args, "SubViewport.get_size")?
+        .Some(bloodot.core.Variant.Vector2i { value: node.viewport_size })
+    } else if method == "set_size" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "SubViewport.set_size requires one argument",
+                .Cli,
+            )
+        }
+        let size: bloodot.core.Vector2i = vector2i_arg(args, 0u64, "SubViewport.set_size")?
+        let _ = node_set_property_for_node(
+            mut state,
+            .None,
+            node,
+            "size",
+            vector2i_variant(size.x, size.y),
+        )?
+        .Some(bloodot.core.Variant.nil())
+    } else if method == "get_update_mode" {
+        ensure_no_args(args, "SubViewport.get_update_mode")?
+        .Some(bloodot.core.Variant.from_int(node.viewport_update_mode))
+    } else if method == "set_update_mode" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "SubViewport.set_update_mode requires one argument",
+                .Cli,
+            )
+        }
+        let mode: i64 = int_arg(args, 0u64, "SubViewport.set_update_mode")?
+        let _ = node_set_property_for_node(
+            mut state,
+            .None,
+            node,
+            "render_target_update_mode",
+            int_variant(mode),
+        )?
+        .Some(bloodot.core.Variant.nil())
+    } else {
+        .None
+    }
+}
+
 priv fn camera2d_method(
     mut state: Execution,
     node: view bloodot.scene.Node,
@@ -5790,7 +6065,8 @@ priv fn camera2d_method(
         let in_tree: bool = state.loaded
             && state.tree.find_node_by_id(node.id) is .Some(_)
         if in_tree && node.camera_enabled {
-            state.current_camera = .Some(node.id)
+            let key: u64 = node_viewport_key(state, node.id)
+            set_current_camera(mut state, key, .Some(node.id))
         }
         return .Some(bloodot.core.Variant.nil())
     }
@@ -5799,10 +6075,7 @@ priv fn camera2d_method(
         let in_tree: bool = state.loaded
             && state.tree.find_node_by_id(node.id) is .Some(_)
         let current: bool = in_tree && node.camera_enabled
-            && match state.current_camera {
-                .Some(id) => id == node.id,
-                .None => false,
-            }
+            && is_current_camera(state, node.id)
         return .Some(bloodot.core.Variant.from_bool(current))
     }
     if method == "set_zoom" || method == "set_offset" {
@@ -5987,7 +6260,14 @@ priv fn canvas_layer_method(
         ensure_no_args(args, "CanvasLayer.get_final_transform")?
         if node.layer_follow_viewport_enabled {
             sync_current_camera(mut state)
-            let camera_xform: bloodot.scene.Transform2DMat = state_camera_transform(state)
+            let key: u64 = node_viewport_key(state, node.id)
+            let dims: (f32, f32) = viewport_content_dimensions(state, key)
+            let camera_xform: bloodot.scene.Transform2DMat = state_camera_transform_for(
+                state,
+                key,
+                dims.0,
+                dims.1,
+            )
             let scale: f32 = node.layer_follow_viewport_scale.to_f32()
             let scale_matrix: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
                 scale,
@@ -8562,6 +8842,9 @@ priv fn reflection_set_property(
                 property,
                 converted,
             )
+            if class_name == "ViewportTexture" && property == "viewport_path" {
+                bind_viewport_texture_by_path(mut state, id)?
+            }
             bloodot.core.Variant.nil()
         },
         .Invalid => fail bloodot.core.Fault.new(
@@ -8904,6 +9187,24 @@ priv fn object_method(
                 method,
                 args,
             )?
+        } else if class_name == "ViewportTexture" && method == "get_viewport_path_in_scene" {
+            ensure_no_args(args, "ViewportTexture.get_viewport_path_in_scene")?
+            return reflection_get_property(mut state, id, "viewport_path")?
+        } else if class_name == "ViewportTexture" && method == "set_viewport_path_in_scene" {
+            if args.len() != 1u64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "ViewportTexture.set_viewport_path_in_scene requires one argument",
+                    .Cli,
+                )
+            }
+            let value: bloodot.core.Variant = variant_arg(
+                args,
+                0u64,
+                "ViewportTexture.set_viewport_path_in_scene",
+            )?
+            let _ = reflection_set_property(mut state, id, "viewport_path", value)?
+            return bloodot.core.Variant.nil()
         } else if bloodot.core.surface_class_inherits(class_name, "Texture2D") {
             return bloodot.runtime.texture_method(
                 mut state.store,
@@ -10443,7 +10744,12 @@ priv fn execute_step(
             mut state,
         )?,
         .WatchSignal { target, signal, name } => exec_watch_signal(target, signal, name, mut state)?,
-        .CaptureFrame { name, target } => exec_capture_frame(name, target, mut state)?,
+        .CaptureFrame { name, target, target_var } => exec_capture_frame(
+            name,
+            target,
+            target_var,
+            mut state,
+        )?,
         .CaptureAudio { name } => exec_capture_audio(name, mut state)?,
         .InjectInput { payload } => exec_inject_input(payload, mut state)?,
     }
@@ -10649,7 +10955,9 @@ priv fn run_scenario(
         audio_sink_enabled: false,
         window_objects,
         display_server: bloodot.presentation.DisplayServerState.headless(),
-        current_camera: .None,
+        current_cameras: Vec.new(),
+        viewport_targets: Vec.new(),
+        viewport_texture_bindings: Vec.new(),
         root_window: root_window_handle,
         input_state: initial_input_state,
         pending_input: Vec.new(),
@@ -10662,11 +10970,48 @@ priv fn run_scenario(
     state.trace
 }
 
+priv fn stage_movie_frame(
+    base_path: str,
+    index: u64,
+    frame: view bloodot.presentation.Frame,
+    mut files: Vec<OutputFile>,
+) fails { bloodot.core.Fault } {
+    let png: Vec<u8> = try {
+        bloodot.presentation.encode_png(frame)?
+    } catch {
+        _ => fail bloodot.core.Fault.new(
+            "capture.encode_failed",
+            "could not encode the root viewport frame as PNG for movie output",
+            .Project,
+        ),
+    }
+    files.push(OutputFile {
+        path: movie_frame_path(base_path, index),
+        bytes: png,
+    })
+}
+
+priv fn write_movie_outputs(
+    project_path: str,
+    base_path: str,
+    mut files: Vec<OutputFile>,
+    audio: view bloodot.presentation.AudioBuffer,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
+    files.push(OutputFile {
+        path: movie_wav_path(base_path),
+        bytes: bloodot.presentation.encode_capture_wav(audio),
+    })
+    ensure_output_dir(movie_parent_dir(base_path), "movie output directory")?
+    write_output_files(project_path, files, "movie output", "movie output")?
+}
+
 /// Runs an already validated project scene for `quit_after` frames through the deterministic
 /// lifecycle, signal, deferred-call, and timer engine without scenario steps. Headless runs
 /// advance all frames directly; windowed runs open the main window through `WindowHost`, present
 /// the canonical root-viewport frame for every frame, apply host resize events to the root
-/// viewport, and stop cleanly on close/quit requests.
+/// viewport, and stop cleanly on close/quit requests. When `movie_base` is present, each executed
+/// frame is staged as `<base><8-digit-frame>.png` plus a matching `<base>.wav` root-viewport
+/// audio track and published atomically after the run succeeds.
 pub fn run_project_scene_trace(
     project_path: str,
     move settings: bloodot.formats.ProjectSettings,
@@ -10681,7 +11026,8 @@ pub fn run_project_scene_trace(
     windowed: bool,
     audio_driver: str,
     overrides: bloodot.presentation.WindowOverrides,
-) -> str needs { std.sys.Fs, WindowHost, AudioSink } fails { bloodot.core.Fault } {
+    movie_base: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Stdio, WindowHost, AudioSink } fails { bloodot.core.Fault } {
     let trace: str = ""
     if windowed {
         trace.push(run_started_windowed())
@@ -10772,7 +11118,9 @@ pub fn run_project_scene_trace(
         audio_sink_enabled: false,
         window_objects,
         display_server: bloodot.presentation.DisplayServerState.headless(),
-        current_camera: .None,
+        current_cameras: Vec.new(),
+        viewport_targets: Vec.new(),
+        viewport_texture_bindings: Vec.new(),
         root_window: root_window_handle,
         input_state: initial_input_state,
         pending_input: Vec.new(),
@@ -10784,9 +11132,26 @@ pub fn run_project_scene_trace(
     }
     defer AudioSink.close()
     load_default_audio_bus_layout(mut state)?
+    let movie_files: Vec<OutputFile> = Vec.new()
     if !windowed {
         install_scene_node(move loaded_node, mut state)?
-        exec_advance_frames(quit_after, mut state)?
+        match movie_base {
+            .Some(base) => {
+                let i: u64 = 0u64
+                while i < quit_after {
+                    advance_one_frame(mut state)?
+                    stage_movie_frame(base, i, state.viewport_frame, mut movie_files)?
+                    i += 1u64
+                }
+                write_movie_outputs(
+                    project_path,
+                    base,
+                    mut movie_files,
+                    state.audio_capture,
+                )?
+            },
+            .None => exec_advance_frames(quit_after, mut state)?,
+        }
         state.trace.push(run_finished(state.frames))
         state.trace.push("\n")
         return state.trace
@@ -10837,6 +11202,17 @@ pub fn run_project_scene_trace(
             break
         }
         exec_advance_frames(1u64, mut state)?
+        match movie_base {
+            .Some(base) => {
+                stage_movie_frame(
+                    base,
+                    state.frames - 1u64,
+                    state.viewport_frame,
+                    mut movie_files,
+                )?
+            },
+            .None => (),
+        }
         if state.audio_sink_enabled {
             let _ = AudioSink.submit(state.last_audio_block.clone())
         }
@@ -10847,6 +11223,15 @@ pub fn run_project_scene_trace(
                 .Project,
             )
         }
+    }
+    match movie_base {
+        .Some(base) => write_movie_outputs(
+            project_path,
+            base,
+            mut movie_files,
+            state.audio_capture,
+        )?,
+        .None => (),
     }
     state.trace.push(run_finished(state.frames))
     state.trace.push("\n")
@@ -10879,21 +11264,7 @@ priv fn sync_window_session_to_host(session: view bloodot.presentation.WindowSes
 }
 
 priv fn validate_capture_dir(path: str, project_path: str) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
-    if path.contains("://") {
-        fail bloodot.core.Fault.new(
-            "cli.capture_invalid",
-            "--capture-dir path must be a filesystem path outside the project",
-            .Cli,
-        )
-    }
-    if project_path_write_forbidden(project_path, path) {
-        fail bloodot.core.Fault.new(
-            "cli.capture_invalid",
-            "--capture-dir path must not be the project directory or inside it",
-            .Cli,
-        )
-    }
-    path.clone()
+    validate_output_path(path, project_path, .CaptureDir)?
 }
 
 priv fn run_scenario_command(
