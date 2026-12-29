@@ -1,0 +1,221 @@
+namespace bloodot.runtime
+
+/// One staged output artifact written atomically after a run succeeds.
+pub struct OutputFile {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+/// CLI output path label used by shared capture/movie path validation.
+@derive(Copy)
+pub enum OutputPathKind {
+    CaptureDir,
+    Movie,
+}
+
+/// Validates a CLI-supplied output path: it must be a real filesystem path outside the project
+/// tree, including symlink-resolved targets and parents.
+pub fn validate_output_path(
+    path: str,
+    project_path: str,
+    kind: OutputPathKind,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let option: str = match kind {
+        .CaptureDir => "--capture-dir",
+        .Movie => "--write-movie",
+    }
+    let code: str = match kind {
+        .CaptureDir => "cli.capture_invalid",
+        .Movie => "cli.movie_invalid",
+    }
+    if path.contains("://") {
+        fail bloodot.core.Fault.new(
+            code,
+            "$option path must be a filesystem path outside the project",
+            .Cli,
+        )
+    }
+    if project_path_write_forbidden(project_path, path) {
+        fail bloodot.core.Fault.new(
+            code,
+            "$option path must not be the project directory or inside it",
+            .Cli,
+        )
+    }
+    path.clone()
+}
+
+priv fn capture_ascii_lower(byte: u8) -> u8 {
+    if byte >= 65u8 && byte <= 90u8 {
+        byte + 32u8
+    } else {
+        byte
+    }
+}
+
+priv fn capture_last_slash(path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn capture_last_dot(path: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 46u8 {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// True when `path` has a case-insensitive `.png` extension after its last path separator.
+pub fn movie_has_png_extension(path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    let .Some(dot) = capture_last_dot(path) else {
+        return false
+    }
+    match capture_last_slash(path) {
+        .Some(slash) => if dot <= slash {
+            return false
+        },
+        .None => (),
+    }
+    if dot + 4u64 != path.len() {
+        return false
+    }
+    capture_ascii_lower(path.byte(dot + 1u64)) == 112u8
+        && capture_ascii_lower(path.byte(dot + 2u64)) == 110u8
+        && capture_ascii_lower(path.byte(dot + 3u64)) == 103u8
+}
+
+/// Returns the base path without its `.png` extension when `path` names a supported PNG+WAV
+/// movie destination with a non-empty file stem, or None.
+pub fn movie_output_base(path: str) -> Option<str> {
+    if !movie_has_png_extension(path) {
+        return .None
+    }
+    let .Some(dot) = capture_last_dot(path) else {
+        return .None
+    }
+    let leaf_start: u64 = match capture_last_slash(path) {
+        .Some(slash) => slash + 1u64,
+        .None => 0u64,
+    }
+    if dot <= leaf_start {
+        return .None
+    }
+    .Some(path[..dot].clone())
+}
+
+/// Parent directory of a movie base path, or `.` for a bare file name.
+pub fn movie_parent_dir(base_path: str) -> str {
+    let i: u64 = base_path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if base_path.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return base_path[..i].clone()
+        }
+    }
+    "."
+}
+
+/// Godot PNG+WAV movie frame path: `<base><8-digit-frame>.png`.
+pub fn movie_frame_path(base_path: str, index: u64) -> str {
+    let digits: str = "${index}"
+    let padded: str = ""
+    let zeros: u64 = if digits.len() < 8u64 { 8u64 - digits.len() } else { 0u64 }
+    let z: u64 = 0u64
+    while z < zeros {
+        padded.push("0")
+        z += 1u64
+    }
+    padded.push(digits)
+    "${base_path}${padded}.png"
+}
+
+/// Godot PNG+WAV movie audio path: `<base>.wav`.
+pub fn movie_wav_path(base_path: str) -> str {
+    "${base_path}.wav"
+}
+
+/// Creates an output directory before staged artifacts are written.
+pub fn ensure_output_dir(
+    dir: str,
+    what: str,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if dir == "." {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "capture.write_failed",
+            "could not create $what '$dir'",
+            .Project,
+        ),
+    }
+}
+
+priv fn rollback_output_files(written: [str], artifact_label: str) needs { std.sys.Fs, std.sys.Stdio } {
+    for path in written {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln(
+                "bloodot: warning: could not remove partially written $artifact_label '$path'",
+            ),
+        }
+    }
+}
+
+/// Writes staged artifacts atomically in order, rolling back already published files when a
+/// later write fails or a destination resolves inside the project tree.
+pub fn write_output_files(
+    project_path: str,
+    files: Vec<OutputFile>,
+    path_label: str,
+    artifact_label: str,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
+    let written: Vec<str> = Vec.new()
+    for file in files {
+        let path: str = file.path.clone()
+        if project_path_write_forbidden(project_path, path) {
+            rollback_output_files(written.view_of(), artifact_label)
+            fail bloodot.core.Fault.new(
+                "capture.path_invalid",
+                "$path_label path '$path' must be outside the project directory",
+                .Project,
+            )
+        }
+        let write_failed: bool = try {
+            std.sys.Fs.write_atomic(path, file.bytes.view_of())?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if write_failed {
+            rollback_output_files(written.view_of(), artifact_label)
+            fail bloodot.core.Fault.new(
+                "capture.write_failed",
+                "could not write $artifact_label '$path'",
+                .Project,
+            )
+        }
+        written.push(path)
+    }
+}
