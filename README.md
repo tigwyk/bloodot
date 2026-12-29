@@ -1207,6 +1207,25 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
 ## Conformance harness and goldens
 
 - `conformance/cases.json` registers each scenario, its fixture project, and its golden path.
+- `conformance/upstream_triage.json` is the checked-in triage manifest for the pinned Godot
+  GDScript test corpus at commit `b729a56c899680fdc5093270d727c5c8f31479a9`
+  (`modules/gdscript/tests/scripts`, MIT). It enumerates every `.gd` corpus file (all 710,
+  including `.notest.gd` helpers, completion/LSP fixtures, and deprecated cases) with
+  `included`, `adapted`, or `excluded` status, a reason/reason code, owning stage, source/output
+  hashes, and upstream commit/version/license attribution; excluded cases are never silently
+  dropped. `conformance/oracle/generate_upstream_corpus.py` regenerates the manifest and the
+  derived fixture subset from a pinned source checkout (`--write`) and checks them (`--check`).
+  The adapted subset (82 cases, 75 included verbatim and 7 adapted) lives in standard Godot
+  fixture projects `fixtures/upstream-corpus` and `fixtures/upstream-warnings` across the
+  `upstream-parser` (oracle-compared parser errors and parser features), `upstream-analyzer-features`
+  (oracle-compared analyzer features), `upstream-runtime` (oracle-compared runtime errors and
+  features), `upstream-analyzer-errors`, and `upstream-warnings` scenarios. Parser errors,
+  parser/analyzer features, and runtime outputs are captured in-process through Godot's public
+  `Logger`/`OS.add_logger` in `oracle_driver.gd`. Godot's template-debug Logger emits analyzer
+  errors as parse-phase `script.parse_error` with column 0 and does not emit analyzer warnings
+  without the editor debugger, so `upstream-analyzer-errors` and `upstream-warnings` goldens are
+  explicitly labeled `bloodot-runtime` (with per-case runtime-only reasons in the triage
+  manifest and provenance entries) rather than claiming oracle parity.
 - `conformance/scenarios/walking-skeleton.json` is the Stage 1 scenario: load `res://main.tscn`,
   advance one frame, read `name`, call `get_path` and `get_name`, and snapshot the node and local
   values.
@@ -1350,7 +1369,11 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `to_local`/`to_global`, visibility propagation and `visibility_changed`/`hidden` signals,
   `top_level`, modulate/self-modulate, z-order/ordering properties, reflection get/set,
   methods, and tree child ordering. Repeated runs of lifecycle, processing, timer, and Node2D
-  scenarios (with explicit `--fixed-fps` and `--seed`) are checked for byte-identical traces.
+   scenarios (with explicit `--fixed-fps` and `--seed`) are checked for byte-identical traces.
+- `fixtures/script-created` and `script-created-nodes.json` cover script-created nodes: a scene
+  script creates a `Node`, attaches a script, connects its signal before insertion, adds it to
+  the tree, awaits a signal emitted after a frame from the child coroutine, observes lifecycle
+  exit, and queues the node free.
 - `conformance/oracle/oracle_driver.gd` is the GDScript oracle driver. It uses only public Godot
   APIs, extends `SceneTree`, writes the same normalized JSONL trace to an output file, and lives
   outside the Blood runtime packages. It mirrors `SubViewport` properties/methods,
@@ -1407,6 +1430,14 @@ conformance/oracle/build_oracle.sh /path/to/godot-source-checkout   # optional r
 ./bloodot-conformance --oracle /tmp/godot-pinned/bin/godot.macos.template_debug.arm64
 ./bloodot-conformance --oracle /tmp/godot-pinned/bin/godot.macos.template_debug.arm64 --verify
 ./bloodot-conformance --verify-release ./bloodot
+```
+
+The upstream GDScript corpus manifest and derived fixture scripts can be regenerated or verified
+from a pinned Godot source checkout without requiring a rebuild:
+
+```sh
+python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --write
+python3 conformance/oracle/generate_upstream_corpus.py --godot-source /tmp/godot-pinned --check
 ```
 
 `conformance/oracle/build_oracle.sh` reproduces the pinned render-capable oracle from an
@@ -1569,14 +1600,20 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
 - `LICENSE` is the MIT license for Bloodot. `THIRD_PARTY_NOTICES.md` records the Godot Engine
   MIT copyright and license for the pinned reference baseline and identifies the derived
   reference data: `metadata/godot_classdb_api.json`,
-  `metadata/godot_classdb_provenance.json`, `conformance/goldens/*.json`, and the
-  oracle-captured PNG/WAV sidecars under `conformance/captures/`. Fixtures under `fixtures/`
-  are original Bloodot projects; no upstream fixture files are copied.
+  `metadata/godot_classdb_provenance.json`, `conformance/goldens/*.json`, the oracle-captured
+  PNG/WAV sidecars under `conformance/captures/`, `conformance/upstream_triage.json`, and the
+  MIT-attributed derived GDScript cases under `fixtures/upstream-corpus/` and
+  `fixtures/upstream-warnings/`. All other fixtures under `fixtures/` are original Bloodot
+  projects.
 - `metadata/provenance_manifest.json` records the project license, upstream repository,
   reference commit/version, oracle version, oracle renderer/rendering driver/rendering method,
-  build identity, BLAKE3 digest, and an entry for every fixture file and derived
-  reference artifact with its origin, upstream commit/version where derived, generator, license,
-  and BLAKE3 digest. Regenerate it after fixture, golden, or derived metadata changes with:
+  build identity, BLAKE3 digest, and an entry for every fixture file, class cache, golden, and
+  derived reference artifact with its origin, upstream commit/version, upstream source path where
+  derived, generator, license, and BLAKE3 digest. Runtime-only goldens carry
+  `runtime_only: true` in the manifest and `"generator": "bloodot-runtime"` in the golden;
+  checks reject unlabeled runtime-only goldens, stale digests, missing provenance fields, and
+  derived fixture entries that disagree with `conformance/upstream_triage.json`. Regenerate it
+  after fixture, golden, or derived metadata changes with:
   ```sh
   ./bloodot-conformance --generate-provenance
   ```
