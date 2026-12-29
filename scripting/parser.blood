@@ -22,6 +22,7 @@ priv enum Expr {
     Index { object: Box<Expr>, index: Box<Expr>, span: Span },
     ArrayLit { items: Vec<Expr>, span: Span },
     DictLit { keys: Vec<Expr>, values: Vec<Expr>, span: Span },
+    SuperRef { span: Span },
 }
 
 priv enum Stmt {
@@ -66,6 +67,12 @@ priv struct MatchBranch {
     span: Span,
 }
 
+priv struct Annotation {
+    name: str,
+    args: Vec<Expr>,
+    span: Span,
+}
+
 priv struct ParamDecl {
     name: str,
     type_name: Option<str>,
@@ -74,11 +81,25 @@ priv struct ParamDecl {
     span: Span,
 }
 
+priv struct PropertyGetter {
+    body: Vec<Stmt>,
+    span: Span,
+}
+
+priv struct PropertySetter {
+    param_name: str,
+    body: Vec<Stmt>,
+    span: Span,
+}
+
 priv struct FunctionDecl {
     name: str,
     params: Vec<ParamDecl>,
     return_type: Option<str>,
     body: Vec<Stmt>,
+    is_static: bool,
+    is_abstract: bool,
+    annotations: Vec<Annotation>,
     span: Span,
 }
 
@@ -88,6 +109,10 @@ priv struct FieldDecl {
     init: Option<Expr>,
     inferred: bool,
     is_const: bool,
+    is_static: bool,
+    annotations: Vec<Annotation>,
+    getter: Option<PropertyGetter>,
+    setter: Option<PropertySetter>,
     span: Span,
 }
 
@@ -95,6 +120,7 @@ priv struct ConstDecl {
     name: str,
     type_name: Option<str>,
     init: Expr,
+    annotations: Vec<Annotation>,
     span: Span,
 }
 
@@ -107,16 +133,28 @@ priv struct EnumEntryDecl {
 priv struct EnumDecl {
     name: Option<str>,
     entries: Vec<EnumEntryDecl>,
+    annotations: Vec<Annotation>,
     span: Span,
 }
 
-priv struct ScriptAst {
+priv struct ClassDecl {
+    name: str,
+    has_name: bool,
     base_class: str,
+    base_path: str,
     base_span: Span,
+    has_extends: bool,
+    annotations: Vec<Annotation>,
     fields: Vec<FieldDecl>,
     constants: Vec<ConstDecl>,
     enums: Vec<EnumDecl>,
     functions: Vec<FunctionDecl>,
+    inner_classes: Vec<ClassDecl>,
+    span: Span,
+}
+
+priv struct ScriptAst {
+    root: ClassDecl,
 }
 
 priv struct Parser {
@@ -157,6 +195,7 @@ priv fn expr_span(e: view Expr) -> Span {
         .Index { span, .. } => span,
         .ArrayLit { span, .. } => span,
         .DictLit { span, .. } => span,
+        .SuperRef { span } => span,
     }
 }
 
@@ -252,9 +291,19 @@ priv fn is_keyword(text: str) -> bool {
 }
 
 priv fn unsupported_keyword(text: str) -> bool {
-    text == "class_name" || text == "class" || text == "signal" || text == "static"
-        || text == "await" || text == "super" || text == "preload" || text == "yield"
+    text == "signal" || text == "await" || text == "preload" || text == "yield"
         || text == "trait"
+}
+
+priv fn annotation_named(annotations: view Vec<Annotation>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < annotations.len() {
+        if annotations[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 priv fn unsupported_error(p: view Parser, span: Span, what: str) -> ScriptError {
@@ -499,6 +548,9 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { ScriptError } {
             } else if current.text == "self" {
                 let t: Token = advance(mut p)
                 Expr.SelfRef { span: t.span }
+            } else if current.text == "super" {
+                let t: Token = advance(mut p)
+                Expr.SuperRef { span: t.span }
             } else if current.text == "func" {
                 fail unsupported_error(p, current.span, "lambda expression")
             } else if unsupported_keyword(current.text) {
@@ -1173,7 +1225,9 @@ priv fn parse_stmt(mut p: Parser) -> Stmt fails { ScriptError } {
     let current: Token = peek(p)
     count_node(mut p, current.span)?
     if current.kind == .Punct && current.text == "@" {
-        fail unsupported_error(p, current.span, "annotation")
+        let annotations: Vec<Annotation> = parse_annotations(mut p)?
+        validate_statement_annotations(p, annotations)?
+        return parse_stmt(mut p)?
     }
     if current.kind == .Ident {
         if current.text == "var" {
@@ -1257,8 +1311,13 @@ priv fn is_assign_op(text: str) -> bool {
         || text == "<<=" || text == ">>=" || text == "**="
 }
 
-priv fn parse_function(mut p: Parser) -> FunctionDecl fails { ScriptError } {
+priv fn parse_function(
+    mut p: Parser,
+    is_static: bool,
+    annotations: Vec<Annotation>,
+) -> FunctionDecl fails { ScriptError } {
     let keyword: Token = advance(mut p)
+    let is_abstract: bool = annotation_named(annotations, "abstract")
     let name_token: Token = expect_ident(mut p, "function name")?
     expect_text(mut p, "(", "after function name")?
     let params: Vec<ParamDecl> = Vec.new()
@@ -1322,18 +1381,106 @@ priv fn parse_function(mut p: Parser) -> FunctionDecl fails { ScriptError } {
     } else {
         .None
     }
-    expect_text(mut p, ":", "after function header")?
-    let body: Vec<Stmt> = parse_suite(mut p, "function header")?
+    let body: Vec<Stmt> = Vec.new()
+    if at_text(p, ":") {
+        let _ = advance(mut p)
+        if is_abstract {
+            fail syntax_error(
+                p,
+                keyword.span,
+                "Abstract functions cannot have a body.",
+            )
+        }
+        body = parse_suite(mut p, "function header")?
+    } else if is_abstract {
+        expect_line_end(mut p, "abstract function declaration")?
+    } else {
+        expect_text(mut p, ":", "after function header")?
+    }
     FunctionDecl {
         name: name_token.text.clone(),
         params,
         return_type,
         body,
+        is_static,
+        is_abstract,
+        annotations: annotations.clone(),
         span: keyword.span,
     }
 }
 
-priv fn parse_field(mut p: Parser, is_const: bool) -> FieldDecl fails { ScriptError } {
+priv fn parse_property_block(
+    mut p: Parser,
+) -> (Option<PropertyGetter>, Option<PropertySetter>) fails { ScriptError } {
+    let getter: Option<PropertyGetter> = .None
+    let setter: Option<PropertySetter> = .None
+    let newline: Token = peek(p)
+    if newline.kind != .Newline {
+        fail syntax_error(p, newline.span, "Expected a property accessor block.")
+    }
+    let _ = advance(mut p)
+    let indent: Token = peek(p)
+    if indent.kind != .Indent {
+        fail syntax_error(p, indent.span, "Expected an indented property accessor block.")
+    }
+    let _ = advance(mut p)
+    enter_block(mut p, indent.span)?
+    while true {
+        while peek(p).kind == .Newline {
+            let _ = advance(mut p)
+        }
+        let current: Token = peek(p)
+        if current.kind == .Dedent {
+            let _ = advance(mut p)
+            break
+        }
+        if current.kind == .Eof {
+            break
+        }
+        if current.kind == .Indent {
+            fail syntax_error(p, current.span, "Unexpected indentation.")
+        }
+        if current.kind == .Ident && current.text == "get" {
+            let keyword: Token = advance(mut p)
+            if at_text(p, "=") {
+                let _ = advance(mut p)
+                let expr: Expr = parse_expr(mut p)?
+                expect_line_end(mut p, "'get'")?
+                let body: Vec<Stmt> = Vec.new()
+                body.push(Stmt.Return { value: .Some(expr), span: keyword.span })
+                getter = .Some(PropertyGetter { body, span: keyword.span })
+                continue
+            }
+            expect_text(mut p, ":", "after 'get'")?
+            let body: Vec<Stmt> = parse_suite(mut p, "'get'")?
+            getter = .Some(PropertyGetter { body, span: keyword.span })
+            continue
+        }
+        if current.kind == .Ident && current.text == "set" {
+            let keyword: Token = advance(mut p)
+            let param_name: str = "value"
+            if at_text(p, "(") {
+                let _ = advance(mut p)
+                let param: Token = expect_ident(mut p, "setter parameter name")?
+                param_name = param.text.clone()
+                expect_text(mut p, ")", "after setter parameter")?
+            }
+            expect_text(mut p, ":", "after 'set'")?
+            let body: Vec<Stmt> = parse_suite(mut p, "'set'")?
+            setter = .Some(PropertySetter { param_name, body, span: keyword.span })
+            continue
+        }
+        fail syntax_error(p, current.span, "Expected 'get' or 'set' in property accessor block.")
+    }
+    leave_block(mut p)
+    (getter, setter)
+}
+
+priv fn parse_field(
+    mut p: Parser,
+    is_static: bool,
+    annotations: Vec<Annotation>,
+) -> FieldDecl fails { ScriptError } {
     let keyword: Token = advance(mut p)
     let name_token: Token = expect_ident(mut p, "variable name")?
     let type_name: Option<str> = if at_text(p, ":") {
@@ -1353,23 +1500,36 @@ priv fn parse_field(mut p: Parser, is_const: bool) -> FieldDecl fails { ScriptEr
         let _ = advance(mut p)
         .Some(parse_expr(mut p)?)
     } else {
-        if is_const {
-            fail syntax_error(p, name_token.span, "Constants must be initialized.")
-        }
         .None
     }
-    expect_line_end(mut p, "field declaration")?
+    let getter: Option<PropertyGetter> = .None
+    let setter: Option<PropertySetter> = .None
+    if at_text(p, ":") {
+        let _ = advance(mut p)
+        let (read_accessor, write_accessor) = parse_property_block(mut p)?
+        getter = read_accessor
+        setter = write_accessor
+    } else {
+        expect_line_end(mut p, "field declaration")?
+    }
     FieldDecl {
         name: name_token.text.clone(),
         type_name,
         init,
         inferred,
-        is_const,
+        is_const: false,
+        is_static,
+        annotations: annotations.clone(),
+        getter,
+        setter,
         span: span_join(keyword.span, name_token.span),
     }
 }
 
-priv fn parse_const_decl(mut p: Parser) -> ConstDecl fails { ScriptError } {
+priv fn parse_const_decl(
+    mut p: Parser,
+    annotations: Vec<Annotation>,
+) -> ConstDecl fails { ScriptError } {
     let keyword: Token = advance(mut p)
     let name_token: Token = expect_ident(mut p, "constant name")?
     let type_name: Option<str> = if at_text(p, ":") {
@@ -1388,11 +1548,15 @@ priv fn parse_const_decl(mut p: Parser) -> ConstDecl fails { ScriptError } {
         name: name_token.text.clone(),
         type_name,
         init,
+        annotations: annotations.clone(),
         span: span_join(keyword.span, name_token.span),
     }
 }
 
-priv fn parse_enum_decl(mut p: Parser) -> EnumDecl fails { ScriptError } {
+priv fn parse_enum_decl(
+    mut p: Parser,
+    annotations: Vec<Annotation>,
+) -> EnumDecl fails { ScriptError } {
     let keyword: Token = advance(mut p)
     let name: Option<str> = if peek(p).kind == .Ident && !is_keyword(peek(p).text) {
         let t: Token = advance(mut p)
