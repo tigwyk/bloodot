@@ -1,0 +1,552 @@
+namespace bloodot.runtime
+
+/// One compiled project script retained in memory for the current run.
+pub struct ScriptModuleEntry {
+    pub path: str,
+    pub source_hash: str,
+    pub module: bloodot.scripting.ScriptModule,
+}
+
+/// One script instance attached to a scene node or standalone runner object.
+pub struct ScriptInstanceEntry {
+    pub node_id: u64,
+    pub path: str,
+    pub self_object: bloodot.core.Variant,
+    pub instance: bloodot.scripting.ScriptInstance,
+}
+
+/// Per-run script compilation and attachment state owned by the runtime adapter.
+pub struct ScriptRuntime {
+    pub modules: Vec<ScriptModuleEntry>,
+    pub instances: Vec<ScriptInstanceEntry>,
+}
+
+pub fn ScriptRuntime.new() -> ScriptRuntime {
+    ScriptRuntime {
+        modules: Vec.new(),
+        instances: Vec.new(),
+    }
+}
+
+impl bloodot.scripting.ScriptHost for Execution {
+    fn format_value(mut host: Self, value: bloodot.core.Variant) -> str {
+        match value {
+            .Object { .. } => "<Object>",
+            _ => bloodot.core.GodotString.to_str_lossy(
+                bloodot.core.variant_stringify(host.native.store, value),
+            ),
+        }
+    }
+
+    fn print_text(mut host: Self, text: str) {
+        host.native.trace.push(script_output_event(text))
+        host.native.trace.push("\n")
+    }
+
+    fn report_diagnostic(mut host: Self, diagnostic: bloodot.scripting.ScriptDiagnostic) {
+        host.native.trace.push(script_diagnostic_event(diagnostic))
+        host.native.trace.push("\n")
+    }
+
+    fn get_property(
+        mut host: Self,
+        target: bloodot.core.Variant,
+        property: str,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        let .Object { id } = target else {
+            fail bloodot.core.Fault.new(
+                "script.runtime_error",
+                "native property access requires an object target",
+                .Project,
+            )
+        }
+        bloodot.binding.NativeBinding.get_property(
+            mut host.native,
+            bloodot.binding.NativeTarget.Object { id },
+            property,
+        )?
+    }
+
+    fn set_property(
+        mut host: Self,
+        target: bloodot.core.Variant,
+        property: str,
+        value: bloodot.core.Variant,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        let .Object { id } = target else {
+            fail bloodot.core.Fault.new(
+                "script.runtime_error",
+                "native property write requires an object target",
+                .Project,
+            )
+        }
+        bloodot.binding.NativeBinding.set_property(
+            mut host.native,
+            bloodot.binding.NativeTarget.Object { id },
+            property,
+            value,
+        )?
+    }
+
+    fn call_method(
+        mut host: Self,
+        target: bloodot.core.Variant,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        let .Object { id } = target else {
+            fail bloodot.core.Fault.new(
+                "script.runtime_error",
+                "native method call requires an object target",
+                .Project,
+            )
+        }
+        bloodot.binding.NativeBinding.call_method(
+            mut host.native,
+            bloodot.binding.NativeTarget.Object { id },
+            method,
+            args,
+        )?
+    }
+}
+
+priv fn script_supported_bases() -> Vec<str> {
+    let bases: Vec<str> = Vec.new()
+    let specs: Vec<bloodot.core.SurfaceClassSpec> = bloodot.core.surface_class_specs()
+    let i: u64 = 0u64
+    while i < specs.len() {
+        if specs[i].kind is .Node {
+            bases.push(specs[i].name.clone())
+        }
+        i += 1u64
+    }
+    bases
+}
+
+priv fn script_source_hash(path: str, source: str) -> str {
+    let material: str = "${path.len()}:${path}\n${source.len()}:${source}"
+    let bytes: Vec<u8> = std.bytes.of_str(material)
+    bloodot.runtime.blake3_hex_bytes(bytes.view_of())
+}
+
+priv fn cache_json_str(obj: std.json.Value, key: str) -> Option<str> {
+    try {
+        obj.get(key)?.as_str()
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn cache_json_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    try {
+        obj.get(key)?.as_u64()
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn script_cache_remove(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+priv fn script_cache_load(
+    cache_dir: Option<str>,
+    path: str,
+    source_hash: str,
+) -> Option<bloodot.scripting.ScriptModule> needs { std.sys.Fs } {
+    let .Some(dir) = cache_dir else {
+        return .None
+    }
+    let cache_path: str = bloodot.runtime.cache_entry_path(dir, "script", source_hash)
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(cache_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(raw) = text else {
+        return .None
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => {
+            script_cache_remove(cache_path)
+            return .None
+        },
+    }
+    let valid_header: bool = cache_json_u64(parsed, "schema") == .Some(1u64)
+        && cache_json_str(parsed, "runtime_version") == .Some(BLOODOT_VERSION)
+        && cache_json_str(parsed, "kind") == .Some("script")
+        && cache_json_str(parsed, "source_hash") == .Some(source_hash.clone())
+        && cache_json_str(parsed, "path") == .Some(path.clone())
+    if !valid_header {
+        script_cache_remove(cache_path)
+        return .None
+    }
+    let payload: Option<std.json.Value> = try {
+        .Some(parsed.get("payload")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let .Some(payload_obj) = payload else {
+        script_cache_remove(cache_path)
+        return .None
+    }
+    let module_text_opt: Option<str> = cache_json_str(payload_obj, "module")
+    let .Some(module_text) = module_text_opt else {
+        script_cache_remove(cache_path)
+        return .None
+    }
+    let module_bytes: Vec<u8> = std.bytes.of_str(module_text)
+    let digest: str = bloodot.runtime.blake3_hex_bytes(module_bytes.view_of())
+    if cache_json_str(parsed, "payload_digest") != .Some(digest) {
+        script_cache_remove(cache_path)
+        return .None
+    }
+    let decoded: Option<bloodot.scripting.ScriptModule> = bloodot.scripting.decode_module(module_text)
+    match decoded {
+        .Some(module) => if module.path == path {
+            .Some(module)
+        } else {
+            script_cache_remove(cache_path)
+            .None
+        },
+        .None => {
+            script_cache_remove(cache_path)
+            .None
+        },
+    }
+}
+
+priv fn script_cache_store(
+    cache_dir: Option<str>,
+    path: str,
+    source_hash: str,
+    module: view bloodot.scripting.ScriptModule,
+) -> () needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let .Some(dir) = cache_dir else {
+        return
+    }
+    let module_text: str = bloodot.scripting.encode_module(module)
+    let module_bytes: Vec<u8> = std.bytes.of_str(module_text)
+    let digest: str = bloodot.runtime.blake3_hex_bytes(module_bytes.view_of())
+    let payload_keys = std.buf.new<str>()
+    let payload_values = std.buf.new<std.json.Value>()
+    payload_keys.push("module")
+    payload_values.push(.Str { value: module_text })
+    let envelope_keys = std.buf.new<str>()
+    let envelope_values = std.buf.new<std.json.Value>()
+    envelope_keys.push("schema")
+    envelope_values.push(std.json.Value.from_u64(1u64))
+    envelope_keys.push("runtime_version")
+    envelope_values.push(.Str { value: BLOODOT_VERSION })
+    envelope_keys.push("kind")
+    envelope_values.push(.Str { value: "script" })
+    envelope_keys.push("source_hash")
+    envelope_values.push(.Str { value: source_hash.clone() })
+    envelope_keys.push("path")
+    envelope_values.push(.Str { value: path.clone() })
+    envelope_keys.push("payload_digest")
+    envelope_values.push(.Str { value: digest })
+    envelope_keys.push("payload")
+    envelope_values.push(.Object { keys: payload_keys, values: payload_values })
+    let envelope: std.json.Value = .Object { keys: envelope_keys, values: envelope_values }
+    let text: str = "${std.json.Value.encode(envelope)}\n"
+    let entry_path: str = bloodot.runtime.cache_entry_path(dir, "script", source_hash)
+    let version_dir: str = join_path(join_path(dir, "v1"), BLOODOT_VERSION)
+    try {
+        std.sys.Fs.make_dir_all(version_dir)?
+        std.sys.Fs.write_atomic(entry_path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "io.write_failed",
+            "could not write script cache entry '$entry_path'",
+            .Project,
+        ),
+    }
+}
+
+pub fn script_module_index(state: view Execution, path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.scripts.modules.len() {
+        if state.scripts.modules[i].path == path {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Compiles (or loads from the content-addressed cache) one project script. Compilation
+/// failures append normalized diagnostic events and fail transactionally.
+pub fn ensure_script_compiled(mut state: Execution, path: str) -> u64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let .Some(relative) = bloodot.formats.res_file_path(path) else {
+        fail bloodot.core.Fault.new(
+            "script.path_invalid",
+            "script '$path' must name a file under res://",
+            .Project,
+        )
+    }
+    let .Some(full) = contained_project_path(state.project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "script.path_invalid",
+            "script '$path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let source: str = read_text(
+        full,
+        "script.file_missing",
+        "script '$path' was not found or could not be read",
+    )?
+    let source_hash: str = script_source_hash(path, source)
+    if script_module_index(state, path) is .Some(existing) {
+        if state.scripts.modules[existing].source_hash == source_hash {
+            return existing
+        }
+    }
+    let cache_dir: Option<str> = state.loader.cache_dir_path()
+    let cached: Option<bloodot.scripting.ScriptModule> = script_cache_load(
+        cache_dir,
+        path,
+        source_hash,
+    )
+    let module: bloodot.scripting.ScriptModule = match cached {
+        .Some(found) => found,
+        .None => {
+            let bases: Vec<str> = script_supported_bases()
+            let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script(
+                path,
+                source,
+                bases,
+            )
+            match outcome {
+                .Ok { module } => {
+                    script_cache_store(cache_dir, path, source_hash, module)?
+                    module
+                },
+                .Err { diagnostics } => {
+                    let first: bloodot.scripting.ScriptDiagnostic = diagnostics[0u64].clone()
+                    for diagnostic in diagnostics {
+                        state.native.trace.push(script_diagnostic_event(diagnostic))
+                        state.native.trace.push("\n")
+                    }
+                    fail bloodot.scripting.ScriptDiagnostic.to_fault(first)
+                },
+            }
+        },
+    }
+    match script_module_index(state, path) {
+        .Some(index) => {
+            state.scripts.modules[index].source_hash = source_hash
+            state.scripts.modules[index].module = module
+            index
+        },
+        .None => {
+            let index: u64 = state.scripts.modules.len()
+            state.scripts.modules.push(ScriptModuleEntry {
+                path: path.clone(),
+                source_hash,
+                module,
+            })
+            index
+        },
+    }
+}
+
+priv fn collect_attached_paths(
+    node: view bloodot.scene.Node,
+    mut out: Vec<str>,
+) {
+    match node.script_path {
+        .Some(path) => {
+            let exists: bool = for existing in out {
+                if existing == path {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists {
+                out.push(path.clone())
+            }
+        },
+        .None => (),
+    }
+    for child in node.children {
+        collect_attached_paths(child, mut out)
+    }
+}
+
+/// Compiles every script attached to a scene tree before the tree is installed. On success,
+/// emits one normalized `script_loaded` event per unique path in pre-order.
+pub fn compile_scene_scripts(
+    mut state: Execution,
+    root: view bloodot.scene.Node,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let paths: Vec<str> = Vec.new()
+    collect_attached_paths(root, mut paths)
+    if paths.len() == 0u64 {
+        return
+    }
+    for path in paths {
+        let _ = ensure_script_compiled(mut state, path)?
+    }
+    for path in paths {
+        state.native.trace.push(script_loaded_event(path))
+        state.native.trace.push("\n")
+    }
+}
+
+/// Instantiates script state for every node in the active tree that carries a compiled script.
+pub fn create_scene_script_instances(mut state: Execution) fails { bloodot.core.Fault } {
+    state.scripts.instances.clear()
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    for node_id in ids {
+        let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
+            continue
+        }
+        let .Some(path) = node.script_path.clone() else {
+            continue
+        }
+        let .Some(index) = script_module_index(state, path) else {
+            continue
+        }
+        let module: bloodot.scripting.ScriptModule = state.scripts.modules[index].module.clone()
+        let self_object: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
+            mut state.native,
+            node_id,
+        )?
+        let instance: bloodot.scripting.ScriptInstance = bloodot.scripting.instantiate(
+            mut state,
+            module,
+            self_object.clone(),
+        )?
+        state.scripts.instances.push(ScriptInstanceEntry {
+            node_id,
+            path,
+            self_object,
+            instance,
+        })
+    }
+}
+
+priv fn script_instance_index(state: view Execution, node_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.scripts.instances.len() {
+        if state.scripts.instances[i].node_id == node_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn run_node_script_ready(mut state: Execution, node_id: u64) -> () fails { bloodot.core.Fault } {
+    let .Some(instance_index) = script_instance_index(state, node_id) else {
+        return
+    }
+    let path: str = state.scripts.instances[instance_index].path.clone()
+    let self_object: bloodot.core.Variant = state.scripts.instances[instance_index].self_object.clone()
+    let instance: bloodot.scripting.ScriptInstance = state.scripts.instances[instance_index].instance.clone()
+    let .Some(module_index) = script_module_index(state, path) else {
+        return
+    }
+    let module: bloodot.scripting.ScriptModule = state.scripts.modules[module_index].module.clone()
+    if !module.has_function("_ready") {
+        return
+    }
+    let _ = bloodot.scripting.call_function(
+        mut state,
+        module,
+        mut instance,
+        self_object,
+        "_ready",
+        Vec.new(),
+    )?
+    state.scripts.instances[instance_index].instance = instance
+}
+
+priv fn run_script_ready_node(mut state: Execution, node: view bloodot.scene.Node) fails { bloodot.core.Fault } {
+    for child in node.children {
+        run_script_ready_node(mut state, child)?
+    }
+    run_node_script_ready(mut state, node.id)?
+}
+
+/// Runs `_ready` on every attached script in children-first tree order.
+pub fn run_script_ready_subtree(
+    mut state: Execution,
+    root: view bloodot.scene.Node,
+) fails { bloodot.core.Fault } {
+    if state.scripts.instances.len() == 0u64 {
+        return
+    }
+    run_script_ready_node(mut state, root)?
+}
+
+/// Runs one standalone script method on a detached temporary node object.
+pub fn run_standalone_script(
+    mut state: Execution,
+    path: str,
+    method: str,
+) -> bloodot.core.Variant needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let module_index: u64 = ensure_script_compiled(mut state, path)?
+    state.native.trace.push(script_loaded_event(path))
+    state.native.trace.push("\n")
+    let module: bloodot.scripting.ScriptModule = state.scripts.modules[module_index].module.clone()
+    let base_class: str = module.base_class_name()
+    if !bloodot.core.surface_node_class_supported(base_class) {
+        fail bloodot.core.Fault.new(
+            "script.base_unsupported",
+            "native base class '${base_class}' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    if !module.has_function(method) {
+        fail bloodot.core.Fault.new(
+            "script.function_missing",
+            "script '$path' has no function '$method'",
+            .Project,
+        )
+    }
+    let node_id: u64 = state.native.tree.alloc_node_id()
+    let detached: bloodot.scene.Node = bloodot.scene.Node.new("ScriptRunner", base_class)
+    detached.id = node_id
+    state.native.detached_nodes.push(bloodot.binding.DetachedNode {
+        id: node_id,
+        node: detached.clone(),
+    })
+    let handle: u64 = state.native.store.object_new_node_id(base_class, node_id, .None)
+    state.native.node_handles.push(handle)
+    let self_object: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    let instance: bloodot.scripting.ScriptInstance = bloodot.scripting.instantiate(
+        mut state,
+        module,
+        self_object.clone(),
+    )?
+    bloodot.scripting.call_function(
+        mut state,
+        module,
+        mut instance,
+        self_object,
+        method,
+        Vec.new(),
+    )?
+}
+
+/// Loads a `.gd` file as a GDScript resource and returns its object handle.
+pub fn load_script_resource_handle(
+    mut state: Execution,
+    path: str,
+) -> u64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    state.loader.load_resource(
+        mut state.native.store,
+        state.project_path,
+        path,
+    )?
+}

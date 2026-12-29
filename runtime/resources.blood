@@ -96,6 +96,11 @@ pub fn ResourceLoaderState.take_import_reports(
     std.mem.take<Vec<ImageImportReport>>(mut loader.import_reports)
 }
 
+/// Cache directory configured for this run, or none when the loader has no import/script cache.
+pub fn ResourceLoaderState.cache_dir_path(loader: view ResourceLoaderState) -> Option<str> {
+    loader.cache_dir.clone()
+}
+
 priv fn find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
     if needle.len() == 0u64 {
         return .Some(from)
@@ -544,6 +549,16 @@ priv fn check_expected_type(
             .Project,
         ),
     }
+    if resource_type_is_script(expected) {
+        if actual == "GDScript" {
+            return
+        }
+        fail bloodot.core.Fault.new(
+            "resource.type_mismatch",
+            "resource has class '$actual', expected '$expected'",
+            .Project,
+        )
+    }
     if !bloodot.scene.resource_class_inherits(actual, expected) {
         fail bloodot.core.Fault.new(
             "resource.type_mismatch",
@@ -901,6 +916,7 @@ priv fn build_scene_template(
             .None => .None,
         }
         let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        let script_path: Option<str> = .None
         let input_props: Vec<bloodot.formats.TextProperty> = node.properties.clone()
         for prop in input_props {
             let parsed: bloodot.core.Variant = parse_property_value(
@@ -909,6 +925,69 @@ priv fn build_scene_template(
                 refs,
                 "scene.malformed",
             )?
+            if prop.name == "script" {
+                match parsed {
+                    .Null => (),
+                    .Object { id } => {
+                        let ext_id_opt: Option<str> = find_ext_id_for_handle(refs, id)
+                        match ext_id_opt {
+                            .Some(ext_id) => {
+                                let decl_type: Option<str> = ext_decl_type(ext_resources, ext_id)
+                                if !matches_script_decl_type(decl_type) {
+                                    fail bloodot.core.Fault.at(
+                                        "scene.script_unsupported",
+                                        "node script property must reference a Script resource",
+                                        prop.line,
+                                        .Unsupported,
+                                    )
+                                }
+                                match ext_path_for_id(ext_paths, ext_id) {
+                                    .Some(path) => {
+                                        if !path.ends_with(".gd") {
+                                            fail bloodot.core.Fault.at(
+                                                "scene.script_unsupported",
+                                                "script resource '$path' must be a .gd file",
+                                                prop.line,
+                                                .Unsupported,
+                                            )
+                                        }
+                                        script_path = .Some(path)
+                                    },
+                                    .None => fail bloodot.core.Fault.at(
+                                        "scene.script_unsupported",
+                                        "node script ext_resource has no resolved path",
+                                        prop.line,
+                                        .Unsupported,
+                                    ),
+                                }
+                            },
+                            .None => fail bloodot.core.Fault.at(
+                                "scene.script_unsupported",
+                                "node script property must reference an ext_resource",
+                                prop.line,
+                                .Unsupported,
+                            ),
+                        }
+                    },
+                    .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                        | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
+                        | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                        | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                        | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                        | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                        | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                        | .PackedVector4Array { .. } | .Rect2 { .. } | .Transform2D { .. }
+                        | .PackedColorArray { .. } => fail bloodot.core.Fault.at(
+                            "scene.property_invalid",
+                            "node property 'script' must reference a Script resource or null",
+                            prop.line,
+                            .Project,
+                        ),
+                }
+                continue
+            }
             let parsed: bloodot.core.Variant = node_scene_property_value(
                 store,
                 node.class,
@@ -952,6 +1031,7 @@ priv fn build_scene_template(
             index: node.index,
             groups: node.groups.clone(),
             instance_path,
+            script_path: script_path.clone(),
             properties,
             line: node.line,
         })
@@ -1655,6 +1735,7 @@ priv fn build_binary_scene_template(
             index: node_index,
             groups,
             instance_path,
+            script_path: .None,
             properties,
             line: 0u64,
         })
@@ -2054,6 +2135,79 @@ priv fn load_binary_resource_document(
     LoadedDocument { handle: main_handle }
 }
 
+priv fn find_ext_id_for_handle(refs: view bloodot.formats.ResourceReferences, handle: u64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < refs.ext.len() {
+        if refs.ext[i].handle == handle {
+            return .Some(refs.ext[i].id.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn matches_script_decl_type(decl_type: Option<str>) -> bool {
+    match decl_type {
+        .Some(name) => resource_type_is_script(name),
+        .None => false,
+    }
+}
+
+priv fn load_script_document(
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let .Some(relative) = bloodot.formats.res_file_path(res_path) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        )
+    }
+    if expected_type is .Some(expected) {
+        if !resource_type_is_script(expected) {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'GDScript', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let text: str = read_text(
+        full,
+        "script.file_missing",
+        "script '$res_path' was not found or could not be read",
+    )?
+    let handle: u64 = store.object_new("GDScript", true)
+    let _ = store.object_set_property(
+        handle,
+        "source_code",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(text)),
+    )
+    let _ = store.object_set_property(
+        handle,
+        "script_path",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(res_path)),
+    )
+    tx.entries.push(StagedEntry {
+        handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+    LoadedDocument { handle }
+}
+
 priv fn load_image_document(
     mut loader: ResourceLoaderState,
     mut store: bloodot.core.ValueStore,
@@ -2352,6 +2506,15 @@ priv fn load_document(
             mut tx,
         )?
     }
+    if res_path.ends_with(".gd") {
+        return load_script_document(
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            mut tx,
+        )?
+    }
     let binary_path: bool = resource_is_binary_path(res_path)
     if res_path.ends_with(".uid") || (!binary_path && !res_path.ends_with(".tres") && !res_path.ends_with(".tscn")) {
         fail bloodot.core.Fault.new(
@@ -2414,7 +2577,9 @@ priv fn load_document(
                 .Unsupported,
             )
         }
-        if !bloodot.scene.resource_is_supported_class(decl.type_name) {
+        if !bloodot.scene.resource_is_supported_class(decl.type_name)
+            && !resource_type_is_script(decl.type_name)
+        {
             fail bloodot.core.Fault.at(
                 "resource.type_unsupported",
                 "external resource type '${decl.type_name}' is not supported in this stage",

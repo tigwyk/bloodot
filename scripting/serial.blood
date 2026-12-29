@@ -1,0 +1,334 @@
+namespace bloodot.scripting
+
+/// Encodes a compiled script module into a canonical text form used by the runtime cache.
+pub fn encode_module(module: view ScriptModule) -> str {
+    let lines: Vec<str> = Vec.new()
+    lines.push("BLOODOT_SCRIPT_MODULE_V1")
+    lines.push("PATH ${hex_encode(module.path.clone())}")
+    lines.push("BASE ${hex_encode(module.base_class.clone())}")
+    lines.push("FIELDS ${module.fields.len()}")
+    for field in module.fields {
+        lines.push("FIELD ${hex_encode(field)}")
+    }
+    lines.push("INIT ${module.init_code.len()}")
+    for instr in module.init_code {
+        lines.push(encode_instr(instr))
+    }
+    lines.push("FUNCTIONS ${module.functions.len()}")
+    for func in module.functions {
+        lines.push("FUNC ${hex_encode(func.name)} ${func.local_count} ${func.params.len()}")
+        for param in func.params {
+            lines.push("PARAM ${hex_encode(param)}")
+        }
+        lines.push("CODE ${func.code.len()}")
+        for instr in func.code {
+            lines.push(encode_instr(instr))
+        }
+    }
+    lines.push("END")
+    std.text.join(lines, "\n").clone()
+}
+
+priv fn hex_digit(value: u8) -> str {
+    let digits: str = "0123456789abcdef"
+    digits[value.to_u64()..value.to_u64() + 1u64].clone()
+}
+
+priv fn hex_encode(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        out.push(hex_digit(b / 16u8))
+        out.push(hex_digit(b % 16u8))
+        i += 1u64
+    }
+    out
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 97u8 + 10u8)
+    }
+    .None
+}
+
+priv fn hex_decode(text: str) -> Option<str> {
+    if text.len() % 2u64 != 0u64 {
+        return .None
+    }
+    let bytes: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < text.len() {
+        let .Some(hi) = hex_value(text.byte(i)) else {
+            return .None
+        }
+        let .Some(lo) = hex_value(text.byte(i + 1u64)) else {
+            return .None
+        }
+        bytes.push(hi * 16u8 + lo)
+        i += 2u64
+    }
+    try {
+        .Some(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn float_text(value: f64) -> str {
+    std.json.Value.from_f64(value).encode()
+}
+
+priv fn encode_instr(instr: view Instr) -> str {
+    let flag_text: str = if instr.flag { "1" } else { "0" }
+    "INSTR ${instr.op} ${instr.line} ${instr.column} ${instr.int_arg} ${float_text(instr.float_arg)} ${flag_text} ${hex_encode(instr.text.clone())}"
+}
+
+priv struct SerialCursor {
+    lines: Vec<str>,
+    pos: u64,
+}
+
+priv fn next_line(mut c: SerialCursor) -> Option<str> {
+    if c.pos >= c.lines.len() {
+        return .None
+    }
+    let line: str = c.lines[c.pos].clone()
+    c.pos += 1u64
+    .Some(line)
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_i64_text(text: str) -> Option<i64> {
+    try {
+        .Some(std.num.parse_i64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_f64_text(text: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn decode_instr(line: str) -> Option<Instr> {
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() != 8u64 || parts[0u64] != "INSTR" {
+        return .None
+    }
+    let .Some(op_num) = parse_u64_text(parts[1u64].clone()) else {
+        return .None
+    }
+    if op_num > 255u64 {
+        return .None
+    }
+    let .Some(line_num) = parse_u64_text(parts[2u64].clone()) else {
+        return .None
+    }
+    let .Some(column_num) = parse_u64_text(parts[3u64].clone()) else {
+        return .None
+    }
+    let .Some(int_num) = parse_i64_text(parts[4u64].clone()) else {
+        return .None
+    }
+    let .Some(float_num) = parse_f64_text(parts[5u64].clone()) else {
+        return .None
+    }
+    let flag: bool = if parts[6u64] == "1" {
+        true
+    } else if parts[6u64] == "0" {
+        false
+    } else {
+        return .None
+    }
+    let .Some(text) = hex_decode(parts[7u64].clone()) else {
+        return .None
+    }
+    .Some(Instr {
+        op: op_num.to_u8(),
+        line: line_num,
+        column: column_num,
+        int_arg: int_num,
+        float_arg: float_num,
+        flag,
+        text,
+    })
+}
+
+/// Decodes a cached module text. Returns none for corrupt or mismatched payloads.
+pub fn decode_module(text: str) -> Option<ScriptModule> {
+    let lines: Vec<str> = text.split("\n")
+    let c: SerialCursor = SerialCursor { lines, pos: 0u64 }
+    let .Some(header) = next_line(mut c) else {
+        return .None
+    }
+    if header != "BLOODOT_SCRIPT_MODULE_V1" {
+        return .None
+    }
+    let .Some(path_line) = next_line(mut c) else {
+        return .None
+    }
+    if !path_line.starts_with("PATH ") {
+        return .None
+    }
+    let .Some(path_text) = hex_decode(path_line[5u64..].clone()) else {
+        return .None
+    }
+    let .Some(base_line) = next_line(mut c) else {
+        return .None
+    }
+    if !base_line.starts_with("BASE ") {
+        return .None
+    }
+    let .Some(base_text) = hex_decode(base_line[5u64..].clone()) else {
+        return .None
+    }
+    let .Some(fields_line) = next_line(mut c) else {
+        return .None
+    }
+    if !fields_line.starts_with("FIELDS ") {
+        return .None
+    }
+    let .Some(field_count) = parse_u64_text(fields_line[7u64..].clone()) else {
+        return .None
+    }
+    let fields: Vec<str> = Vec.new()
+    let fi: u64 = 0u64
+    while fi < field_count {
+        let .Some(line) = next_line(mut c) else {
+            return .None
+        }
+        if !line.starts_with("FIELD ") {
+            return .None
+        }
+        let .Some(name) = hex_decode(line[6u64..].clone()) else {
+            return .None
+        }
+        fields.push(name)
+        fi += 1u64
+    }
+    let .Some(init_line) = next_line(mut c) else {
+        return .None
+    }
+    if !init_line.starts_with("INIT ") {
+        return .None
+    }
+    let .Some(init_count) = parse_u64_text(init_line[5u64..].clone()) else {
+        return .None
+    }
+    let init_code: Vec<Instr> = Vec.new()
+    let ii: u64 = 0u64
+    while ii < init_count {
+        let .Some(line) = next_line(mut c) else {
+            return .None
+        }
+        let .Some(instr) = decode_instr(line) else {
+            return .None
+        }
+        init_code.push(instr)
+        ii += 1u64
+    }
+    let .Some(funcs_line) = next_line(mut c) else {
+        return .None
+    }
+    if !funcs_line.starts_with("FUNCTIONS ") {
+        return .None
+    }
+    let .Some(func_count) = parse_u64_text(funcs_line[10u64..].clone()) else {
+        return .None
+    }
+    let functions: Vec<CompiledFunction> = Vec.new()
+    let fi2: u64 = 0u64
+    while fi2 < func_count {
+        let .Some(head) = next_line(mut c) else {
+            return .None
+        }
+        let head_parts: Vec<str> = head.split(" ")
+        if head_parts.len() != 4u64 || head_parts[0u64] != "FUNC" {
+            return .None
+        }
+        let .Some(func_name) = hex_decode(head_parts[1u64].clone()) else {
+            return .None
+        }
+        let .Some(local_count) = parse_u64_text(head_parts[2u64].clone()) else {
+            return .None
+        }
+        let .Some(param_count) = parse_u64_text(head_parts[3u64].clone()) else {
+            return .None
+        }
+        let params: Vec<str> = Vec.new()
+        let pi: u64 = 0u64
+        while pi < param_count {
+            let .Some(pline) = next_line(mut c) else {
+                return .None
+            }
+            if !pline.starts_with("PARAM ") {
+                return .None
+            }
+            let .Some(param) = hex_decode(pline[6u64..].clone()) else {
+                return .None
+            }
+            params.push(param)
+            pi += 1u64
+        }
+        let .Some(code_line) = next_line(mut c) else {
+            return .None
+        }
+        if !code_line.starts_with("CODE ") {
+            return .None
+        }
+        let .Some(code_count) = parse_u64_text(code_line[5u64..].clone()) else {
+            return .None
+        }
+        let code: Vec<Instr> = Vec.new()
+        let ci: u64 = 0u64
+        while ci < code_count {
+            let .Some(cline) = next_line(mut c) else {
+                return .None
+            }
+            let .Some(instr) = decode_instr(cline) else {
+                return .None
+            }
+            code.push(instr)
+            ci += 1u64
+        }
+        functions.push(CompiledFunction {
+            name: func_name,
+            params,
+            local_count,
+            code,
+            span: Span.point(1u64, 1u64),
+        })
+        fi2 += 1u64
+    }
+    let .Some(end_line) = next_line(mut c) else {
+        return .None
+    }
+    if end_line != "END" || c.pos != c.lines.len() {
+        return .None
+    }
+    .Some(ScriptModule {
+        path: path_text,
+        base_class: base_text,
+        fields,
+        init_code,
+        functions,
+    })
+}

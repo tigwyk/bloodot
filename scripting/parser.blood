@@ -1,0 +1,743 @@
+namespace bloodot.scripting
+
+priv enum Expr {
+    IntLit { value: i64, span: Span },
+    FloatLit { value: f64, span: Span },
+    StrLit { value: str, span: Span },
+    BoolLit { value: bool, span: Span },
+    NullLit { span: Span },
+    Ident { name: str, span: Span },
+    SelfRef { span: Span },
+    Unary { op: str, operand: Box<Expr>, span: Span },
+    Binary { op: str, left: Box<Expr>, right: Box<Expr>, span: Span },
+    Call { callee: Box<Expr>, args: Vec<Expr>, span: Span },
+    Member { object: Box<Expr>, property: str, span: Span },
+}
+
+priv enum Stmt {
+    VarDecl { name: str, init: Option<Expr>, span: Span },
+    Assign { target: Expr, value: Expr, span: Span },
+    ExprStmt { expr: Expr, span: Span },
+    Return { value: Option<Expr>, span: Span },
+    Pass { span: Span },
+}
+
+priv struct FunctionDecl {
+    name: str,
+    params: Vec<str>,
+    body: Vec<Stmt>,
+    span: Span,
+}
+
+priv struct FieldDecl {
+    name: str,
+    init: Option<Expr>,
+    span: Span,
+}
+
+priv struct ScriptAst {
+    base_class: str,
+    base_span: Span,
+    fields: Vec<FieldDecl>,
+    functions: Vec<FunctionDecl>,
+}
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+    path: str,
+    depth: u64,
+}
+
+priv fn span_join(a: Span, b: Span) -> Span {
+    Span {
+        line: a.line,
+        column: a.column,
+        end_line: b.end_line,
+        end_column: b.end_column,
+    }
+}
+
+priv fn expr_span(e: view Expr) -> Span {
+    match e {
+        .IntLit { span, .. } => span,
+        .FloatLit { span, .. } => span,
+        .StrLit { span, .. } => span,
+        .BoolLit { span, .. } => span,
+        .NullLit { span } => span,
+        .Ident { span, .. } => span,
+        .SelfRef { span } => span,
+        .Unary { span, .. } => span,
+        .Binary { span, .. } => span,
+        .Call { span, .. } => span,
+        .Member { span, .. } => span,
+    }
+}
+
+priv fn parse_error(
+    p: view Parser,
+    span: Span,
+    code: str,
+    message: str,
+    class: bloodot.core.ExitClass,
+) -> ScriptError {
+    ScriptError {
+        diagnostic: ScriptDiagnostic.error(.Parse, code, p.path.clone(), span, "", message, class),
+    }
+}
+
+priv fn peek(p: view Parser) -> Token {
+    if p.pos >= p.tokens.len() {
+        return p.tokens[p.tokens.len() - 1u64].clone()
+    }
+    p.tokens[p.pos].clone()
+}
+
+priv fn advance(mut p: Parser) -> Token {
+    let current: Token = peek(p)
+    if current.kind != .Eof {
+        p.pos += 1u64
+    }
+    current
+}
+
+priv fn at_text(p: view Parser, text: str) -> bool {
+    let current: Token = peek(p)
+    (current.kind == .Punct || current.kind == .Ident) && current.text == text
+}
+
+priv fn expect_text(mut p: Parser, text: str, what: str) fails { ScriptError } {
+    let current: Token = peek(p)
+    if (current.kind == .Punct || current.kind == .Ident) && current.text == text {
+        let _ = advance(mut p)
+        return
+    }
+    fail parse_error(
+        p,
+        current.span,
+        "script.parse_error",
+        "expected '$text' $what",
+        .Project,
+    )
+}
+
+priv fn expect_ident(mut p: Parser, what: str) -> Token fails { ScriptError } {
+    let current: Token = peek(p)
+    if current.kind == .Ident && !is_keyword(current.text) {
+        return advance(mut p)
+    }
+    fail parse_error(
+        p,
+        current.span,
+        "script.parse_error",
+        "expected $what",
+        .Project,
+    )
+}
+
+priv fn is_keyword(text: str) -> bool {
+    text == "extends" || text == "func" || text == "var" || text == "const"
+        || text == "if" || text == "elif" || text == "else" || text == "for"
+        || text == "while" || text == "match" || text == "break" || text == "continue"
+        || text == "return" || text == "pass" || text == "class" || text == "class_name"
+        || text == "signal" || text == "enum" || text == "static" || text == "await"
+        || text == "true" || text == "false" || text == "null" || text == "self"
+        || text == "and" || text == "or" || text == "not" || text == "is" || text == "in"
+        || text == "super" || text == "preload" || text == "yield"
+}
+
+priv fn unsupported_keyword(text: str) -> bool {
+    text == "const" || text == "if" || text == "elif" || text == "else" || text == "for"
+        || text == "while" || text == "match" || text == "break" || text == "continue"
+        || text == "class" || text == "class_name" || text == "signal" || text == "enum"
+        || text == "static" || text == "await" || text == "super" || text == "preload"
+        || text == "yield" || text == "is" || text == "in"
+}
+
+priv fn unsupported_error(p: view Parser, span: Span, what: str) -> ScriptError {
+    ScriptError {
+        diagnostic: ScriptDiagnostic.error(
+            .Parse,
+            "script.unsupported_feature",
+            p.path.clone(),
+            span,
+            "",
+            "$what is not supported in this tracing slice",
+            .Unsupported,
+        ),
+    }
+}
+
+priv fn expect_line_end(mut p: Parser, what: str) fails { ScriptError } {
+    let current: Token = peek(p)
+    if current.kind == .Newline {
+        let _ = advance(mut p)
+        return
+    }
+    if current.kind == .Eof {
+        return
+    }
+    fail parse_error(
+        p,
+        current.span,
+        "script.parse_error",
+        "unexpected token '${current.text}' after $what",
+        .Project,
+    )
+}
+
+priv fn enter_depth(mut p: Parser, span: Span) fails { ScriptError } {
+    p.depth += 1u64
+    if p.depth > 128u64 {
+        fail parse_error(
+            p,
+            span,
+            "script.limit_exceeded",
+            "script expression nesting exceeds 128",
+            .Project,
+        )
+    }
+}
+
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn parse_type_token(mut p: Parser) fails { ScriptError } {
+    let current: Token = peek(p)
+    if current.kind != .Ident {
+        fail parse_error(
+            p,
+            current.span,
+            "script.parse_error",
+            "expected type name",
+            .Project,
+        )
+    }
+    let _ = advance(mut p)
+}
+
+priv fn parse_node_path_shorthand(mut p: Parser, prefix: str) -> (str, Span) fails { ScriptError } {
+    let start: Token = advance(mut p)
+    let first: Token = expect_ident(mut p, "node path after '$prefix'")?
+    let path: str = "${prefix}${first.text}"
+    let mut_end: Span = first.span
+    while at_text(p, "/") {
+        let _ = advance(mut p)
+        let next: Token = expect_ident(mut p, "node path segment")?
+        path.push("/")
+        path.push(next.text)
+        mut_end = next.span
+    }
+    (path, span_join(start.span, mut_end))
+}
+
+priv fn make_get_node_call(path: str, span: Span) -> Expr {
+    let callee: Expr = Expr.Ident { name: "get_node", span }
+    let args: Vec<Expr> = Vec.new()
+    args.push(Expr.StrLit { value: path.clone(), span })
+    Expr.Call { callee: Box.new(callee), args, span }
+}
+
+priv fn parse_args(mut p: Parser) -> Vec<Expr> fails { ScriptError } {
+    let args: Vec<Expr> = Vec.new()
+    if at_text(p, ")") {
+        let _ = advance(mut p)
+        return args
+    }
+    while true {
+        args.push(parse_expr(mut p)?)
+        if at_text(p, ",") {
+            let _ = advance(mut p)
+            if at_text(p, ")") {
+                break
+            }
+            continue
+        }
+        break
+    }
+    expect_text(mut p, ")", "to close argument list")?
+    args
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { ScriptError } {
+    let current: Token = peek(p)
+    match current.kind {
+        .Int => {
+            let t: Token = advance(mut p)
+            Expr.IntLit { value: t.int_value, span: t.span }
+        },
+        .Float => {
+            let t: Token = advance(mut p)
+            Expr.FloatLit { value: t.float_value, span: t.span }
+        },
+        .StringLit => {
+            let t: Token = advance(mut p)
+            Expr.StrLit { value: t.text.clone(), span: t.span }
+        },
+        .Ident => {
+            if current.text == "true" || current.text == "false" {
+                let t: Token = advance(mut p)
+                Expr.BoolLit { value: t.text == "true", span: t.span }
+            } else if current.text == "null" {
+                let t: Token = advance(mut p)
+                Expr.NullLit { span: t.span }
+            } else if current.text == "self" {
+                let t: Token = advance(mut p)
+                Expr.SelfRef { span: t.span }
+            } else if unsupported_keyword(current.text) {
+                fail unsupported_error(p, current.span, "'${current.text}'")
+            } else if is_keyword(current.text) {
+                fail parse_error(
+                    p,
+                    current.span,
+                    "script.parse_error",
+                    "unexpected keyword '${current.text}' in expression",
+                    .Project,
+                )
+            } else {
+                let t: Token = advance(mut p)
+                Expr.Ident { name: t.text.clone(), span: t.span }
+            }
+        },
+        .Punct => {
+            let text: str = current.text.clone()
+            if text == "(" {
+                enter_depth(mut p, current.span)?
+                let _ = advance(mut p)
+                let inner: Expr = parse_expr(mut p)?
+                expect_text(mut p, ")", "to close expression")?
+                leave_depth(mut p)
+                inner
+            } else if text == "$" {
+                let (path, span) = parse_node_path_shorthand(mut p, "$")?
+                make_get_node_call(path, span)
+            } else if text == "%" {
+                let start: Token = advance(mut p)
+                let name: Token = expect_ident(mut p, "unique node name after '%'")?
+                make_get_node_call("%${name.text}", span_join(start.span, name.span))
+            } else if text == "[" {
+                fail unsupported_error(p, current.span, "array literal")
+            } else if text == "{" {
+                fail unsupported_error(p, current.span, "dictionary literal")
+            } else if text == "@" {
+                fail unsupported_error(p, current.span, "annotation")
+            } else {
+                fail parse_error(
+                    p,
+                    current.span,
+                    "script.parse_error",
+                    "expected expression",
+                    .Project,
+                )
+            }
+        },
+        .Newline | .Indent | .Dedent | .Eof => fail parse_error(
+            p,
+            current.span,
+            "script.parse_error",
+            "expected expression",
+            .Project,
+        ),
+    }
+}
+
+priv fn parse_postfix(mut p: Parser) -> Expr fails { ScriptError } {
+    let base: Expr = parse_primary(mut p)?
+    let expr: Expr = base
+    while true {
+        if at_text(p, ".") {
+            let dot: Token = advance(mut p)
+            let name: Token = expect_ident(mut p, "member name after '.'")?
+            let span: Span = span_join(expr_span(expr), name.span)
+            let member: Expr = Expr.Member {
+                object: Box.new(expr),
+                property: name.text.clone(),
+                span,
+            }
+            expr = member
+            let _ = dot
+            continue
+        }
+        if at_text(p, "(") {
+            let open: Token = advance(mut p)
+            let args: Vec<Expr> = parse_args(mut p)?
+            let close_span: Span = open.span
+            let call_span: Span = span_join(expr_span(expr), close_span)
+            let call: Expr = Expr.Call {
+                callee: Box.new(expr),
+                args,
+                span: call_span,
+            }
+            expr = call
+            continue
+        }
+        break
+    }
+    expr
+}
+
+priv fn parse_unary(mut p: Parser) -> Expr fails { ScriptError } {
+    let current: Token = peek(p)
+    let is_neg: bool = current.kind == .Punct && current.text == "-"
+    let is_pos: bool = current.kind == .Punct && current.text == "+"
+    let is_not: bool = (current.kind == .Punct && current.text == "!") || (current.kind == .Ident && current.text == "not")
+    if is_neg || is_pos || is_not {
+        enter_depth(mut p, current.span)?
+        let t: Token = advance(mut p)
+        let op: str = if is_not { "not" } else { t.text.clone() }
+        let operand: Expr = parse_unary(mut p)?
+        let span: Span = span_join(t.span, expr_span(operand))
+        leave_depth(mut p)
+        return Expr.Unary { op, operand: Box.new(operand), span }
+    }
+    parse_postfix(mut p)?
+}
+
+priv fn parse_multiplicative(mut p: Parser) -> Expr fails { ScriptError } {
+    let left: Expr = parse_unary(mut p)?
+    let expr: Expr = left
+    while true {
+        let current: Token = peek(p)
+        if current.kind == .Punct && (current.text == "*" || current.text == "/" || current.text == "%") {
+            let op: Token = advance(mut p)
+            let right: Expr = parse_unary(mut p)?
+            let span: Span = span_join(expr_span(expr), expr_span(right))
+            expr = Expr.Binary { op: op.text.clone(), left: Box.new(expr), right: Box.new(right), span }
+            continue
+        }
+        break
+    }
+    expr
+}
+
+priv fn parse_additive(mut p: Parser) -> Expr fails { ScriptError } {
+    let left: Expr = parse_multiplicative(mut p)?
+    let expr: Expr = left
+    while true {
+        let current: Token = peek(p)
+        if current.kind == .Punct && (current.text == "+" || current.text == "-") {
+            let op: Token = advance(mut p)
+            let right: Expr = parse_multiplicative(mut p)?
+            let span: Span = span_join(expr_span(expr), expr_span(right))
+            expr = Expr.Binary { op: op.text.clone(), left: Box.new(expr), right: Box.new(right), span }
+            continue
+        }
+        break
+    }
+    expr
+}
+
+priv fn parse_comparison(mut p: Parser) -> Expr fails { ScriptError } {
+    let left: Expr = parse_additive(mut p)?
+    let expr: Expr = left
+    while true {
+        let current: Token = peek(p)
+        if current.kind == .Punct && (current.text == "==" || current.text == "!="
+            || current.text == "<" || current.text == "<=" || current.text == ">"
+            || current.text == ">=")
+        {
+            let op: Token = advance(mut p)
+            let right: Expr = parse_additive(mut p)?
+            let span: Span = span_join(expr_span(expr), expr_span(right))
+            expr = Expr.Binary { op: op.text.clone(), left: Box.new(expr), right: Box.new(right), span }
+            continue
+        }
+        if current.kind == .Ident && (current.text == "is" || current.text == "in") {
+            fail unsupported_error(p, current.span, "'${current.text}' operator")
+        }
+        break
+    }
+    expr
+}
+
+priv fn parse_and(mut p: Parser) -> Expr fails { ScriptError } {
+    let left: Expr = parse_comparison(mut p)?
+    let expr: Expr = left
+    while true {
+        let current: Token = peek(p)
+        if (current.kind == .Ident && current.text == "and") || (current.kind == .Punct && current.text == "&&") {
+            let _ = advance(mut p)
+            let right: Expr = parse_comparison(mut p)?
+            let span: Span = span_join(expr_span(expr), expr_span(right))
+            expr = Expr.Binary { op: "and", left: Box.new(expr), right: Box.new(right), span }
+            continue
+        }
+        break
+    }
+    expr
+}
+
+priv fn parse_or(mut p: Parser) -> Expr fails { ScriptError } {
+    let left: Expr = parse_and(mut p)?
+    let expr: Expr = left
+    while true {
+        let current: Token = peek(p)
+        if (current.kind == .Ident && current.text == "or") || (current.kind == .Punct && current.text == "||") {
+            let _ = advance(mut p)
+            let right: Expr = parse_and(mut p)?
+            let span: Span = span_join(expr_span(expr), expr_span(right))
+            expr = Expr.Binary { op: "or", left: Box.new(expr), right: Box.new(right), span }
+            continue
+        }
+        break
+    }
+    expr
+}
+
+priv fn parse_expr(mut p: Parser) -> Expr fails { ScriptError } {
+    parse_or(mut p)?
+}
+
+priv fn parse_var_stmt(mut p: Parser, keyword: Token) -> Stmt fails { ScriptError } {
+    let name_token: Token = expect_ident(mut p, "variable name")?
+    if at_text(p, ":") {
+        let _ = advance(mut p)
+        parse_type_token(mut p)?
+    }
+    let init: Option<Expr> = if at_text(p, "=") {
+        let _ = advance(mut p)
+        .Some(parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    expect_line_end(mut p, "variable declaration")?
+    Stmt.VarDecl {
+        name: name_token.text.clone(),
+        init,
+        span: span_join(keyword.span, name_token.span),
+    }
+}
+
+priv fn parse_stmt(mut p: Parser) -> Stmt fails { ScriptError } {
+    let current: Token = peek(p)
+    if current.kind == .Punct && current.text == "@" {
+        fail unsupported_error(p, current.span, "annotation")
+    }
+    if current.kind == .Ident {
+        if current.text == "var" {
+            let keyword: Token = advance(mut p)
+            return parse_var_stmt(mut p, keyword)?
+        }
+        if current.text == "pass" {
+            let keyword: Token = advance(mut p)
+            expect_line_end(mut p, "'pass'")?
+            return Stmt.Pass { span: keyword.span }
+        }
+        if current.text == "return" {
+            let keyword: Token = advance(mut p)
+            let value: Option<Expr> = if peek(p).kind == .Newline || peek(p).kind == .Eof || peek(p).kind == .Dedent {
+                .None
+            } else {
+                .Some(parse_expr(mut p)?)
+            }
+            expect_line_end(mut p, "'return'")?
+            return Stmt.Return { value, span: keyword.span }
+        }
+        if unsupported_keyword(current.text) {
+            fail unsupported_error(p, current.span, "'${current.text}' statement")
+        }
+    }
+    let target: Expr = parse_expr(mut p)?
+    if at_text(p, "=") {
+        let _ = advance(mut p)
+        let value: Expr = parse_expr(mut p)?
+        let span: Span = span_join(expr_span(target), expr_span(value))
+        expect_line_end(mut p, "assignment")?
+        return Stmt.Assign { target, value, span }
+    }
+    let span: Span = expr_span(target)
+    expect_line_end(mut p, "expression statement")?
+    Stmt.ExprStmt { expr: target, span }
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<Stmt> fails { ScriptError } {
+    let stmts: Vec<Stmt> = Vec.new()
+    while true {
+        while peek(p).kind == .Newline {
+            let _ = advance(mut p)
+        }
+        let current: Token = peek(p)
+        if current.kind == .Dedent {
+            let _ = advance(mut p)
+            break
+        }
+        if current.kind == .Eof {
+            break
+        }
+        if current.kind == .Indent {
+            fail parse_error(
+                p,
+                current.span,
+                "script.parse_error",
+                "unexpected indentation",
+                .Project,
+            )
+        }
+        stmts.push(parse_stmt(mut p)?)
+    }
+    stmts
+}
+
+priv fn parse_function(mut p: Parser) -> FunctionDecl fails { ScriptError } {
+    let keyword: Token = advance(mut p)
+    let name_token: Token = expect_ident(mut p, "function name")?
+    expect_text(mut p, "(", "after function name")?
+    let params: Vec<str> = Vec.new()
+    if !at_text(p, ")") {
+        while true {
+            let param: Token = expect_ident(mut p, "parameter name")?
+            params.push(param.text.clone())
+            if at_text(p, ":") {
+                let _ = advance(mut p)
+                parse_type_token(mut p)?
+            }
+            if at_text(p, "=") {
+                fail unsupported_error(p, peek(p).span, "default parameter value")
+            }
+            if at_text(p, ",") {
+                let _ = advance(mut p)
+                continue
+            }
+            break
+        }
+    }
+    expect_text(mut p, ")", "to close parameter list")?
+    if at_text(p, "->") {
+        let _ = advance(mut p)
+        parse_type_token(mut p)?
+    }
+    expect_text(mut p, ":", "after function header")?
+    if peek(p).kind != .Newline {
+        fail parse_error(
+            p,
+            peek(p).span,
+            "script.parse_error",
+            "expected an indented block after function header",
+            .Project,
+        )
+    }
+    let _ = advance(mut p)
+    if peek(p).kind != .Indent {
+        fail parse_error(
+            p,
+            peek(p).span,
+            "script.parse_error",
+            "expected an indented block after function header",
+            .Project,
+        )
+    }
+    let _ = advance(mut p)
+    let body: Vec<Stmt> = parse_block(mut p)?
+    let span: Span = keyword.span
+    let decl: FunctionDecl = FunctionDecl {
+        name: name_token.text.clone(),
+        params,
+        body,
+        span,
+    }
+    decl
+}
+
+priv fn parse_field(mut p: Parser) -> FieldDecl fails { ScriptError } {
+    let keyword: Token = advance(mut p)
+    let name_token: Token = expect_ident(mut p, "variable name")?
+    if at_text(p, ":") {
+        let _ = advance(mut p)
+        parse_type_token(mut p)?
+    }
+    let init: Option<Expr> = if at_text(p, "=") {
+        let _ = advance(mut p)
+        .Some(parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    expect_line_end(mut p, "field declaration")?
+    FieldDecl {
+        name: name_token.text.clone(),
+        init,
+        span: span_join(keyword.span, name_token.span),
+    }
+}
+
+priv fn parse_tokens(path: str, tokens: Vec<Token>) -> ScriptAst fails { ScriptError } {
+    let p: Parser = Parser {
+        tokens: tokens.clone(),
+        pos: 0u64,
+        path: path.clone(),
+        depth: 0u64,
+    }
+    let functions: Vec<FunctionDecl> = Vec.new()
+    let fields: Vec<FieldDecl> = Vec.new()
+    let base_class: str = ""
+    let base_span: Span = Span.point(1u64, 1u64)
+    let has_extends: bool = false
+    while peek(p).kind != .Eof {
+        let current: Token = peek(p)
+        if current.kind == .Newline {
+            let _ = advance(mut p)
+            continue
+        }
+        if current.kind == .Indent || current.kind == .Dedent {
+            fail parse_error(
+                p,
+                current.span,
+                "script.parse_error",
+                "unexpected indentation",
+                .Project,
+            )
+        }
+        if current.kind == .Punct && current.text == "@" {
+            fail unsupported_error(p, current.span, "annotation")
+        }
+        if current.kind != .Ident {
+            fail parse_error(
+                p,
+                current.span,
+                "script.parse_error",
+                "expected top-level declaration",
+                .Project,
+            )
+        }
+        if current.text == "extends" {
+            if has_extends {
+                fail parse_error(
+                    p,
+                    current.span,
+                    "script.parse_error",
+                    "duplicate 'extends' declaration",
+                    .Project,
+                )
+            }
+            let _keyword: Token = advance(mut p)
+            let base_token: Token = expect_ident(mut p, "native base class name")?
+            base_class = base_token.text.clone()
+            base_span = base_token.span
+            has_extends = true
+            expect_line_end(mut p, "'extends'")?
+        } else if current.text == "func" {
+            functions.push(parse_function(mut p)?)
+        } else if current.text == "var" {
+            fields.push(parse_field(mut p)?)
+        } else if unsupported_keyword(current.text) {
+            fail unsupported_error(p, current.span, "top-level '${current.text}'")
+        } else {
+            fail parse_error(
+                p,
+                current.span,
+                "script.parse_error",
+                "unexpected top-level token '${current.text}'",
+                .Project,
+            )
+        }
+    }
+    let effective_base: str = if has_extends { base_class } else { "RefCounted" }
+    ScriptAst {
+        base_class: effective_base,
+        base_span,
+        fields,
+        functions,
+    }
+}

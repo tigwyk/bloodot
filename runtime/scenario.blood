@@ -40,6 +40,9 @@ priv enum Step {
     ProjectSetting { key: str, into: Option<str> },
     ResolvePath { path: str, into: Option<str> },
     LoadResource { path: str, into: Option<str> },
+    CheckScript { path: str },
+    LoadScript { path: str, into: Option<str> },
+    RunScript { path: str, method: str, into: Option<str> },
     Weakref { target: Expr, into: Option<str> },
     IsInstanceValid { value: Expr, into: Option<str> },
     ClassExists { class_name: str, into: Option<str> },
@@ -90,6 +93,7 @@ priv struct Execution {
     last_audio_block: Vec<f32>,
     audio_sink_enabled: bool,
     pending_input: Vec<bloodot.presentation.WindowEvent>,
+    scripts: ScriptRuntime,
 }
 
 priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -440,6 +444,23 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
     } else if action == "load_resource" {
         .LoadResource {
             path: required_str(step, "path", action)?,
+            into: optional_str(step, "into", action)?,
+        }
+    } else if action == "check_script" {
+        .CheckScript { path: required_str(step, "path", action)? }
+    } else if action == "load_script" {
+        .LoadScript {
+            path: required_str(step, "path", action)?,
+            into: optional_str(step, "into", action)?,
+        }
+    } else if action == "run_script" {
+        let method: str = match optional_str(step, "method", action)? {
+            .Some(name) => name,
+            .None => "_ready",
+        }
+        .RunScript {
+            path: required_str(step, "path", action)?,
+            method,
             into: optional_str(step, "into", action)?,
         }
     } else if action == "weakref" {
@@ -1844,13 +1865,15 @@ priv fn exec_load_scene(scene: str, mut state: Execution) needs { std.sys.Fs } f
 priv fn install_scene_node(
     move node: bloodot.scene.Node,
     mut state: Execution,
-) fails { bloodot.core.Fault } {
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    compile_scene_scripts(mut state, node)?
     invalidate_all_viewport_targets(mut state)
     release_tree_metadata(mut state)
     let tree: bloodot.scene.SceneTree = bloodot.scene.SceneTree.new(move node)
     state.native.tree = tree
     state.native.loaded = true
     let _root_path: str = state.native.tree.start()
+    create_scene_script_instances(mut state)?
     attach_stored_connections(mut state)?
     start_tree_lifecycle(mut state)?
     let _ = ensure_subviewport_targets(mut state)?
@@ -3729,6 +3752,39 @@ priv fn exec_load_resource(
     state.native.store.release_value_objects(value)
 }
 
+priv fn exec_check_script(
+    path: str,
+    mut state: Execution,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let _ = ensure_script_compiled(mut state, path)?
+    state.native.trace.push(script_checked_event(path))
+    state.native.trace.push("\n")
+}
+
+priv fn exec_load_script(
+    path: str,
+    into: Option<str>,
+    mut state: Execution,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let _ = ensure_script_compiled(mut state, path)?
+    let handle: u64 = load_script_resource_handle(mut state, path)?
+    state.native.trace.push(script_loaded_event(path))
+    state.native.trace.push("\n")
+    let value: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    store_into(mut state, into, value)
+    state.native.store.release_value_objects(value)
+}
+
+priv fn exec_run_script(
+    path: str,
+    method: str,
+    into: Option<str>,
+    mut state: Execution,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let result: bloodot.core.Variant = run_standalone_script(mut state, path, method)?
+    store_into(mut state, into, result)
+}
+
 priv fn exec_weakref(
     expr: Expr,
     into: Option<str>,
@@ -4372,6 +4428,9 @@ priv fn execute_step(
         .ProjectSetting { key, into } => exec_project_setting(key, into, mut state),
         .ResolvePath { path, into } => exec_resolve_path(path, into, mut state)?,
         .LoadResource { path, into } => exec_load_resource(path, into, mut state)?,
+        .CheckScript { path } => exec_check_script(path, mut state)?,
+        .LoadScript { path, into } => exec_load_script(path, into, mut state)?,
+        .RunScript { path, method, into } => exec_run_script(path, method, into, mut state)?,
         .Weakref { target, into } => exec_weakref(target, into, mut state)?,
         .IsInstanceValid { value, into } => exec_is_instance_valid(value, into, mut state)?,
         .ClassExists { class_name, into } => exec_class_exists(class_name, into, mut state),
@@ -4441,7 +4500,9 @@ priv fn execute_steps(
                                 | .ParseVariant { .. } | .Compare { .. }
                                 | .Convert { .. } | .LoadMainScene
                                 | .ProjectSetting { .. } | .ResolvePath { .. }
-                                | .LoadResource { .. } | .Weakref { .. }
+                                | .LoadResource { .. } | .CheckScript { .. }
+                                | .LoadScript { .. } | .RunScript { .. }
+                                | .Weakref { .. }
                                 | .IsInstanceValid { .. } | .ClassExists { .. }
                                 | .ClassParent { .. } | .ClassPropertyDefault { .. }
                                 | .Callable { .. } | .Probe { .. } | .WatchSignal { .. }
@@ -4626,6 +4687,7 @@ priv fn run_scenario(
         last_audio_block: Vec.new(),
         audio_sink_enabled: false,
         pending_input: Vec.new(),
+        scripts: ScriptRuntime.new(),
     }
     load_default_audio_bus_layout(mut state)?
     execute_steps(scenario.steps, mut state)?
@@ -4793,6 +4855,7 @@ pub fn run_project_scene_trace(
         last_audio_block: Vec.new(),
         audio_sink_enabled: false,
         pending_input: Vec.new(),
+        scripts: ScriptRuntime.new(),
     }
     let sink_requested: bool = windowed && audio_driver == "system"
     state.audio_sink_enabled = sink_requested

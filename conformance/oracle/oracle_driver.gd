@@ -26,6 +26,10 @@ var _capture_dir: String = ""
 var _capture_names: Dictionary = {}
 var _audio_resources: Dictionary = {}
 var _pending_inputs: Array = []
+var _script_logger = null
+var _logger_active := false
+var _in_logger := false
+var _last_script_error := ""
 
 
 class WatchSink extends RefCounted:
@@ -34,6 +38,27 @@ class WatchSink extends RefCounted:
 
 	func record(_a = null, _b = null, _c = null, _d = null) -> void:
 		driver._record_watched_signal(label)
+
+
+class ScriptCaptureLogger extends Logger:
+	var driver
+
+	func _log_message(message: String, error: bool) -> void:
+		if driver != null:
+			driver._capture_log_message(message, error)
+
+	func _log_error(
+		function: String,
+		file: String,
+		line: int,
+		code: String,
+		rationale: String,
+		editor_notify: bool,
+		error_type: int,
+		script_backtraces: Array[ScriptBacktrace]
+	) -> void:
+		if driver != null:
+			driver._capture_log_error(function, file, line, code, rationale, editor_notify, error_type)
 
 
 class ProbeNode extends Node:
@@ -149,6 +174,72 @@ func _initialize() -> void:
 		+ "}"
 	)
 	_register_project_uids()
+	_script_logger = ScriptCaptureLogger.new()
+	_script_logger.driver = self
+	OS.add_logger(_script_logger)
+	_logger_active = true
+
+
+func _detach_logger() -> void:
+	_logger_active = false
+	if _script_logger != null:
+		OS.remove_logger(_script_logger)
+		_script_logger = null
+
+
+func _capture_log_message(message: String, error: bool) -> void:
+	if not _logger_active or _in_logger or error:
+		return
+	_in_logger = true
+	var text := message
+	if text.ends_with("\n"):
+		text = text.substr(0, text.length() - 1)
+	_trace_lines.append('{"v":1,"event":"script_output","text":' + _js(text) + "}")
+	_in_logger = false
+
+
+func _capture_log_error(
+	function: String,
+	file: String,
+	line: int,
+	code: String,
+	rationale: String,
+	_editor_notify: bool,
+	error_type: int
+) -> void:
+	if not _logger_active or _in_logger:
+		return
+	if not (file.begins_with("res://") or file.begins_with("gdscript://")):
+		return
+	var is_parse := code.begins_with("Parse Error")
+	if error_type != 2 and not is_parse and not function.begins_with("GDScript::"):
+		return
+	_in_logger = true
+	var phase := "parse" if is_parse or function == "GDScript::reload" or function == "GDScript::compile" else "runtime"
+	var diag_code := "script.parse_error" if phase == "parse" else "script.runtime_error"
+	var diag_path := file
+	if diag_path.begins_with("gdscript://"):
+		diag_path = "res://" + diag_path.substr(11)
+	var fn_name := ""
+	if phase != "parse" and function.begins_with("GDScript::"):
+		var stripped := function.substr(10)
+		if stripped != "" and stripped != "reload" and stripped != "compile":
+			fn_name = stripped
+	var message := rationale
+	if message == "":
+		message = code
+	_trace_lines.append(
+		'{"v":1,"event":"script_diagnostic","phase":' + _js(phase)
+		+ ',"severity":"error","code":' + _js(diag_code)
+		+ ',"path":' + _js(diag_path)
+		+ ',"line":' + str(line)
+		+ ',"column":0'
+		+ ',"function":' + _js(fn_name)
+		+ ',"message":' + _js(message) + "}"
+	)
+	if phase == "parse":
+		_last_script_error = diag_code
+	_in_logger = false
 
 
 func _process(delta: float) -> bool:
@@ -591,6 +682,32 @@ func _execute_step(step: Dictionary, action: String):
 		if into == null and step.has("into"):
 			return _err("scenario.malformed", "load_resource field 'into' must be a string")
 		return _step_load_resource(str(path_value), into)
+	if action == "check_script":
+		var check_path = step.get("path")
+		if typeof(check_path) != TYPE_STRING or str(check_path) == "":
+			return _err("scenario.malformed", "check_script requires field 'path'")
+		return _step_check_script(str(check_path))
+	if action == "load_script":
+		var load_path = step.get("path")
+		if typeof(load_path) != TYPE_STRING or str(load_path) == "":
+			return _err("scenario.malformed", "load_script requires field 'path'")
+		var load_into = _optional_string(step.get("into"))
+		if load_into == null and step.has("into"):
+			return _err("scenario.malformed", "load_script field 'into' must be a string")
+		return _step_load_script(str(load_path), load_into)
+	if action == "run_script":
+		var run_path = step.get("path")
+		if typeof(run_path) != TYPE_STRING or str(run_path) == "":
+			return _err("scenario.malformed", "run_script requires field 'path'")
+		var run_method := "_ready"
+		if step.has("method"):
+			if typeof(step.get("method")) != TYPE_STRING:
+				return _err("scenario.malformed", "run_script field 'method' must be a string")
+			run_method = str(step.get("method"))
+		var run_into = _optional_string(step.get("into"))
+		if run_into == null and step.has("into"):
+			return _err("scenario.malformed", "run_script field 'into' must be a string")
+		return _step_run_script(str(run_path), run_method, run_into)
 	if action == "weakref":
 		var expr = _parse_named_expr(step, "from", action)
 		if expr == null:
@@ -1251,7 +1368,10 @@ func _step_load_scene(scene: String):
 	var scene_error := _binary_preflight(scene)
 	if scene_error != "":
 		return _err(scene_error, "binary scene '" + scene + "' failed validation")
+	_last_script_error = ""
 	var packed = load(scene)
+	if _last_script_error != "":
+		return _err(_last_script_error, "scene '" + scene + "' has a script that failed to compile")
 	if packed == null:
 		if scene.ends_with(".res") or scene.ends_with(".scn"):
 			return _err("resource.file_missing", "resource '" + scene + "' was not found or could not be read")
@@ -1263,12 +1383,89 @@ func _step_load_scene(scene: String):
 	var instance = packed.instantiate()
 	if instance == null or not (instance is Node):
 		return _err("scene.malformed", "scene root must be a Node")
+	var seen := {}
+	_emit_script_loaded_for_tree(instance, seen)
 	if _root_node != null:
 		root.remove_child(_root_node)
 		_root_node.free()
 	_root_node = instance
 	root.add_child(_root_node)
 	_emit_node_added(_root_node)
+	return null
+
+
+func _emit_script_loaded_for_tree(node: Node, seen: Dictionary) -> void:
+	var script = node.get_script()
+	if script != null:
+		var path := str(script.resource_path)
+		if path.begins_with("res://") and path.ends_with(".gd") and not seen.has(path):
+			seen[path] = true
+			_trace_lines.append('{"v":1,"event":"script_loaded","path":' + _js(path) + "}")
+	for child in node.get_children():
+		_emit_script_loaded_for_tree(child, seen)
+
+
+func _compile_script_preflight(path: String):
+	_last_script_error = ""
+	var script := GDScript.new()
+	script.source_code = FileAccess.get_file_as_string(path)
+	script.resource_path = path
+	var code := script.reload()
+	if code != OK or _last_script_error != "":
+		var err_code := _last_script_error if _last_script_error != "" else "script.parse_error"
+		return _err(err_code, "script '" + path + "' failed to compile")
+	return null
+
+
+func _step_check_script(path: String):
+	if not _valid_res_path(path):
+		return _err("script.path_invalid", "script '" + path + "' must name a file under res://")
+	if not FileAccess.file_exists(path):
+		return _err("script.file_missing", "script '" + path + "' not found")
+	var preflight = _compile_script_preflight(path)
+	if preflight != null:
+		return preflight
+	_trace_lines.append('{"v":1,"event":"script_checked","path":' + _js(path) + "}")
+	return null
+
+
+func _step_load_script(path: String, into):
+	if not _valid_res_path(path):
+		return _err("script.path_invalid", "script '" + path + "' must name a file under res://")
+	if not FileAccess.file_exists(path):
+		return _err("script.file_missing", "script '" + path + "' not found")
+	var preflight = _compile_script_preflight(path)
+	if preflight != null:
+		return preflight
+	var script = load(path)
+	if script == null:
+		return _err("script.load_failed", "script '" + path + "' could not be loaded")
+	_trace_lines.append('{"v":1,"event":"script_loaded","path":' + _js(path) + "}")
+	if into != null:
+		_vars[str(into)] = script
+	return null
+
+
+func _step_run_script(path: String, method: String, into):
+	if not _valid_res_path(path):
+		return _err("script.path_invalid", "script '" + path + "' must name a file under res://")
+	if not FileAccess.file_exists(path):
+		return _err("script.file_missing", "script '" + path + "' not found")
+	var preflight = _compile_script_preflight(path)
+	if preflight != null:
+		return preflight
+	var script = load(path)
+	if script == null:
+		return _err("script.load_failed", "script '" + path + "' could not be loaded")
+	_trace_lines.append('{"v":1,"event":"script_loaded","path":' + _js(path) + "}")
+	var instance = script.new()
+	if instance == null:
+		return _err("script.instantiate_failed", "script '" + path + "' could not be instantiated")
+	if not instance.has_method(method):
+		return _err("script.function_missing", "script '" + path + "' has no function '" + method + "'")
+	var result = instance.call(method)
+	if into != null:
+		_vars[str(into)] = result
 	return null
 
 
@@ -4591,12 +4788,14 @@ func _exit_code_for(code: String) -> int:
 
 
 func _startup_fail(code: String, message: String, exit_code: int) -> void:
+	_detach_logger()
 	printerr("bloodot-oracle: " + code + ": " + message)
 	_finished = true
 	quit(exit_code)
 
 
 func _fatal(code: String, message: String, exit_code: int) -> void:
+	_detach_logger()
 	printerr("bloodot-oracle: " + code + ": " + message)
 	_finished = true
 	quit(exit_code)
@@ -4605,6 +4804,7 @@ func _fatal(code: String, message: String, exit_code: int) -> void:
 func _finish_run() -> void:
 	if _finished:
 		return
+	_detach_logger()
 	_trace_lines.append('{"v":1,"event":"run_finished","frames":' + str(_frames) + "}")
 	var file := FileAccess.open(_out_path, FileAccess.WRITE)
 	if file == null:
