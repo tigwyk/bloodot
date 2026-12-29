@@ -58,6 +58,7 @@ priv enum Step {
         physics_priority: Option<i64>,
     },
     WatchSignal { target: Target, signal: str, name: str },
+    CaptureFrame { name: str, target: str },
 }
 
 priv struct Scenario {
@@ -92,6 +93,11 @@ priv struct DetachedNode {
     node: bloodot.scene.Node,
 }
 
+priv struct PendingCapture {
+    name: str,
+    png: Vec<u8>,
+}
+
 priv struct Execution {
     trace: str,
     vars: Map<str, bloodot.core.Variant>,
@@ -113,6 +119,10 @@ priv struct Execution {
     services: RuntimeServices,
     container_roots: Map<str, u64>,
     signal_counts: Map<str, u64>,
+    viewport: bloodot.presentation.ViewportConfig,
+    capture_dir: Option<str>,
+    captures: Vec<PendingCapture>,
+    capture_names: Map<str, u64>,
 }
 
 priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -522,6 +532,14 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
             signal: required_str(step, "signal", action)?,
             name: required_str(step, "name", action)?,
         }
+    } else if action == "capture_frame" {
+        let name: str = required_str(step, "name", action)?
+        validate_capture_name(name)?
+        let target: str = match optional_str(step, "target", action)? {
+            .Some(value) => normalize_capture_target(value)?,
+            .None => "/root",
+        }
+        .CaptureFrame { name, target }
     } else {
         fail bloodot.core.Fault.new(
             "scenario.action_unknown",
@@ -1658,6 +1676,154 @@ priv fn attach_stored_connections(mut state: Execution) fails { bloodot.core.Fau
             }
             let _ = state.store.object_connect(source_handle, conn.signal, final_id, conn.flags)
         }
+    }
+}
+
+priv fn validate_capture_name(name: str) fails { bloodot.core.Fault } {
+    if name.len() == 0u64 || name == "." || name == ".." || name.starts_with(".") || name.ends_with(".") {
+        fail bloodot.core.Fault.new(
+            "capture.name_invalid",
+            "capture name '$name' must be a non-empty file stem without path separators",
+            .Cli,
+        )
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let allowed: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !allowed {
+            fail bloodot.core.Fault.new(
+                "capture.name_invalid",
+                "capture name '$name' may contain only ASCII letters, digits, '.', '_' and '-'",
+                .Cli,
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn normalize_capture_target(target: str) -> str fails { bloodot.core.Fault } {
+    if target == "/root" || target == "root" {
+        return "/root"
+    }
+    fail bloodot.core.Fault.new(
+        "capture.target_unsupported",
+        "viewport capture target '$target' is not supported in this stage (only the root viewport)",
+        .Unsupported,
+    )
+}
+
+priv fn root_viewport_config(settings: view bloodot.formats.ProjectSettings) -> bloodot.presentation.ViewportConfig {
+    bloodot.presentation.ViewportConfig.new(
+        settings.viewport_width.to_u32(),
+        settings.viewport_height.to_u32(),
+        settings.default_clear_color,
+        settings.transparent_background,
+    )
+}
+
+priv fn exec_capture_frame(
+    name: str,
+    target: str,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    if state.capture_names.contains(name) {
+        fail bloodot.core.Fault.new(
+            "capture.name_duplicate",
+            "capture name '$name' is already used in this scenario",
+            .Cli,
+        )
+    }
+    let _ = state.capture_names.insert(name.clone(), 1u64)
+    let frame: bloodot.presentation.Frame = try {
+        bloodot.presentation.render_root_viewport(state.viewport)?
+    } catch {
+        _ => fail bloodot.core.Fault.new(
+            "capture.render_failed",
+            "could not render the root viewport frame",
+            .Project,
+        ),
+    }
+    state.trace.push(frame_captured_event(
+        name,
+        state.frames,
+        target,
+        frame.width,
+        frame.height,
+    ))
+    state.trace.push("\n")
+    match state.capture_dir {
+        .Some(_) => {
+            let png: Vec<u8> = try {
+                bloodot.presentation.encode_png(frame)?
+            } catch {
+                _ => fail bloodot.core.Fault.new(
+                    "capture.encode_failed",
+                    "could not encode the root viewport frame as PNG",
+                    .Project,
+                ),
+            }
+            state.captures.push(PendingCapture { name: name.clone(), png })
+        },
+        .None => (),
+    }
+}
+
+priv fn rollback_captures(written: [str]) needs { std.sys.Fs, std.sys.Stdio } {
+    for path in written {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln(
+                "bloodot: warning: could not remove partially written capture sidecar '$path'",
+            ),
+        }
+    }
+}
+
+priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
+    let .Some(capture_dir) = state.capture_dir else {
+        return
+    }
+    if state.captures.len() == 0u64 {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(capture_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "capture.write_failed",
+            "could not create capture directory '$capture_dir'",
+            .Project,
+        ),
+    }
+    let written: Vec<str> = Vec.new()
+    for capture in state.captures {
+        let path: str = join_path(capture_dir, "${capture.name}.png")
+        if project_path_write_forbidden(state.project_path, path) {
+            rollback_captures(written.view_of())
+            fail bloodot.core.Fault.new(
+                "capture.path_invalid",
+                "capture path '$path' must be outside the project directory",
+                .Project,
+            )
+        }
+        let write_failed: bool = try {
+            std.sys.Fs.write_atomic(path, capture.png.view_of())?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+        }
+        if write_failed {
+            rollback_captures(written.view_of())
+            fail bloodot.core.Fault.new(
+                "capture.write_failed",
+                "could not write capture sidecar '$path'",
+                .Project,
+            )
+        }
+        written.push(path)
     }
 }
 
@@ -6439,6 +6605,7 @@ priv fn execute_step(
             mut state,
         )?,
         .WatchSignal { target, signal, name } => exec_watch_signal(target, signal, name, mut state)?,
+        .CaptureFrame { name, target } => exec_capture_frame(name, target, mut state)?,
     }
 }
 
@@ -6470,7 +6637,8 @@ priv fn execute_steps(
                                 | .LoadResource { .. } | .Weakref { .. }
                                 | .IsInstanceValid { .. } | .ClassExists { .. }
                                 | .ClassParent { .. } | .ClassPropertyDefault { .. }
-                                | .Callable { .. } | .Probe { .. } | .WatchSignal { .. } => .None,
+                                | .Callable { .. } | .Probe { .. } | .WatchSignal { .. }
+                                | .CaptureFrame { .. } => .None,
                         },
                         .None => .None,
                     }
@@ -6515,8 +6683,9 @@ priv fn run_scenario(
     scenario_text: str,
     scene_override: Option<str>,
     cache_dir_opt: Option<str>,
+    move capture_dir: Option<str>,
     move services: RuntimeServices,
-) -> str needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
     let scenario: Scenario = parse_scenario(scenario_text)?
     let settings_path: str = match contained_project_path(project_path, "project.godot") {
         .Some(path) => path,
@@ -6556,6 +6725,7 @@ priv fn run_scenario(
     trace.push(project_loaded(startup.project_name, startup.main_scene))
     trace.push("\n")
     let tree_handle: u64 = store.object_new("SceneTree", false)
+    let viewport: bloodot.presentation.ViewportConfig = root_viewport_config(settings)
     let state = Execution {
         trace,
         vars: Map.new(),
@@ -6577,8 +6747,13 @@ priv fn run_scenario(
         services,
         container_roots: Map.new(),
         signal_counts: Map.new(),
+        viewport,
+        capture_dir,
+        captures: Vec.new(),
+        capture_names: Map.new(),
     }
     execute_steps(scenario.steps, mut state)?
+    write_capture_sidecars(state)?
     state.trace.push(run_finished(state.frames))
     state.trace.push("\n")
     state.trace
@@ -6605,6 +6780,7 @@ pub fn run_project_scene_trace(
     trace.push("\n")
     let services: RuntimeServices = RuntimeServices.new(fixed_fps, seed)
     let _ = services.next_u64()
+    let viewport: bloodot.presentation.ViewportConfig = root_viewport_config(settings)
     let state = Execution {
         trace,
         vars: Map.new(),
@@ -6626,6 +6802,10 @@ pub fn run_project_scene_trace(
         services,
         container_roots: Map.new(),
         signal_counts: Map.new(),
+        viewport,
+        capture_dir: .None,
+        captures: Vec.new(),
+        capture_names: Map.new(),
     }
     install_scene_node(move loaded_node, mut state)?
     exec_advance_frames(quit_after, mut state)?
@@ -6634,17 +6814,40 @@ pub fn run_project_scene_trace(
     state.trace
 }
 
+priv fn validate_capture_dir(path: str, project_path: str) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if path.contains("://") {
+        fail bloodot.core.Fault.new(
+            "cli.capture_invalid",
+            "--capture-dir path must be a filesystem path outside the project",
+            .Cli,
+        )
+    }
+    if project_path_write_forbidden(project_path, path) {
+        fail bloodot.core.Fault.new(
+            "cli.capture_invalid",
+            "--capture-dir path must not be the project directory or inside it",
+            .Cli,
+        )
+    }
+    path.clone()
+}
+
 priv fn run_scenario_command(
     project_path: str,
     scenario_path: str,
     scene_override: Option<str>,
     cache_dir_opt: Option<str>,
+    capture_dir: Option<str>,
     fixed_fps: u64,
     seed: u64,
     trace_path: Option<str>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
     let validated_trace: Option<str> = match trace_path {
         .Some(path) => .Some(validate_trace_path(path, project_path)?),
+        .None => .None,
+    }
+    let validated_capture: Option<str> = match capture_dir {
+        .Some(path) => .Some(validate_capture_dir(path, project_path)?),
         .None => .None,
     }
     let scenario_text: str = read_text(
@@ -6658,6 +6861,7 @@ priv fn run_scenario_command(
         scenario_text,
         scene_override,
         cache_dir_opt,
+        move validated_capture,
         move services,
     )?
     write_trace_output(trace, validated_trace)?

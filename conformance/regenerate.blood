@@ -70,9 +70,13 @@ priv fn run_oracle(
     fixture_dir: str,
     trace_filename: str,
     scene_override: Option<str>,
+    capture_dir: Option<str>,
 ) needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
     let cmd: std.sys.Command = std.sys.command(oracle_path)
-    std.sys.arg(mut cmd, "--headless")
+    let capture_mode: bool = capture_dir.is_some()
+    if !capture_mode {
+        std.sys.arg(mut cmd, "--headless")
+    }
     std.sys.arg(mut cmd, "--fixed-fps")
     std.sys.arg(mut cmd, "60")
     std.sys.arg(mut cmd, "--path")
@@ -91,17 +95,85 @@ priv fn run_oracle(
         },
         .None => (),
     }
+    match capture_dir {
+        .Some(dir) => {
+            std.sys.arg(mut cmd, "--capture-dir")
+            std.sys.arg(mut cmd, dir)
+        },
+        .None => (),
+    }
     let output: std.sys.Output = std.sys.Process.run_status(cmd)?
     match output.status {
         .Code { code } => {
             if code != 0u8 {
+                let detail: str = "${output.stderr}${output.stdout}"
+                if capture_mode {
+                    fail HarnessFailure {
+                        message: "oracle capture session unavailable: a display-capable pinned Godot ${GODOT_REFERENCE_VERSION} session is required for capture scenarios (oracle exited with status ${code}: ${detail})",
+                    }
+                }
                 fail HarnessFailure {
-                    message: "oracle exited with status ${code}: ${output.stderr}${output.stdout}",
+                    message: "oracle exited with status ${code}: ${detail}",
                 }
             }
         },
-        .Signal { number } => fail HarnessFailure { message: "oracle was killed by signal ${number}" },
+        .Signal { number } => {
+            if capture_mode {
+                fail HarnessFailure {
+                    message: "oracle capture session unavailable: pinned Godot was killed by signal ${number}",
+                }
+            }
+            fail HarnessFailure { message: "oracle was killed by signal ${number}" }
+        },
         .Unknown => fail HarnessFailure { message: "oracle exited with unknown status" },
+    }
+}
+
+priv fn existing_capture_policy(golden_path: str, capture_name: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(golden_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    let golden: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let entries: Vec<std.json.Value> = try {
+        golden_capture_entries(golden)?
+    } catch {
+        HarnessFailure { .. } => return .None,
+    }
+    match find_capture_entry(entries, capture_name) {
+        .Some(entry) => capture_object_field(entry, "policy"),
+        .None => .None,
+    }
+}
+
+priv fn verify_capture_sidecars(
+    golden: std.json.Value,
+    captures_dir: str,
+    who: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, HarnessFailure } {
+    for entry in golden_capture_entries(golden)? {
+        let name: str = capture_str_field(entry, "name", "golden capture entry")?
+        let golden_path: str = capture_str_field(entry, "file", "golden capture entry")?
+        let recorded_digest: str = capture_str_field(entry, "blake3", "golden capture entry")?
+        let recomputed: str = blake3_hex(golden_path)?
+        if recomputed != recorded_digest {
+            fail HarnessFailure {
+                message: "golden capture sidecar '$golden_path' digest differs from golden with ${who}",
+            }
+        }
+        let actual_path: str = std.path.join(captures_dir, "${name}.png")
+        let outcome: (bool, str) = compare_capture_files(entry, actual_path, golden_path)?
+        if !outcome.0 {
+            fail HarnessFailure {
+                message: "${who} capture mismatch: ${outcome.1}",
+            }
+        }
     }
 }
 
@@ -132,12 +204,69 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
         std.path.join(fixture_copy, "oracle_scenario.json"),
     )?
     let trace_filename: str = "oracle_trace.jsonl"
-    run_oracle(oracle_path, fixture_copy, trace_filename, case.scene_override)?
+    let capture_case: bool = scenario_is_capture(case.scenario)
+    let oracle_capture_dir: str = std.path.join(base, "oracle-captures")
+    if capture_case {
+        std.sys.Fs.make_dir_all(oracle_capture_dir)?
+    }
+    let capture_arg: Option<str> = if capture_case {
+        .Some(oracle_capture_dir.clone())
+    } else {
+        .None
+    }
+    run_oracle(oracle_path, fixture_copy, trace_filename, case.scene_override, capture_arg)?
     let trace_path: str = std.path.join(fixture_copy, trace_filename)
     let trace_text: str = std.sys.Fs.read_text(trace_path)?
     let lines: Vec<str> = trace_text.lines()
     if lines.len() == 0u64 {
         fail HarnessFailure { message: "oracle produced an empty trace for '${case.name}'" }
+    }
+    let captures: Vec<std.json.Value> = Vec.new()
+    let profile_opt: Option<std.json.Value> = .None
+    if capture_case {
+        let metas: Vec<CaptureMeta> = trace_frame_captures(lines)?
+        if metas.len() == 0u64 {
+            fail HarnessFailure {
+                message: "capture scenario '${case.name}' produced no frame_captured trace events",
+            }
+        }
+        let sidecar_dir: str = "${CAPTURE_DIR_PREFIX}/${case.name}"
+        std.sys.Fs.make_dir_all(sidecar_dir)?
+        for meta in metas {
+            let oracle_sidecar: str = std.path.join(oracle_capture_dir, "${meta.name}.png")
+            let bytes: Vec<u8> = try {
+                std.sys.Fs.read(oracle_sidecar)?
+            } catch {
+                std.sys.IoError { .. } => fail HarnessFailure {
+                    message: "oracle did not write capture sidecar '${oracle_sidecar}'",
+                },
+            }
+            let file_path: str = sidecar_path(case.name, meta.name)
+            std.sys.Fs.write_atomic(file_path, bytes.view_of())?
+            let digest: str = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+            let policy: std.json.Value = match existing_capture_policy(case.golden, meta.name) {
+                .Some(existing) => existing,
+                .None => capture_exact_policy_json(),
+            }
+            let width: u64 = meta.width
+            let height: u64 = meta.height
+            if profile_opt is .None {
+                profile_opt = .Some(capture_profile_json(
+                    width,
+                    height,
+                    60u64,
+                    "bloodot-conformance --oracle",
+                ))
+            }
+            captures.push(build_capture_entry(
+                meta,
+                file_path,
+                digest,
+                policy,
+                "derived",
+                "bloodot-conformance --oracle",
+            ))
+        }
     }
     let golden: std.json.Value = build_golden(
         case,
@@ -145,6 +274,8 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
         scenario_hash,
         fixture_file_hashes,
         lines,
+        profile_opt,
+        captures,
     )
     let compact: str = std.json.Value.encode(golden)
     let pretty: str = std.json.format_pretty(compact)?
@@ -292,6 +423,7 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
     let golden_text: str = std.sys.Fs.read_text(case.golden)?
     let golden: std.json.Value = std.json.Value.parse(golden_text)?
     let expected_lines: Vec<str> = trace_lines(golden)?
+    let capture_case: bool = golden_capture_entries(golden)?.len() > 0u64
     if !golden_provenance_ok(golden) {
         fail HarnessFailure {
             message: "golden for '${case.name}' lacks pinned oracle provenance",
@@ -324,8 +456,17 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
         case.scenario,
         std.path.join(fixture_copy, "oracle_scenario.json"),
     )?
+    let oracle_capture_dir: str = std.path.join(base, "oracle-captures")
+    if capture_case {
+        std.sys.Fs.make_dir_all(oracle_capture_dir)?
+    }
+    let capture_arg: Option<str> = if capture_case {
+        .Some(oracle_capture_dir.clone())
+    } else {
+        .None
+    }
     let oracle_trace_name: str = "oracle_trace.jsonl"
-    run_oracle(oracle_path, fixture_copy, oracle_trace_name, case.scene_override)?
+    run_oracle(oracle_path, fixture_copy, oracle_trace_name, case.scene_override, capture_arg)?
     let oracle_trace_path: str = std.path.join(fixture_copy, oracle_trace_name)
     let oracle_trace: str = std.sys.Fs.read_text(oracle_trace_path)?
     let expected_text: str = trace_lines_text(expected_lines)
@@ -334,8 +475,12 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
             message: "oracle trace differs from checked-in golden for '${case.name}'",
         }
     }
+    if capture_case {
+        verify_capture_sidecars(golden, oracle_capture_dir, "oracle")?
+    }
     let bloodot_trace: str = std.path.join(base, "bloodot_trace.jsonl")
     let cache_dir: str = std.path.join(base, "cache")
+    let bloodot_capture_dir: str = std.path.join(base, "bloodot-captures")
     let args: Vec<str> = Vec.new()
     args.push("scenario")
     args.push("--headless")
@@ -351,6 +496,10 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
     args.push("0")
     args.push("--trace")
     args.push(bloodot_trace.clone())
+    if capture_case {
+        args.push("--capture-dir")
+        args.push(bloodot_capture_dir.clone())
+    }
     match case.scene_override {
         .Some(override_scene) => {
             args.push("--scene")
@@ -369,6 +518,9 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
         fail HarnessFailure {
             message: "bloodot trace differs from oracle for '${case.name}'",
         }
+    }
+    if capture_case {
+        verify_capture_sidecars(golden, bloodot_capture_dir, "bloodot")?
     }
     let after: Vec<FixtureHash> = fixture_hashes(case.fixture)?
     if !fixture_hashes_equal(before, after) {
@@ -447,6 +599,7 @@ priv fn verify_release_case(binary_path: str, case: Case) needs {
     }
     let expected_lines: Vec<str> = trace_lines(golden)?
     let expected_text: str = trace_lines_text(expected_lines)
+    let capture_case: bool = golden_capture_entries(golden)?.len() > 0u64
     let before: Vec<FixtureHash> = fixture_hashes(case.fixture)?
     verify_golden_metadata(golden, case, before)?
     let dir = std.r#test.TempDir.with_prefix("bloodot-release")?
@@ -454,6 +607,7 @@ priv fn verify_release_case(binary_path: str, case: Case) needs {
     let base: str = std.r#test.TempDir.path(dir)
     let cache_dir: str = std.path.join(base, "cache")
     let trace_path: str = std.path.join(base, "trace.jsonl")
+    let release_capture_dir: str = std.path.join(base, "captures")
     let args: Vec<str> = Vec.new()
     args.push("scenario")
     args.push("--headless")
@@ -469,6 +623,10 @@ priv fn verify_release_case(binary_path: str, case: Case) needs {
     args.push("0")
     args.push("--trace")
     args.push(trace_path.clone())
+    if capture_case {
+        args.push("--capture-dir")
+        args.push(release_capture_dir.clone())
+    }
     match case.scene_override {
         .Some(override_scene) => {
             args.push("--scene")
@@ -497,6 +655,9 @@ priv fn verify_release_case(binary_path: str, case: Case) needs {
         fail HarnessFailure {
             message: "release binary trace differs from golden for '${case.name}'",
         }
+    }
+    if capture_case {
+        verify_capture_sidecars(golden, release_capture_dir, "release binary")?
     }
     let after: Vec<FixtureHash> = fixture_hashes(case.fixture)?
     if !fixture_hashes_equal(before, after) {
@@ -668,6 +829,10 @@ priv fn execute(args: [str]) -> u8 needs {
                 std.sys.Stdio.eprintln("bloodot-conformance: malformed ClassDB API dump")
                 return 1u8
             },
+            HarnessFailure { message } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: ${message}")
+                return 1u8
+            },
         }
     }
     if has_flag(args, "--generate-surface") {
@@ -728,6 +893,10 @@ priv fn execute(args: [str]) -> u8 needs {
             },
             NotFound { .. } => {
                 std.sys.Stdio.eprintln("bloodot-conformance: malformed provenance inputs")
+                return 1u8
+            },
+            HarnessFailure { message } => {
+                std.sys.Stdio.eprintln("bloodot-conformance: ${message}")
                 return 1u8
             },
         }

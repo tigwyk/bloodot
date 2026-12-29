@@ -17,7 +17,10 @@ path fallbacks, shared resource identity, and observable `RefCounted`/`WeakRef` 
 Signals cover user declarations, connection flags, bound `Callable` arguments, emission order,
 automatic disconnect on receiver free, and stored `.tscn` connections; Node lifecycle signals,
 SceneTree frame signals, `free`/`queue_free`, deferred calls, and frame flush points follow
-Godot's object lifetime and processing order.
+Godot's object lifetime and processing order. Frame captures render the root viewport to
+canonical RGBA8 PNG sidecars from project viewport dimensions, clear color, and transparent
+background settings, compare through exact-or-tolerance image policies, and enforce capture
+path safety without modifying project files.
 Generated `ClassDB` descriptors cover the pinned engine classes, reflection exposes property
 defaults/conversion, methods, and `Callable` dispatch for the supported surface, and
 `bloodot capabilities` prints the machine-readable supported/unsupported surface report. The
@@ -50,6 +53,8 @@ blood build bloodot.runtime.main -o ./bloodot
   --fixed-fps 30 --quit-after 4 --seed 42 --trace /tmp/trace.jsonl
 ./bloodot scenario --headless --path fixtures/timers \
   --scenario conformance/scenarios/timer-behavior.json --fixed-fps 60 --seed 0
+./bloodot scenario --headless --path fixtures/root-viewport \
+  --scenario conformance/scenarios/root-viewport-capture.json --capture-dir /tmp/captures
 ```
 
 `fixtures/hello` is the minimal walking-skeleton fixture: a `project.godot` selecting
@@ -72,7 +77,9 @@ and manual timers plus stored `timeout` loggers. `fixtures/node2d` supplies nest
 `visibility_changed`/`hidden` loggers.
 
 `blood test` is offline: it runs the checked-in golden comparison without a Godot binary or
-network access.
+network access. For capture goldens it decodes checked-in sidecars and generated sidecars and
+compares dimensions, per-channel deltas, mismatch ratio, and dirty bounds under each capture's
+exact-or-tolerance policy.
 
 ## Tier-one verification
 
@@ -105,10 +112,12 @@ pinned upstream provenance.
 `--verify-release` additionally runs every conformance scenario through the given release
 binary headlessly against the original fixture with isolated cache and trace paths, compares
 its trace byte-for-byte with the golden, requires exit status 0 with empty stdout/stderr, and
-requires every fixture's file hashes to be unchanged. It also probes the documented failure
-exit statuses (missing project = 1, unknown option = 2, display option = 3) and checks that the
-checked-in provenance manifest is current. No upstream Godot C++ is linked into either
-binary; the Godot oracle is only launched by the explicit oracle jobs below.
+requires every fixture's file hashes to be unchanged. Capture scenarios pass `--capture-dir`
+and compare generated PNG sidecars against golden sidecars using the recorded image policy. It
+also probes the documented failure exit statuses (missing project = 1, unknown option = 2,
+display option = 3) and checks that the checked-in provenance manifest is current. No upstream
+Godot C++ is linked into either binary; the Godot oracle is only launched by the explicit
+oracle jobs below.
 
 ## Package boundaries
 
@@ -118,6 +127,8 @@ binary; the Godot oracle is only launched by the explicit oracle jobs below.
   all `Packed*Array` types), `Callable` slots, generated `ClassDB` descriptors, and conversions,
   equality, and ordering. Generated surface metadata and the embedded capability report stay
   pure and self-contained. No capabilities, no FFI.
+- `bloodot.presentation` — pure root-viewport rendering, canonical RGBA8 PNG encoding/decoding
+  (via the pinned Blood `image` package), and frame diff reporting. No capabilities, no FFI.
 - `bloodot.formats` — pure readers and codecs for `project.godot`, text `.tscn`/`.tres`
   documents, Godot text Variant syntax with `ExtResource`/`SubResource` references, UID
   canonicalization, `ConfigFile` (`parse`, `get_value`, `get_sections`, `has_section`,
@@ -145,7 +156,7 @@ binary; the Godot oracle is only launched by the explicit oracle jobs below.
 
 ```text
 bloodot run --headless --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
-bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>]
+bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
 bloodot capabilities
 ```
 
@@ -185,6 +196,14 @@ bloodot capabilities
   (exit 2), including symlink targets or parents that resolve into the project, and write failures
   report `io.write_failed` (exit 1). The trace file is only written after the run succeeds, so
   failed runs leave no partial trace.
+- `--capture-dir <dir>` or `--capture-dir=<dir>` is accepted by `scenario` and names a
+  filesystem directory outside the project (`cli.capture_invalid`, exit 2) where each
+  `capture_frame` step writes its sidecar as `<name>.png`. Without it, `capture_frame` still
+  emits its trace event but writes no sidecar. Sidecars are staged in memory, written atomically
+  after all steps succeed, and rolled back on write failure (`capture.write_failed`, exit 1);
+  invalid names, duplicate names, unsupported targets, and unsafe paths fail with
+  `capture.name_invalid`/`capture.name_duplicate`/`capture.target_unsupported`/
+  `capture.path_invalid` without leaving a trace.
 - `-h` / `--help` prints usage and exits 0.
 - `capabilities` prints the self-contained machine-readable supported-surface JSON report
   (supported classes/members with evidence, unsupported classes and direct members, formats,
@@ -197,8 +216,8 @@ bloodot capabilities
 | --- | --- | --- |
 | `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); I/O failure |
-| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache directory inside the project, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion |
+| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
+| `3` | Unsupported feature request | Display/window/rendering/audio options or a run without `--headless`, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, unsupported binary `.res`/`.scn` resource, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation setting (`project.setting_unsupported`), unsupported capture target (`capture.target_unsupported`) |
 
 ## Diagnostics
 
@@ -207,8 +226,8 @@ line applies. Stable codes in Stage 1:
 
 - `cli.missing_command`, `cli.unknown_command`, `cli.unknown_option`, `cli.missing_value`,
   `cli.missing_path`, `cli.missing_scenario`, `cli.unexpected_argument`,
-  `cli.invalid_value`, `cli.trace_invalid`, `cli.display_unsupported`, `cli.scene_invalid`,
-  `cli.scene_unsupported`
+  `cli.invalid_value`, `cli.trace_invalid`, `cli.capture_invalid`, `cli.display_unsupported`,
+  `cli.scene_invalid`, `cli.scene_unsupported`
 - `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
   `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
   `project.setting_unsupported`
@@ -227,6 +246,9 @@ line applies. Stable codes in Stage 1:
   `scenario.target_invalid`, `scenario.property_unsupported`, `scenario.method_unsupported`,
   `scenario.argument_invalid`, `scenario.class_unsupported`,
   `scenario.tree_invalid`, `scenario.internal`
+- `capture.name_invalid`, `capture.name_duplicate`, `capture.target_unsupported`,
+  `capture.path_invalid`, `capture.render_failed`, `capture.encode_failed`,
+  `capture.write_failed`
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
 - `io.read_failed`, `io.write_failed`
@@ -275,6 +297,15 @@ line applies. Stable codes in Stage 1:
   otherwise). Version tags up to the `4.9` feature level and `"GL Compatibility"` are accepted;
   newer versions (`"4.10"`, `"5.0"`), malformed version tags, and unknown renderer tags report
   `project.feature_unsupported` (exit 3).
+- Presentation settings are validated for stable diagnostics: viewport size defaults to
+  `1152x648` and must be positive within dimension/pixel limits (`project.setting_invalid`);
+  `rendering/environment/defaults/default_clear_color` defaults to `Color(0.3, 0.3, 0.3, 1)` and
+  requires finite channels in `0..1`; `rendering/viewport/transparent_background` defaults false.
+  Supported settings are `display/window/size/viewport_width`,
+  `display/window/size/viewport_height`,
+  `rendering/environment/defaults/default_clear_color`, and
+  `rendering/viewport/transparent_background`. Any other explicit `display/`, `rendering/`, or
+  `audio/` setting that could affect output fails with `project.setting_unsupported` (exit 3).
 
 ## Text scenes, resources, and UIDs
 
@@ -419,6 +450,7 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
+| `capture_frame` | `name` (safe file stem), optional `target` (`root` or `/root`) | Renders the root viewport from project presentation settings and emits `frame_captured` with `name`, `frame`, `target`, `width`, `height`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success |
 
 Value conventions:
 
@@ -695,6 +727,16 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `timer-modes.json` (detached Timer property/method round-trips, paused/resumed behavior,
   callback switching, `ignore_time_scale` property state, timeout signal connections, and
   timer/dispatch ordering).
+- `fixtures/root-viewport` and `fixtures/root-viewport-transparent` cover canonical root
+  viewport rendering from custom viewport size, clear color, and transparent background
+  settings. The scenarios are `root-viewport-capture.json` and
+  `root-viewport-transparent-capture.json`; their golden `capture_profile` records the mirrored
+  Godot PNG+WAV movie profile (`godot_png_wav_movie`, fixed 60 fps, mix rate 44100, RGBA8 PNG
+  frames, 32-bit PCM WAV audio, pinned commit/version, license, digest algorithm, generator),
+  and each `captures` entry records frame metadata, sidecar path and BLAKE3 digest, exact or
+  tolerance image policy (`max_channel_delta`, `max_mismatch_ratio`), profile, origin,
+  generator, and license. Sidecars live under `conformance/captures/<case>/<name>.png` and are
+  covered by the provenance manifest as `capture_sidecar` entries.
 - `fixtures/node2d` covers `Node2D`/`CanvasItem` state without drawing; the scenario
   `node2d-state.json` exercises nested transforms, global transform extraction/setters,
   `translate`/`global_translate`/`rotate`/`apply_scale`/`move_local_x`/`move_local_y`,
@@ -708,10 +750,15 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   exactly one physics tick occurs per scenario frame; probe and `watch_signal` instrumentation
   emit `probe` and `signal_emitted` events at real engine lifecycle/phase points. The driver's
   JSON writer normalizes finite non-integral floats identically to Bloodot (fixed 18-decimal
-  rounding with trailing-zero trimming).
-- `conformance/goldens/*.json` record the scenario path and BLAKE3, the fixture path and per-file
+  rounding with trailing-zero trimming). For capture scenarios it accepts `--capture-dir`,
+  executes `capture_frame` against the root viewport texture, and writes PNG sidecars.
+ - `conformance/goldens/*.json` record the scenario path and BLAKE3, the fixture path and per-file
   BLAKE3 hashes, the pinned Godot reference commit/version, the oracle binary version, and the
-  expected trace lines. The offline test recomputes all hashes, requires the golden set to match
+  expected trace lines. Capture goldens additionally record `capture_profile` and `captures`;
+  offline tests decode sidecars, verify BLAKE3 digests and trace-event metadata, run Bloodot with
+  an isolated `--capture-dir` twice for determinism, compare image pixels under the declared
+  policy, and report dimensions, per-channel maximum deltas, mismatch count/ratio, and dirty
+  rectangle on failure. The offline test recomputes all hashes, requires the golden set to match
   `conformance/cases.json`, checks the pinned upstream commit/version and oracle version, and
   compares the trace byte-for-byte, so tampering with or removing provenance from a golden
   fails comparison.
@@ -733,14 +780,20 @@ blood build bloodot.conformance.main -o ./bloodot-conformance
 
 Both oracle commands require a binary whose `--version` matches the pinned Godot
 `4.9.dev` commit `b729a56c8...`; a mismatched oracle exits 1 before writing goldens or
-claiming verification. Regeneration rewrites every golden in `conformance/cases.json`
-deterministically and refreshes `metadata/provenance_manifest.json`. With `--verify`, the
-harness runs each scenario through the oracle on a temporary copy of its fixture and through
-Bloodot against the original fixture with isolated cache and trace paths, then requires the
-oracle version to match the golden, the oracle trace to match the checked-in golden, Bloodot's
-trace to match the oracle, and each fixture's file hashes to be unchanged. A mismatch exits 1
-with a case-specific diagnostic; success prints one `ok <case>` line per case and a summary
-such as `verified 26 conformance cases against oracle 4.9.dev.custom_build.b729a56c8`.
+claiming verification. Capture scenarios require a display-capable pinned Godot session; if the
+oracle cannot create a display or exits non-zero, regeneration and verification fail with an
+explicit `oracle capture session unavailable` diagnostic before changing goldens. Regeneration
+rewrites every golden in `conformance/cases.json` deterministically, copies oracle capture
+sidecars to `conformance/captures/<case>/<name>.png`, preserves declared image policies, and
+refreshes `metadata/provenance_manifest.json`. With `--verify`, the harness runs each scenario
+through the oracle on a temporary copy of its fixture (with an isolated oracle capture directory
+for capture scenarios) and through Bloodot against the original fixture with isolated cache,
+trace, and capture paths, then requires the oracle version to match the golden, the oracle trace
+to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
+the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
+exits 1 with a case-specific diagnostic including the image diff summary; success prints one
+`ok <case>` line per case and a summary such as `verified 28 conformance cases against oracle
+4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
 
