@@ -503,6 +503,44 @@ line applies. Stable codes in Stage 1:
   project-defined actions are loaded; built-in `ui_*` actions and `InputEvent` resources are not
   synthesized.
 
+## Autoload singletons
+
+- Project `[autoload]` and `[autoload_prepend]` entries are parsed in Godot startup order:
+  reversed `[autoload_prepend]` declaration order first, then `[autoload]` declaration order.
+  Each entry target must be a `.gd` script or a PackedScene (`.tscn`, `.scn`, or `.res`, binary
+  where supported) under `res://`; other targets report `project.autoload_unsupported_type`
+  (exit 3). The leading `*` marker exposes the object as a script global (`Name="*res://..."`);
+  without `*` the node is still installed at `/root/<Name>` with normal lifecycle but is not a
+  script identifier. Scene autoload roots are renamed to the autoload key.
+- Autoload names must be non-keyword ASCII identifiers without collisions against other
+  autoloads, cached `class_name` globals, native classes, or built-in globals
+  (`project.autoload_name_invalid`, `project.autoload_duplicate`, including duplicate keys in one
+  section). Invalid paths/values report `project.setting_invalid`; missing targets report
+  `autoload.file_missing`; scripts and scene roots must extend a supported instantiable `Node`
+  class (`autoload.base_invalid`). Script compile, property/connection, and scene load errors
+  propagate their normal stable diagnostics.
+- Startup is transactional. Every declaration, target, script, and scene is validated before
+  any autoload node, singleton global, or main-scene node is exposed; failures exit nonzero with
+  no trace output and leave the project tree unchanged. Before the main scene is loaded, all
+  autoload scripts compile with singleton bindings available, so autoloads can reference later
+  autoloads and cached global classes and main scripts see all autoload globals from their first
+  compile.
+- Autoloads are attached under a synthetic `/root` Window node and enter/ready in Godot order
+  before the main scene loads at `/root/<Main>`: all autoloads receive enter-tree callbacks in
+  startup order, then all receive ready callbacks (children before parents), then the main
+  scene's `script_loaded`/enter/ready/node_added events follow. `_process`/`_physics_process`
+  order is pre-order from `/root`, so autoloads process before the main scene. `queue_free` on an
+  autoload runs its exit-tree callbacks at the normal pending-free flush point. As with the
+  oracle driver's logger timing, pre-trace `_init`, parented (`18`), and scene-instantiated
+  (`20`) script output is suppressed from scenario traces.
+- Supported-surface metadata records `autoload_project_settings` and the
+  `autoload-singletons` flag, with oracle-derived goldens (`autoload-order`,
+  `autoload-dependencies`) and the Bloodot-runtime `autoload-no-global` diagnostic golden.
+  Limitations: validation is stricter than Godot's error-recovery startup (invalid autoload
+  declarations reject startup instead of continuing), only supported script/PackedScene targets
+  and supported node base classes are accepted, and `@tool`/editor-only autoload behavior is not
+  implemented.
+
 ## Text scenes, resources, and UIDs
 
 - `.tres` documents use `[gd_resource type="..." format=3|4]` (format 3 and 4 are accepted;
@@ -1462,7 +1500,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   are `wav_source`, `flac_source`, `audio_import_sidecar`, `audio_import_cache`, and
   `audio_bus_layout`; capture and movie output formats are `png_capture`, `wav_capture`, and
   `movie_png_wav`; `input_map_project_settings` records project `[input]` action/binding
-  support; unsupported
+  support; `autoload_project_settings` and the `autoload-singletons` flag record project
+  `[autoload]`/`[autoload_prepend]` singleton support; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
   `AudioStreamWAV.load_from_file`, `Camera2D.limit_enabled`, `Camera2D.get_limit`,
   `CanvasLayer.custom_viewport`, `CanvasLayer.get_canvas`, and `AudioStream.can_be_sampled` are
