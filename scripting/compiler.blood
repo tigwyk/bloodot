@@ -57,6 +57,8 @@ pub const OP_ITER_AT: u8 = 52u8;
 pub const OP_TRUTHY: u8 = 53u8;
 pub const OP_LEN: u8 = 54u8;
 pub const OP_AS: u8 = 55u8;
+pub const OP_CONVERT_ASSIGN: u8 = 56u8;
+pub const OP_PUSH_DEFAULT: u8 = 57u8;
 
 /// One compiled VM instruction with its source position.
 pub struct Instr {
@@ -72,6 +74,10 @@ pub struct Instr {
 pub struct CompiledFunction {
     pub name: str,
     pub params: Vec<str>,
+    pub param_types: Vec<str>,
+    pub required_params: u64,
+    pub variadic: bool,
+    pub return_type: str,
     pub local_count: u64,
     pub code: Vec<Instr>,
     pub span: Span,
@@ -201,6 +207,66 @@ priv fn compile_error(
 ) -> ScriptError {
     ScriptError {
         diagnostic: ScriptDiagnostic.error(.Compile, code, path, span, function, message, class),
+    }
+}
+
+priv fn local_type_lookup(
+    analysis: view Analysis,
+    function: str,
+    name: str,
+) -> Option<str> {
+    let i: u64 = 0u64
+    while i < analysis.local_types.len() {
+        if analysis.local_types[i].function == function
+            && analysis.local_types[i].name == name
+            && analysis.local_types[i].type_name.len() > 0u64
+        {
+            return .Some(analysis.local_types[i].type_name.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn field_type_lookup(analysis: view Analysis, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < analysis.field_types.len() {
+        if analysis.field_types[i].name == name
+            && analysis.field_types[i].type_name.len() > 0u64
+        {
+            return .Some(analysis.field_types[i].type_name.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn target_type_lookup(
+    analysis: view Analysis,
+    locals: view Vec<str>,
+    target: view Expr,
+    current_function: str,
+) -> Option<str> {
+    match target {
+        .Ident { name, .. } => if locals_index(locals, name) is .Some(_) {
+            local_type_lookup(analysis, current_function, name)
+        } else {
+            field_type_lookup(analysis, name)
+        },
+        .Member { object, property, .. } => match object.view() {
+            .SelfRef { .. } => field_type_lookup(analysis, property),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn emit_convert_assign(mut e: Emitter, type_name: Option<str>, span: Span) {
+    match type_name {
+        .Some(text) => if text.len() > 0u64 {
+            emit(mut e, OP_CONVERT_ASSIGN, span, 0, 0.0, false, text)
+        },
+        .None => (),
     }
 }
 
@@ -522,6 +588,12 @@ priv fn compile_compound_ident(
     load_ident(mut e, locals, name, span)
     compile_expr(mut e, value, mut locals, analysis, path, function)?
     emit_binary_op(mut e, base_assign_op(op), span, path, function)?
+    let target_type: Option<str> = if locals_index(locals, name) is .Some(_) {
+        local_type_lookup(analysis, function, name)
+    } else {
+        field_type_lookup(analysis, name)
+    }
+    emit_convert_assign(mut e, target_type, span)
     store_ident(mut e, locals, name, span)
 }
 
@@ -544,6 +616,14 @@ priv fn compile_compound_member(
     emit(mut e, OP_GET_MEMBER, span, 0, 0.0, false, property)
     compile_expr(mut e, value, mut locals, analysis, path, function)?
     emit_binary_op(mut e, base_assign_op(op), span, path, function)?
+    match object {
+        .SelfRef { .. } => emit_convert_assign(
+            mut e,
+            field_type_lookup(analysis, property),
+            span,
+        ),
+        _ => (),
+    }
     let result_slot: u64 = allocate_temp(mut e, mut locals, "res")
     emit(mut e, OP_STORE_LOCAL, span, result_slot.to_i64(), 0.0, false, "")
     emit(mut e, OP_LOAD_LOCAL, span, obj_slot.to_i64(), 0.0, false, "")
@@ -737,11 +817,24 @@ priv fn compile_stmt(
     function: str,
 ) fails { ScriptError } {
     match stmt {
-        .VarDecl { name, init, span, .. } => {
+        .VarDecl { name, type_name, init, inferred, span, .. } => {
+            let decl_type: Option<str> = if inferred {
+                local_type_lookup(analysis, function, name)
+            } else {
+                type_name.clone()
+            }
             match init {
                 .Some(expr) => compile_expr(mut e, expr, mut locals, analysis, path, function)?,
-                .None => emit(mut e, OP_PUSH_NULL, span, 0, 0.0, false, ""),
+                .None => match decl_type {
+                    .Some(t) => if t.len() > 0u64 {
+                        emit(mut e, OP_PUSH_DEFAULT, span, 0, 0.0, false, t)
+                    } else {
+                        emit(mut e, OP_PUSH_NULL, span, 0, 0.0, false, "")
+                    },
+                    .None => emit(mut e, OP_PUSH_NULL, span, 0, 0.0, false, ""),
+                },
             }
+            emit_convert_assign(mut e, decl_type, span)
             let slot: u64 = locals.len()
             locals.push(name.clone())
             note_locals(mut e, locals)
@@ -751,13 +844,30 @@ priv fn compile_stmt(
             if op == "=" {
                 match target {
                     .Ident { name, span: target_span } => {
+                        let ident_name: str = name.clone()
                         compile_expr(mut e, value, mut locals, analysis, path, function)?
-                        store_ident(mut e, locals, name, target_span)
+                        let target_type: Option<str> = target_type_lookup(
+                            analysis,
+                            locals,
+                            target,
+                            function,
+                        )
+                        emit_convert_assign(mut e, target_type, target_span)
+                        store_ident(mut e, locals, ident_name, target_span)
                     },
                     .Member { object, property, .. } => {
+                        let member_name: str = property.clone()
                         compile_expr(mut e, object.view(), mut locals, analysis, path, function)?
                         compile_expr(mut e, value, mut locals, analysis, path, function)?
-                        emit(mut e, OP_SET_MEMBER, span, 0, 0.0, false, property)
+                        match object.view() {
+                            .SelfRef { .. } => emit_convert_assign(
+                                mut e,
+                                field_type_lookup(analysis, member_name),
+                                span,
+                            ),
+                            _ => (),
+                        }
+                        emit(mut e, OP_SET_MEMBER, span, 0, 0.0, false, member_name)
                     },
                     .Index { object, index, .. } => {
                         compile_expr(mut e, object.view(), mut locals, analysis, path, function)?
@@ -776,29 +886,35 @@ priv fn compile_stmt(
                 }
             } else {
                 match target {
-                    .Ident { name, .. } => compile_compound_ident(
-                        mut e,
-                        name,
-                        op,
-                        value,
-                        mut locals,
-                        analysis,
-                        span,
-                        path,
-                        function,
-                    )?,
-                    .Member { object, property, .. } => compile_compound_member(
-                        mut e,
-                        object.view(),
-                        property,
-                        op,
-                        value,
-                        mut locals,
-                        analysis,
-                        span,
-                        path,
-                        function,
-                    )?,
+                    .Ident { name, .. } => {
+                        let ident_name: str = name.clone()
+                        compile_compound_ident(
+                            mut e,
+                            ident_name,
+                            op,
+                            value,
+                            mut locals,
+                            analysis,
+                            span,
+                            path,
+                            function,
+                        )?
+                    },
+                    .Member { object, property, .. } => {
+                        let member_name: str = property.clone()
+                        compile_compound_member(
+                            mut e,
+                            object.view(),
+                            member_name,
+                            op,
+                            value,
+                            mut locals,
+                            analysis,
+                            span,
+                            path,
+                            function,
+                        )?
+                    },
                     .Index { object, index, .. } => compile_compound_index(
                         mut e,
                         object.view(),
@@ -1077,8 +1193,16 @@ priv fn compile_module(
         field_names.push(field.name.clone())
         match field.init {
             .Some(expr) => compile_expr(mut init_emitter, expr, mut no_locals, analysis, path, "")?,
-            .None => emit(mut init_emitter, OP_PUSH_NULL, field.span, 0, 0.0, false, ""),
+            .None => match field.type_name {
+                .Some(t) => if t.len() > 0u64 {
+                    emit(mut init_emitter, OP_PUSH_DEFAULT, field.span, 0, 0.0, false, t)
+                } else {
+                    emit(mut init_emitter, OP_PUSH_NULL, field.span, 0, 0.0, false, "")
+                },
+                .None => emit(mut init_emitter, OP_PUSH_NULL, field.span, 0, 0.0, false, ""),
+            },
         }
+        emit_convert_assign(mut init_emitter, field.type_name, field.span)
         emit(mut init_emitter, OP_STORE_FIELD, field.span, 0, 0.0, false, field.name)
     }
     for constant in ast.constants {
@@ -1092,6 +1216,11 @@ priv fn compile_module(
                 path,
                 "",
             )?
+            emit_convert_assign(
+                mut init_emitter,
+                constant.type_name,
+                constant.span,
+            )
             emit(
                 mut init_emitter,
                 OP_STORE_FIELD,
@@ -1148,8 +1277,58 @@ priv fn compile_module(
     }
     let functions: Vec<CompiledFunction> = Vec.new()
     for func in ast.functions {
-        let emitter: Emitter = Emitter { code: Vec.new(), max_locals: func.params.len() }
-        let locals: Vec<str> = func.params.clone()
+        let param_names: Vec<str> = Vec.new()
+        let param_types: Vec<str> = Vec.new()
+        let required_params: u64 = 0u64
+        let variadic: bool = false
+        for param in func.params {
+            param_names.push(param.name.clone())
+            match param.type_name {
+                .Some(pt) => param_types.push(pt.clone()),
+                .None => param_types.push(if param.variadic {
+                    "Array"
+                } else {
+                    ""
+                }),
+            }
+            if param.variadic {
+                variadic = true
+            } else if param.default.is_none() {
+                required_params += 1u64
+            }
+        }
+        let argc_slot: u64 = param_names.len()
+        let locals: Vec<str> = param_names.clone()
+        locals.push("$$argc")
+        let emitter: Emitter = Emitter { code: Vec.new(), max_locals: param_names.len() + 1u64 }
+        let pi: u64 = 0u64
+        while pi < func.params.len() {
+            match func.params[pi].default {
+                .Some(expr) => {
+                    emit(mut emitter, OP_LOAD_LOCAL, func.params[pi].span, argc_slot.to_i64(), 0.0, false, "")
+                    emit(mut emitter, OP_PUSH_INT, func.params[pi].span, pi.to_i64(), 0.0, false, "")
+                    emit(mut emitter, OP_LE, func.params[pi].span, 0, 0.0, false, "")
+                    let skip: u64 = emit_jump(
+                        mut emitter,
+                        OP_JUMP_IF_FALSE,
+                        func.params[pi].span,
+                    )
+                    compile_expr(mut emitter, expr, mut locals, analysis, path, func.name)?
+                    match func.params[pi].type_name {
+                        .Some(pt) => emit_convert_assign(
+                            mut emitter,
+                            .Some(pt.clone()),
+                            func.params[pi].span,
+                        ),
+                        .None => (),
+                    }
+                    emit(mut emitter, OP_STORE_LOCAL, func.params[pi].span, pi.to_i64(), 0.0, false, "")
+                    patch_jump(mut emitter, skip, emitter.code.len())
+                },
+                .None => (),
+            }
+            pi += 1u64
+        }
         let loops: Vec<LoopCtx> = Vec.new()
         for stmt in func.body {
             compile_stmt(
@@ -1165,9 +1344,17 @@ priv fn compile_module(
         emit(mut emitter, OP_PUSH_NULL, func.span, 0, 0.0, false, "")
         emit(mut emitter, OP_RETURN, func.span, 0, 0.0, false, "")
         note_locals(mut emitter, locals)
+        let return_type: str = match func.return_type {
+            .Some(rt) => rt.clone(),
+            .None => "",
+        }
         functions.push(CompiledFunction {
             name: func.name.clone(),
-            params: func.params.clone(),
+            params: param_names,
+            param_types,
+            required_params,
+            variadic,
+            return_type,
             local_count: emitter.max_locals,
             code: emitter.code,
             span: func.span,
