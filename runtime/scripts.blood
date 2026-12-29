@@ -40,6 +40,8 @@ pub struct ScriptRuntime {
     pub attaching: Vec<u64>,
     pub input_singleton: u64,
     pub input_map_singleton: u64,
+    pub audio_server_singleton: u64,
+    pub display_server_singleton: u64,
 }
 
 pub fn ScriptRuntime.new() -> ScriptRuntime {
@@ -57,6 +59,8 @@ pub fn ScriptRuntime.new() -> ScriptRuntime {
         attaching: Vec.new(),
         input_singleton: 0u64,
         input_map_singleton: 0u64,
+        audio_server_singleton: 0u64,
+        display_server_singleton: 0u64,
     }
 }
 
@@ -79,6 +83,28 @@ priv fn script_global_singleton(
             state.scripts.input_map_singleton = state.native.store.object_new("InputMap", false)
         }
         return .Some(bloodot.core.Variant.from_object(state.scripts.input_map_singleton))
+    }
+    if name == "AudioServer" {
+        if state.scripts.audio_server_singleton == 0u64
+            || !state.native.store.object_is_valid(state.scripts.audio_server_singleton)
+        {
+            state.scripts.audio_server_singleton = state.native.store.object_new(
+                "AudioServer",
+                false,
+            )
+        }
+        return .Some(bloodot.core.Variant.from_object(state.scripts.audio_server_singleton))
+    }
+    if name == "DisplayServer" {
+        if state.scripts.display_server_singleton == 0u64
+            || !state.native.store.object_is_valid(state.scripts.display_server_singleton)
+        {
+            state.scripts.display_server_singleton = state.native.store.object_new(
+                "DisplayServer",
+                false,
+            )
+        }
+        return .Some(bloodot.core.Variant.from_object(state.scripts.display_server_singleton))
     }
     .None
 }
@@ -178,6 +204,10 @@ impl bloodot.scripting.ScriptHost for Execution {
             return invoke_object_method(mut host, id, method.clone(), args, load_miss)?
         }
         match script_object_method_dispatch(mut host, id, method.clone(), args.clone(), load_miss)? {
+            .Some(value) => return value,
+            .None => (),
+        }
+        match packed_scene_method(mut host, id, method.clone(), args.clone(), load_miss)? {
             .Some(value) => return value,
             .None => (),
         }
@@ -329,6 +359,14 @@ impl bloodot.scripting.ScriptHost for Execution {
             || bloodot.core.classdb_is_a(base_class, "RefCounted")
         let id: u64 = host.native.store.object_new(base_class, refcounted)
         bloodot.core.Variant.from_object(id)
+    }
+
+    fn construct_native_object(
+        mut host: Self,
+        class_name: str,
+        args: Vec<bloodot.core.Variant>,
+    ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+        bloodot.binding.construct_native_object(mut host.native, class_name, args)?
     }
 
     fn make_array_typed(
@@ -2469,7 +2507,11 @@ priv fn native_method_values(
     class_name: str,
 ) -> Vec<bloodot.core.Variant> {
     let out: Vec<bloodot.core.Variant> = Vec.new()
-    for cls_name in native_class_chain(class_name) {
+    let chain: Vec<str> = native_class_chain(class_name)
+    let chain_index: u64 = chain.len()
+    while chain_index > 0u64 {
+        chain_index -= 1u64
+        let cls_name: str = chain[chain_index].clone()
         let class_opt: Option<bloodot.core.ClassDBClass> = bloodot.core.classdb_class(cls_name)
         let .Some(db) = class_opt else {
             continue
@@ -2530,6 +2572,35 @@ priv fn native_property_values(
             spec.name.clone(),
             surface_kind_type_id(spec.kind),
             "",
+            6i64,
+            0i64,
+            "",
+        ))
+    }
+    if out.len() == 0u64 && class_name == "SceneTree" {
+        out.push(script_property_dict_typed(
+            mut store,
+            "paused",
+            1i64,
+            "",
+            6i64,
+            0i64,
+            "",
+        ))
+        out.push(script_property_dict_typed(
+            mut store,
+            "current_scene",
+            24i64,
+            "Node",
+            6i64,
+            0i64,
+            "",
+        ))
+        out.push(script_property_dict_typed(
+            mut store,
+            "root",
+            24i64,
+            "Window",
             6i64,
             0i64,
             "",
@@ -5118,4 +5189,305 @@ pub fn load_script_resource_handle(
         state.project_path,
         path,
     )?
+}
+
+priv fn remapped_node_id(map: view Vec<(u64, u64)>, old_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < map.len() {
+        if map[i].0 == old_id {
+            return .Some(map[i].1)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn renumber_scene_subtree(
+    mut state: Execution,
+    node: view bloodot.scene.Node,
+    mut map: Vec<(u64, u64)>,
+) -> bloodot.scene.Node {
+    let fresh_id: u64 = state.native.tree.alloc_node_id()
+    map.push((node.id, fresh_id))
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    updated.id = fresh_id
+    let children: Vec<bloodot.scene.Node> = Vec.new()
+    for child in node.children {
+        children.push(renumber_scene_subtree(mut state, child, mut map))
+    }
+    updated.children = children
+    updated
+}
+
+priv fn remap_scene_subtree_refs(
+    mut node: bloodot.scene.Node,
+    map: view Vec<(u64, u64)>,
+) {
+    match node.owner {
+        .Some(old_owner) => match remapped_node_id(map, old_owner) {
+            .Some(new_owner) => {
+                node.owner = .Some(new_owner)
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let child_count: u64 = node.children.len()
+    let i: u64 = 0u64
+    while i < child_count {
+        let mut_child: bloodot.scene.Node = node.children[i].clone()
+        remap_scene_subtree_refs(mut mut_child, map)
+        node.children[i] = mut_child
+        i += 1u64
+    }
+    let conn_count: u64 = node.connections.len()
+    let j: u64 = 0u64
+    while j < conn_count {
+        let mut_conn: bloodot.scene.NodeConnection = node.connections[j].clone()
+        match remapped_node_id(map, mut_conn.target_id) {
+            .Some(new_target) => {
+                mut_conn.target_id = new_target
+            },
+            .None => (),
+        }
+        node.connections[j] = mut_conn
+        j += 1u64
+    }
+}
+
+priv fn attach_detached_scene_connections(
+    mut state: Execution,
+    root: view bloodot.scene.Node,
+) fails { bloodot.core.Fault } {
+    for node_id in bloodot.binding.subtree_ids_of(root) {
+        let .Some(node) = bloodot.binding.find_node_anywhere(state.native, node_id) else {
+            continue
+        }
+        let connections: Vec<bloodot.scene.NodeConnection> = node.connections.clone()
+        if connections.len() == 0u64 {
+            continue
+        }
+        let .Some(source_handle) = bloodot.binding.ensure_node_signal_handle(
+            mut state.native,
+            node_id,
+        ) else {
+            continue
+        }
+        for conn in connections {
+            let .Some(target_handle) = bloodot.binding.ensure_node_signal_handle(
+                mut state.native,
+                conn.target_id,
+            ) else {
+                continue
+            }
+            let method_name: bloodot.core.StringName = state.native.store.intern_name(
+                bloodot.core.GodotString.from_str(conn.method),
+            )
+            let base_id: u64 = state.native.store.callable_new_id(target_handle, method_name)
+            let bound_id: u64 = if conn.binds.len() > 0u64 {
+                match state.native.store.callable_bind(base_id, conn.binds) {
+                    .Some(.Callable { id }) => id,
+                    _ => base_id,
+                }
+            } else {
+                base_id
+            }
+            let final_id: u64 = if conn.unbinds > 0u64 {
+                match state.native.store.callable_unbind(bound_id, conn.unbinds) {
+                    .Some(.Callable { id }) => id,
+                    _ => bound_id,
+                }
+            } else {
+                bound_id
+            }
+            let code: i64 = state.native.store.object_connect(
+                source_handle,
+                conn.signal.clone(),
+                final_id,
+                conn.flags,
+            )
+            if code != 0i64 {
+                fail bloodot.core.Fault.new(
+                    "scene.connection_invalid",
+                    "connection '${conn.signal}' could not be attached on instantiated scene",
+                    .Project,
+                )
+            }
+        }
+    }
+}
+
+priv fn instantiate_packed_scene_node(
+    mut state: Execution,
+    scene_id: u64,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let path: str = bloodot.scene.resource_path_text(state.native.store, scene_id)
+    if path.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "PackedScene has no scene data",
+            .Project,
+        )
+    }
+    let initial_outcome: Result<Option<bloodot.scene.Node>, bloodot.core.Fault> = try {
+        .Ok(state.loader.instantiate_scene_template(
+            mut state.native.store,
+            path.clone(),
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    let initial: bloodot.scene.Node = match initial_outcome {
+        .Ok(.Some(node)) => node,
+        .Ok(.None) => fail bloodot.core.Fault.new(
+            "scene.malformed",
+            "scene template '$path' is not registered",
+            .Project,
+        ),
+        .Err(fault) => fail fault,
+    }
+    let mut_map: Vec<(u64, u64)> = Vec.new()
+    let root: bloodot.scene.Node = renumber_scene_subtree(mut state, initial, mut mut_map)
+    remap_scene_subtree_refs(mut root, mut_map)
+    bloodot.binding.store_detached_root(mut state.native, root)
+    let ids: Vec<u64> = bloodot.binding.subtree_ids_of(root)
+    for node_id in ids.clone() {
+        let .Some(node) = bloodot.binding.find_node_anywhere(state.native, node_id) else {
+            continue
+        }
+        let .Some(script_path) = node.script_path.clone() else {
+            continue
+        }
+        let handle_variant: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
+            mut state.native,
+            node_id,
+        )?
+        let .Object { id: object_id } = handle_variant else {
+            continue
+        }
+        let script_handle: u64 = load_miss(mut state, script_path, "")
+        if script_handle == 0u64 || !state.native.store.object_is_valid(script_handle) {
+            fail bloodot.core.Fault.new(
+                "script.instantiate_failed",
+                "script '$script_path' could not be loaded",
+                .Project,
+            )
+        }
+        script_attach_object(
+            mut state,
+            object_id,
+            .Some(bloodot.core.Variant.from_object(script_handle)),
+            load_miss,
+        )?
+    }
+    for node_id in ids {
+        let .Some(node) = bloodot.binding.find_node_anywhere(state.native, node_id) else {
+            continue
+        }
+        if node.runtime_properties.len() == 0u64 {
+            continue
+        }
+        validate_scene_runtime_properties(mut state, node)?
+        let handle_variant: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
+            mut state.native,
+            node_id,
+        )?
+        let .Object { id: object_id } = handle_variant else {
+            continue
+        }
+        let meta_opt: Option<bloodot.scripting.ClassMeta> = script_object_meta(
+            state.native.store,
+            object_id,
+        )
+        for prop in node.runtime_properties.clone() {
+            let script_prop_opt: Option<bloodot.scripting.PropertyMeta> = match meta_opt.clone() {
+                .Some(meta) => script_meta_property(meta, prop.name.clone()),
+                .None => .None,
+            }
+            match script_prop_opt {
+                .Some(_) => {
+                    let _ = script_object_set_property(
+                        mut state,
+                        object_id,
+                        prop.name.clone(),
+                        prop.value.clone(),
+                    )?
+                },
+                .None => {
+                    let normalized: bloodot.core.Variant = match prop.name == "bus"
+                        && bloodot.core.surface_class_inherits(node.class.clone(), "AudioStreamPlayer")
+                    {
+                        true => match prop.value {
+                            .StringName { value: name_id } => bloodot.core.Variant.from_string(
+                                state.native.store.string_name_text(name_id),
+                            ),
+                            _ => prop.value.clone(),
+                        },
+                        false => prop.value.clone(),
+                    }
+                    let .Some(fresh) = bloodot.binding.find_node_anywhere(
+                        state.native,
+                        node_id,
+                    ) else {
+                        continue
+                    }
+                    let _ = bloodot.binding.node_set_property_for_node(
+                        mut state.native,
+                        .None,
+                        fresh,
+                        prop.name.clone(),
+                        normalized,
+                    )?
+                },
+            }
+        }
+    }
+    validate_scene_connections(state, root)?
+    attach_detached_scene_connections(mut state, root)?
+    bloodot.binding.node_object_variant_by_id(mut state.native, root.id)?
+}
+
+/// Dispatches PackedScene-specific methods that require runtime loader and script state.
+pub fn packed_scene_method(
+    mut state: Execution,
+    target_id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let class_opt: Option<str> = state.native.store.object_class_name(target_id)
+    let .Some(class_name) = class_opt else {
+        return .None
+    }
+    if class_name != "PackedScene" {
+        return .None
+    }
+    if method == "can_instantiate" {
+        bloodot.binding.ensure_no_args(args, "PackedScene.can_instantiate")?
+        let path: str = bloodot.scene.resource_path_text(state.native.store, target_id)
+        let available: bool = path.len() > 0u64
+            && state.loader.scene_template_for_path(path) is .Some(_)
+        return .Some(bloodot.core.Variant.from_bool(available))
+    }
+    if method == "instantiate" {
+        if args.len() > 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "PackedScene.instantiate accepts at most one argument",
+                .Cli,
+            )
+        }
+        if args.len() == 1u64 {
+            let _edit_state: i64 = bloodot.binding.numeric_i64_arg(
+                args,
+                0u64,
+                "PackedScene.instantiate",
+            )?
+        }
+        return .Some(instantiate_packed_scene_node(mut state, target_id, load_miss)?)
+    }
+    .None
 }
