@@ -132,6 +132,9 @@ priv struct Execution {
     captures: Vec<PendingCapture>,
     capture_names: Map<str, u64>,
     audio_capture: bloodot.presentation.AudioBuffer,
+    audio_buses: bloodot.presentation.AudioBusGraph,
+    last_audio_block: Vec<f32>,
+    audio_sink_enabled: bool,
     window_objects: Vec<WindowObject>,
     display_server: bloodot.presentation.DisplayServerState,
     current_camera: Option<u64>,
@@ -912,8 +915,15 @@ priv fn node_property_variant(
             )
         }
         if property == "bus" {
+            let bus_text: str = match bloodot.presentation.AudioBusGraph.find_index(
+                state.audio_buses,
+                node.audio_bus.clone(),
+            ) {
+                .Some(_) => node.audio_bus.clone(),
+                .None => "Master",
+            }
             let bus_name: bloodot.core.StringName = state.store.intern_name(
-                bloodot.core.GodotString.from_str("Master"),
+                bloodot.core.GodotString.from_str(bus_text),
             )
             return bloodot.core.Variant.from_string_name(bus_name)
         }
@@ -2455,6 +2465,7 @@ priv fn mix_audio_player(
     output_rate: u32,
     chunks_this_frame: u64,
     mut out: Vec<f32>,
+    out_offset: u64,
 ) fails { bloodot.core.Fault } {
     if node.audio_stream_paused {
         return
@@ -2650,7 +2661,7 @@ priv fn mix_audio_player(
     let _ = install_node_update(mut state, updated)
     let j: u64 = 0u64
     while j < budget * 2u64 {
-        out[j] = out[j] + block[j]
+        out[out_offset + j] = out[out_offset + j] + block[j]
         j += 1u64
     }
 }
@@ -2705,6 +2716,408 @@ priv fn audio_advance_prefetch(
 }
 
 
+priv fn load_default_audio_bus_layout(
+    mut state: Execution,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let layout_path: str = state.settings.audio_default_bus_layout.clone()
+    if layout_path.len() == 0u64 {
+        return
+    }
+    let .Some(relative) = bloodot.formats.res_file_path(layout_path) else {
+        return
+    }
+    let .Some(full_path) = contained_project_path(state.project_path, relative) else {
+        return
+    }
+    let exists: bool = try {
+        std.sys.Fs.exists(full_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return
+    }
+    let handle: u64 = state.loader.load_resource(
+        mut state.store,
+        state.project_path,
+        layout_path,
+    )?
+    let class_name: str = match state.store.object_class_name(handle) {
+        .Some(name) => name,
+        .None => fail bloodot.core.Fault.new(
+            "resource.type_mismatch",
+            "default bus layout resource '$layout_path' is not a valid resource",
+            .Project,
+        ),
+    }
+    if class_name != "AudioBusLayout" {
+        fail bloodot.core.Fault.new(
+            "resource.type_mismatch",
+            "default bus layout resource '$layout_path' has class '$class_name', expected 'AudioBusLayout'",
+            .Project,
+        )
+    }
+    state.audio_buses = bloodot.scene.audio_bus_layout_to_graph(mut state.store, handle)
+}
+
+priv fn audio_server_property_value(
+    mut state: Execution,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if property == "bus_count" {
+        return bloodot.core.Variant.from_int(
+            bloodot.presentation.AudioBusGraph.bus_count(state.audio_buses).to_i64(),
+        )
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.property_unsupported",
+        "property '$property' is not supported on AudioServer",
+        .Unsupported,
+    )
+}
+
+priv fn audio_server_set_property_value(
+    mut state: Execution,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if property == "bus_count" {
+        let count: i64 = numeric_i64_arg([value.clone()], 0u64, "AudioServer.bus_count")?
+        if count >= 1i64 && count < 256i64 {
+            let _ = bloodot.presentation.AudioBusGraph.set_bus_count(
+                mut state.audio_buses,
+                count.to_u64(),
+            )
+        }
+        return bloodot.core.Variant.from_int(
+            bloodot.presentation.AudioBusGraph.bus_count(state.audio_buses).to_i64(),
+        )
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.property_unsupported",
+        "property '$property' is not supported on AudioServer",
+        .Unsupported,
+    )
+}
+
+priv fn audio_bus_bool_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bool fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .Bool { value: flag } => flag,
+        .Int { value: number } => number != 0i64,
+        .Float { value: number } => number != 0.0f64,
+        .Null | .String { .. } | .StringName { .. } | .NodePath { .. }
+            | .Vector2 { .. } | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+            | .Vector4 { .. } | .Vector4i { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what argument ${index} must be a bool",
+                .Cli,
+            ),
+    }
+}
+
+priv fn audio_bus_valid_index(state: view Execution, index: i64) -> bool {
+    index >= 0i64
+        && index.to_u64() < bloodot.presentation.AudioBusGraph.bus_count(state.audio_buses)
+}
+
+priv fn audio_server_method(
+    mut state: Execution,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_bus_count" {
+        ensure_no_args(args, "AudioServer.get_bus_count")?
+        return bloodot.core.Variant.from_int(
+            bloodot.presentation.AudioBusGraph.bus_count(state.audio_buses).to_i64(),
+        )
+    }
+    if method == "get_bus_index" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.get_bus_index requires one argument", .Cli)
+        }
+        let name: str = node_string_arg(mut state, args, 0u64, "AudioServer.get_bus_index")?
+        return match bloodot.presentation.AudioBusGraph.find_index(state.audio_buses, name) {
+            .Some(index) => bloodot.core.Variant.from_int(index.to_i64()),
+            .None => bloodot.core.Variant.from_int(-1i64),
+        }
+    }
+    if method == "get_bus_name" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.get_bus_name requires one argument", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.get_bus_name")?
+        let name: str = if audio_bus_valid_index(state, index) {
+            bloodot.presentation.AudioBusGraph.bus_name(state.audio_buses, index.to_u64())
+        } else {
+            ""
+        }
+        return bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(name))
+    }
+    if method == "get_bus_send" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.get_bus_send requires one argument", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.get_bus_send")?
+        let send: str = if audio_bus_valid_index(state, index) {
+            bloodot.presentation.AudioBusGraph.bus_send(state.audio_buses, index.to_u64())
+        } else {
+            ""
+        }
+        let interned: bloodot.core.StringName = state.store.intern_name(
+            bloodot.core.GodotString.from_str(send),
+        )
+        return bloodot.core.Variant.from_string_name(interned)
+    }
+    if method == "set_bus_name" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.set_bus_name requires two arguments", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.set_bus_name")?
+        let name: str = node_string_arg(mut state, args, 1u64, "AudioServer.set_bus_name")?
+        if audio_bus_valid_index(state, index) {
+            let _ = bloodot.presentation.AudioBusGraph.set_bus_name(
+                mut state.audio_buses,
+                index.to_u64(),
+                name,
+            )
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "set_bus_count" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.set_bus_count requires one argument", .Cli)
+        }
+        let count: i64 = numeric_i64_arg(args, 0u64, "AudioServer.set_bus_count")?
+        if count >= 1i64 && count < 256i64 {
+            let _ = bloodot.presentation.AudioBusGraph.set_bus_count(
+                mut state.audio_buses,
+                count.to_u64(),
+            )
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "set_bus_send" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.set_bus_send requires two arguments", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.set_bus_send")?
+        let send: str = node_string_arg(mut state, args, 1u64, "AudioServer.set_bus_send")?
+        if audio_bus_valid_index(state, index) {
+            let _ = bloodot.presentation.AudioBusGraph.set_bus_send(
+                mut state.audio_buses,
+                index.to_u64(),
+                send,
+            )
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_bus_volume_db" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.get_bus_volume_db requires one argument", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.get_bus_volume_db")?
+        let db: f32 = if audio_bus_valid_index(state, index) {
+            bloodot.presentation.AudioBusGraph.bus_volume_db(state.audio_buses, index.to_u64())
+        } else {
+            0.0f32
+        }
+        return bloodot.core.Variant.from_float(db.to_f64())
+    }
+    if method == "set_bus_volume_db" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.set_bus_volume_db requires two arguments", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.set_bus_volume_db")?
+        let db: f64 = numeric_f64_arg(args, 1u64, "AudioServer.set_bus_volume_db")?
+        if audio_bus_valid_index(state, index) {
+            let _ = bloodot.presentation.AudioBusGraph.set_bus_volume_db(
+                mut state.audio_buses,
+                index.to_u64(),
+                db.to_f32(),
+            )
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_bus_volume_linear" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.get_bus_volume_linear requires one argument", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.get_bus_volume_linear")?
+        let db: f32 = if audio_bus_valid_index(state, index) {
+            bloodot.presentation.AudioBusGraph.bus_volume_db(state.audio_buses, index.to_u64())
+        } else {
+            0.0f32
+        }
+        return bloodot.core.Variant.from_float(
+            bloodot.presentation.audio_db_to_linear_f32(db).to_f64(),
+        )
+    }
+    if method == "set_bus_volume_linear" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.set_bus_volume_linear requires two arguments", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.set_bus_volume_linear")?
+        let linear: f64 = numeric_f64_arg(args, 1u64, "AudioServer.set_bus_volume_linear")?
+        if audio_bus_valid_index(state, index) {
+            let _ = bloodot.presentation.AudioBusGraph.set_bus_volume_linear(
+                mut state.audio_buses,
+                index.to_u64(),
+                linear.to_f32(),
+            )
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "set_bus_mute" || method == "set_bus_solo" || method == "set_bus_bypass_effects" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.${method} requires two arguments", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.${method}")?
+        let enable: bool = audio_bus_bool_arg(args, 1u64, "AudioServer.${method}")?
+        if audio_bus_valid_index(state, index) {
+            if method == "set_bus_mute" {
+                let _ = bloodot.presentation.AudioBusGraph.set_bus_mute(
+                    mut state.audio_buses,
+                    index.to_u64(),
+                    enable,
+                )
+            } else if method == "set_bus_solo" {
+                let _ = bloodot.presentation.AudioBusGraph.set_bus_solo(
+                    mut state.audio_buses,
+                    index.to_u64(),
+                    enable,
+                )
+            } else {
+                let _ = bloodot.presentation.AudioBusGraph.set_bus_bypass_fx(
+                    mut state.audio_buses,
+                    index.to_u64(),
+                    enable,
+                )
+            }
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "is_bus_mute" || method == "is_bus_solo" || method == "is_bus_bypassing_effects" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.${method} requires one argument", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.${method}")?
+        let result: bool = if audio_bus_valid_index(state, index) {
+            if method == "is_bus_mute" {
+                bloodot.presentation.AudioBusGraph.bus_mute(state.audio_buses, index.to_u64())
+            } else if method == "is_bus_solo" {
+                bloodot.presentation.AudioBusGraph.bus_solo(state.audio_buses, index.to_u64())
+            } else {
+                bloodot.presentation.AudioBusGraph.bus_bypass_fx(state.audio_buses, index.to_u64())
+            }
+        } else {
+            false
+        }
+        return bloodot.core.Variant.from_bool(result)
+    }
+    if method == "add_bus" {
+        if args.len() > 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.add_bus accepts at most one argument", .Cli)
+        }
+        let at_position: i64 = if args.len() == 1u64 {
+            numeric_i64_arg(args, 0u64, "AudioServer.add_bus")?
+        } else {
+            -1i64
+        }
+        let _ = bloodot.presentation.AudioBusGraph.add_bus_at(mut state.audio_buses, at_position)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "remove_bus" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.remove_bus requires one argument", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.remove_bus")?
+        if audio_bus_valid_index(state, index) && index > 0i64 {
+            let _ = bloodot.presentation.AudioBusGraph.remove_bus(
+                mut state.audio_buses,
+                index.to_u64(),
+            )
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "move_bus" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.move_bus requires two arguments", .Cli)
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "AudioServer.move_bus")?
+        let to_index: i64 = numeric_i64_arg(args, 1u64, "AudioServer.move_bus")?
+        if index >= 1i64 && audio_bus_valid_index(state, index) {
+            let _ = bloodot.presentation.AudioBusGraph.move_bus(
+                mut state.audio_buses,
+                index.to_u64(),
+                to_index,
+            )
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "set_bus_layout" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "AudioServer.set_bus_layout requires one argument", .Cli)
+        }
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, "AudioServer.set_bus_layout")?
+        match value {
+            .Null => (),
+            .Object { id } => {
+                if state.store.object_class_name(id) != .Some("AudioBusLayout") {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "AudioServer.set_bus_layout requires an AudioBusLayout resource",
+                        .Cli,
+                    )
+                }
+                let graph = bloodot.scene.audio_bus_layout_to_graph(mut state.store, id)
+                state.audio_buses = graph
+            },
+            .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+                | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+                | .Color { .. } | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                | .PackedVector4Array { .. } | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "AudioServer.set_bus_layout requires an AudioBusLayout resource",
+                    .Cli,
+                ),
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "generate_bus_layout" {
+        ensure_no_args(args, "AudioServer.generate_bus_layout")?
+        let .Some(id) = bloodot.scene.resource_create(mut state.store, "AudioBusLayout") else {
+            fail bloodot.core.Fault.new(
+                "scenario.class_unsupported",
+                "class 'AudioBusLayout' is not supported",
+                .Unsupported,
+            )
+        }
+        bloodot.scene.audio_bus_layout_write_graph(mut state.store, id, state.audio_buses)
+        return bloodot.core.Variant.from_object(id)
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on AudioServer",
+        .Unsupported,
+    )
+}
+
 priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
     let budget: u64 = bloodot.presentation.audio_frame_budget(
         state.settings.audio_mix_rate,
@@ -2719,10 +3132,12 @@ priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
     let chunks_before: u64 = (total_before + 511u64) / 512u64
     let chunks_after: u64 = (total_after + 511u64) / 512u64
     let chunks_this_frame: u64 = chunks_after - chunks_before
-    let out: Vec<f32> = Vec.with_capacity(budget * 2u64)
+    let bus_count: u64 = bloodot.presentation.AudioBusGraph.bus_count(state.audio_buses)
+    let block: u64 = budget * 2u64
+    let bus_inputs: Vec<f32> = Vec.with_capacity(bus_count * block)
     let z: u64 = 0u64
-    while z < budget * 2u64 {
-        out.push(0.0f32)
+    while z < bus_count * block {
+        bus_inputs.push(0.0f32)
         z += 1u64
     }
     let ids: Vec<u64> = state.tree.node_ids_preorder()
@@ -2739,20 +3154,31 @@ priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
         if !node_can_process(state, id) {
             continue
         }
+        let bus_index: u64 = bloodot.presentation.AudioBusGraph.player_bus_index(
+            state.audio_buses,
+            node.audio_bus,
+        )
         mix_audio_player(
             mut state,
             node,
             budget,
             output_rate,
             chunks_this_frame,
-            mut out,
+            mut bus_inputs,
+            bus_index * block,
         )?
     }
+    let out: Vec<f32> = bloodot.presentation.audio_mix_bus_graph(
+        state.audio_buses,
+        bus_inputs.view_of(),
+        budget,
+    )
     let s: u64 = 0u64
-    while s < budget * 2u64 {
+    while s < out.len() {
         state.audio_capture.samples.push(out[s])
         s += 1u64
     }
+    state.last_audio_block = out
 }
 
 priv fn rollback_captures(written: [str]) needs { std.sys.Fs, std.sys.Stdio } {
@@ -3013,6 +3439,8 @@ priv fn exec_get_property(
                         window_property_value(state, id, property)?
                     } else if state.store.object_class_name(id) == .Some("DisplayServer") {
                         display_property_value(state, property)?
+                    } else if state.store.object_class_name(id) == .Some("AudioServer") {
+                        audio_server_property_value(mut state, property)?
                     } else {
                         read_resource_property(mut state.store, id, property)?
                     }
@@ -3136,6 +3564,15 @@ priv fn exec_set_property(
             } else if state.store.object_class_name(target_id) == .Some("DisplayServer") {
                 let evaluated: bloodot.core.Variant = eval_expr(expr, mut state)?
                 let written: bloodot.core.Variant = display_set_property_value(
+                    mut state,
+                    property,
+                    evaluated,
+                )?
+                state.trace.push(property_written_event(display, property, written, state.store))
+                state.trace.push("\n")
+            } else if state.store.object_class_name(target_id) == .Some("AudioServer") {
+                let evaluated: bloodot.core.Variant = eval_expr(expr, mut state)?
+                let written: bloodot.core.Variant = audio_server_set_property_value(
                     mut state,
                     property,
                     evaluated,
@@ -7534,6 +7971,9 @@ priv fn reflection_get_property(
     if class_name == "DisplayServer" {
         return display_property_value(state, property)?
     }
+    if class_name == "AudioServer" {
+        return audio_server_property_value(mut state, property)?
+    }
     if !bloodot.scene.resource_is_supported_class(class_name) {
         fail bloodot.core.Fault.new(
             "scenario.property_unsupported",
@@ -7598,6 +8038,10 @@ priv fn reflection_set_property(
     }
     if class_name == "DisplayServer" {
         let _ = display_set_property_value(mut state, property, value)?
+        return bloodot.core.Variant.nil()
+    }
+    if class_name == "AudioServer" {
+        let _ = audio_server_set_property_value(mut state, property, value)?
         return bloodot.core.Variant.nil()
     }
     if !bloodot.scene.resource_is_supported_class(class_name) {
@@ -7802,6 +8246,25 @@ priv fn object_method(
     }
     if class_name == "DisplayServer" {
         return display_method(mut state, method, args)?
+    }
+    if class_name == "AudioServer" {
+        return audio_server_method(mut state, method, args)?
+    }
+    if class_name == "AudioBusLayout" {
+        if method == "set_server_bus_layout" {
+            ensure_no_args(args, "AudioBusLayout.set_server_bus_layout")?
+            state.audio_buses = bloodot.scene.audio_bus_layout_to_graph(mut state.store, id)
+            return bloodot.core.Variant.nil()
+        }
+        if method == "generate_from_server_bus_layout" {
+            ensure_no_args(args, "AudioBusLayout.generate_from_server_bus_layout")?
+            bloodot.scene.audio_bus_layout_write_graph(
+                mut state.store,
+                id,
+                state.audio_buses,
+            )
+            return bloodot.core.Variant.nil()
+        }
     }
     if bloodot.scene.resource_is_supported_class(class_name) {
         if method == "get_path" {
@@ -8732,6 +9195,8 @@ priv fn exec_instantiate(
         id
     } else if class_name == "DisplayServer" {
         state.store.object_new("DisplayServer", false)
+    } else if class_name == "AudioServer" {
+        state.store.object_new("AudioServer", false)
     } else if bloodot.core.surface_node_class_supported(class_name) {
         let node_id: u64 = state.tree.alloc_node_id()
         let detached_node: bloodot.scene.Node = bloodot.scene.Node.new(
@@ -9438,11 +9903,15 @@ priv fn run_scenario(
         captures: Vec.new(),
         capture_names: Map.new(),
         audio_capture: bloodot.presentation.AudioBuffer.new(audio_mix_rate_u32),
+        audio_buses: bloodot.presentation.AudioBusGraph.new_default(),
+        last_audio_block: Vec.new(),
+        audio_sink_enabled: false,
         window_objects,
         display_server: bloodot.presentation.DisplayServerState.headless(),
         current_camera: .None,
         root_window: root_window_handle,
     }
+    load_default_audio_bus_layout(mut state)?
     execute_steps(scenario.steps, mut state)?
     write_capture_sidecars(state)?
     state.trace.push(run_finished(state.frames))
@@ -9467,8 +9936,9 @@ pub fn run_project_scene_trace(
     quit_after: u64,
     seed: u64,
     windowed: bool,
+    audio_driver: str,
     overrides: bloodot.presentation.WindowOverrides,
-) -> str needs { WindowHost } fails { bloodot.core.Fault } {
+) -> str needs { std.sys.Fs, WindowHost, AudioSink } fails { bloodot.core.Fault } {
     let trace: str = ""
     if windowed {
         trace.push(run_started_windowed())
@@ -9553,11 +10023,21 @@ pub fn run_project_scene_trace(
         captures: Vec.new(),
         capture_names: Map.new(),
         audio_capture: bloodot.presentation.AudioBuffer.new(audio_mix_rate_u32),
+        audio_buses: bloodot.presentation.AudioBusGraph.new_default(),
+        last_audio_block: Vec.new(),
+        audio_sink_enabled: false,
         window_objects,
         display_server: bloodot.presentation.DisplayServerState.headless(),
         current_camera: .None,
         root_window: root_window_handle,
     }
+    let sink_requested: bool = windowed && audio_driver == "system"
+    state.audio_sink_enabled = sink_requested
+    if sink_requested {
+        let _ = AudioSink.open(state.settings.audio_mix_rate.to_u32(), 2u32)
+    }
+    defer AudioSink.close()
+    load_default_audio_bus_layout(mut state)?
     if !windowed {
         install_scene_node(move loaded_node, mut state)?
         exec_advance_frames(quit_after, mut state)?
@@ -9601,6 +10081,9 @@ pub fn run_project_scene_trace(
             break
         }
         exec_advance_frames(1u64, mut state)?
+        if state.audio_sink_enabled {
+            let _ = AudioSink.submit(state.last_audio_block.clone())
+        }
         if !WindowHost.present(state.viewport_frame) {
             fail bloodot.core.Fault.new(
                 "window.present_failed",
@@ -9699,8 +10182,17 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
 
 /// Runs the CLI with a caller-provided window host (real UI adapter in the executable, memory
 /// host in contract tests).
-pub fn run_cli_with_host(
+priv fn run_cli_with_host(
     args: [str],
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, WindowHost } {
     execute_with_host(args)
+}
+
+/// Runs the CLI with caller-provided window and audio sink adapters. The executable supplies
+/// the live adapters and contract tests supply memory sinks; headless/dummy runs still bypass
+/// sink delivery.
+pub fn run_cli_with_host_audio(
+    args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, WindowHost, AudioSink } {
+    execute_with_host_audio(args)
 }

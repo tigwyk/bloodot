@@ -1,0 +1,287 @@
+namespace bloodot.runtime
+
+/// Host audio output boundary used by windowed runs and headless contract tests. The default
+/// layer accepts and discards blocks without touching a device; `AudioSink.Memory` provides a
+/// deterministic asynchronous queue for tests and the executable provides `AudioSink.Live`.
+pub service AudioSink default AudioSink.Dummy {
+    fn open(sample_rate: u32, channels: u32) -> bool;
+    fn submit(samples: Vec<f32>) -> bool;
+    fn close();
+}
+
+/// Default no-device sink: blocks are accepted and discarded, mirroring Godot's dummy driver.
+pub layer AudioSink.Dummy: AudioSink {
+    fn open(sample_rate: u32, channels: u32) -> bool {
+        let _ = sample_rate
+        let _ = channels
+        true
+    }
+    fn submit(samples: Vec<f32>) -> bool {
+        let _ = samples
+        true
+    }
+    fn close() {}
+}
+
+/// Snapshot of the in-memory async sink used by contract tests.
+pub struct MemoryAudioSinkSnapshot {
+    pub open_count: u64,
+    pub opened: bool,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub submitted_blocks: u64,
+    pub accepted_blocks: u64,
+    pub dropped_blocks: u64,
+    pub drained_blocks: u64,
+    pub buffered_blocks: u64,
+    pub buffered_frames: u64,
+    pub last_block_frames: u64,
+    pub last_block_first_sample: f32,
+    pub close_count: u64,
+}
+
+/// Test controls paired with `AudioSink.Memory`.
+pub service AudioSinkControl {
+    fn reset();
+    fn set_max_blocks(count: u64);
+    fn fail_open(flag: bool);
+    fn drop_next(flag: bool);
+    fn drain_all();
+    fn snapshot() -> MemoryAudioSinkSnapshot;
+}
+
+priv struct MemoryAudioSinkState {
+    open_count: u64,
+    opened: bool,
+    sample_rate: u32,
+    channels: u32,
+    submitted_blocks: u64,
+    accepted_blocks: u64,
+    dropped_blocks: u64,
+    drained_blocks: u64,
+    buffered_frames: u64,
+    last_block_frames: u64,
+    last_block_first_sample: f32,
+    close_count: u64,
+    max_blocks: u64,
+    fail_open_flag: bool,
+    drop_next_flag: bool,
+    queue: Vec<Vec<f32>>,
+}
+
+priv fn empty_memory_audio_sink_state() -> MemoryAudioSinkState {
+    MemoryAudioSinkState {
+        open_count: 0u64,
+        opened: false,
+        sample_rate: 0u32,
+        channels: 2u32,
+        submitted_blocks: 0u64,
+        accepted_blocks: 0u64,
+        dropped_blocks: 0u64,
+        drained_blocks: 0u64,
+        buffered_frames: 0u64,
+        last_block_frames: 0u64,
+        last_block_first_sample: 0.0f32,
+        close_count: 0u64,
+        max_blocks: 4u64,
+        fail_open_flag: false,
+        drop_next_flag: false,
+        queue: Vec.new(),
+    }
+}
+
+/// Deterministic async sink used by headless contract tests: accepted blocks sit in a bounded
+/// queue until the test drains them, overflow/drop/failure never block or feed engine state.
+pub layer AudioSink.Memory: AudioSink, AudioSinkControl {
+    let state: std.sync.Shared<std.sync.Mutex<MemoryAudioSinkState>> =
+        std.sync.Shared.new_mutex<MemoryAudioSinkState>(empty_memory_audio_sink_state())
+
+    fn reset() {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, ()>(
+            state,
+            |mut st: MemoryAudioSinkState| {
+                st = empty_memory_audio_sink_state()
+            },
+        )
+    }
+
+    fn set_max_blocks(count: u64) {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, ()>(
+            state,
+            |mut st: MemoryAudioSinkState| {
+                st.max_blocks = count
+            },
+        )
+    }
+
+    fn fail_open(flag: bool) {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, ()>(
+            state,
+            |mut st: MemoryAudioSinkState| {
+                st.fail_open_flag = flag
+            },
+        )
+    }
+
+    fn drop_next(flag: bool) {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, ()>(
+            state,
+            |mut st: MemoryAudioSinkState| {
+                st.drop_next_flag = flag
+            },
+        )
+    }
+
+    fn drain_all() {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, ()>(
+            state,
+            |mut st: MemoryAudioSinkState| {
+                let drained: u64 = st.queue.len()
+                st.drained_blocks += drained
+                st.queue = Vec.new()
+                st.buffered_frames = 0u64
+            },
+        )
+    }
+
+    fn snapshot() -> MemoryAudioSinkSnapshot {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, MemoryAudioSinkSnapshot>(
+            state,
+            |mut st: MemoryAudioSinkState| -> MemoryAudioSinkSnapshot {
+                MemoryAudioSinkSnapshot {
+                    open_count: st.open_count,
+                    opened: st.opened,
+                    sample_rate: st.sample_rate,
+                    channels: st.channels,
+                    submitted_blocks: st.submitted_blocks,
+                    accepted_blocks: st.accepted_blocks,
+                    dropped_blocks: st.dropped_blocks,
+                    drained_blocks: st.drained_blocks,
+                    buffered_blocks: st.queue.len(),
+                    buffered_frames: st.buffered_frames,
+                    last_block_frames: st.last_block_frames,
+                    last_block_first_sample: st.last_block_first_sample,
+                    close_count: st.close_count,
+                }
+            },
+        )
+    }
+
+    fn open(sample_rate: u32, channels: u32) -> bool {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, bool>(
+            state,
+            |mut st: MemoryAudioSinkState| -> bool {
+                st.open_count += 1u64
+                st.sample_rate = sample_rate
+                st.channels = channels
+                st.queue = Vec.new()
+                st.buffered_frames = 0u64
+                if st.fail_open_flag {
+                    st.opened = false
+                    return false
+                }
+                st.opened = true
+                true
+            },
+        )
+    }
+
+    fn submit(samples: Vec<f32>) -> bool {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, bool>(
+            state,
+            |mut st: MemoryAudioSinkState| -> bool {
+                st.submitted_blocks += 1u64
+                let channels: u64 = if st.channels == 0u32 { 1u64 } else { st.channels.to_u64() }
+                let frames: u64 = samples.len() / channels
+                st.last_block_frames = frames
+                st.last_block_first_sample = if samples.len() > 0u64 { samples[0u64] } else { 0.0f32 }
+                if !st.opened || st.drop_next_flag || st.queue.len() >= st.max_blocks {
+                    if st.drop_next_flag {
+                        st.drop_next_flag = false
+                    }
+                    st.dropped_blocks += 1u64
+                    return false
+                }
+                st.queue.push(samples.clone())
+                st.accepted_blocks += 1u64
+                st.buffered_frames += frames
+                true
+            },
+        )
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<MemoryAudioSinkState, ()>(
+            state,
+            |mut st: MemoryAudioSinkState| {
+                if st.opened {
+                    st.close_count += 1u64
+                }
+                st.opened = false
+                st.queue = Vec.new()
+                st.buffered_frames = 0u64
+            },
+        )
+    }
+}
+
+pub extern service RuntimeAudioDevice {
+    fn bloodot_audio_open(sample_rate: u32, channels: u32) -> i32 = "bloodot_audio_open";
+    fn bloodot_audio_submit(samples: [f32]) -> i32 = "bloodot_audio_submit";
+    fn bloodot_audio_close() = "bloodot_audio_close";
+}
+
+@derive(Copy)
+priv struct LiveAudioSinkState {
+    opened: bool,
+    sample_rate: u32,
+    channels: u32,
+}
+
+/// System audio adapter backed by the runtime C shim when a platform device is available.
+/// Device absence or backpressure turns into dropped submissions, never engine failure.
+pub layer AudioSink.Live: AudioSink needs { RuntimeAudioDevice } {
+    let state: std.sync.Shared<std.sync.Mutex<LiveAudioSinkState>> =
+        std.sync.Shared.new_mutex<LiveAudioSinkState>(LiveAudioSinkState {
+            opened: false,
+            sample_rate: 0u32,
+            channels: 2u32,
+        })
+
+    fn open(sample_rate: u32, channels: u32) -> bool {
+        std.sync.Shared.with_mutex<LiveAudioSinkState, bool>(
+            state,
+            |mut st: LiveAudioSinkState| -> bool {
+                let ok: bool = RuntimeAudioDevice.bloodot_audio_open(sample_rate, channels) != 0i32
+                st.opened = ok
+                st.sample_rate = sample_rate
+                st.channels = channels
+                ok
+            },
+        )
+    }
+
+    fn submit(samples: Vec<f32>) -> bool {
+        std.sync.Shared.with_mutex<LiveAudioSinkState, bool>(
+            state,
+            |mut st: LiveAudioSinkState| -> bool {
+                if !st.opened {
+                    return false
+                }
+                RuntimeAudioDevice.bloodot_audio_submit(samples.view_of()) != 0i32
+            },
+        )
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<LiveAudioSinkState, ()>(
+            state,
+            |mut st: LiveAudioSinkState| {
+                if st.opened {
+                    RuntimeAudioDevice.bloodot_audio_close()
+                }
+                st.opened = false
+            },
+        )
+    }
+}

@@ -415,6 +415,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Engine.get_singleton("DisplayServer")
 			return null
+		if cls_name == "AudioServer":
+			if into != null:
+				_vars[str(into)] = Engine.get_singleton("AudioServer")
+			return null
+		if cls_name == "AudioBusLayout":
+			if into != null:
+				_vars[str(into)] = AudioBusLayout.new()
+			return null
 		return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
 	if action == "read_text":
 		var path = step.get("path")
@@ -1614,6 +1622,22 @@ func _step_get_property(target: Dictionary, prop: String, into):
 			+ "}"
 		)
 		return null
+	if str(target_value.get_class()) == "AudioServer":
+		if prop != "bus_count":
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on AudioServer")
+		var server_raw = target_value.get(prop)
+		if into != null:
+			_vars[str(into)] = server_raw
+		_trace_lines.append(
+			'{"v":1,"event":"property_read","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(server_raw))
+			+ "}"
+		)
+		return null
 	if not (target_value is Resource):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
@@ -1649,13 +1673,24 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "data" or prop == "format" or prop == "loop_begin" \
 			or prop == "loop_end" or prop == "loop_mode" \
 			or prop == "mix_rate" or prop == "stereo"
+	if cls_name == "AudioBusLayout":
+		if not prop.begins_with("bus/"):
+			return false
+		var parts := prop.split("/")
+		if parts.size() != 3 or parts[0] != "bus":
+			return false
+		if not parts[1].is_valid_int() or int(parts[1]) < 0:
+			return false
+		return parts[2] == "name" or parts[2] == "solo" or parts[2] == "mute" \
+			or parts[2] == "bypass_fx" or parts[2] == "volume_db" or parts[2] == "send"
 	return false
 
 
 func _resource_class_supported(cls_name: String) -> bool:
 	return cls_name == "Resource" or cls_name == "Gradient" \
 		or cls_name == "PackedScene" or cls_name == "AudioStream" \
-		or cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC"
+		or cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC" \
+		or cls_name == "AudioBusLayout"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -1758,6 +1793,26 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 			+ _js(prop)
 			+ ',"value":'
 			+ _js(_norm(target_value.paused))
+			+ "}"
+		)
+		return null
+	if str(target_value.get_class()) == "AudioServer":
+		if prop != "bus_count":
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on AudioServer")
+		var evaluated_server = _eval_expr(expr)
+		if evaluated_server == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw_server = evaluated_server["value"]
+		if not _is_integer(raw_server):
+			return _err("scenario.argument_invalid", "AudioServer.bus_count must be a number")
+		target_value.set(prop, int(raw_server))
+		_trace_lines.append(
+			'{"v":1,"event":"property_written","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(target_value.get(prop)))
 			+ "}"
 		)
 		return null
@@ -2568,6 +2623,73 @@ func _window_method_allowed(method: String) -> bool:
 		or method == "get_window_id"
 
 
+func _audio_server_method_allowed(method: String) -> bool:
+	return method == "get_bus_count" or method == "get_bus_index" \
+		or method == "get_bus_name" or method == "get_bus_send" \
+		or method == "set_bus_name" or method == "set_bus_count" \
+		or method == "set_bus_send" or method == "get_bus_volume_db" \
+		or method == "set_bus_volume_db" or method == "get_bus_volume_linear" \
+		or method == "set_bus_volume_linear" or method == "set_bus_mute" \
+		or method == "is_bus_mute" or method == "set_bus_solo" \
+		or method == "is_bus_solo" or method == "set_bus_bypass_effects" \
+		or method == "is_bus_bypassing_effects" or method == "add_bus" \
+		or method == "remove_bus" or method == "move_bus" \
+		or method == "set_bus_layout" or method == "generate_bus_layout"
+
+
+func _is_boolish(value) -> bool:
+	return typeof(value) == TYPE_BOOL or typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
+
+
+func _is_stringish(value) -> bool:
+	return typeof(value) == TYPE_STRING or typeof(value) == TYPE_STRING_NAME or typeof(value) == TYPE_NODE_PATH
+
+
+func _audio_server_args_error(method: String, args: Array):
+	if method == "get_bus_count" or method == "generate_bus_layout":
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "AudioServer." + method + " takes no arguments")
+		return null
+	if method == "get_bus_index":
+		if args.size() != 1 or not _is_stringish(args[0]):
+			return _err("scenario.argument_invalid", "AudioServer.get_bus_index requires one string argument")
+		return null
+	if method == "set_bus_count":
+		if args.size() != 1 or not _is_integer(args[0]):
+			return _err("scenario.argument_invalid", "AudioServer.set_bus_count requires one integer argument")
+		return null
+	if method == "add_bus":
+		if args.size() > 1 or (args.size() == 1 and not _is_integer(args[0])):
+			return _err("scenario.argument_invalid", "AudioServer.add_bus accepts one integer argument")
+		return null
+	if method == "set_bus_layout":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "AudioServer.set_bus_layout requires one argument")
+		if args[0] != null and not (args[0] is AudioBusLayout):
+			return _err("scenario.argument_invalid", "AudioServer.set_bus_layout requires an AudioBusLayout resource")
+		return null
+	if method == "set_bus_name" or method == "set_bus_send":
+		if args.size() != 2 or not _is_integer(args[0]) or not _is_stringish(args[1]):
+			return _err("scenario.argument_invalid", "AudioServer." + method + " requires an integer bus index and a string")
+		return null
+	if method == "set_bus_volume_db" or method == "set_bus_volume_linear":
+		if args.size() != 2 or not _is_integer(args[0]) or not _is_number(args[1]):
+			return _err("scenario.argument_invalid", "AudioServer." + method + " requires an integer bus index and a number")
+		return null
+	if method == "set_bus_mute" or method == "set_bus_solo" or method == "set_bus_bypass_effects":
+		if args.size() != 2 or not _is_integer(args[0]) or not _is_boolish(args[1]):
+			return _err("scenario.argument_invalid", "AudioServer." + method + " requires an integer bus index and a bool")
+		return null
+	if method == "move_bus":
+		if args.size() != 2 or not _is_integer(args[0]) or not _is_integer(args[1]):
+			return _err("scenario.argument_invalid", "AudioServer.move_bus requires two integer arguments")
+		return null
+	# One integer bus-index getter/remover.
+	if args.size() != 1 or not _is_integer(args[0]):
+		return _err("scenario.argument_invalid", "AudioServer." + method + " requires one integer argument")
+	return null
+
+
 func _display_server_method_allowed(method: String) -> bool:
 	return method == "get_name" or method == "has_feature" \
 		or method == "get_primary_screen" or method == "get_screen_count" \
@@ -2589,6 +2711,8 @@ func _reflection_property_allowed(target, prop: String) -> bool:
 		return _window_property_allowed(prop)
 	if str(target.get_class()) == "DisplayServer":
 		return false
+	if str(target.get_class()) == "AudioServer":
+		return prop == "bus_count"
 	if not (target is Resource):
 		return false
 	var cls_name := str(target.get_class())
@@ -2632,6 +2756,13 @@ func _object_method_args_ok(target, method: String, args: Array):
 		pass
 	elif target is Window and _window_method_allowed(method):
 		pass
+	elif str(target.get_class()) == "AudioServer" and _audio_server_method_allowed(method):
+		var audio_error = _audio_server_args_error(method, args)
+		if audio_error != null:
+			return {"error": audio_error}
+	elif target is AudioBusLayout and (method == "set_server_bus_layout" or method == "generate_from_server_bus_layout"):
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "AudioBusLayout." + method + " takes no arguments")}
 	elif str(target.get_class()) == "DisplayServer" and _display_server_method_allowed(method):
 		pass
 	elif target is Resource and resource_only:
