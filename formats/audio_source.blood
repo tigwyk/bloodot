@@ -1,0 +1,729 @@
+namespace bloodot.formats
+
+/// Maximum encoded byte length accepted for one audio source file.
+pub const AUDIO_MAX_SOURCE_BYTES: u64 = 67_108_864
+/// Maximum decoded sample frames accepted from one audio source.
+pub const AUDIO_MAX_SAMPLE_FRAMES: u64 = 10_000_000
+/// Maximum decoded PCM byte length accepted from one audio source.
+pub const AUDIO_MAX_PCM_BYTES: u64 = 67_108_864
+
+/// Normalized WAV/FLAC import options that affect Bloodot's importer output. Unsupported
+/// output-affecting options are rejected while parsing instead of being ignored.
+@derive(Copy)
+pub struct AudioImportOptions {
+    pub force_8_bit: bool,
+    pub force_mono: bool,
+    /// Godot `edit/loop_mode`: 0 detect, 1 disabled, 2 forward, 3 pingpong, 4 backward.
+    pub edit_loop_mode: i64,
+    pub edit_loop_begin: i64,
+    pub edit_loop_end: i64,
+}
+
+pub fn AudioImportOptions.default() -> AudioImportOptions {
+    AudioImportOptions {
+        force_8_bit: false,
+        force_mono: false,
+        edit_loop_mode: 0i64,
+        edit_loop_begin: 0i64,
+        edit_loop_end: 0i64,
+    }
+}
+
+/// Normalized option identity used in import cache keys.
+pub fn AudioImportOptions.key_text(o: view AudioImportOptions) -> str {
+    let force8: str = if o.force_8_bit { "1" } else { "0" }
+    let mono: str = if o.force_mono { "1" } else { "0" }
+    "force_8_bit=${force8};force_mono=${mono};edit_loop_mode=${o.edit_loop_mode};edit_loop_begin=${o.edit_loop_begin};edit_loop_end=${o.edit_loop_end}"
+}
+
+/// Probed WAV container facts before sample conversion.
+@derive(Copy)
+pub struct WavProbe {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub bits_per_sample: u8,
+    /// 1 for integer PCM, 3 for IEEE float.
+    pub format_tag: u16,
+    pub frames: u64,
+    pub data_offset: u64,
+    pub data_len: u64,
+    /// Loop mode detected from a `smpl` chunk (0 disabled, 1 forward, 2 pingpong,
+    /// 3 backward).
+    pub loop_mode: i64,
+    pub loop_begin: i64,
+    pub loop_end: i64,
+}
+
+/// Decoded FLAC samples converted to canonical little-endian signed 16-bit PCM.
+pub struct DecodedFlac {
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub bits_per_sample: u8,
+    pub frames: u64,
+    pub pcm16: Vec<u8>,
+}
+
+priv fn audio_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn audio_ends_with_ascii_ci(text: str, suffix: str) -> bool {
+    if suffix.len() > text.len() {
+        return false
+    }
+    let start: u64 = text.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if audio_ascii_lower_byte(text.byte(start + i)) != suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns the lowercase source extension (without dot) for supported audio source paths.
+pub fn audio_source_extension(path: str) -> Option<str> {
+    if audio_ends_with_ascii_ci(path, ".wav") {
+        .Some("wav")
+    } else if audio_ends_with_ascii_ci(path, ".flac") {
+        .Some("flac")
+    } else {
+        .None
+    }
+}
+
+pub fn is_audio_source_path(path: str) -> bool {
+    audio_source_extension(path) is .Some(_)
+}
+
+priv fn audio_read_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn audio_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn audio_fourcc_at(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if at + 4u64 > bytes.len() {
+        return false
+    }
+    bytes[at] == a && bytes[at + 1u64] == b && bytes[at + 2u64] == c && bytes[at + 3u64] == d
+}
+
+priv fn audio_malformed(source: str, why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("audio.malformed", "audio '$source' is malformed: $why", .Project)
+}
+
+priv fn audio_unsupported_format(source: str, why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "audio.unsupported_format",
+        "audio '$source' uses an unsupported format: $why",
+        .Unsupported,
+    )
+}
+
+priv fn audio_unsupported_container(source: str, why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "audio.unsupported_container",
+        "audio '$source' uses an unsupported container: $why",
+        .Unsupported,
+    )
+}
+
+priv fn audio_limit_exceeded(source: str, why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "audio.limit_exceeded",
+        "audio '$source' exceeds the supported limit: $why",
+        .Project,
+    )
+}
+
+priv fn audio_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn audio_params_allowed_key(key: str) -> bool {
+    key == "force/8_bit" || key == "force/mono" || key == "force/max_rate"
+        || key == "force/max_rate_hz" || key == "edit/trim" || key == "edit/normalize"
+        || key == "edit/loop_mode" || key == "edit/loop_begin" || key == "edit/loop_end"
+        || key == "compress/mode"
+}
+
+fn audio_option_unsupported(key: str, why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "import.option_unsupported",
+        "import option '$key' is not supported: $why",
+        .Unsupported,
+    )
+}
+
+priv fn audio_sidecar_malformed(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("import.sidecar_malformed", message, .Project)
+}
+
+priv fn audio_config_bool(value: bloodot.core.Variant, key: str) -> bool fails { bloodot.core.Fault } {
+    match value {
+        .Bool { value: flag } => flag,
+        _ => fail audio_sidecar_malformed("import option '$key' must be a bool"),
+    }
+}
+
+priv fn audio_config_int(value: bloodot.core.Variant, key: str) -> i64 fails { bloodot.core.Fault } {
+    match value {
+        .Int { value: number } => number,
+        _ => fail audio_sidecar_malformed("import option '$key' must be an integer"),
+    }
+}
+
+priv fn audio_read_bool(
+    cf: view ConfigFile,
+    store: view bloodot.core.ValueStore,
+    key: str,
+    default: bool,
+) -> bool fails { bloodot.core.Fault } {
+    let _ = store
+    let value: bloodot.core.Variant = cf.get_value(
+        audio_gs("params"),
+        audio_gs(key),
+        bloodot.core.Variant.from_bool(default),
+    )
+    audio_config_bool(value, key)?
+}
+
+priv fn audio_read_int(
+    cf: view ConfigFile,
+    store: view bloodot.core.ValueStore,
+    key: str,
+    default: i64,
+) -> i64 fails { bloodot.core.Fault } {
+    let _ = store
+    let value: bloodot.core.Variant = cf.get_value(
+        audio_gs("params"),
+        audio_gs(key),
+        bloodot.core.Variant.from_int(default),
+    )
+    audio_config_int(value, key)?
+}
+
+/// Parses and validates a Godot `.import` sidecar for a WAV or FLAC source. Unsupported
+/// output-affecting options fail instead of being silently ignored. `extension` is `wav` or
+/// `flac`.
+pub fn parse_audio_import_sidecar(
+    text: str,
+    extension: str,
+) -> AudioImportOptions fails { bloodot.core.Fault } {
+    if extension != "wav" && extension != "flac" {
+        fail audio_option_unsupported(
+            "extension",
+            "only .wav and .flac audio sources are supported",
+        )
+    }
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let cf: ConfigFile = ConfigFile.new()
+    let parsed = try {
+        cf.parse(mut store, audio_gs(text))?
+        true
+    } catch {
+        bloodot.core.Fault { code, .. } => {
+            if code == "config.malformed" {
+                fail audio_sidecar_malformed("import sidecar is not valid Godot config text")
+            }
+            fail audio_sidecar_malformed("import sidecar could not be parsed")
+        },
+    }
+    let _ = parsed
+    let sections_variant: bloodot.core.Variant = cf.get_sections(mut store)
+    let sections: Vec<bloodot.core.GodotString> = match sections_variant {
+        .PackedStringArray { id } => store.packed_string_items(id),
+        _ => Vec.new(),
+    }
+    for section in sections {
+        let name: str = bloodot.core.GodotString.to_str_lossy(section)
+        if name != "remap" && name != "deps" && name != "params" {
+            fail audio_option_unsupported(name, "unknown sidecar section")
+        }
+    }
+
+    if cf.has_section(audio_gs("remap")) {
+        let want_importer: str = if extension == "wav" { "wav" } else { "flac" }
+        let want_type: str = if extension == "wav" { "AudioStreamWAV" } else { "AudioStreamFLAC" }
+        let importer: bloodot.core.Variant = cf.get_value(
+            audio_gs("remap"),
+            audio_gs("importer"),
+            bloodot.core.Variant.from_string(audio_gs(want_importer)),
+        )
+        match importer {
+            .String { value } => {
+                if bloodot.core.GodotString.to_str_lossy(value) != want_importer {
+                    fail audio_option_unsupported(
+                        "remap/importer",
+                        "only the built-in '$want_importer' audio importer is supported",
+                    )
+                }
+            },
+            _ => fail audio_sidecar_malformed("import remap importer must be a string"),
+        }
+        let kind: bloodot.core.Variant = cf.get_value(
+            audio_gs("remap"),
+            audio_gs("type"),
+            bloodot.core.Variant.from_string(audio_gs(want_type)),
+        )
+        match kind {
+            .String { value } => {
+                if bloodot.core.GodotString.to_str_lossy(value) != want_type {
+                    fail audio_option_unsupported("remap/type", "only $want_type output is supported")
+                }
+            },
+            _ => fail audio_sidecar_malformed("import remap type must be a string"),
+        }
+    }
+
+    let keys_variant: bloodot.core.Variant = cf.get_section_keys(mut store, audio_gs("params"))
+    let keys: Vec<bloodot.core.GodotString> = match keys_variant {
+        .PackedStringArray { id } => store.packed_string_items(id),
+        _ => Vec.new(),
+    }
+    for key in keys {
+        let name: str = bloodot.core.GodotString.to_str_lossy(key)
+        if !audio_params_allowed_key(name) {
+            fail audio_option_unsupported(name, "unknown audio import parameter")
+        }
+    }
+
+    let force_8_bit: bool = audio_read_bool(cf, store, "force/8_bit", false)?
+    let force_mono: bool = audio_read_bool(cf, store, "force/mono", false)?
+    if audio_read_bool(cf, store, "force/max_rate", false)? {
+        fail audio_option_unsupported("force/max_rate", "import-time resampling is not supported")
+    }
+    let max_rate_hz: i64 = audio_read_int(cf, store, "force/max_rate_hz", 44_100i64)?
+    if max_rate_hz <= 0i64 {
+        fail audio_sidecar_malformed("import option 'force/max_rate_hz' must be positive")
+    }
+    if audio_read_bool(cf, store, "edit/trim", false)? {
+        fail audio_option_unsupported("edit/trim", "import-time trimming is not supported")
+    }
+    if audio_read_bool(cf, store, "edit/normalize", false)? {
+        fail audio_option_unsupported("edit/normalize", "import-time normalization is not supported")
+    }
+    let edit_loop_mode: i64 = audio_read_int(cf, store, "edit/loop_mode", 0i64)?
+    if edit_loop_mode < 0i64 || edit_loop_mode > 4i64 {
+        fail audio_option_unsupported("edit/loop_mode", "loop mode must be between 0 and 4")
+    }
+    let edit_loop_begin: i64 = audio_read_int(cf, store, "edit/loop_begin", 0i64)?
+    let edit_loop_end: i64 = audio_read_int(cf, store, "edit/loop_end", 0i64)?
+    if audio_read_int(cf, store, "compress/mode", 0i64)? != 0i64 {
+        fail audio_option_unsupported(
+            "compress/mode",
+            "only uncompressed PCM output is supported; ADPCM and QOA are not supported",
+        )
+    }
+    AudioImportOptions {
+        force_8_bit,
+        force_mono,
+        edit_loop_mode,
+        edit_loop_begin,
+        edit_loop_end,
+    }
+}
+
+/// Probes a RIFF/WAVE source, validating its structure and limits without decoding samples.
+pub fn probe_wav_source(bytes: [u8], source: str) -> WavProbe fails { bloodot.core.Fault } {
+    if bytes.len() > AUDIO_MAX_SOURCE_BYTES {
+        fail audio_limit_exceeded(
+            source,
+            "source size ${bytes.len()} exceeds ${AUDIO_MAX_SOURCE_BYTES} bytes",
+        )
+    }
+    if bytes.len() == 0u64 {
+        fail audio_malformed(source, "empty file")
+    }
+    if audio_fourcc_at(bytes, 0u64, 79u8, 103u8, 103u8, 83u8) {
+        fail audio_unsupported_container(source, "OGG audio is not supported")
+    }
+    if bytes.len() >= 3u64 && bytes[0] == 73u8 && bytes[1] == 68u8 && bytes[2] == 51u8 {
+        fail audio_unsupported_container(source, "MP3 audio is not supported")
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 255u8 && (bytes[1] & 224u8) == 224u8 {
+        fail audio_unsupported_container(source, "MP3 audio is not supported")
+    }
+    if audio_fourcc_at(bytes, 0u64, 102u8, 76u8, 97u8, 67u8) {
+        fail audio_unsupported_format(source, "FLAC data does not match a .wav source")
+    }
+    if bytes.len() < 12u64 {
+        fail audio_malformed(source, "truncated RIFF header")
+    }
+    if !audio_fourcc_at(bytes, 0u64, 82u8, 73u8, 70u8, 70u8) {
+        fail audio_malformed(source, "missing RIFF header")
+    }
+    if !audio_fourcc_at(bytes, 8u64, 87u8, 65u8, 86u8, 69u8) {
+        fail audio_unsupported_container(source, "RIFF container is not WAVE audio")
+    }
+    let riff_size: u64 = audio_read_u32_le(bytes, 4u64).to_u64()
+    if riff_size < 4u64 {
+        fail audio_malformed(source, "invalid RIFF size")
+    }
+    let riff_end: u64 = 8u64 + riff_size
+    if riff_end > bytes.len() {
+        fail audio_malformed(source, "file is truncated before the declared RIFF end")
+    }
+
+    let has_fmt = false
+    let has_data = false
+    let format_tag_raw: u16 = 0u16
+    let channels_raw: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits_raw: u16 = 0u16
+    let block_align_raw: u16 = 0u16
+    let data_offset: u64 = 0u64
+    let data_len: u64 = 0u64
+    let loop_mode: i64 = 0i64
+    let loop_begin: i64 = 0i64
+    let loop_end: i64 = 0i64
+
+    let pos: u64 = 12u64
+    while pos < riff_end {
+        if riff_end - pos < 8u64 {
+            fail audio_malformed(source, "truncated chunk header")
+        }
+        if pos + 8u64 > bytes.len() {
+            fail audio_malformed(source, "file is truncated in a chunk header")
+        }
+        let chunk_size: u64 = audio_read_u32_le(bytes, pos + 4u64).to_u64()
+        let body: u64 = pos + 8u64
+        if body + chunk_size > riff_end || body + chunk_size > bytes.len() {
+            fail audio_malformed(source, "chunk extends past the end of the file")
+        }
+        if audio_fourcc_at(bytes, pos, 102u8, 109u8, 116u8, 32u8) {
+            if chunk_size < 16u64 {
+                fail audio_malformed(source, "fmt chunk is truncated")
+            }
+            let tag: u16 = audio_read_u16_le(bytes, body)
+            let channels: u16 = audio_read_u16_le(bytes, body + 2u64)
+            let rate: u32 = audio_read_u32_le(bytes, body + 4u64)
+            let align: u16 = audio_read_u16_le(bytes, body + 12u64)
+            let bits: u16 = audio_read_u16_le(bytes, body + 14u64)
+            let resolved_tag: u16 = if tag == 65534u16 {
+                if chunk_size < 40u64 {
+                    fail audio_malformed(source, "extensible fmt chunk is truncated")
+                }
+                let tail_ok: bool = bytes[body + 26u64] == 0u8
+                    && bytes[body + 27u64] == 0u8
+                    && bytes[body + 28u64] == 16u8
+                    && bytes[body + 29u64] == 0u8
+                    && bytes[body + 30u64] == 128u8
+                    && bytes[body + 31u64] == 0u8
+                    && bytes[body + 32u64] == 0u8
+                    && bytes[body + 33u64] == 170u8
+                    && bytes[body + 34u64] == 0u8
+                    && bytes[body + 35u64] == 56u8
+                    && bytes[body + 36u64] == 155u8
+                    && bytes[body + 37u64] == 113u8
+                if !tail_ok {
+                    fail audio_unsupported_format(source, "unknown WAVE extensible subformat")
+                }
+                audio_read_u16_le(bytes, body + 24u64)
+            } else {
+                tag
+            }
+            if has_fmt {
+                fail audio_malformed(source, "duplicate fmt chunk")
+            }
+            let _ = has_fmt
+            format_tag_raw = resolved_tag
+            channels_raw = channels
+            sample_rate = rate
+            bits_raw = bits
+            block_align_raw = align
+            has_fmt = true
+        } else if audio_fourcc_at(bytes, pos, 100u8, 97u8, 116u8, 97u8) {
+            if has_data {
+                fail audio_malformed(source, "duplicate data chunk")
+            }
+            data_offset = body
+            data_len = chunk_size
+            has_data = true
+        } else if audio_fourcc_at(bytes, pos, 115u8, 109u8, 112u8, 108u8) {
+            if chunk_size >= 56u64 {
+                let loop_type: u32 = audio_read_u32_le(bytes, body + 40u64)
+                if loop_type == 0u32 {
+                    loop_mode = 1i64
+                } else if loop_type == 1u32 {
+                    loop_mode = 2i64
+                } else if loop_type == 2u32 {
+                    loop_mode = 3i64
+                }
+                if loop_mode != 0i64 {
+                    loop_begin = audio_read_u32_le(bytes, body + 44u64).to_i64()
+                    loop_end = audio_read_u32_le(bytes, body + 48u64).to_i64()
+                }
+            }
+        }
+        let advance: u64 = chunk_size + (chunk_size & 1u64)
+        if advance == 0u64 && chunk_size == 0u64 {
+            pos = body
+        } else {
+            pos = body + advance
+        }
+    }
+    if !has_fmt {
+        fail audio_malformed(source, "missing fmt chunk")
+    }
+    if !has_data {
+        fail audio_malformed(source, "missing data chunk")
+    }
+    if format_tag_raw == 2u16 || format_tag_raw == 17u16 {
+        fail audio_unsupported_format(source, "ADPCM WAV audio is not supported")
+    }
+    if format_tag_raw != 1u16 && format_tag_raw != 3u16 {
+        fail audio_unsupported_format(
+            source,
+            "WAV format tag ${format_tag_raw} is not supported",
+        )
+    }
+    if channels_raw != 1u16 && channels_raw != 2u16 {
+        fail audio_unsupported_format(
+            source,
+            "only mono and stereo audio is supported (${channels_raw} channels)",
+        )
+    }
+    if sample_rate == 0u32 {
+        fail audio_malformed(source, "sample rate is zero")
+    }
+    if sample_rate > 192_000u32 {
+        fail audio_limit_exceeded(source, "sample rate ${sample_rate} exceeds 192000 Hz")
+    }
+    let bytes_per_sample: u16 = if format_tag_raw == 3u16 {
+        if bits_raw != 32u16 {
+            fail audio_unsupported_format(
+                source,
+                "only 32-bit float WAV samples are supported",
+            )
+        }
+        4u16
+    } else if bits_raw == 8u16 || bits_raw == 16u16 || bits_raw == 24u16 || bits_raw == 32u16 {
+        bits_raw / 8u16
+    } else {
+        fail audio_unsupported_format(
+            source,
+            "${bits_raw}-bit PCM WAV audio is not supported",
+        )
+    }
+    let expected_align: u16 = channels_raw * bytes_per_sample
+    if block_align_raw != expected_align {
+        fail audio_malformed(source, "block alignment does not match fmt channels and sample size")
+    }
+    if data_len % expected_align.to_u64() != 0u64 {
+        fail audio_malformed(source, "data chunk is not a whole number of sample frames")
+    }
+    let frames: u64 = data_len / expected_align.to_u64()
+    if frames == 0u64 {
+        fail audio_malformed(source, "data chunk contains no sample frames")
+    }
+    if frames > AUDIO_MAX_SAMPLE_FRAMES {
+        fail audio_limit_exceeded(
+            source,
+            "${frames} frames exceeds ${AUDIO_MAX_SAMPLE_FRAMES}",
+        )
+    }
+    let pcm16_bytes: u64 = frames * channels_raw.to_u64() * 2u64
+    if pcm16_bytes > AUDIO_MAX_PCM_BYTES {
+        fail audio_limit_exceeded(
+            source,
+            "decoded PCM size ${pcm16_bytes} exceeds ${AUDIO_MAX_PCM_BYTES} bytes",
+        )
+    }
+    WavProbe {
+        sample_rate,
+        channels: channels_raw.to_u8(),
+        bits_per_sample: bits_raw.to_u8(),
+        format_tag: format_tag_raw,
+        frames,
+        data_offset,
+        data_len,
+        loop_mode,
+        loop_begin,
+        loop_end,
+    }
+}
+
+priv fn flac_error(err: flac.Error, source: str) -> bloodot.core.Fault {
+    match err {
+        .Truncated => audio_malformed(source, "truncated FLAC stream"),
+        .Malformed => audio_malformed(source, "malformed FLAC stream"),
+        .ChecksumMismatch => audio_malformed(source, "FLAC checksum mismatch"),
+        .Unsupported => audio_unsupported_format(source, "unsupported FLAC feature"),
+        .InvalidInput => audio_malformed(source, "invalid FLAC input"),
+        .OutputTooLarge => audio_limit_exceeded(
+            source,
+            "decoded FLAC PCM exceeds ${AUDIO_MAX_PCM_BYTES} bytes",
+        ),
+    }
+}
+
+priv fn signed_sample_le(bytes: [u8], at: u64, stride: u64, bits: u8) -> i64 {
+    let raw: u64 = 0u64
+    let i: u64 = 0u64
+    while i < stride {
+        raw |= bytes[at + i].to_u64() << (i * 8u64)
+        i += 1u64
+    }
+    let masked: u64 = if bits >= 64u8 {
+        raw
+    } else {
+        raw & ((1u64 << bits.to_u64()) - 1u64)
+    }
+    let sign_bit: u64 = 1u64 << (bits.to_u64() - 1u64)
+    if (masked & sign_bit) != 0u64 {
+        masked.to_i64() - (1i64 << bits.to_i64())
+    } else {
+        masked.to_i64()
+    }
+}
+
+priv fn clamp_i16(v: i64) -> i16 {
+    if v < -32768i64 {
+        -32768i16
+    } else if v > 32767i64 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+/// Decodes a native FLAC source into canonical signed 16-bit PCM. OGG-framed FLAC and
+/// ID3-prefixed input are rejected explicitly.
+pub fn decode_flac_source(source: str, bytes: [u8]) -> DecodedFlac fails { bloodot.core.Fault } {
+    if bytes.len() > AUDIO_MAX_SOURCE_BYTES {
+        fail audio_limit_exceeded(
+            source,
+            "source size ${bytes.len()} exceeds ${AUDIO_MAX_SOURCE_BYTES} bytes",
+        )
+    }
+    if bytes.len() == 0u64 {
+        fail audio_malformed(source, "empty file")
+    }
+    if audio_fourcc_at(bytes, 0u64, 79u8, 103u8, 103u8, 83u8) {
+        fail audio_unsupported_container(source, "OGG-framed FLAC is not supported")
+    }
+    if bytes.len() >= 3u64 && bytes[0] == 73u8 && bytes[1] == 68u8 && bytes[2] == 51u8 {
+        fail audio_unsupported_container(source, "ID3-prefixed audio is not supported")
+    }
+    if bytes.len() >= 2u64 && bytes[0] == 255u8 && (bytes[1] & 224u8) == 224u8 {
+        fail audio_unsupported_container(source, "MP3 audio is not supported")
+    }
+    if audio_fourcc_at(bytes, 0u64, 82u8, 73u8, 70u8, 70u8) {
+        fail audio_unsupported_format(source, "RIFF/WAVE data does not match a .flac source")
+    }
+    if !audio_fourcc_at(bytes, 0u64, 102u8, 76u8, 97u8, 67u8) {
+        fail audio_malformed(source, "missing fLaC stream marker")
+    }
+    let probed: Result<flac.Info, flac.Error> = try {
+        .Ok(flac.probe(bytes)?)
+    } catch {
+        err => .Err(err),
+    }
+    let info: flac.Info = match probed {
+        .Ok(value) => value,
+        .Err(err) => fail flac_error(err, source),
+    }
+    if info.format.channels != 1u8 && info.format.channels != 2u8 {
+        fail audio_unsupported_format(
+            source,
+            "only mono and stereo audio is supported (${info.format.channels} channels)",
+        )
+    }
+    if info.format.sample_rate == 0u32 {
+        fail audio_malformed(source, "sample rate is zero")
+    }
+    if info.format.sample_rate > 192_000u32 {
+        fail audio_limit_exceeded(
+            source,
+            "sample rate ${info.format.sample_rate} exceeds 192000 Hz",
+        )
+    }
+    if info.format.bits_per_sample < 4u8 || info.format.bits_per_sample > 32u8 {
+        fail audio_unsupported_format(
+            source,
+            "${info.format.bits_per_sample}-bit FLAC samples are not supported",
+        )
+    }
+    let stride: u64 = ((info.format.bits_per_sample.to_u64() + 7u64) / 8u64)
+        * info.format.channels.to_u64()
+    if info.samples_per_channel > AUDIO_MAX_SAMPLE_FRAMES {
+        fail audio_limit_exceeded(
+            source,
+            "${info.samples_per_channel} frames exceeds ${AUDIO_MAX_SAMPLE_FRAMES}",
+        )
+    }
+    if info.samples_per_channel != 0u64 {
+        let decoded_len: u64 = info.samples_per_channel * stride
+        if decoded_len > AUDIO_MAX_PCM_BYTES {
+            fail audio_limit_exceeded(
+                source,
+                "decoded PCM size ${decoded_len} exceeds ${AUDIO_MAX_PCM_BYTES} bytes",
+            )
+        }
+    }
+    let decoded: Result<flac.Audio, flac.Error> = try {
+        .Ok(flac.decode(bytes, AUDIO_MAX_PCM_BYTES)?)
+    } catch {
+        err => .Err(err),
+    }
+    let audio: flac.Audio = match decoded {
+        .Ok(value) => value,
+        .Err(err) => fail flac_error(err, source),
+    }
+    if audio.format.channels < 1u8 || audio.format.channels > 2u8 {
+        fail audio_unsupported_format(source, "only mono and stereo audio is supported")
+    }
+    let frame_stride: u64 = ((audio.format.bits_per_sample.to_u64() + 7u64) / 8u64)
+        * audio.format.channels.to_u64()
+    if frame_stride == 0u64 || audio.pcm_le.len() % frame_stride != 0u64 {
+        fail audio_malformed(source, "decoded FLAC PCM has an invalid byte length")
+    }
+    let frames: u64 = audio.pcm_le.len() / frame_stride
+    if frames == 0u64 {
+        fail audio_malformed(source, "FLAC stream contains no sample frames")
+    }
+    if frames > AUDIO_MAX_SAMPLE_FRAMES {
+        fail audio_limit_exceeded(
+            source,
+            "${frames} frames exceeds ${AUDIO_MAX_SAMPLE_FRAMES}",
+        )
+    }
+    let channels: u64 = audio.format.channels.to_u64()
+    let bits: u8 = audio.format.bits_per_sample
+    let bytes_per_sample: u64 = (bits.to_u64() + 7u64) / 8u64
+    let pcm16: Vec<u8> = Vec.with_capacity_u8(frames * channels * 2u64)
+    let frame: u64 = 0u64
+    while frame < frames {
+        let ch: u64 = 0u64
+        while ch < channels {
+            let at: u64 = frame * frame_stride + ch * bytes_per_sample
+            let sample: i64 = signed_sample_le(audio.pcm_le.view_of(), at, bytes_per_sample, bits)
+            let scaled: i64 = if bits >= 16u8 {
+                sample >> (bits.to_i64() - 16i64)
+            } else {
+                sample << (16i64 - bits.to_i64())
+            }
+            let v: i16 = clamp_i16(scaled)
+            let uv: u16 = v.to_u16()
+            pcm16.push((uv & 255u16).to_u8())
+            pcm16.push(((uv >> 8u16) & 255u16).to_u8())
+            ch += 1u64
+        }
+        frame += 1u64
+    }
+    DecodedFlac {
+        sample_rate: audio.format.sample_rate,
+        channels: audio.format.channels,
+        bits_per_sample: audio.format.bits_per_sample,
+        frames,
+        pcm16,
+    }
+}

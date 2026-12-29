@@ -1,0 +1,138 @@
+namespace bloodot.presentation
+
+priv fn audio_test_push_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 255u16).to_u8())
+    out.push(((value >> 8u16) & 255u16).to_u8())
+}
+
+priv fn audio_test_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+priv fn audio_test_wav(channels: u16, rate: u32, bits: u16, tag: u16, samples: [i16]) -> Vec<u8> {
+    let bytes_per_sample: u16 = bits / 8u16
+    let data_len: u32 = samples.len().to_u32() * bytes_per_sample.to_u32()
+    let out: Vec<u8> = Vec.new()
+    for c in [82u8, 73u8, 70u8, 70u8] {
+        out.push(c)
+    }
+    audio_test_push_u32(mut out, 36u32 + data_len)
+    for c in [87u8, 65u8, 86u8, 69u8, 102u8, 109u8, 116u8, 32u8] {
+        out.push(c)
+    }
+    audio_test_push_u32(mut out, 16u32)
+    audio_test_push_u16(mut out, tag)
+    audio_test_push_u16(mut out, channels)
+    audio_test_push_u32(mut out, rate)
+    audio_test_push_u32(mut out, rate * channels.to_u32() * bytes_per_sample.to_u32())
+    audio_test_push_u16(mut out, channels * bytes_per_sample)
+    audio_test_push_u16(mut out, bits)
+    for c in [100u8, 97u8, 116u8, 97u8] {
+        out.push(c)
+    }
+    audio_test_push_u32(mut out, data_len)
+    for s in samples {
+        let uv: u16 = s.to_u16()
+        out.push((uv & 255u16).to_u8())
+        out.push(((uv >> 8u16) & 255u16).to_u8())
+    }
+    out
+}
+
+test "audio frame budget uses fixed integer division and defaults" {
+    assert audio_frame_budget(44_100u64, 60u64) == 735u64
+    assert audio_frame_budget(48_000u64, 60u64) == 800u64
+    assert audio_frame_budget(44_100u64, 0u64) == 0u64
+    assert audio_db_to_linear(0.0f64) == 1.0f64
+    assert std.f64.abs(audio_db_to_linear(-6.020599913279624f64) - 0.5f64) < 0.0000001
+    assert std.f64.abs(audio_linear_to_db(0.5f64) + 6.020599913279624f64) < 0.0000001
+}
+
+test "quantize_audio_s32 matches Godot master bus truncation and clamping" {
+    assert quantize_audio_s32(0.0f32) == 0i32
+    assert quantize_audio_s32(1.0f32) == 2_147_481_600i32
+    assert quantize_audio_s32(-1.0f32) == -2_147_481_600i32
+    assert quantize_audio_s32(2.0f32) == 2_147_481_600i32
+    assert quantize_audio_s32(-2.0f32) == -2_147_481_600i32
+    assert quantize_audio_s32(0.5f32) == 1_073_739_776i32
+}
+
+test "capture WAV encode and decode roundtrip stereo samples" {
+    let buf: AudioBuffer = AudioBuffer.new(44_100u32)
+    buf.samples.push(0.0f32)
+    buf.samples.push(0.5f32)
+    buf.samples.push(-0.5f32)
+    buf.samples.push(1.0f32)
+    let bytes: Vec<u8> = encode_capture_wav(buf)
+    assert bytes.len() == 44u64 + 16u64
+    assert bytes[0u64] == 82u8 && bytes[8u64] == 87u8
+    assert bytes[22u64] == 2u8 && bytes[34u64] == 32u8
+    let decoded: AudioBuffer = decode_wav_audio(bytes.view_of())?
+    assert decoded.sample_rate == 44_100u32
+    assert AudioBuffer.frames(decoded) == 2u64
+    assert decoded.samples.len() == 4u64
+    assert std.f64.abs(decoded.samples[1].to_f64() - 0.5f64) < 0.000001
+    let diff_exact: AudioDiff = compare_audio_buffers(buf, decoded, 0.000001f64)
+    assert !diff_exact.rate_mismatch() && !diff_exact.channel_mismatch()
+    assert !diff_exact.sample_count_mismatch()
+    assert diff_exact.max_delta < 0.000001
+    assert diff_exact.over_tolerance_count == 0u64
+}
+
+test "decode_wav_audio duplicates mono and rejects malformed or unsupported audio" {
+    let mono: Vec<u8> = audio_test_wav(1u16, 22_050u32, 16u16, 1u16, [16_384i16, -16_384i16])
+    let decoded: AudioBuffer = decode_wav_audio(mono.view_of())?
+    assert decoded.sample_rate == 22_050u32
+    assert AudioBuffer.frames(decoded) == 2u64
+    assert decoded.samples[0u64] == decoded.samples[1u64]
+    assert std.f64.abs(decoded.samples[0u64].to_f64() - 0.5f64) < 0.000001
+    assert std.f64.abs(decoded.samples[2u64].to_f64() + 0.5f64) < 0.000001
+
+    let bad_code: str = try {
+        let _ = decode_wav_audio([0u8, 1u8, 2u8])?
+        "none"
+    } catch {
+        AudioError.Malformed => "malformed",
+        AudioError.Unsupported => "unsupported",
+        AudioError.LimitExceeded => "limit",
+    }
+    assert bad_code == "malformed"
+    let adpcm: Vec<u8> = audio_test_wav(2u16, 44_100u32, 16u16, 2u16, [0i16, 0i16])
+    let adpcm_code: str = try {
+        let _ = decode_wav_audio(adpcm.view_of())?
+        "none"
+    } catch {
+        AudioError.Malformed => "malformed",
+        AudioError.Unsupported => "unsupported",
+        AudioError.LimitExceeded => "limit",
+    }
+    assert adpcm_code == "unsupported"
+}
+
+test "compare_audio_buffers reports tolerance exceedances and sample count mismatch" {
+    let expected: AudioBuffer = AudioBuffer.new(44_100u32)
+    expected.samples.push(0.0f32)
+    expected.samples.push(1.0f32)
+    expected.samples.push(0.0f32)
+    expected.samples.push(0.0f32)
+    let actual: AudioBuffer = AudioBuffer.new(44_100u32)
+    actual.samples.push(0.0f32)
+    actual.samples.push(0.75f32)
+    actual.samples.push(0.0f32)
+    actual.samples.push(0.05f32)
+    let diff: AudioDiff = compare_audio_buffers(expected, actual, 0.01f64)
+    assert !diff.rate_mismatch() && !diff.sample_count_mismatch()
+    assert diff.over_tolerance_count == 2u64
+    assert std.f64.abs(diff.over_tolerance_ratio - 0.5f64) < 0.000001
+    assert std.f64.abs(diff.max_delta - 0.25f64) < 0.000001
+    let short: AudioBuffer = AudioBuffer.new(48_000u32)
+    short.samples.push(0.0f32)
+    short.samples.push(1.0f32)
+    let mismatch: AudioDiff = compare_audio_buffers(expected, short, 0.01f64)
+    assert mismatch.rate_mismatch()
+    assert mismatch.sample_count_mismatch()
+    assert mismatch.expected_frames == 2u64 && mismatch.actual_frames == 1u64
+}

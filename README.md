@@ -5,8 +5,9 @@ instantiates nested/instanced `PackedScene` trees with subresources, overrides, 
 unique names, and stored connections, starts a `SceneTree` with Godot-ordered enter/ready/exit/
 free lifecycles, process modes, pause state, priorities, and idle/physics frame phases, advances
 deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
-`Node2D`/`CanvasItem` composition and draw order, and `Sprite2D` textured quad rendering with
-inherited texture filter/repeat, clipping, and pixel snapping, and emits a versioned
+`Node2D`/`CanvasItem` composition and draw order, `Sprite2D` textured quad rendering with
+inherited texture filter/repeat, clipping, and pixel snapping, WAV/FLAC audio import and
+deterministic fixed-frame `AudioStreamPlayer` playback, and emits a versioned
 newline-delimited JSON trace.
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
@@ -28,7 +29,9 @@ path safety without modifying project files. Windowed `run` opens one main windo
 `ui`/`gpu` desktop packages, honors project window settings and documented CLI overrides, uploads
 and presents the canonical root-viewport frame, handles close/quit and resize events, and exposes
 minimal `Window`/`DisplayServer` members through the same scenario reflection surface; headless
-runs keep using no display server.
+runs keep using no display server. Audio sources import through the shared content-addressed cache
+with `.import` option handling, and canonical 32-bit stereo WAV captures compare against the
+pinned Godot PNG+WAV movie profile with exact or declared tolerance policies.
 Generated `ClassDB` descriptors cover the pinned engine classes, reflection exposes property
 defaults/conversion, methods, and `Callable` dispatch for the supported surface, and
 `bloodot capabilities` prints the machine-readable supported/unsupported surface report. The
@@ -63,6 +66,8 @@ blood build bloodot.runtime.main -o ./bloodot
   --scenario conformance/scenarios/timer-behavior.json --fixed-fps 60 --seed 0
 ./bloodot scenario --headless --path fixtures/root-viewport \
   --scenario conformance/scenarios/root-viewport-capture.json --capture-dir /tmp/captures
+./bloodot scenario --headless --path fixtures/audio \
+  --scenario conformance/scenarios/audio-capture.json --capture-dir /tmp/audio-captures
 ```
 
 `fixtures/hello` is the minimal walking-skeleton fixture: a `project.godot` selecting
@@ -84,7 +89,11 @@ and manual timers plus stored `timeout` loggers. `fixtures/node2d` supplies nest
 `Node` nodes with transform, skew, visibility, modulate, z-order, top-level, and stored
 `visibility_changed`/`hidden` loggers. `fixtures/sprite2d` and `fixtures/sprite2d-transformed`
 supply embedded `ImageTexture` resources and `Sprite2D` scene nodes for textured capture and
-reflection conformance.
+reflection conformance. `fixtures/audio` supplies stereo 44.1 kHz WAV sources and an
+`AudioStreamPlayer` scene for oracle-compared streaming, loop, volume/pitch, pause, and capture
+conformance; `fixtures/audio-flac` supplies a FLAC source with a `.import` sidecar; and
+`fixtures/audio-bad` supplies malformed, unsupported-container/format, limit-exceeded, and invalid
+sidecar diagnostics.
 `fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
 resource and composed-scene surface, including binary external dependencies, UIDs, real-double
 and big-endian payload variants, a binary main scene, and a rejection corpus.
@@ -227,8 +236,9 @@ bloodot capabilities
   failed runs leave no partial trace.
 - `--capture-dir <dir>` or `--capture-dir=<dir>` is accepted by `scenario` and names a
   filesystem directory outside the project (`cli.capture_invalid`, exit 2) where each
-  `capture_frame` step writes its sidecar as `<name>.png`. Without it, `capture_frame` still
-  emits its trace event but writes no sidecar. Sidecars are staged in memory, written atomically
+  `capture_frame` step writes its sidecar as `<name>.png` and each `capture_audio` step writes
+  its cumulative canonical WAV sidecar as `<name>.wav`. Without it, capture steps still emit
+  their trace events but write no sidecars. Sidecars are staged in memory, written atomically
   after all steps succeed, and rolled back on write failure (`capture.write_failed`, exit 1);
   invalid names, duplicate names, unsupported targets, and unsafe paths fail with
   `capture.name_invalid`/`capture.name_duplicate`/`capture.target_unsupported`/
@@ -284,6 +294,9 @@ line applies. Stable codes in Stage 1:
 - `capture.name_invalid`, `capture.name_duplicate`, `capture.target_unsupported`,
   `capture.path_invalid`, `capture.render_failed`, `capture.encode_failed`,
   `capture.write_failed`
+- Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
+  `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`, and
+  `import.sidecar_malformed`
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
 - `io.read_failed`, `io.write_failed`
@@ -349,8 +362,11 @@ line applies. Stable codes in Stage 1:
   `rendering/textures/canvas_textures/default_texture_repeat` (`0..2`, default `0` disabled),
   `rendering/2d/snap/snap_2d_transforms_to_pixel` (bool, default `false`), and
   `rendering/2d/snap/snap_2d_vertices_to_pixel` (bool, default `false`). Invalid values report
-  `project.setting_invalid`. Any other explicit `display/`, `rendering/`, or `audio/` setting
-  that could affect output fails with `project.setting_unsupported` (exit 3).
+  `project.setting_invalid`. Audio mix rate is taken from `audio/driver/mix_rate` (default
+  `44100`, valid range `1..192000`); any other explicit `display/`, `rendering/`, or `audio/`
+  setting that could affect output fails with `project.setting_unsupported` (exit 3). Unknown
+  settings outside those namespaces, such as the oracle fixture's
+  `[editor] movie_writer/mix_rate`, remain available through lookup.
 
 ## Text scenes, resources, and UIDs
 
@@ -363,15 +379,18 @@ line applies. Stable codes in Stage 1:
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
   `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, `Sprite2D`,
-  and `Timer`.
+  `Timer`, and `AudioStreamPlayer`.
+  Supported audio stream properties and methods are listed under "Audio streams" below.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
   `process_priority`, `process_physics_priority`), `CanvasItem` visibility/modulate/ordering
   properties, the `Node2D` position/rotation/rotation_degrees/scale/skew and global transform
   properties, the `Sprite2D` texture/centered/offset/flip_h/flip_v/hframes/vframes/frame/
-  frame_coords/region_enabled/region_rect/region_filter_clip_enabled properties, and the
-  `Timer` wait_time/autostart/one_shot/paused/process_callback/ignore_time_scale properties.
-  Numeric and vector node values are quantized to Godot's f32 `real_t` precision. Embedded
+  frame_coords/region_enabled/region_rect/region_filter_clip_enabled properties, the `Timer`
+  wait_time/autostart/one_shot/paused/process_callback/ignore_time_scale properties, and the
+  `AudioStreamPlayer` stream/volume_db/volume_linear/pitch_scale/playing/autoplay/stream_paused/
+  bus/max_polyphony/mix_target/playback_type properties. Numeric and vector node values are
+  quantized to Godot's f32 `real_t` precision. Embedded
   `Image.data` dictionaries and `ImageTexture.image` resources load and save through
   resource property reflection. Nested scenes
   instantiate with local property/metadata/name overrides, default ownership (outer root for
@@ -403,6 +422,10 @@ line applies. Stable codes in Stage 1:
   support surrogate pairs. `ExtResource("id"|int)` and `SubResource(...)` references resolve
   against the document's declarations; unknown or malformed references report
   `resource.malformed`/`scene.malformed`.
+- Audio source resources load from `res://` `.wav` and `.flac` files through `load_resource`
+  (and audio `.import` sidecars beside them). The returned `AudioStreamWAV` or synthetic
+  `AudioStreamFLAC` resource exposes `data`, `format`, `loop_begin`, `loop_end`, `loop_mode`,
+  `mix_rate`, and `stereo` properties, `get_length()`, and the matching getters/setters.
 - Supported resource properties and defaults: `resource_local_to_scene` (`false`),
   `resource_path` (`""`), `resource_name` (`""`), and `resource_scene_unique_id` (`""`);
   `Gradient` adds `offsets` (`[0.0, 1.0]`), `colors` (black, white), `interpolation_mode` (`0`),
@@ -481,6 +504,67 @@ line applies. Stable codes in Stage 1:
   atomic rename; corrupt, truncated, tampered, or version-mismatched entries are discarded and
   rebuilt on the next run. Cache reads/writes add no trace events, repeated runs are idempotent,
   and runs with distinct cache directories are isolated.
+- Audio source imports use the same cache directory with a `BDAU` v1 envelope at
+  `<cache>/v1/<bloodot-version>/import-audio-<blake3>.bin`. The key covers the source bytes,
+  extension, and parsed `.import` options; corrupt, truncated, or wrong-key entries are discarded
+  and rebuilt atomically without modifying the project. Supported sidecar options are
+  `force/8_bit`, `force/mono`, `edit/loop_mode`, `edit/loop_begin`, `edit/loop_end`, and
+  `compress/mode=0`; other options fail `import.option_unsupported` and malformed sidecars fail
+  `import.sidecar_malformed`.
+
+## Audio streams
+
+- WAV and FLAC sources are decoded through Blood's `audio` and `flac` packages with explicit
+  limits on source size, sample frames, decoded PCM bytes, channels (mono or stereo), bit depth,
+  and sample rate (`192000` Hz maximum). `.wav` must be uncompressed 8/16/24/32-bit PCM or
+  32-bit float with a supported container; `.flac` must be native FLAC, not OGG-framed FLAC.
+  OGG, MP3, ID3-prefixed, ADPCM, wrong-container, truncated, and limit-exceeding sources fail
+  with `audio.unsupported_container`, `audio.unsupported_format`, `audio.malformed`, or
+  `audio.limit_exceeded`. WAV `smpl` loop chunks map to `loop_mode`/`loop_begin`/`loop_end`.
+- `.wav.import` and `.flac.import` sidecars support `force/8_bit`, `force/mono`, `edit/loop_mode`,
+  `edit/loop_begin`, `edit/loop_end`, and `compress/mode=0`; unsupported options or other
+  compress modes report `import.option_unsupported`, and malformed sidecars report
+  `import.sidecar_malformed`. Imports are content-addressed in the shared cache (see Cache) and
+  never modify project files.
+- Audio resources are `AudioStreamWAV` and the synthetic `AudioStreamFLAC` (Godot 4.9 has no
+  `AudioStreamFLAC` class; Bloodot maps FLAC imports to a resource with WAV-compatible loop and
+  playback properties). Both expose `data` (canonical PCM), `format` (`0` 8-bit, `1` 16-bit),
+  `loop_begin`, `loop_end`, `loop_mode` (`0` disabled, `1` forward, `2` ping-pong, `3`
+  backward), `mix_rate`, and `stereo`, plus their getters/setters and inherited
+  `AudioStream.get_length()`. Streams store 16-bit PCM unless `force/8_bit` is set.
+- `AudioStreamPlayer` exposes `stream`, `volume_db`, `volume_linear`, `pitch_scale`, `playing`,
+  `autoplay`, `stream_paused`, `bus`, `max_polyphony`, `mix_target`, and `playback_type`
+  properties; `play([from_position])`, `stop`, `seek(to_position)`, `is_playing`,
+  `get_playback_position`, `has_stream_playback`, `get_stream`/`set_stream`,
+  `set_playing`, `get_stream_paused`/`set_stream_paused`, `get_bus`/`set_bus`,
+  `get_volume_db`/`set_volume_db`, `get_volume_linear`/`set_volume_linear`,
+  `get_pitch_scale`/`set_pitch_scale`, `is_autoplay_enabled`/`set_autoplay`,
+  `get_max_polyphony`/`set_max_polyphony`, `get_mix_target`/`set_mix_target`, and
+  `get_playback_type`/`set_playback_type` methods; and the `finished` signal. Unsupported
+  members such as `get_stream_playback` fail with `scenario.method_unsupported`. Volume and
+  pitch use Godot f32 math and conversion rules; playlist and bus routing are limited to the
+  Master bus.
+- Playback is deterministic at fixed frames: every fixed frame mixes exactly
+  `audio_mix_rate / fixed_fps` stereo output frames using `audio/driver/mix_rate` (default
+  `44100`), independent of wall-clock time, and headless runs use a dummy sink with no audio
+  device. The mixer mirrors Godot's `AudioServer` lookahead and resampler: 512-frame mix blocks
+  with persistent leftovers across frames, a 64-frame lookahead delay, a 128-frame initial
+  prefetch, cubic Hermite resampling against a fixed-point rate step, and exponential fade-out
+  metadata when a stream ends. Playback position reports the decoded prefetch offset divided by
+  the stream mix rate (0 when no playback is registered), `finished` is emitted during node
+  processing of the frame after the playback ends, loop points wrap according to the loop mode,
+  and `stream_paused` transitions `FADE_OUT_TO_PAUSE` to `PAUSED` and back on resume.
+  Autoplay starts playback when the player enters the tree; `seek` while stopped is a no-op.
+- `capture_audio` stages the cumulative mixed stereo output as canonical
+  `wav_pcm_s32le` (44-byte RIFF/WAVE header, 32-bit signed little-endian stereo PCM) at the
+  project mix rate, with each output frame quantized to Godot's 32-bit master representation
+  (`20`-bit value shifted `11`). Trace metadata records `name`, `frame`, `sample_rate`,
+  `channels`, `sample_count` (`frame * mix_rate / fixed_fps`), and `format`, never sample
+  payloads. The Golden capture profile is `godot_png_wav_movie` (fixed `60` fps, mix rate
+  `44100`, 32-bit stereo PCM WAV); the pinned oracle captures audio through Godot's PNG+WAV
+  movie writer (`--write-movie` engine option plus `editor/movie_writer/mix_rate=44100` in audio
+  fixtures so the movie writer's WAV rate matches the project mix rate). Infinite audio inputs
+  are not supported; capture is bounded by the scenario's fixed frame count.
 
 ## Scenario schema v1
 
@@ -493,7 +577,7 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | --- | --- | --- |
 | `load_scene` | `scene` (`res://...`) | Loads a composed text or binary scene, attaches stored connections, emits enter/ready lifecycle signals for the subtree, emits `node_added` for each node in the new tree, and starts it |
 | `load_main_scene` | none | Loads the effective main scene (project setting or `--scene` override) with the same stored-connection/lifecycle/node_added ordering as `load_scene`; missing selection fails with `project.main_scene_missing` |
-| `load_resource` | `path` (`res://...`), optional `into` | Loads a supported `.tres`/`.tscn`/`.res`/`.scn` resource through the transactional loader, stores an object handle, with no trace event |
+| `load_resource` | `path` (`res://...`), optional `into` | Loads a supported `.tres`/`.tscn`/`.res`/`.scn` resource or `.wav`/`.flac` audio source through the transactional loader, stores an object handle, with no trace event |
 | `weakref` | `from` or `from_var`, optional `into` | Creates a `WeakRef` targeting an object value, with no trace event; non-object input fails with `scenario.argument_invalid` |
 | `is_instance_valid` | `from`/`from_var` or `value`/`value_var`, optional `into` | Stores whether an object handle is still valid (false for non-objects), with no trace event |
 | `class_exists` | `class`, optional `into` | Queries the generated `ClassDB` descriptors and stores a `bool`, with no trace event |
@@ -515,11 +599,12 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, and detached `"Node"`, `"Node2D"`, `"Sprite2D"`, and `"Timer"` objects; other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
 | `capture_frame` | `name` (safe file stem), optional `target` (`root` or `/root`) | Renders the root viewport from project presentation settings and emits `frame_captured` with `name`, `frame`, `target`, `width`, `height`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success |
+| `capture_audio` | `name` (safe file stem) | Emits `audio_captured` with `name`, `frame`, `sample_rate`, `channels: 2`, `sample_count`, and `format: "wav_pcm_s32le"` (no sample payload); with `--capture-dir`, writes the cumulative stereo 32-bit PCM WAV prefix `<name>.wav` atomically after success |
 
 Value conventions:
 
@@ -833,7 +918,11 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   and each `captures` entry records frame metadata, sidecar path and BLAKE3 digest, exact or
   tolerance image policy (`max_channel_delta`, `max_mismatch_ratio`), profile, origin,
   generator, and license. Sidecars live under `conformance/captures/<case>/<name>.png` and are
-  covered by the provenance manifest as `capture_sidecar` entries.
+  covered by the provenance manifest as `capture_sidecar` entries. Audio capture entries use
+  `kind: "audio"`, `name`, `frame`, `sample_rate`, `channels`, `sample_count`,
+  `format: "wav_pcm_s32le"`, sidecar path under `conformance/captures/<case>/<name>.wav`,
+  BLAKE3 digest, exact or tolerance policy (`max_sample_delta` in `0..2`, normalized
+  `max_over_tolerance_ratio` in `0..1`), profile, origin, generator, and license.
 - `fixtures/sprite2d` and `fixtures/sprite2d-transformed` cover `Sprite2D` textured rendering
   against the pinned Godot oracle: `sprite2d-render.json` captures centered, flipped, framed,
   region, uncentered/offset, scaled, alpha-blended, missing/invisible/empty-region, and
@@ -853,6 +942,17 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   rounding); `canvasitem-pixel-snap.json` exercises transform and vertex snapping on rotated,
   skewed, fractional, and textured sprites (also `max_channel_delta` 1,
   `max_mismatch_ratio` 0.005).
+- `fixtures/audio`, `fixtures/audio-flac`, and `fixtures/audio-bad` cover audio conformance. The
+  oracle-compared scenarios are `audio-streams.json` (resource/player property and method
+  reflection, `finished` watch, and silent audio capture), `audio-capture.json` (44.1 kHz
+  pass-through WAV capture, immediate/frame playback positions, prefetch offset, and `finished`
+  timing), `audio-playback.json` (forward loop capture across frame boundaries and stop state),
+  and `audio-mix.json` (volume/pitch resampled capture, playback position, pause/resume state,
+  and seek/play position). The runtime-generated scenarios are `audio-flac-import.json` (FLAC
+  `.import` force-mono/loop options, canonical PCM decode, length, and member round-trips) and
+  `audio-diagnostics.json` (malformed, unsupported-container/format, limit, missing file,
+  unsupported extension, and bad `.import` sidecar diagnostics). All audio capture sidecars use
+  exact policies; repeated runs produce byte-identical traces and WAV sidecars.
 - `fixtures/node2d` covers `Node2D`/`CanvasItem` state without drawing; the scenario
   `node2d-state.json` exercises nested transforms, global transform extraction/setters,
   `translate`/`global_translate`/`rotate`/`apply_scale`/`move_local_x`/`move_local_y`,
@@ -866,15 +966,21 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   exactly one physics tick occurs per scenario frame; probe and `watch_signal` instrumentation
   emit `probe` and `signal_emitted` events at real engine lifecycle/phase points. The driver's
   JSON writer normalizes finite non-integral floats identically to Bloodot (fixed 18-decimal
-  rounding with trailing-zero trimming). For capture scenarios it accepts `--capture-dir`,
-  executes `capture_frame` against the root viewport texture, and writes PNG sidecars.
+  rounding with trailing-zero trimming). For capture scenarios it accepts `--capture-dir`;
+  `capture_frame` reads the root viewport texture and saves PNG sidecars, while `capture_audio`
+  records `audio_captured` metadata and the harness extracts the canonical WAV prefix from the
+  movie writer's `movie.wav` (with `--write-movie`). It loads WAV resources via
+  `AudioStreamWAV.load_from_file`, restricts audio properties/methods to the supported surface,
+  and handles loop/prefetch playback positions from Godot's public API.
  - `conformance/goldens/*.json` record the scenario path and BLAKE3, the fixture path and per-file
   BLAKE3 hashes, the pinned Godot reference commit/version, the oracle binary version, and the
   expected trace lines. Capture goldens additionally record `capture_profile` and `captures`;
   offline tests decode sidecars, verify BLAKE3 digests and trace-event metadata, run Bloodot with
   an isolated `--capture-dir` twice for determinism, compare image pixels under the declared
   policy, and report dimensions, per-channel maximum deltas, mismatch count/ratio, and dirty
-  rectangle on failure. The offline test recomputes all hashes, requires the golden set to match
+  rectangle on failure; audio sidecars are decoded as 32-bit stereo WAV, checked for rate,
+  channel, and sample-count equality, and compared by maximum normalized sample delta and
+  over-tolerance sample ratio (with an exact zero-delta policy where declared). The offline test recomputes all hashes, requires the golden set to match
   `conformance/cases.json`, checks the pinned upstream commit/version and oracle version, and
   compares the trace byte-for-byte, so tampering with or removing provenance from a golden
   fails comparison.
@@ -902,17 +1008,18 @@ Both oracle commands require a binary whose `--version` matches the pinned Godot
 claiming verification. Capture scenarios require a display-capable pinned Godot session; if the
 oracle cannot create a display or exits non-zero, regeneration and verification fail with an
 explicit `oracle capture session unavailable` diagnostic before changing goldens. Regeneration
-rewrites every golden in `conformance/cases.json` deterministically, copies oracle capture
-sidecars to `conformance/captures/<case>/<name>.png`, preserves declared image policies, and
-refreshes `metadata/provenance_manifest.json`. With `--verify`, the harness runs each scenario
+  rewrites every golden in `conformance/cases.json` deterministically, copies oracle capture
+  sidecars to `conformance/captures/<case>/<name>.png` or `.wav` (extracting canonical WAV
+  prefixes from the movie writer), preserves declared image and audio policies, and refreshes
+  `metadata/provenance_manifest.json`. With `--verify`, the harness runs each scenario
 through the oracle on a temporary copy of its fixture (with an isolated oracle capture directory
 for capture scenarios) and through Bloodot against the original fixture with isolated cache,
 trace, and capture paths, then requires the oracle version to match the golden, the oracle trace
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-`ok <case>` line per case and a summary such as `verified 29 conformance cases against oracle
-4.9.dev.custom_build.b729a56c8`.
+  `ok <case>` line per case and a summary such as `verified 45 conformance cases against oracle
+  4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
 
@@ -932,12 +1039,16 @@ require `.Process`; release verification is the offline `--verify-release` comma
   supported class and member to conformance or metadata evidence and records supported
   built-ins (`Callable`), formats, and flags (`headless`, `timers`, `node2d-state`,
   `deterministic-runs`, `canvasitem-composition`, `canvasitem-clipping`,
-  `canvasitem-texture-modes`, `canvasitem-pixel-snap`, and the earlier surface flags).
-  Supported classes include `Object`,
-  `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
-  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, and
-  `DisplayServer`; every supported class's ancestors are also required to be present in the
-  manifest. `Window` exposes size, position, mode, title, visibility, borderless, always-on-top,
+  `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `audio-streams`, `audio-capture`,
+  `audio-import`, `audio-determinism`, and the earlier surface flags). Supported classes include
+  `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
+  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, `DisplayServer`,
+  `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every
+  supported class's ancestors are also required to be present in the manifest. Audio formats
+  are `wav_source`, `flac_source`, `audio_import_sidecar`, and `audio_import_cache`; unsupported
+  direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
+  `AudioStreamWAV.load_from_file`, and `AudioStream.can_be_sampled` are reported as
+  unsupported. `Window` exposes size, position, mode, title, visibility, borderless, always-on-top,
   unresizable, current-screen, focus, centering, attention, and window-id members;
   `DisplayServer` exposes the deterministic headless screen/window metadata and control methods
   (`get_name`, `has_feature`, screen queries, window size/position/mode/title/focus/can-draw/

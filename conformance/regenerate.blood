@@ -65,12 +65,46 @@ priv fn query_oracle_version(oracle_path: str) -> str needs { std.sys.Process } 
     version
 }
 
+priv fn scenario_contains_action(scenario_path: str, wanted: str) -> bool needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(scenario_path)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let root: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let steps_value: std.json.Value = root.get("steps") ?? .Null
+    match steps_value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let step: std.json.Value = items.get(i).clone()
+                let action_value: std.json.Value = step.get("action") ?? .Null
+                match action_value.as_str() {
+                    .Some(name) => if name == wanted {
+                        return true
+                    },
+                    .None => (),
+                }
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => (),
+    }
+    false
+}
+
 priv fn run_oracle(
     oracle_path: str,
     fixture_dir: str,
     trace_filename: str,
     scene_override: Option<str>,
     capture_dir: Option<str>,
+    audio_movie: bool,
 ) needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
     let cmd: std.sys.Command = std.sys.command(oracle_path)
     let capture_mode: bool = capture_dir.is_some()
@@ -83,6 +117,16 @@ priv fn run_oracle(
     std.sys.arg(mut cmd, fixture_dir)
     std.sys.arg(mut cmd, "--script")
     std.sys.arg(mut cmd, "res://oracle_driver.gd")
+    match capture_dir {
+        .Some(dir) => {
+            if audio_movie {
+                let movie_path: str = std.path.join(dir, "movie.png")
+                std.sys.arg(mut cmd, "--write-movie")
+                std.sys.arg(mut cmd, movie_path)
+            }
+        },
+        .None => (),
+    }
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, "--scenario")
     std.sys.arg(mut cmd, "res://oracle_scenario.json")
@@ -167,8 +211,14 @@ priv fn verify_capture_sidecars(
                 message: "golden capture sidecar '$golden_path' digest differs from golden with ${who}",
             }
         }
-        let actual_path: str = std.path.join(captures_dir, "${name}.png")
-        let outcome: (bool, str) = compare_capture_files(entry, actual_path, golden_path)?
+        let kind: str = capture_entry_kind(entry)
+        let extension: str = if kind == "audio" { "wav" } else { "png" }
+        let actual_path: str = std.path.join(captures_dir, "${name}.${extension}")
+        let outcome: (bool, str) = if kind == "audio" {
+            compare_audio_capture_files(entry, actual_path, golden_path)?
+        } else {
+            compare_capture_files(entry, actual_path, golden_path)?
+        }
         if !outcome.0 {
             fail HarnessFailure {
                 message: "${who} capture mismatch: ${outcome.1}",
@@ -235,6 +285,7 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
     defer std.r#test.TempDir.close_quiet(move dir)
     let base: str = std.r#test.TempDir.path(dir)
     let capture_case: bool = scenario_is_capture(case.scenario)
+    let audio_movie: bool = scenario_contains_action(case.scenario, "capture_audio")
     let oracle_capture_dir: str = std.path.join(base, "oracle-captures")
     let lines: Vec<str> = if case.generator == .Some("bloodot-runtime") {
         let trace_text: str = run_bloodot_trace(case, base)?
@@ -260,7 +311,14 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
         } else {
             .None
         }
-        run_oracle(oracle_path, fixture_copy, trace_filename, case.scene_override, capture_arg)?
+        run_oracle(
+            oracle_path,
+            fixture_copy,
+            trace_filename,
+            case.scene_override,
+            capture_arg,
+            audio_movie,
+        )?
         let trace_path: str = std.path.join(fixture_copy, trace_filename)
         let trace_text: str = std.sys.Fs.read_text(trace_path)?
         let trace_lines: Vec<str> = trace_text.lines()
@@ -273,9 +331,10 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
     let profile_opt: Option<std.json.Value> = .None
     if capture_case {
         let metas: Vec<CaptureMeta> = trace_frame_captures(lines)?
-        if metas.len() == 0u64 {
+        let audio_metas: Vec<AudioCaptureMeta> = trace_audio_captures(lines)?
+        if metas.len() == 0u64 && audio_metas.len() == 0u64 {
             fail HarnessFailure {
-                message: "capture scenario '${case.name}' produced no frame_captured trace events",
+                message: "capture scenario '${case.name}' produced no frame_captured or audio_captured trace events",
             }
         }
         let sidecar_dir: str = "${CAPTURE_DIR_PREFIX}/${case.name}"
@@ -314,6 +373,55 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
                 "derived",
                 "bloodot-conformance --oracle",
             ))
+        }
+        if audio_metas.len() > 0u64 {
+            let movie_path: str = std.path.join(oracle_capture_dir, "movie.wav")
+            let movie_bytes: Vec<u8> = try {
+                std.sys.Fs.read(movie_path)?
+            } catch {
+                std.sys.IoError { .. } => fail HarnessFailure {
+                    message: "oracle did not write movie audio '${movie_path}'",
+                },
+            }
+            if profile_opt is .None {
+                profile_opt = .Some(capture_profile_json(
+                    0u64,
+                    0u64,
+                    60u64,
+                    "bloodot-conformance --oracle",
+                ))
+            }
+            for audio_meta in audio_metas {
+                let prefix_opt: Option<Vec<u8>> = extract_canonical_wav_prefix(
+                    movie_bytes.view_of(),
+                    audio_meta.sample_count,
+                    CAPTURE_MIX_RATE.to_u32(),
+                )
+                let .Some(wav_bytes) = prefix_opt else {
+                    fail HarnessFailure {
+                        message: "oracle movie WAV '${movie_path}' does not contain ${audio_meta.sample_count} stereo 32-bit frames at ${CAPTURE_MIX_RATE} Hz for '${audio_meta.name}'",
+                    }
+                }
+                let file_path: str = capture_sidecar_path(
+                    case.name,
+                    audio_meta.name,
+                    "audio",
+                )
+                std.sys.Fs.write_atomic(file_path, wav_bytes.view_of())?
+                let digest: str = std.enc.hex_32(std.hash.blake3(wav_bytes.view_of()))
+                let policy: std.json.Value = match existing_capture_policy(case.golden, audio_meta.name) {
+                    .Some(existing) => existing,
+                    .None => capture_audio_tolerance_policy_json(0.01f64, 0.05f64),
+                }
+                captures.push(build_audio_capture_entry(
+                    audio_meta,
+                    file_path,
+                    digest,
+                    policy,
+                    "derived",
+                    "bloodot-conformance --oracle",
+                ))
+            }
         }
     }
     let golden: std.json.Value = build_golden(
@@ -456,6 +564,49 @@ priv fn verify_golden_metadata(
     }
 }
 
+priv fn materialize_oracle_audio_sidecars(
+    golden: std.json.Value,
+    captures_dir: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, HarnessFailure } {
+    let entries: Vec<std.json.Value> = golden_capture_entries(golden)?
+    let has_audio: bool = false
+    for entry in entries {
+        if capture_entry_kind(entry) == "audio" {
+            has_audio = true
+        }
+    }
+    if !has_audio {
+        return
+    }
+    let movie_path: str = std.path.join(captures_dir, "movie.wav")
+    let movie_bytes: Vec<u8> = try {
+        std.sys.Fs.read(movie_path)?
+    } catch {
+        std.sys.IoError { .. } => fail HarnessFailure {
+            message: "oracle did not write movie audio '${movie_path}'",
+        },
+    }
+    for entry in entries {
+        if capture_entry_kind(entry) != "audio" {
+            continue
+        }
+        let name: str = capture_str_field(entry, "name", "golden capture entry")?
+        let sample_count: u64 = capture_u64_field(entry, "sample_count", "golden capture entry")?
+        let prefix_opt: Option<Vec<u8>> = extract_canonical_wav_prefix(
+            movie_bytes.view_of(),
+            sample_count,
+            CAPTURE_MIX_RATE.to_u32(),
+        )
+        let .Some(wav_bytes) = prefix_opt else {
+            fail HarnessFailure {
+                message: "oracle movie WAV '${movie_path}' does not contain ${sample_count} stereo 32-bit frames at ${CAPTURE_MIX_RATE} Hz for '${name}'",
+            }
+        }
+        let out_path: str = std.path.join(captures_dir, "${name}.wav")
+        std.sys.Fs.write_atomic(out_path, wav_bytes.view_of())?
+    }
+}
+
 priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
     std.sys.Fs,
     std.sys.Env,
@@ -519,7 +670,14 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
             .None
         }
         let oracle_trace_name: str = "oracle_trace.jsonl"
-        run_oracle(oracle_path, fixture_copy, oracle_trace_name, case.scene_override, capture_arg)?
+        run_oracle(
+            oracle_path,
+            fixture_copy,
+            oracle_trace_name,
+            case.scene_override,
+            capture_arg,
+            scenario_contains_action(case.scenario, "capture_audio"),
+        )?
         let oracle_trace_path: str = std.path.join(fixture_copy, oracle_trace_name)
         let recorded: str = std.sys.Fs.read_text(oracle_trace_path)?
         if recorded != expected_text {
@@ -529,7 +687,8 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
         }
         recorded
     }
-    if capture_case {
+    if capture_case && !runtime_generated {
+        materialize_oracle_audio_sidecars(golden, oracle_capture_dir)?
         verify_capture_sidecars(golden, oracle_capture_dir, "oracle")?
     }
     let bloodot_trace: str = std.path.join(base, "bloodot_trace.jsonl")

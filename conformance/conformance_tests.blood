@@ -96,9 +96,10 @@ priv fn verify_captures_against_golden(
     }
     let lines: Vec<str> = trace_lines(golden)?
     let metas: Vec<CaptureMeta> = trace_frame_captures(lines)?
-    if metas.len() != entries.len() {
+    let audio_metas: Vec<AudioCaptureMeta> = trace_audio_captures(lines)?
+    if metas.len() + audio_metas.len() != entries.len() {
         fail HarnessFailure {
-            message: "golden capture count ${entries.len()} differs from frame_captured trace event count ${metas.len()}",
+            message: "golden capture count ${entries.len()} differs from captured trace event count ${metas.len() + audio_metas.len()}",
         }
     }
     for meta in metas {
@@ -126,6 +127,34 @@ priv fn verify_captures_against_golden(
         if !outcome.0 {
             fail HarnessFailure {
                 message: "capture comparison failed for '${meta.name}': ${outcome.1}",
+            }
+        }
+    }
+    for audio_meta in audio_metas {
+        let entry: std.json.Value = match find_capture_entry(entries, audio_meta.name) {
+            .Some(found) => found,
+            .None => fail HarnessFailure {
+                message: "golden is missing capture entry for '${audio_meta.name}'",
+            },
+        }
+        if !audio_meta_matches_entry(audio_meta, entry)? {
+            fail HarnessFailure {
+                message: "golden capture metadata differs from audio_captured event for '${audio_meta.name}'",
+            }
+        }
+        let golden_path: str = capture_str_field(entry, "file", "golden capture entry")?
+        let recorded_digest: str = capture_str_field(entry, "blake3", "golden capture entry")?
+        let recomputed_digest: str = blake3_hex(golden_path)?
+        if recomputed_digest != recorded_digest {
+            fail HarnessFailure {
+                message: "golden capture sidecar '${golden_path}' digest differs from golden entry",
+            }
+        }
+        let actual_path: str = std.path.join(capture_dir, "${audio_meta.name}.wav")
+        let outcome: (bool, str) = compare_audio_capture_files(entry, actual_path, golden_path)?
+        if !outcome.0 {
+            fail HarnessFailure {
+                message: "audio capture comparison failed for '${audio_meta.name}': ${outcome.1}",
             }
         }
     }
@@ -367,11 +396,13 @@ test "capture scenarios produce deterministic canonically encoded sidecars" {
             assert first.1 == second.1
             for entry in entries {
                 let name: str = capture_str_field(entry, "name", "golden capture entry")?
+                let kind: str = capture_entry_kind(entry)
+                let extension: str = if kind == "audio" { "wav" } else { "png" }
                 let first_bytes: Vec<u8> = std.sys.Fs.read(
-                    std.path.join(std.r#test.TempDir.path(sidecars_one), "${name}.png"),
+                    std.path.join(std.r#test.TempDir.path(sidecars_one), "${name}.${extension}"),
                 )?
                 let second_bytes: Vec<u8> = std.sys.Fs.read(
-                    std.path.join(std.r#test.TempDir.path(sidecars_two), "${name}.png"),
+                    std.path.join(std.r#test.TempDir.path(sidecars_two), "${name}.${extension}"),
                 )?
                 assert first_bytes == second_bytes
             }
@@ -455,6 +486,61 @@ test "offline capture comparison reports dimensions, channel deltas, mismatch ra
         let dimension_diff = compare_capture_files(exact_entry, smaller_path, golden_path)?
         assert !dimension_diff.0
         assert dimension_diff.1.contains("expected 2x2 actual 2x3")
+    }
+}
+
+test "offline audio capture comparison reports metadata, tolerance, and over-tolerance metrics" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bloodot-audio-compare")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let expected: bloodot.presentation.AudioBuffer = bloodot.presentation.AudioBuffer.new(44_100u32)
+        expected.samples.push(0.0f32)
+        expected.samples.push(0.5f32)
+        expected.samples.push(-0.5f32)
+        expected.samples.push(0.25f32)
+        let actual: bloodot.presentation.AudioBuffer = bloodot.presentation.AudioBuffer.new(44_100u32)
+        actual.samples.push(0.0f32)
+        actual.samples.push(0.75f32)
+        actual.samples.push(-0.5f32)
+        actual.samples.push(0.25f32)
+        let expected_wav: Vec<u8> = bloodot.presentation.encode_capture_wav(expected)
+        let actual_wav: Vec<u8> = bloodot.presentation.encode_capture_wav(actual)
+        let golden_path: str = std.path.join(base, "golden.wav")
+        let actual_path: str = std.path.join(base, "actual.wav")
+        std.sys.Fs.write(golden_path, expected_wav)?
+        std.sys.Fs.write(actual_path, actual_wav)?
+
+        let exact_entry: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"exact\"}}",
+        )?
+        let exact = compare_audio_capture_files(exact_entry, actual_path, golden_path)?
+        assert !exact.0
+        assert exact.1.contains("expected 44100 Hz 2 ch 2 frames")
+        assert exact.1.contains("max_sample_delta 0.25")
+        assert exact.1.contains("over_tolerance 1/4 samples (ratio 0.25")
+
+        let tolerant_entry: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"tolerance\",\"max_sample_delta\":0.25,\"max_over_tolerance_ratio\":0.25}}",
+        )?
+        let tolerant = compare_audio_capture_files(tolerant_entry, actual_path, golden_path)?
+        assert tolerant.0
+
+        let ratio_strict: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"tolerance\",\"max_sample_delta\":0.2,\"max_over_tolerance_ratio\":0.0}}",
+        )?
+        let strict = compare_audio_capture_files(ratio_strict, actual_path, golden_path)?
+        assert !strict.0
+
+        let shorter: bloodot.presentation.AudioBuffer = bloodot.presentation.AudioBuffer.new(48_000u32)
+        shorter.samples.push(0.0f32)
+        shorter.samples.push(0.5f32)
+        let shorter_wav: Vec<u8> = bloodot.presentation.encode_capture_wav(shorter)
+        let shorter_path: str = std.path.join(base, "shorter.wav")
+        std.sys.Fs.write(shorter_path, shorter_wav)?
+        let metadata_diff = compare_audio_capture_files(exact_entry, shorter_path, golden_path)?
+        assert !metadata_diff.0
+        assert metadata_diff.1.contains("expected 44100 Hz 2 ch 2 frames, actual 48000 Hz 2 ch 1 frames")
     }
 }
 
