@@ -4,12 +4,16 @@
 
 **Blocked by:** 07 (Camera2D, CanvasLayer, and root stretch framing)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `Viewport`/`SubViewport` expose and reflect supported size, transparent-background, update-mode (always/once/disabled), and viewport-texture properties/methods, with unsupported viewport members failing explicitly.
-- [ ] A `SubViewport` renders its own child 2D scene tree and camera independently of the root viewport, honors update modes and transparent background, and produces deterministic canonical frames.
-- [ ] Scenario frame capture can target a supported viewport by name/object, and viewport resize/update transitions update capture output and rendered content consistently.
-- [ ] Supported cross-viewport texture display and nested viewport composition work where claimed by the supported surface manifest; unsupported combinations fail explicitly rather than drawing partial content.
-- [ ] Freeing owners/resources invalidates viewport targets and textures cleanly; captures after invalidation fail with stable diagnostics.
-- [ ] Oracle capture scenarios cover offscreen rendering, update modes, transparency, capture targets, and supported texture display; existing tests/goldens remain unchanged.
-- [ ] Supported-surface metadata and provenance record the new viewport surface and capture evidence.
+- [x] `Viewport`/`SubViewport` expose and reflect supported size, transparent-background, update-mode (always/once/disabled), and viewport-texture properties/methods, with unsupported viewport members failing explicitly.
+- [x] A `SubViewport` renders its own child 2D scene tree and camera independently of the root viewport, honors update modes and transparent background, and produces deterministic canonical frames.
+- [x] Scenario frame capture can target a supported viewport by name/object, and viewport resize/update transitions update capture output and rendered content consistently.
+- [x] Supported cross-viewport texture display and nested viewport composition work where claimed by the supported surface manifest; unsupported combinations fail explicitly rather than drawing partial content.
+- [x] Freeing owners/resources invalidates viewport targets and textures cleanly; captures after invalidation fail with stable diagnostics.
+- [x] Oracle capture scenarios cover offscreen rendering, update modes, transparency, capture targets, and supported texture display; existing tests/goldens remain unchanged.
+- [x] Supported-surface metadata and provenance record the new viewport surface and capture evidence.
+
+## Comments
+
+- Resolved on `integration/godot-stage-2`: `Viewport`/`SubViewport` offscreen rendering with size/transparency/update modes, independent camera/canvas subtrees, viewport textures and composition ordering/cycle diagnostics, targeted capture, resize/lifecycle invalidation, and oracle-derived captures.
