@@ -1,0 +1,931 @@
+namespace bloodot.scene
+
+/// Godot `InputEvent.ALL_DEVICES` / `InputMap.ALL_DEVICES`.
+pub const INPUT_ALL_DEVICES: i32 = -1i32
+/// Godot `InputEvent.DEVICE_ID_KEYBOARD`.
+pub const INPUT_DEVICE_KEYBOARD: i32 = 16i32
+/// Godot `InputEvent.DEVICE_ID_MOUSE`.
+pub const INPUT_DEVICE_MOUSE: i32 = 32i32
+/// Godot `InputMap.DEFAULT_DEADZONE`.
+pub const INPUT_DEFAULT_DEADZONE: f32 = 0.2f32
+/// Godot `KeyModifierMask.SHIFT`.
+pub const INPUT_MODIFIER_SHIFT: u32 = 1u32 << 25u32
+/// Godot `KeyModifierMask.ALT`.
+pub const INPUT_MODIFIER_ALT: u32 = 1u32 << 26u32
+/// Godot `KeyModifierMask.META`.
+pub const INPUT_MODIFIER_META: u32 = 1u32 << 27u32
+/// Godot `KeyModifierMask.CTRL`.
+pub const INPUT_MODIFIER_CTRL: u32 = 1u32 << 28u32
+
+/// Binding kind stored in a project-defined `InputMap` action.
+@derive(Copy, Eq)
+pub enum InputBindingKind {
+    Key {
+        keycode: i64,
+        physical_keycode: i64,
+        key_label: i64,
+        location: i64,
+    },
+    MouseButton {
+        button: i64,
+    },
+    MouseMotion,
+}
+
+/// One action event binding with device and modifier constraints.
+@derive(Copy)
+pub struct InputBinding {
+    pub device: i32,
+    pub modifiers: u32,
+    pub kind: InputBindingKind,
+}
+
+/// Project-defined action definition loaded into the scene input map.
+pub struct InputAction {
+    pub name: str,
+    pub deadzone: f32,
+    pub bindings: Vec<InputBinding>,
+}
+
+/// Normalized keyboard event processed at the deterministic input point.
+@derive(Copy)
+pub struct KeyInputEvent {
+    pub device: i32,
+    pub keycode: i64,
+    pub physical_keycode: i64,
+    pub key_label: i64,
+    pub location: i64,
+    pub pressed: bool,
+    pub echo: bool,
+    pub modifiers: u32,
+}
+
+/// Normalized mouse button event processed at the deterministic input point.
+@derive(Copy)
+pub struct MouseButtonInputEvent {
+    pub device: i32,
+    pub button: i64,
+    pub pressed: bool,
+    pub double_click: bool,
+    pub modifiers: u32,
+    /// Window-space pointer position before viewport mapping.
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Normalized mouse motion event processed at the deterministic input point.
+@derive(Copy)
+pub struct MouseMotionInputEvent {
+    pub device: i32,
+    pub modifiers: u32,
+    /// Window-space pointer position before viewport mapping.
+    pub x: f64,
+    pub y: f64,
+    pub relative_x: f64,
+    pub relative_y: f64,
+    pub screen_relative_x: f64,
+    pub screen_relative_y: f64,
+}
+
+@derive(Copy)
+priv struct BindingDeviceState {
+    device: i32,
+    event_index: u64,
+    pressed: bool,
+    strength: f32,
+    raw_strength: f32,
+}
+
+priv struct ActionState {
+    name: str,
+    deadzone: f32,
+    bindings: Vec<InputBinding>,
+    entries: Vec<BindingDeviceState>,
+    api_pressed: bool,
+    api_strength: f32,
+    cache_pressed: bool,
+    cache_strength: f32,
+    cache_raw_strength: f32,
+    exact: bool,
+    pressed_frame: Option<u64>,
+    released_frame: Option<u64>,
+}
+
+@derive(Copy)
+priv struct VelocityTrack {
+    has_motion: bool,
+    last_tick: f64,
+    velocity_x: f32,
+    velocity_y: f32,
+    screen_velocity_x: f32,
+    screen_velocity_y: f32,
+    accum_x: f32,
+    accum_y: f32,
+    screen_accum_x: f32,
+    screen_accum_y: f32,
+    accum_t: f32,
+}
+
+/// Deterministic `Input` singleton state: pressed keys/buttons, action cache and query state,
+/// mouse position/velocity, and project-defined `InputMap` actions and bindings.
+pub struct InputState {
+    priv actions: Vec<ActionState>,
+    priv keys_pressed: Vec<i64>,
+    priv physical_keys_pressed: Vec<i64>,
+    priv key_labels_pressed: Vec<i64>,
+    priv mouse_button_mask: u32,
+    priv mouse_x: f64,
+    priv mouse_y: f64,
+    priv velocity: VelocityTrack,
+}
+
+priv fn empty_velocity() -> VelocityTrack {
+    VelocityTrack {
+        has_motion: false,
+        last_tick: 0.0f64,
+        velocity_x: 0.0f32,
+        velocity_y: 0.0f32,
+        screen_velocity_x: 0.0f32,
+        screen_velocity_y: 0.0f32,
+        accum_x: 0.0f32,
+        accum_y: 0.0f32,
+        screen_accum_x: 0.0f32,
+        screen_accum_y: 0.0f32,
+        accum_t: 0.0f32,
+    }
+}
+
+pub fn InputState.new(actions: Vec<InputAction>) -> InputState {
+    let states: Vec<ActionState> = Vec.new()
+    for action in actions {
+        states.push(ActionState {
+            name: action.name.clone(),
+            deadzone: action.deadzone,
+            bindings: action.bindings,
+            entries: Vec.new(),
+            api_pressed: false,
+            api_strength: 0.0f32,
+            cache_pressed: false,
+            cache_strength: 0.0f32,
+            cache_raw_strength: 0.0f32,
+            exact: true,
+            pressed_frame: .None,
+            released_frame: .None,
+        })
+    }
+    InputState {
+        actions: states,
+        keys_pressed: Vec.new(),
+        physical_keys_pressed: Vec.new(),
+        key_labels_pressed: Vec.new(),
+        mouse_button_mask: 0u32,
+        mouse_x: 0.0f64,
+        mouse_y: 0.0f64,
+        velocity: empty_velocity(),
+    }
+}
+
+priv fn action_index(state: view InputState, action: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.actions.len() {
+        if state.actions[i].name == action {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Whether a project-defined action exists.
+pub fn InputState.has_action(state: view InputState, action: str) -> bool {
+    action_index(state, action).is_some()
+}
+
+/// Deadzone of a project-defined action, or `0.0` when absent.
+pub fn InputState.action_deadzone(state: view InputState, action: str) -> f32 {
+    match action_index(state, action) {
+        .Some(index) => state.actions[index].deadzone,
+        .None => 0.0f32,
+    }
+}
+
+/// Updates a project-defined action deadzone. Unknown actions are ignored.
+pub fn InputState.set_action_deadzone(mut state: InputState, action: str, deadzone: f32) {
+    match action_index(state, action) {
+        .Some(index) => {
+            let current = state.actions.get_cloned(index)
+            match current {
+                .Some(value) => {
+                    value.deadzone = deadzone
+                    state.actions = replace_action(state.actions, index, value)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+priv fn replace_action(
+    actions: Vec<ActionState>,
+    index: u64,
+    value: ActionState,
+) -> Vec<ActionState> {
+    let out: Vec<ActionState> = Vec.new()
+    let i: u64 = 0u64
+    while i < actions.len() {
+        match actions.get_cloned(i) {
+            .Some(item) => if i == index { out.push(value.clone()) } else { out.push(item) },
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn i64_contains(items: view Vec<i64>, value: i64) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] == value {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn i64_set_pressed(mut items: Vec<i64>, value: i64, pressed: bool) {
+    if value == 0i64 {
+        return
+    }
+    let present: bool = i64_contains(items, value)
+    if pressed && !present {
+        items.push(value)
+    } else if !pressed && present {
+        let kept: Vec<i64> = Vec.new()
+        let i: u64 = 0u64
+        while i < items.len() {
+            if items[i] != value {
+                kept.push(items[i])
+            }
+            i += 1u64
+        }
+        items = kept
+    }
+}
+
+/// Whether a keycode is currently pressed.
+pub fn InputState.is_key_pressed(state: view InputState, keycode: i64) -> bool {
+    i64_contains(state.keys_pressed, keycode)
+}
+
+/// Whether a physical keycode is currently pressed.
+pub fn InputState.is_physical_key_pressed(state: view InputState, keycode: i64) -> bool {
+    i64_contains(state.physical_keys_pressed, keycode)
+}
+
+/// Whether a key label is currently pressed.
+pub fn InputState.is_key_label_pressed(state: view InputState, keycode: i64) -> bool {
+    i64_contains(state.key_labels_pressed, keycode)
+}
+
+/// Whether a mouse button is currently pressed.
+pub fn InputState.is_mouse_button_pressed(state: view InputState, button: i64) -> bool {
+    if button < 1i64 || button > 32i64 {
+        return false
+    }
+    let bit: u32 = 1u32 << (button - 1i64).to_u32()
+    (state.mouse_button_mask & bit) != 0u32
+}
+
+/// Current `MouseButtonMask` bitfield.
+pub fn InputState.mouse_button_mask(state: view InputState) -> u32 {
+    state.mouse_button_mask
+}
+
+/// Stored window-space mouse position matching Godot `Input.mouse_position`.
+pub fn InputState.mouse_window_position(state: view InputState) -> bloodot.core.Vector2 {
+    bloodot.core.Vector2 { x: state.mouse_x, y: state.mouse_y }
+}
+
+priv fn key_binding_matches(
+    binding: InputBinding,
+    keycode: i64,
+    physical_keycode: i64,
+    key_label: i64,
+    location: i64,
+    pressed: bool,
+    modifiers: u32,
+    exact: bool,
+) -> bool {
+    match binding.kind {
+        .Key { keycode: b_keycode, physical_keycode: b_physical, key_label: b_label, location: b_location } => {
+            let matched: bool = if b_keycode == 0i64 && b_physical == 0i64 && b_label != 0i64 {
+                b_label == key_label
+            } else if b_keycode != 0i64 {
+                b_keycode == keycode
+            } else if b_physical != 0i64 {
+                let same_physical: bool = b_physical == physical_keycode
+                if b_location != 0i64 {
+                    same_physical && b_location == location
+                } else {
+                    same_physical
+                }
+            } else {
+                false
+            }
+            let subset: bool = (binding.modifiers & modifiers) == binding.modifiers
+            let ok_press: bool = if pressed { subset } else { true }
+            let ok_exact: bool = if exact { binding.modifiers == modifiers } else { true }
+            matched && ok_press && ok_exact
+        },
+        .MouseButton { .. } | .MouseMotion => false,
+    }
+}
+
+priv fn mouse_button_binding_matches(
+    binding: InputBinding,
+    button: i64,
+    pressed: bool,
+    modifiers: u32,
+    exact: bool,
+) -> bool {
+    match binding.kind {
+        .MouseButton { button: b_button } => {
+            let matched: bool = b_button == button
+            let subset: bool = (binding.modifiers & modifiers) == binding.modifiers
+            let ok_press: bool = if pressed { subset } else { true }
+            let ok_exact: bool = if exact { binding.modifiers == modifiers } else { true }
+            matched && ok_press && ok_exact
+        },
+        .Key { .. } | .MouseMotion => false,
+    }
+}
+
+priv fn device_matches(binding: InputBinding, device: i32) -> bool {
+    binding.device == INPUT_ALL_DEVICES || binding.device == device
+}
+
+priv fn key_match_index(
+    action: view ActionState,
+    event: KeyInputEvent,
+    exact: bool,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < action.bindings.len() {
+        let binding: InputBinding = action.bindings[i]
+        if device_matches(binding, event.device)
+            && key_binding_matches(
+                binding,
+                event.keycode,
+                event.physical_keycode,
+                event.key_label,
+                event.location,
+                event.pressed,
+                event.modifiers,
+                exact,
+            )
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mouse_button_match_index(
+    action: view ActionState,
+    event: MouseButtonInputEvent,
+    exact: bool,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < action.bindings.len() {
+        let binding: InputBinding = action.bindings[i]
+        if device_matches(binding, event.device)
+            && mouse_button_binding_matches(
+                binding,
+                event.button,
+                event.pressed,
+                event.modifiers,
+                exact,
+            )
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn recompute_action(mut action: ActionState) {
+    let pressed: bool = false
+    let strength: f32 = 0.0f32
+    let raw_strength: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < action.entries.len() {
+        let entry: BindingDeviceState = action.entries[i]
+        if entry.pressed {
+            pressed = true
+        }
+        if entry.strength > strength {
+            strength = entry.strength
+        }
+        if entry.raw_strength > raw_strength {
+            raw_strength = entry.raw_strength
+        }
+        i += 1u64
+    }
+    if action.api_pressed {
+        pressed = true
+        if action.api_strength > strength {
+            strength = action.api_strength
+        }
+        if action.api_strength > raw_strength {
+            raw_strength = action.api_strength
+        }
+    }
+    action.cache_pressed = pressed
+    action.cache_strength = strength
+    action.cache_raw_strength = raw_strength
+}
+
+priv fn update_binding_entry(
+    mut action: ActionState,
+    device: i32,
+    event_index: u64,
+    pressed: bool,
+    exact: bool,
+    frame: u64,
+) {
+    let strength: f32 = if pressed { 1.0f32 } else { 0.0f32 }
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < action.entries.len() {
+        if action.entries[i].device == device && action.entries[i].event_index == event_index {
+            action.entries[i].pressed = pressed
+            action.entries[i].strength = strength
+            action.entries[i].raw_strength = strength
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        action.entries.push(BindingDeviceState {
+            device,
+            event_index,
+            pressed,
+            strength,
+            raw_strength: strength,
+        })
+    }
+    if !pressed {
+        action.api_pressed = false
+        action.api_strength = 0.0f32
+    }
+    let was_pressed: bool = action.cache_pressed
+    recompute_action(mut action)
+    action.exact = exact
+    if action.cache_pressed && !was_pressed {
+        action.pressed_frame = .Some(frame)
+    }
+    if !action.cache_pressed && was_pressed {
+        action.released_frame = .Some(frame)
+    }
+}
+
+priv fn update_action_slot(mut state: InputState, index: u64, action: ActionState) {
+    let updated: Vec<ActionState> = Vec.new()
+    let i: u64 = 0u64
+    while i < state.actions.len() {
+        match state.actions.get_cloned(i) {
+            .Some(item) => if i == index { updated.push(action.clone()) } else { updated.push(item) },
+            .None => (),
+        }
+        i += 1u64
+    }
+    state.actions = updated
+}
+
+/// Whether an action is pressed (`exact_match` requires an exact modifier match).
+pub fn InputState.is_action_pressed(
+    state: view InputState,
+    action: str,
+    exact_match: bool,
+) -> bool {
+    match action_index(state, action) {
+        .Some(index) => {
+            let state_action: view ActionState = state.actions[index]
+            state_action.cache_pressed && (!exact_match || state_action.exact)
+        },
+        .None => false,
+    }
+}
+
+/// Whether an action was pressed during the current process frame.
+pub fn InputState.is_action_just_pressed(
+    state: view InputState,
+    action: str,
+    exact_match: bool,
+    frame: u64,
+) -> bool {
+    match action_index(state, action) {
+        .Some(index) => {
+            let state_action: view ActionState = state.actions[index]
+            if exact_match && !state_action.exact {
+                return false
+            }
+            match state_action.pressed_frame {
+                .Some(stamp) => stamp == frame,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Whether an action was released during the current process frame.
+pub fn InputState.is_action_just_released(
+    state: view InputState,
+    action: str,
+    exact_match: bool,
+    frame: u64,
+) -> bool {
+    match action_index(state, action) {
+        .Some(index) => {
+            let state_action: view ActionState = state.actions[index]
+            if exact_match && !state_action.exact {
+                return false
+            }
+            match state_action.released_frame {
+                .Some(stamp) => stamp == frame,
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Action strength after aggregation (`0.0` or `1.0` for key/mouse bindings, API strength for
+/// `action_press`).
+pub fn InputState.action_strength(
+    state: view InputState,
+    action: str,
+    exact_match: bool,
+) -> f32 {
+    match action_index(state, action) {
+        .Some(index) => {
+            let state_action: view ActionState = state.actions[index]
+            if exact_match && !state_action.exact {
+                return 0.0f32
+            }
+            state_action.cache_strength
+        },
+        .None => 0.0f32,
+    }
+}
+
+/// Raw action strength (before action deadzone filtering).
+pub fn InputState.action_raw_strength(
+    state: view InputState,
+    action: str,
+    exact_match: bool,
+) -> f32 {
+    match action_index(state, action) {
+        .Some(index) => {
+            let state_action: view ActionState = state.actions[index]
+            if exact_match && !state_action.exact {
+                return 0.0f32
+            }
+            state_action.cache_raw_strength
+        },
+        .None => 0.0f32,
+    }
+}
+
+/// Positive minus negative action strength, matching `Input.get_axis`.
+pub fn InputState.get_axis(
+    state: view InputState,
+    negative_action: str,
+    positive_action: str,
+) -> f32 {
+    let positive: f32 = InputState.action_strength(state, positive_action, false)
+    let negative: f32 = InputState.action_strength(state, negative_action, false)
+    positive - negative
+}
+
+/// Four-action vector with circular deadzone limiting matching `Input.get_vector`.
+/// Action names for `InputState.get_vector` in Godot argument order.
+pub struct InputVectorActions {
+    pub negative_x: str,
+    pub positive_x: str,
+    pub negative_y: str,
+    pub positive_y: str,
+}
+
+/// Combines four action strengths into a deadzone-scaled vector matching Godot `Input.get_vector`.
+pub fn InputState.get_vector(
+    state: view InputState,
+    actions: view InputVectorActions,
+    deadzone: f32,
+) -> bloodot.core.Vector2 {
+    let negative_x: str = actions.negative_x.clone()
+    let positive_x: str = actions.positive_x.clone()
+    let negative_y: str = actions.negative_y.clone()
+    let positive_y: str = actions.positive_y.clone()
+    let x: f32 = InputState.action_raw_strength(state, positive_x, false)
+        - InputState.action_raw_strength(state, negative_x, false)
+    let y: f32 = InputState.action_raw_strength(state, positive_y, false)
+        - InputState.action_raw_strength(state, negative_y, false)
+    let threshold: f32 = if deadzone < 0.0f32 {
+        0.25f32 * (
+            InputState.action_deadzone(state, positive_x)
+                + InputState.action_deadzone(state, negative_x)
+                + InputState.action_deadzone(state, positive_y)
+                + InputState.action_deadzone(state, negative_y)
+        )
+    } else {
+        deadzone
+    }
+    let length: f32 = std.f32.sqrt(x * x + y * y)
+    if length <= threshold {
+        bloodot.core.Vector2 { x: 0.0f64, y: 0.0f64 }
+    } else if length > 1.0f32 {
+        bloodot.core.Vector2 {
+            x: (x / length).to_f64(),
+            y: (y / length).to_f64(),
+        }
+    } else {
+        let scaled: f32 = (length - threshold) / (1.0f32 - threshold) / length
+        bloodot.core.Vector2 {
+            x: (x * scaled).to_f64(),
+            y: (y * scaled).to_f64(),
+        }
+    }
+}
+
+/// Programmatically presses an action at `strength` (`0.0..=1.0`) for the current process frame.
+pub fn InputState.action_press(
+    mut state: InputState,
+    action: str,
+    strength: f32,
+    frame: u64,
+) {
+    match action_index(state, action) {
+        .Some(index) => {
+            let .Some(entry) = state.actions.get_cloned(index) else {
+                return
+            }
+            if !entry.cache_pressed {
+                entry.pressed_frame = .Some(frame)
+            }
+            entry.exact = true
+            entry.api_pressed = true
+            let clamped: f32 = if strength < 0.0f32 {
+                0.0f32
+            } else if strength > 1.0f32 {
+                1.0f32
+            } else {
+                strength
+            }
+            entry.api_strength = clamped
+            recompute_action(mut entry)
+            update_action_slot(mut state, index, entry)
+        },
+        .None => (),
+    }
+}
+
+/// Releases an action programmatically, clearing its active binding state.
+pub fn InputState.action_release(mut state: InputState, action: str, frame: u64) {
+    match action_index(state, action) {
+        .Some(index) => {
+            let .Some(entry) = state.actions.get_cloned(index) else {
+                return
+            }
+            entry.cache_pressed = false
+            entry.cache_strength = 0.0f32
+            entry.cache_raw_strength = 0.0f32
+            entry.released_frame = .Some(frame)
+            entry.entries = Vec.new()
+            entry.exact = true
+            entry.api_pressed = false
+            entry.api_strength = 0.0f32
+            update_action_slot(mut state, index, entry)
+        },
+        .None => (),
+    }
+}
+
+/// Whether any key, mouse button, or action is pressed, matching `Input.is_anything_pressed`.
+pub fn InputState.is_anything_pressed(state: view InputState) -> bool {
+    if state.keys_pressed.len() > 0u64 || state.mouse_button_mask != 0u32 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < state.actions.len() {
+        if state.actions[i].cache_pressed {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Releases pressed keys and input-driven actions, matching Godot's application focus loss.
+pub fn InputState.release_pressed_events(mut state: InputState, frame: u64) {
+    state.keys_pressed = Vec.new()
+    state.physical_keys_pressed = Vec.new()
+    state.key_labels_pressed = Vec.new()
+    let i: u64 = 0u64
+    while i < state.actions.len() {
+        if state.actions[i].cache_pressed {
+            InputState.action_release(mut state, state.actions[i].name.clone(), frame)
+        }
+        i += 1u64
+    }
+}
+
+priv fn process_key_actions(
+    mut state: InputState,
+    event: KeyInputEvent,
+    frame: u64,
+) {
+    let i: u64 = 0u64
+    while i < state.actions.len() {
+        let action_name: str = state.actions[i].name.clone()
+        let match_index: Option<u64> = key_match_index(state.actions[i], event, false)
+        match match_index {
+            .Some(event_index) => {
+                let exact: bool = key_match_index(state.actions[i], event, true).is_some()
+                let .Some(entry) = state.actions.get_cloned(i) else {
+                    return
+                }
+                let pressed: bool = event.pressed
+                update_binding_entry(
+                    mut entry,
+                    event.device,
+                    event_index,
+                    pressed,
+                    exact,
+                    frame,
+                )
+                update_action_slot(mut state, i, entry)
+                let _ = action_name
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+/// Processes a keyboard event at the deterministic input point.
+pub fn InputState.process_key(mut state: InputState, event: KeyInputEvent, frame: u64) {
+    if !event.echo {
+        if event.keycode != 0i64 {
+            i64_set_pressed(mut state.keys_pressed, event.keycode, event.pressed)
+        }
+        if event.physical_keycode != 0i64 {
+            i64_set_pressed(
+                mut state.physical_keys_pressed,
+                event.physical_keycode,
+                event.pressed,
+            )
+        }
+        if event.key_label != 0i64 {
+            i64_set_pressed(mut state.key_labels_pressed, event.key_label, event.pressed)
+        }
+    }
+    process_key_actions(mut state, event, frame)
+}
+
+/// Processes a mouse button event at the deterministic input point.
+pub fn InputState.process_mouse_button(
+    mut state: InputState,
+    event: MouseButtonInputEvent,
+    frame: u64,
+) {
+    if event.button >= 1i64 && event.button <= 32i64 {
+        let bit: u32 = 1u32 << (event.button - 1i64).to_u32()
+        if event.pressed {
+            state.mouse_button_mask |= bit
+        } else {
+            state.mouse_button_mask &= ~bit
+        }
+    }
+    state.mouse_x = event.x.to_f32().to_f64()
+    state.mouse_y = event.y.to_f32().to_f64()
+    let i: u64 = 0u64
+    while i < state.actions.len() {
+        let match_index: Option<u64> = mouse_button_match_index(state.actions[i], event, false)
+        match match_index {
+            .Some(event_index) => {
+                let exact: bool = mouse_button_match_index(state.actions[i], event, true).is_some()
+                let .Some(entry) = state.actions.get_cloned(i) else {
+                    return
+                }
+                update_binding_entry(
+                    mut entry,
+                    event.device,
+                    event_index,
+                    event.pressed,
+                    exact,
+                    frame,
+                )
+                update_action_slot(mut state, i, entry)
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn velocity_update(
+    mut track: VelocityTrack,
+    relative_x: f32,
+    relative_y: f32,
+    screen_relative_x: f32,
+    screen_relative_y: f32,
+    now: f64,
+) {
+    let delta_t: f32 = (now - track.last_tick).to_f32()
+    track.last_tick = now
+    track.accum_x += relative_x
+    track.accum_y += relative_y
+    track.screen_accum_x += screen_relative_x
+    track.screen_accum_y += screen_relative_y
+    track.accum_t += delta_t
+    if track.accum_t < 0.1f32 {
+        return
+    }
+    track.velocity_x = track.accum_x / track.accum_t
+    track.velocity_y = track.accum_y / track.accum_t
+    track.screen_velocity_x = track.screen_accum_x / track.accum_t
+    track.screen_velocity_y = track.screen_accum_y / track.accum_t
+    track.accum_x = 0.0f32
+    track.accum_y = 0.0f32
+    track.screen_accum_x = 0.0f32
+    track.screen_accum_y = 0.0f32
+    track.accum_t = 0.0f32
+}
+
+/// Processes a mouse motion event at the deterministic input point using logical time `now`.
+pub fn InputState.process_mouse_motion(
+    mut state: InputState,
+    event: MouseMotionInputEvent,
+    now: f64,
+) {
+    state.mouse_x = event.x.to_f32().to_f64()
+    state.mouse_y = event.y.to_f32().to_f64()
+    let rel_x: f32 = event.relative_x.to_f32()
+    let rel_y: f32 = event.relative_y.to_f32()
+    let screen_x: f32 = event.screen_relative_x.to_f32()
+    let screen_y: f32 = event.screen_relative_y.to_f32()
+    if !state.velocity.has_motion {
+        state.velocity.has_motion = true
+        state.velocity.last_tick = now
+        state.velocity.accum_x = rel_x
+        state.velocity.accum_y = rel_y
+        state.velocity.screen_accum_x = screen_x
+        state.velocity.screen_accum_y = screen_y
+        state.velocity.accum_t = 0.0f32
+        state.velocity.velocity_x = 0.0f32
+        state.velocity.velocity_y = 0.0f32
+        state.velocity.screen_velocity_x = 0.0f32
+        state.velocity.screen_velocity_y = 0.0f32
+        return
+    }
+    velocity_update(
+        mut state.velocity,
+        rel_x,
+        rel_y,
+        screen_x,
+        screen_y,
+        now,
+    )
+}
+
+/// Deterministic last mouse velocity (window-space units per second) using the logical clock.
+pub fn InputState.last_mouse_velocity(mut state: InputState, now: f64) -> bloodot.core.Vector2 {
+    if state.velocity.has_motion {
+        velocity_update(mut state.velocity, 0.0f32, 0.0f32, 0.0f32, 0.0f32, now)
+    }
+    bloodot.core.Vector2 {
+        x: state.velocity.velocity_x.to_f64(),
+        y: state.velocity.velocity_y.to_f64(),
+    }
+}
+
+/// Deterministic last mouse screen velocity using the logical clock.
+pub fn InputState.last_mouse_screen_velocity(
+    mut state: InputState,
+    now: f64,
+) -> bloodot.core.Vector2 {
+    if state.velocity.has_motion {
+        velocity_update(mut state.velocity, 0.0f32, 0.0f32, 0.0f32, 0.0f32, now)
+    }
+    bloodot.core.Vector2 {
+        x: state.velocity.screen_velocity_x.to_f64(),
+        y: state.velocity.screen_velocity_y.to_f64(),
+    }
+}
