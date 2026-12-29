@@ -46,6 +46,7 @@ priv struct Analysis {
     compile_class_refs: Vec<ClassRefEntry>,
     compile_base_alias: str,
     base_class: str,
+    global_bindings: Vec<GlobalClassBinding>,
 }
 
 priv struct LocalInfo {
@@ -105,6 +106,7 @@ priv struct AnalyzeCtx {
     base_functions: Vec<FunctionSig>,
     consts: Vec<NamedConst>,
     known_classes: Vec<KnownClass>,
+    global_bindings: Vec<GlobalClassBinding>,
     in_await: bool,
 }
 
@@ -855,6 +857,15 @@ priv fn validate_type_name(
     {
         return
     }
+    match global_binding_of(ctx, base) {
+        .Some(binding) => {
+            if binding.state != .Resolved {
+                fail_global_reference(ctx, base, binding, span, "type")?
+            }
+            return
+        },
+        .None => (),
+    }
     if bloodot.core.surface_class_is_supported(base)
         || base == "Object"
         || base == "RefCounted"
@@ -923,6 +934,32 @@ priv fn static_type_of(static_types: view Vec<FieldTypeInfo>, name: str) -> Opti
     .None
 }
 
+priv fn known_class_from_global(binding: view GlobalClassBinding) -> Option<KnownClass> {
+    let .Some(module) = binding.module.clone() else {
+        return .None
+    }
+    if module.classes.len() == 0u64 {
+        return .None
+    }
+    let root: view CompiledClass = module.classes[0u64]
+    let base_text: str = if root.meta.base_script_class.len() > 0u64 {
+        root.meta.base_script_class.clone()
+    } else if root.direct_base.len() > 0u64 {
+        root.direct_base.clone()
+    } else {
+        root.base_class.clone()
+    }
+    .Some(KnownClass {
+        name: binding.entry.name.clone(),
+        key: binding.entry.name.clone(),
+        parent_key: "",
+        base_text,
+        is_abstract: root.is_abstract,
+        base_native: root.base_class.clone(),
+        is_inner: false,
+    })
+}
+
 priv fn known_class_of(ctx: view AnalyzeCtx, name: str) -> Option<KnownClass> {
     let i: u64 = 0u64
     while i < ctx.known_classes.len() {
@@ -931,11 +968,35 @@ priv fn known_class_of(ctx: view AnalyzeCtx, name: str) -> Option<KnownClass> {
         }
         i += 1u64
     }
-    .None
+    match global_binding_lookup(ctx.global_bindings, name) {
+        .Some(binding) => known_class_from_global(binding),
+        .None => .None,
+    }
 }
 
 priv fn class_name_known(ctx: view AnalyzeCtx, name: str) -> bool {
     known_class_of(ctx, name).is_some()
+}
+
+priv fn global_binding_of(ctx: view AnalyzeCtx, name: str) -> Option<GlobalClassBinding> {
+    global_binding_lookup(ctx.global_bindings, name)
+}
+
+priv fn fail_global_reference(
+    ctx: view AnalyzeCtx,
+    name: str,
+    binding: view GlobalClassBinding,
+    span: Span,
+    usage: str,
+) fails { ScriptError } {
+    fail analyze_error(
+        ctx.path.clone(),
+        span,
+        ctx.function.clone(),
+        "script.analyze_error",
+        global_reference_message(binding, name, usage),
+        .Project,
+    )
 }
 
 priv fn is_node_derived(base: str) -> bool {
@@ -1525,6 +1586,103 @@ priv fn check_script_call(
     }
 }
 
+priv fn global_module_root(binding: view GlobalClassBinding) -> Option<CompiledClass> {
+    match binding.module.clone() {
+        .Some(module) => if module.classes.len() > 0u64 {
+            .Some(module.classes[0u64].clone())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn global_static_member_type(
+    binding: view GlobalClassBinding,
+    property: str,
+) -> Option<str> {
+    let .Some(root) = global_module_root(binding) else {
+        return .None
+    }
+    let mi: u64 = 0u64
+    while mi < root.meta.methods.len() {
+        if root.meta.methods[mi].name == property && root.meta.methods[mi].is_static {
+            return .Some("Callable")
+        }
+        mi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < root.meta.properties.len() {
+        if root.meta.properties[pi].name == property && root.meta.properties[pi].is_static {
+            if root.meta.properties[pi].type_name.len() > 0u64 {
+                return .Some(root.meta.properties[pi].type_name.clone())
+            }
+            return .None
+        }
+        pi += 1u64
+    }
+    .None
+}
+
+priv fn check_global_class_call(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    binding: view GlobalClassBinding,
+    method_name: str,
+    args: [Expr],
+    span: Span,
+    allow_void_result: bool,
+) -> Option<str> fails { ScriptError } {
+    let .Some(root) = global_module_root(binding) else {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            global_reference_message(binding, binding.entry.name.clone(), "identifier"),
+            .Project,
+        )
+    }
+    if method_name == "new" {
+        if root.is_abstract {
+            fail analyze_error(
+                ctx.path.clone(),
+                span,
+                ctx.function.clone(),
+                "script.analyze_error",
+                "Cannot construct abstract class \"${binding.entry.name}\".",
+                .Project,
+            )
+        }
+        for arg in args {
+            let _ = check_expr(ctx, locals, arg)?
+        }
+        return .Some(binding.entry.name.clone())
+    }
+    let fi: u64 = 0u64
+    while fi < root.functions.len() {
+        if root.functions[fi].name == method_name && !root.functions[fi].name.starts_with("@") {
+            let sig: FunctionSig = function_sig_from_compiled(root.functions[fi])
+            if !sig.is_static {
+                fail analyze_error(
+                    ctx.path.clone(),
+                    span,
+                    ctx.function.clone(),
+                    "script.analyze_error",
+                    "Cannot call non-static function \"${method_name}()\" on the class directly. Please instantiate it first.",
+                    .Project,
+                )
+            }
+            return check_script_call(ctx, locals, sig, args, span, allow_void_result)?
+        }
+        fi += 1u64
+    }
+    for arg in args {
+        let _ = check_expr(ctx, locals, arg)?
+    }
+    .None
+}
+
 priv fn check_call_expr(
     ctx: view AnalyzeCtx,
     locals: view Vec<LocalInfo>,
@@ -1654,6 +1812,23 @@ priv fn check_call_expr(
                 },
                 .Ident { name, .. } => {
                     let class_name_text: str = name.clone()
+                    match global_binding_of(ctx, class_name_text.clone()) {
+                        .Some(binding) => {
+                            if binding.state != .Resolved {
+                                fail_global_reference(ctx, class_name_text.clone(), binding, span, "identifier")?
+                            }
+                            return check_global_class_call(
+                                ctx,
+                                locals,
+                                binding,
+                                property.clone(),
+                                args,
+                                span,
+                                allow_void_result,
+                            )?
+                        },
+                        .None => (),
+                    }
                     if known_class_of(ctx, class_name_text) is .Some(known) {
                         if property == "new" {
                             if known.is_abstract {
@@ -1890,6 +2065,15 @@ priv fn check_expr(
             if class_name_known(ctx, ident_name) {
                 return .None
             }
+            match global_binding_of(ctx, ident_name) {
+                .Some(binding) => {
+                    if binding.state != .Resolved {
+                        fail_global_reference(ctx, ident_name, binding, span, "identifier")?
+                    }
+                    return .None
+                },
+                .None => (),
+            }
             if bloodot.core.surface_script_class_supported(ident_name.clone()) {
                 return .None
             }
@@ -1983,14 +2167,21 @@ priv fn check_expr(
                 && !in_names(ctx.enum_names, type_name)
                 && !class_name_known(ctx, type_name)
             {
-                fail analyze_error(
-                    ctx.path.clone(),
-                    span,
-                    ctx.function.clone(),
-                    "script.analyze_error",
-                    "Could not find type \"$type_name\" in the current scope.",
-                    .Project,
-                )
+                match global_binding_of(ctx, type_name) {
+                    .Some(binding) => {
+                        if binding.state != .Resolved {
+                            fail_global_reference(ctx, type_name, binding, span, "type")?
+                        }
+                    },
+                    .None => fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Could not find type \"$type_name\" in the current scope.",
+                        .Project,
+                    ),
+                }
             }
             if op == "as" {
                 .Some(type_name.clone())
@@ -2161,6 +2352,15 @@ priv fn check_expr(
                             "Static member \"$property\" is not supported on native enum \"$name\".",
                             .Unsupported,
                         )
+                    }
+                    match global_binding_of(ctx, name.clone()) {
+                        .Some(binding) => {
+                            if binding.state != .Resolved {
+                                fail_global_reference(ctx, name.clone(), binding, expr_span(expr), "identifier")?
+                            }
+                            return global_static_member_type(binding, property.clone())
+                        },
+                        .None => (),
                     }
                     if bloodot.core.surface_script_class_supported(name.clone()) {
                         if bloodot.core.classdb_integer_constant(
@@ -2909,6 +3109,7 @@ priv fn evaluate_enums_and_constants(
                             base_functions: ctx.base_functions.clone(),
                             consts: ctx.consts.clone(),
                             known_classes: ctx.known_classes.clone(),
+                            global_bindings: ctx.global_bindings.clone(),
                             in_await: false,
                         }
                         check_expr(enum_ctx, no_locals_enum, expr)?
@@ -3778,6 +3979,7 @@ priv fn static_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
         base_functions: ctx.base_functions.clone(),
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
+        global_bindings: ctx.global_bindings.clone(),
         in_await: false,
     }
 }
@@ -3803,6 +4005,7 @@ priv fn await_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
         base_functions: ctx.base_functions.clone(),
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
+        global_bindings: ctx.global_bindings.clone(),
         in_await: true,
     }
 }
@@ -3832,6 +4035,7 @@ priv fn function_variant(
         base_functions: ctx.base_functions.clone(),
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
+        global_bindings: ctx.global_bindings.clone(),
         in_await: false,
     }
 }
@@ -3843,6 +4047,7 @@ priv fn analyze_class(
     is_root: bool,
     base: Option<CompiledClass>,
     known_classes: Vec<KnownClass>,
+    globals: Vec<GlobalClassBinding>,
     class_key: str,
 ) -> AnalyzerResult fails { ScriptError } {
     let class_ann: ClassAnnInfo = validate_class_annotations(path, ast.annotations, is_root)?
@@ -4080,6 +4285,7 @@ priv fn analyze_class(
         compile_class_refs: Vec.new(),
         compile_base_alias: "",
         base_class: base_native.clone(),
+        global_bindings: globals.clone(),
     }
     let all_functions: Vec<FunctionSig> = base_functions.clone()
     let fsi: u64 = 0u64
@@ -4114,6 +4320,7 @@ priv fn analyze_class(
         base_functions: base_functions.clone(),
         consts: base_consts.clone(),
         known_classes: known,
+        global_bindings: globals.clone(),
         in_await: false,
     }
     let signals_meta: Vec<SignalMeta> = Vec.new()
