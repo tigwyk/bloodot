@@ -5,9 +5,10 @@ instantiates nested/instanced `PackedScene` trees with subresources, overrides, 
 unique names, and stored connections, starts a `SceneTree` with Godot-ordered enter/ready/exit/
 free lifecycles, process modes, pause state, priorities, and idle/physics frame phases, advances
 deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
-`Node2D`/`CanvasItem` state, `Sprite2D` textured quad rendering, WAV/FLAC audio import and
-deterministic fixed-frame `AudioStreamPlayer` playback, and emits a versioned
-newline-delimited JSON trace.
+`Node2D`/`CanvasItem` state, `Sprite2D` textured quad rendering, WAV/FLAC audio import,
+deterministic fixed-frame `AudioStreamPlayer` playback with `AudioBusLayout`/`AudioServer`
+named-bus mixing, and asynchronous windowed audio delivery through a host sink; it emits a
+versioned newline-delimited JSON trace.
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -90,9 +91,11 @@ and manual timers plus stored `timeout` loggers. `fixtures/node2d` supplies nest
 supply embedded `ImageTexture` resources and `Sprite2D` scene nodes for textured capture and
 reflection conformance. `fixtures/audio` supplies stereo 44.1 kHz WAV sources and an
 `AudioStreamPlayer` scene for oracle-compared streaming, loop, volume/pitch, pause, and capture
-conformance; `fixtures/audio-flac` supplies a FLAC source with a `.import` sidecar; and
-`fixtures/audio-bad` supplies malformed, unsupported-container/format, limit-exceeded, and invalid
-sidecar diagnostics.
+conformance; `fixtures/audio-buses` adds a project `audio/buses/default_bus_layout` layout and
+named `Music`/`Effects` bus players for oracle-compared bus mixing, mute, solo, volume, fallback,
+and unsupported-layout diagnostics; `fixtures/audio-flac` supplies a FLAC source with a `.import`
+sidecar; and `fixtures/audio-bad` supplies malformed, unsupported-container/format,
+limit-exceeded, and invalid sidecar diagnostics.
 `fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
 resource and composed-scene surface, including binary external dependencies, UIDs, real-double
 and big-endian payload variants, a binary main scene, and a rejection corpus.
@@ -209,8 +212,13 @@ bloodot capabilities
   or `--resolution=<W>x<H>` overrides the window size (positive dimensions, max `16384` per axis
   and `32,000,000` pixels); `--position <X>,<Y>` or `--position=<X>,<Y>` overrides the window
   position (signed 32-bit integers); `--borderless` and `--always-on-top` enable those flags;
-  `--rendering-driver software` and `--audio-driver dummy|system` are accepted. Invalid
-  resolution/position values fail with `cli.invalid_value` (exit 2).
+  `--rendering-driver software` and `--audio-driver dummy|system` are accepted. `--audio-driver`
+  defaults to `system`: windowed `run` opens the host `AudioSink.Live` adapter, opens it at the
+  project mix rate with stereo output, and submits each fixed frame's mixed block asynchronously
+  after advancing the frame; dropped, late, or unavailable device blocks never feed back into
+  engine state, playback/finished timing, captures, or the trace. `--audio-driver dummy` and all
+  headless runs bypass device delivery through the dummy sink (blocks are accepted and
+  discarded). Invalid resolution/position values fail with `cli.invalid_value` (exit 2).
 - Other display, rendering, and window options (`--transparent`, `--disable-vsync`,
   `--single-window`, `--display-driver`, other `--rendering-driver`/`--rendering-method` values,
   other `--audio-driver` values, `--screen`, and `=value` forms of flag-only options) fail with
@@ -294,8 +302,9 @@ line applies. Stable codes in Stage 1:
   `capture.path_invalid`, `capture.render_failed`, `capture.encode_failed`,
   `capture.write_failed`
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
-  `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`, and
-  `import.sidecar_malformed`
+  `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
+  `import.sidecar_malformed`, and `audio.effect_unsupported` (unsupported `AudioEffect*`
+  resources or `AudioBusLayout` effect properties)
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
 - `io.read_failed`, `io.write_failed`
@@ -357,10 +366,13 @@ line applies. Stable codes in Stage 1:
   `always_on_top` (`false` default). The window title comes from `application/config/name`.
   Supported rendering settings remain `rendering/environment/defaults/default_clear_color` and
   `rendering/viewport/transparent_background`. Audio mix rate is taken from
-  `audio/driver/mix_rate` (default `44100`, valid range `1..192000`); any other explicit
-  `display/`, `rendering/`, or `audio/` setting that could affect output fails with
-  `project.setting_unsupported` (exit 3). Unknown settings outside those namespaces, such as the
-  oracle fixture's `[editor] movie_writer/mix_rate`, remain available through lookup.
+  `audio/driver/mix_rate` (default `44100`, valid range `1..192000`) and the default bus layout
+  path from `audio/buses/default_bus_layout` (default `res://default_bus_layout.tres`, an empty
+  string or safe `res://` path); the default layout loads at startup when present and a missing
+  default file leaves the Master bus graph unchanged. Any other explicit `display/`, `rendering/`,
+  or `audio/` setting that could affect output fails with `project.setting_unsupported` (exit 3).
+  Unknown settings outside those namespaces, such as the oracle fixture's
+  `[editor] movie_writer/mix_rate`, remain available through lookup.
 
 ## Text scenes, resources, and UIDs
 
@@ -536,8 +548,35 @@ line applies. Stable codes in Stage 1:
   `get_max_polyphony`/`set_max_polyphony`, `get_mix_target`/`set_mix_target`, and
   `get_playback_type`/`set_playback_type` methods; and the `finished` signal. Unsupported
   members such as `get_stream_playback` fail with `scenario.method_unsupported`. Volume and
-  pitch use Godot f32 math and conversion rules; playlist and bus routing are limited to the
-  Master bus.
+  pitch use Godot f32 math and conversion rules. Players route through the named bus stored in
+  `bus`; a missing bus falls back to the Master bus for mixing, while `get_bus()` reports
+  `Master` for a name not present in the current bus graph, matching Godot.
+- Text `AudioBusLayout` resources load through the resource loader and the project's
+  `audio/buses/default_bus_layout` setting. Supported dynamic bus properties are
+  `bus/<index>/name` (`StringName`), `send` (`StringName`), `volume_db` (float), `mute`, `solo`,
+  and `bypass_fx` (bool); bus 0 is always named `Master`. `AudioServer` is available as a
+  scenario object (`instantiate` / reflection) with the `bus_count` property and
+  `get_bus_count`, `get_bus_index`, `get_bus_name`, `get_bus_send`, `set_bus_name`,
+  `set_bus_count`, `set_bus_send`, `get_bus_volume_db`, `set_bus_volume_db`,
+  `get_bus_volume_linear`, `set_bus_volume_linear`, `set_bus_mute`, `is_bus_mute`,
+  `set_bus_solo`, `is_bus_solo`, `set_bus_bypass_effects`, `is_bus_bypassing_effects`,
+  `add_bus`, `remove_bus`, `move_bus`, `set_bus_layout`, and `generate_bus_layout` methods.
+  `AudioBusLayout` exposes `set_server_bus_layout` and `generate_from_server_bus_layout`.
+  Mixing follows Godot's reverse-order bus processing, send fallback to Master for missing,
+  forward, or self sends, f32 `db_to_linear` bus gains, solo-chain semantics (mute is ignored
+  while any bus is soloed), and mute zeroing otherwise. Unsupported `AudioEffect*` resources and
+  `bus/<n>/effect/<m>/*` properties fail at startup or resource load with
+  `audio.effect_unsupported`; unknown bus properties fail with `resource.property_unsupported`.
+- Live output uses the ambient `AudioSink` service: `AudioSink.Dummy` is the default no-device
+  sink, `AudioSink.Memory` (`AudioSinkControl` for tests) provides a deterministic bounded
+  asynchronous queue with overflow/drop/open-failure accounting, and `AudioSink.Live` is backed
+  by the optional portable C shim in `runtime/audio_device.c` (macOS AudioQueue and Linux
+  ALSA loaded dynamically, unavailable platforms report open failure). Windowed
+  `--audio-driver system` runs open the sink at `audio/driver/mix_rate` with two channels and
+  submit each frame's mixed block after the deterministic frame step; sink return values are
+  ignored for engine state. Headless runs and `--audio-driver dummy` never open or submit to the
+  ambient sink, so captures, playback/finished timing, and traces are identical when a device is
+  absent, drops blocks, or fails to open.
 - Playback is deterministic at fixed frames: every fixed frame mixes exactly
   `audio_mix_rate / fixed_fps` stereo output frames using `audio/driver/mix_rate` (default
   `44100`), independent of wall-clock time, and headless runs use a dummy sink with no audio
@@ -593,7 +632,7 @@ A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"WeakRef"`, `"AudioServer"`, `"AudioBusLayout"`, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -915,7 +954,12 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   and seek/play position). The runtime-generated scenarios are `audio-flac-import.json` (FLAC
   `.import` force-mono/loop options, canonical PCM decode, length, and member round-trips) and
   `audio-diagnostics.json` (malformed, unsupported-container/format, limit, missing file,
-  unsupported extension, and bad `.import` sidecar diagnostics). All audio capture sidecars use
+  unsupported extension, and bad `.import` sidecar diagnostics). `fixtures/audio-buses` adds the
+  oracle-compared `audio-bus-controls.json` (AudioServer bridge and AudioBusLayout reflection,
+  bus add/remove/move/layout round-trips) and the exact captured `audio-bus-mix.json`,
+  `audio-bus-volume.json`, `audio-bus-mute.json`, `audio-bus-solo.json`, and
+  `audio-bus-fallback.json` routing cases, plus the runtime-generated `audio-bus-diagnostics.json`
+  for unsupported layout effects and unknown bus properties. All audio capture sidecars use
   exact policies; repeated runs produce byte-identical traces and WAV sidecars.
 - `fixtures/node2d` covers `Node2D`/`CanvasItem` state without drawing; the scenario
   `node2d-state.json` exercises nested transforms, global transform extraction/setters,
@@ -1003,12 +1047,13 @@ require `.Process`; release verification is the offline `--verify-release` comma
   supported class and member to conformance or metadata evidence and records supported
   built-ins (`Callable`), formats, and flags (`headless`, `timers`, `node2d-state`,
   `deterministic-runs`, `audio-streams`, `audio-capture`, `audio-import`, `audio-determinism`,
-  and the earlier surface flags). Supported classes include `Object`, `RefCounted`, `Resource`,
-  `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`, `CanvasItem`, `Node2D`, `Timer`,
-  `MainLoop`, `SceneTree`, `Viewport`, `Window`, `DisplayServer`, `AudioStream`,
-  `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every supported
-  class's ancestors are also required to be present in the manifest. Audio formats are
-  `wav_source`, `flac_source`, `audio_import_sidecar`, and `audio_import_cache`; unsupported
+  `audio-buses`, `audio-live-output`, and the earlier surface flags). Supported classes include
+  `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
+  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, `DisplayServer`,
+  `AudioServer`, `AudioBusLayout`, `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`,
+  and `AudioStreamPlayer`; every supported class's ancestors are also required to be present in
+  the manifest. Audio formats are `wav_source`, `flac_source`, `audio_import_sidecar`,
+  `audio_import_cache`, and `audio_bus_layout`; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
   `AudioStreamWAV.load_from_file`, and `AudioStream.can_be_sampled` are reported as
   unsupported. `Window` exposes size, position, mode, title, visibility, borderless, always-on-top,
