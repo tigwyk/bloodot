@@ -1,6 +1,6 @@
 namespace bloodot.conformance
 
-priv const REGENERATE_USAGE: str = "bloodot-conformance --oracle <godot-binary> [--verify]\nbloodot-conformance --verify-release <bloodot-binary>\nbloodot-conformance --generate-classdb [--api-dump <file>] [--out <file>] [--provenance <file>]\nbloodot-conformance --generate-surface [--manifest <file>] [--api-dump <file>] [--out <file>]\nbloodot-conformance --generate-provenance [--out <file>]\n\n--oracle regenerates every checked-in golden from conformance/cases.json by running the pinned\nGodot oracle driver. With --verify it runs every scenario through both the pinned Godot oracle\nand Bloodot, and fails if the oracle trace differs from the checked-in golden, Bloodot's trace\ndiffers from the oracle, the oracle version or BLAKE3 digest differs from the pinned\nrender-capable build (rebuild it with conformance/oracle/build_oracle.sh), or a fixture changes.\n--verify-release runs every conformance scenario through <bloodot-binary> with isolated cache\nand trace paths and requires exit status 0, exact golden traces, unchanged fixture digests,\ngolden provenance, and the documented failure exit statuses. --generate-classdb regenerates\ncore/classdb_generated.blood from the pinned metadata/godot_classdb_api.json dump.\n--generate-surface embeds metadata/supported_surface.json into core/surface_generated.blood.\n--generate-provenance writes metadata/provenance_manifest.json for fixtures and derived\nreference data. Run from the repository root. Normal `blood test` never invokes any of these\ncommands.\n"
+priv const REGENERATE_USAGE: str = "bloodot-conformance --oracle <godot-binary> [--verify]\nbloodot-conformance --verify-release <bloodot-binary>\nbloodot-conformance --generate-classdb [--api-dump <file>] [--out <file>] [--provenance <file>]\nbloodot-conformance --generate-surface [--manifest <file>] [--api-dump <file>] [--out <file>]\nbloodot-conformance --generate-provenance [--out <file>]\n\n--oracle regenerates every checked-in golden from conformance/cases.json by running the pinned\nGodot oracle driver. With --verify it runs every scenario through both the pinned Godot oracle\nand Bloodot, and fails if the oracle trace differs from the checked-in golden, Bloodot's trace\ndiffers from the oracle, the oracle version differs from the pinned build or the renderer\ncapability probe does not report Metal forward_plus (rebuild it with\nconformance/oracle/build_oracle.sh), or a fixture changes.\n--verify-release runs every conformance scenario through <bloodot-binary> with isolated cache\nand trace paths and requires exit status 0, exact golden traces, unchanged fixture digests,\ngolden provenance, and the documented failure exit statuses. --generate-classdb regenerates\ncore/classdb_generated.blood from the pinned metadata/godot_classdb_api.json dump.\n--generate-surface embeds metadata/supported_surface.json into core/surface_generated.blood.\n--generate-provenance writes metadata/provenance_manifest.json for fixtures and derived\nreference data. Run from the repository root. Normal `blood test` never invokes any of these\ncommands.\n"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -35,24 +35,63 @@ priv fn option_value(args: [str], name: str) -> Option<str> {
     .None
 }
 
-/// Verifies that an oracle's version and binary digest identify the pinned render-capable build.
-priv fn verify_oracle_identity(version: str, digest: str) fails { HarnessFailure } {
-    if !oracle_version_matches_pin(version) {
-        fail HarnessFailure {
-            message: "oracle version '${version}' does not match pinned Godot ${GODOT_REFERENCE_VERSION} (${GODOT_REFERENCE_COMMIT})",
-        }
+priv const ORACLE_PROBE_PROJECT: str = "config_version=5\n"
+priv const ORACLE_PROBE_SCRIPT: str = "extends SceneTree\nfunc _initialize() -> void:\n    print(\"BLOODOT_ORACLE_PROBE=\", RenderingServer.get_current_rendering_driver_name(), \",\", RenderingServer.get_current_rendering_method())\n    quit(0)\n"
+
+/// Verifies that the oracle is a render-capable Metal Forward+ build via a tiny probe project.
+priv fn verify_oracle_capability(oracle_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    let probe_dir = std.r#test.TempDir.with_prefix("bloodot-oracle-probe")?
+    defer std.r#test.TempDir.close_quiet(move probe_dir)
+    let base: str = std.r#test.TempDir.path(probe_dir)
+    std.sys.write_text(std.path.join(base, "project.godot"), ORACLE_PROBE_PROJECT)?
+    std.sys.write_text(std.path.join(base, "probe.gd"), ORACLE_PROBE_SCRIPT)?
+    let cmd: std.sys.Command = std.sys.command(oracle_path)
+    std.sys.arg(mut cmd, "--display-driver")
+    std.sys.arg(mut cmd, "macos")
+    std.sys.arg(mut cmd, "--rendering-driver")
+    std.sys.arg(mut cmd, "metal")
+    std.sys.arg(mut cmd, "--path")
+    std.sys.arg(mut cmd, base)
+    std.sys.arg(mut cmd, "--script")
+    std.sys.arg(mut cmd, "res://probe.gd")
+    let output: std.sys.Output = std.sys.Process.run_status(cmd)?
+    let succeeded: bool = match output.status {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
     }
-    if digest != GODOT_ORACLE_BLAKE3 {
-        fail HarnessFailure {
-            message: "oracle binary BLAKE3 '${digest}' does not match pinned render-capable oracle '${GODOT_ORACLE_BLAKE3}' (${GODOT_ORACLE_RENDERER}, ${GODOT_ORACLE_BUILD}); rebuild the oracle with conformance/oracle/build_oracle.sh from Godot commit ${GODOT_REFERENCE_COMMIT}",
-        }
+    if succeeded && oracle_probe_output_matches(output.stdout) {
+        return
+    }
+    let status_text: str = match output.status {
+        .Code { code } => "exit status ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "unknown status",
+    }
+    let detail_trimmed: str = "${output.stdout}${output.stderr}".trim()
+    let detail: str = if detail_trimmed.len() > 0u64 {
+        ": ${detail_trimmed}"
+    } else {
+        ""
+    }
+    fail HarnessFailure {
+        message: "oracle is not a render-capable Metal/Forward+ build: capability probe expected '${GODOT_ORACLE_PROBE_RESULT}' (${status_text})${detail}; build a render-capable oracle with conformance/oracle/build_oracle.sh from Godot commit ${GODOT_REFERENCE_COMMIT}",
     }
 }
 
-priv fn query_pinned_oracle_version(oracle_path: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+/// Verifies that an oracle's version matches the pin and it passes the renderer capability probe.
+priv fn verify_oracle_identity(oracle_path: str, version: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    if !oracle_version_matches_pin(version) {
+        fail HarnessFailure {
+            message: "oracle version '${version}' does not match pinned Godot ${GODOT_REFERENCE_VERSION} (${GODOT_REFERENCE_COMMIT}); build a render-capable oracle with conformance/oracle/build_oracle.sh",
+        }
+    }
+    verify_oracle_capability(oracle_path)?
+}
+
+priv fn query_pinned_oracle_version(oracle_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
     let version: str = query_oracle_version(oracle_path)?
-    let digest: str = blake3_hex(oracle_path)?
-    verify_oracle_identity(version, digest)?
+    verify_oracle_identity(oracle_path, version)?
     version
 }
 

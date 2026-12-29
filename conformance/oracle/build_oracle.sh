@@ -21,7 +21,7 @@ PATH, or passed via \$SCONS (for example: python3 -m pip install scons).
 
 Output binary: <godot-source-dir>/bin/godot.macos.template_debug.arm64
 Pinned oracle version: $PINNED_VERSION
-Pinned render-capable oracle BLAKE3: $PINNED_BLAKE3
+Recorded canonical oracle BLAKE3 (provenance): $PINNED_BLAKE3
 EOF
 }
 
@@ -87,8 +87,8 @@ if command -v b3sum >/dev/null 2>&1; then
     DIGEST=$(b3sum "$BINARY" | awk '{print $1}')
     echo "build_oracle.sh: BLAKE3 $DIGEST"
     if [ "$DIGEST" != "$PINNED_BLAKE3" ]; then
-        echo "build_oracle.sh: note: this rebuild's digest differs from the checked-in pinned oracle $PINNED_BLAKE3; --oracle verifies the pinned digest before running cases (rebuilds can differ across hosts/compilers)." >&2
+        echo "build_oracle.sh: note: this rebuild's digest differs from the recorded canonical oracle digest $PINNED_BLAKE3 (digests vary across hosts/compilers; recorded provenance only; --oracle accepts any pinned-version render-capable Metal/Forward+ build verified by a capability probe)." >&2
     fi
 else
-    echo "build_oracle.sh: b3sum not found; expected pinned BLAKE3 $PINNED_BLAKE3" >&2
+    echo "build_oracle.sh: b3sum not found; recorded canonical oracle BLAKE3 is $PINNED_BLAKE3" >&2
 fi
