@@ -23,7 +23,11 @@ startup metadata is cached in an isolated content-addressed cache directory. Tex
 `.tres` documents load through a transactional resource loader with header and sidecar UIDs,
 path fallbacks, shared resource identity, and observable `RefCounted`/`WeakRef` lifetime.
 Uncompressed Godot 4.9 binary `RSRC` `.res`/`.scn` resources load through the same transactional
-loader with external dependencies, subresources, UIDs, properties, and scene templates.
+loader with external dependencies, subresources, UIDs, properties, and scene templates. The
+binary loader covers the Stage 2 presentation surface: `Sprite2D`, `Camera2D`, `CanvasLayer`,
+`Viewport`/`SubViewport`, `ViewportTexture`, `Image`/`ImageTexture`/`CompressedTexture2D`,
+`AudioStreamWAV`/`AudioStreamFLAC`/`AudioStreamPlayer`, `AudioBusLayout`, `Rect2`, and
+`Transform2D`, with text-parity traces, captures, and audio sidecars.
 Signals cover user declarations, connection flags, bound `Callable` arguments, emission order,
 automatic disconnect on receiver free, and stored `.tscn` connections; Node lifecycle signals,
 SceneTree frame signals, `free`/`queue_free`, deferred calls, and frame flush points follow
@@ -114,6 +118,11 @@ with an autoplaying embedded `AudioStreamWAV` resource for PNG+WAV movie capture
 `fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
 resource and composed-scene surface, including binary external dependencies, UIDs, real-double
 and big-endian payload variants, a binary main scene, and a rejection corpus.
+`fixtures/binary-presentation` supplies text and binary presentation resources and scenes
+(`Sprite2D`, `Camera2D`, `CanvasLayer`, `SubViewport`/`ViewportTexture`, image/texture
+resources, WAV/FLAC audio, `AudioBusLayout`, `Rect2`/`Transform2D`, external image imports, and
+UID-resolved references), binary main-scene capture/audio parity, and malformed/unsupported
+presentation diagnostics with transactional rollback.
 
 `blood test` is offline: it runs the checked-in golden comparison without a Godot binary or
 network access. For capture goldens it decodes checked-in sidecars and generated sidecars and
@@ -538,12 +547,21 @@ line applies. Stable codes in Stage 1:
 - Binary PackedScene `_bundled` data decodes into the same node/property/connection template
   surface as `.tscn`: node classes, properties, nested instances, overrides, owners, groups,
   unique names, index ordering, stored connections and binds. Binary resources support the same
-  Variant types as text resources for the supported property surface.
+  Variant types as text resources for the supported property surface, including `Rect2` and
+  `Transform2D` presentation values.
+- Binary presentation resources and scenes are validated against the same supported class,
+  property, value-type, and member surface as text. `Sprite2D`, `Camera2D`, `CanvasLayer`,
+  `Viewport`/`SubViewport`, `ViewportTexture`, image/texture resources, WAV/FLAC streams,
+  `AudioStreamPlayer`, and `AudioBusLayout` load with text-equivalent reflection, tree state,
+  frame captures, and captured audio; UID references resolve to the same shared resources as
+  path references.
 - Compression/encryption (`RSCC`), newer format/engine versions, unknown or missing required
   flags, script-class flags and embedded `script` properties, unsupported Variant tags,
   truncated/malformed payloads, invalid/duplicate tables or IDs, out-of-range/legacy object
-  references, and unsupported classes fail before any staged object, cache entry, or template
-  is exposed, with the distinct `resource.binary_*`, `resource.type_*`, and `scene.*` codes above.
+  references, unsupported classes/members/value types, and audio effect classes fail before
+  any staged object, cache entry, or template is exposed, with the distinct
+  `resource.binary_*`, `resource.type_*`, `resource.property_*`, `audio.effect_unsupported`,
+  and `scene.*` codes above.
 
 ## Cache
 
@@ -1317,10 +1335,10 @@ require `.Process`; release verification is the offline `--verify-release` comma
   `bloodot.formats` (`canonical_uid`, `uid_is_valid`, `parse_variant_with_refs`).
 - Binary `.res`/`.scn`: uncompressed `RSRC` format version 6 (engine major 4), required
   named-scene-ID and UID flags, optional real-double flag and big-endian encoding, string table,
-  external/internal resource tables, UIDs, binary Variant payloads, and PackedScene `_bundled`
-  node/property/connection records for the supported Stage 1 classes and properties. The codec
-  is exposed by `bloodot.formats` (`parse_binary_document`, `parse_binary_properties`,
-  `binary_uid_text`, `binary_file_uid`).
+  external/internal resource tables, UIDs, binary Variant payloads (including `Rect2` and
+  `Transform2D`), and PackedScene `_bundled` node/property/connection records for the supported
+  Stage 2 presentation classes and properties. The codec is exposed by `bloodot.formats`
+  (`parse_binary_document`, `parse_binary_properties`, `binary_uid_text`, `binary_file_uid`).
 - Godot text Variant values (`parse_variant`): `;` comments, `null`/`nil`, booleans, ints and
   floats including `inf`/`-inf`/`nan`, escaped strings with `\uXXXX`/`\UXXXXXX` and surrogate
   pairs, `&"..."`/`@"..."` names, `NodePath(...)`, `Vector2`/`2i`/`3`/`3i`/`4`/`4i`,
@@ -1332,6 +1350,6 @@ require `.Process`; release verification is the offline `--verify-release` comma
   null value erasure, and atomic parse failure with `config.malformed`.
 
 Compressed/encrypted binary resources, binary format versions or flags outside the documented
-set, imported assets, additional node or resource classes, node properties outside the supported
-`Node`/`CanvasItem`/`Node2D`/`Timer` sets, deep resource duplication, and scripts are rejected
-with explicit diagnostics until later stages.
+set, additional node or resource classes, presentation node/resource members outside the
+supported Stage 2 surface, deep resource duplication, and scripts are rejected with explicit
+diagnostics until later stages.

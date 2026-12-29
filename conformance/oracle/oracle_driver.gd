@@ -831,9 +831,16 @@ class BloodotBinaryReader:
 func _binary_class_error(type_name: String) -> String:
 	if type_name == "GDScript" or type_name == "Script" or type_name == "CSharpScript" or type_name == "ScriptExtension":
 		return "resource.binary_script_unsupported"
-	if type_name != "Resource" and type_name != "Gradient" and type_name != "PackedScene":
-		return "resource.type_unsupported"
-	return ""
+	if type_name.begins_with("AudioEffect"):
+		return "audio.effect_unsupported"
+	if type_name == "Resource" or type_name == "Gradient" or type_name == "PackedScene" \
+			or type_name == "Image" or type_name == "Texture" or type_name == "Texture2D" \
+			or type_name == "ImageTexture" or type_name == "CompressedTexture2D" \
+			or type_name == "ViewportTexture" or type_name == "AudioStream" \
+			or type_name == "AudioStreamWAV" or type_name == "AudioStreamFLAC" \
+			or type_name == "AudioBusLayout":
+		return ""
+	return "resource.type_unsupported"
 
 
 func _binary_resolve_path(from_path: String, ext_path: String) -> String:
@@ -868,10 +875,14 @@ func _binary_scan_variant_tag(tag: int, r: BloodotBinaryReader, strings: Array, 
 		var _text: String = r.ustr()
 	elif tag == 10:
 		_binary_scan_reals(r, 2)
-	elif tag == 11 or tag == 13 or tag == 14 or tag == 15 or tag == 16 or tag == 17 or tag == 18 or tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
+	elif tag == 11:
+		_binary_scan_reals(r, 4)
+	elif tag == 13 or tag == 14 or tag == 15 or tag == 16 or tag == 17 or tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
 		return "resource.binary_variant_unsupported"
 	elif tag == 12:
 		_binary_scan_reals(r, 3)
+	elif tag == 18:
+		_binary_scan_reals(r, 6)
 	elif tag == 20:
 		r.skip(16)
 	elif tag == 22:
@@ -1729,7 +1740,9 @@ func _resource_class_supported(cls_name: String) -> bool:
 	return cls_name == "Resource" or cls_name == "Gradient" \
 		or cls_name == "PackedScene" or cls_name == "AudioStream" \
 		or cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC" \
-		or cls_name == "AudioBusLayout" or cls_name == "ViewportTexture"
+		or cls_name == "AudioBusLayout" or cls_name == "ViewportTexture" \
+		or cls_name == "Image" or cls_name == "Texture" or cls_name == "Texture2D" \
+		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -2835,6 +2848,23 @@ func _object_method_args_ok(target, method: String, args: Array):
 		pass
 	elif target is AudioStream and _audio_stream_method_supported(method):
 		pass
+	elif target is Image and method in [
+			"get_width", "get_height", "get_size", "get_format", "get_data",
+			"get_data_size", "is_empty", "has_mipmaps", "get_mipmap_count",
+			"get_mipmap_offset", "convert", "get_pixel", "get_pixelv",
+			"set_pixel", "set_pixelv", "fill", "copy_from", "clear_mipmaps",
+			"generate_mipmaps", "compute_image_metrics", "load_png_from_buffer",
+			"save_png_to_buffer", "create", "create_empty", "create_from_data",
+			"set_data"]:
+		pass
+	elif target is Texture2D and method in [
+			"get_width", "get_height", "get_size", "get_format", "get_image",
+			"has_alpha", "has_mipmaps", "get_mipmap_count"]:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Texture2D." + method + " takes no arguments")}
+	elif target is ImageTexture and method in ["create_from_image", "set_image", "update"]:
+		if args.size() != 1:
+			return {"error": _err("scenario.argument_invalid", "ImageTexture." + method + " requires one image argument")}
 	else:
 		return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
 	if generic and method == "get":
