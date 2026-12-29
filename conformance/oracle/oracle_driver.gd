@@ -447,6 +447,26 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = ViewportTexture.new()
 			return null
+		if cls_name == "Image":
+			if into != null:
+				_vars[str(into)] = Image.new()
+			return null
+		if cls_name == "ImageTexture":
+			if into != null:
+				_vars[str(into)] = ImageTexture.new()
+			return null
+		if cls_name == "CompressedTexture2D":
+			if into != null:
+				_vars[str(into)] = CompressedTexture2D.new()
+			return null
+		if cls_name == "Texture2D":
+			if into != null:
+				_vars[str(into)] = Texture2D.new()
+			return null
+		if cls_name == "Texture":
+			if into != null:
+				_vars[str(into)] = Texture.new()
+			return null
 		return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
 	if action == "read_text":
 		var path = step.get("path")
@@ -1702,6 +1722,22 @@ func _step_get_property(target: Dictionary, prop: String, into):
 			+ "}"
 		)
 		return null
+	if str(target_value.get_class()) == "Input":
+		if prop != "mouse_mode":
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on Input")
+		var input_raw = target_value.get(prop)
+		if into != null:
+			_vars[str(into)] = input_raw
+		_trace_lines.append(
+			'{"v":1,"event":"property_read","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(input_raw))
+			+ "}"
+		)
+		return null
 	if not (target_value is Resource):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
@@ -1739,6 +1775,10 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 			or prop == "mix_rate" or prop == "stereo"
 	if cls_name == "ViewportTexture":
 		return prop == "viewport_path"
+	if cls_name == "Image":
+		return prop == "data"
+	if cls_name == "Texture2D" or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D":
+		return prop == "image"
 	if cls_name == "AudioBusLayout":
 		if not prop.begins_with("bus/"):
 			return false
@@ -1874,6 +1914,28 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 		if not _is_integer(raw_server):
 			return _err("scenario.argument_invalid", "AudioServer.bus_count must be a number")
 		target_value.set(prop, int(raw_server))
+		_trace_lines.append(
+			'{"v":1,"event":"property_written","target":'
+			+ _js("$" + name)
+			+ ',"property":'
+			+ _js(prop)
+			+ ',"value":'
+			+ _js(_norm(target_value.get(prop)))
+			+ "}"
+		)
+		return null
+	if str(target_value.get_class()) == "Input":
+		if prop != "mouse_mode":
+			return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on Input")
+		var evaluated_input = _eval_expr(expr)
+		if evaluated_input == null:
+			return _err("scenario.variable_missing", "scenario variable is not defined")
+		var raw_input = evaluated_input["value"]
+		if not _is_integer(raw_input):
+			return _err("scenario.argument_invalid", "Input.mouse_mode requires an integer value")
+		if raw_input < 0 or raw_input > 4:
+			return _err("scenario.argument_invalid", "Input.mouse_mode must be one of 0..4")
+		target_value.set(prop, int(raw_input))
 		_trace_lines.append(
 			'{"v":1,"event":"property_written","target":'
 			+ _js("$" + name)
@@ -2897,6 +2959,8 @@ func _reflection_property_allowed(target, prop: String) -> bool:
 		return false
 	if str(target.get_class()) == "AudioServer":
 		return prop == "bus_count"
+	if str(target.get_class()) == "Input":
+		return prop == "mouse_mode"
 	if not (target is Resource):
 		return false
 	var cls_name := str(target.get_class())

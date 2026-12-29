@@ -1,0 +1,171 @@
+namespace bloodot.runtime
+
+/// Version of the binary import-cache envelope shared by image and audio artifacts.
+priv const IMPORT_ENVELOPE_VERSION: u32 = 1u32
+/// Trailing BLAKE3 digest length of an import-cache envelope.
+priv const IMPORT_DIGEST_BYTES: u64 = 32u64
+
+/// Returns the cache artifact path for one import kind (`image` or `audio`).
+priv fn import_cache_entry_path(cache_dir: str, kind: str, key: str) -> str {
+    let layout_dir: str = join_path(cache_dir, "v1")
+    let version_dir: str = join_path(layout_dir, BLOODOT_VERSION)
+    join_path(version_dir, "import-${kind}-${key}.bin")
+}
+
+/// Builds a content-addressed cache key over the importer tag, runtime version, extension,
+/// normalized options, and source bytes.
+priv fn import_cache_key_hex(
+    tag: str,
+    source_bytes: [u8],
+    extension: str,
+    options_text: str,
+) -> str {
+    let content_hash: str = blake3_hex_bytes(source_bytes)
+    let fields: Vec<str> = Vec.new()
+    fields.push(tag.clone())
+    fields.push("1")
+    fields.push(BLOODOT_VERSION.clone())
+    fields.push(extension.clone())
+    fields.push(options_text.clone())
+    fields.push(content_hash)
+    let material: str = ""
+    for field in fields {
+        material.push("${field.len()}:")
+        material.push(field)
+        material.push("\n")
+    }
+    blake3_hex_bytes(std.bytes.of_str(material))
+}
+
+/// Appends a little-endian u32 to `out`.
+priv fn import_push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+/// Appends a little-endian signed 32-bit field to `out`.
+priv fn import_push_i32_le(mut out: Vec<u8>, value: i64) {
+    let wrapped: i32 = value.to_i32()
+    import_push_u32_le(mut out, wrapped.to_u32())
+}
+
+/// Reads a little-endian u32 from `bytes` at `at`.
+priv fn import_read_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+/// Reads a little-endian signed 32-bit field from `bytes` at `at`.
+priv fn import_read_i32_le(bytes: [u8], at: u64) -> i64 {
+    import_read_u32_le(bytes, at).to_i32().to_i64()
+}
+
+/// Appends the 64-byte zero-padded cache key field to `out`.
+priv fn import_envelope_key_field(mut out: Vec<u8>, key: str) {
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if i < key.len() {
+            out.push(key.byte(i))
+        } else {
+            out.push(0u8)
+        }
+        i += 1u64
+    }
+}
+
+/// Checks that the 64-byte key field at `key_offset` equals `key`.
+priv fn import_envelope_key_matches(bytes: [u8], key_offset: u64, key: str) -> bool {
+    if key.len() != 64u64 || key_offset + 64u64 > bytes.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if bytes[key_offset + i] != key.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Appends payload bytes to `out`.
+priv fn import_envelope_payload(mut out: Vec<u8>, data: [u8]) {
+    let i: u64 = 0u64
+    while i < data.len() {
+        out.push(data[i])
+        i += 1u64
+    }
+}
+
+/// Appends the trailing BLAKE3 digest to a completed envelope.
+priv fn import_envelope_append_digest(mut out: Vec<u8>) {
+    let digest: [u8; 32] = std.hash.blake3(out.view_of())
+    let k: u64 = 0u64
+    while k < 32u64 {
+        out.push(digest[k])
+        k += 1u64
+    }
+}
+
+/// Verifies the trailing BLAKE3 digest of a complete envelope of length `total`.
+priv fn import_envelope_digest_ok(bytes: [u8], total: u64) -> bool {
+    if bytes.len() != total || total < IMPORT_DIGEST_BYTES {
+        return false
+    }
+    let at: u64 = total - IMPORT_DIGEST_BYTES
+    let digest: [u8; 32] = std.hash.blake3(bytes[0..at])
+    let d: u64 = 0u64
+    while d < 32u64 {
+        if bytes[at + d] != digest[d] {
+            return false
+        }
+        d += 1u64
+    }
+    true
+}
+
+/// Reads a cache artifact's raw envelope bytes, or None when absent/unreadable.
+priv fn import_read_cache_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Removes a cache artifact, ignoring absence or I/O failures.
+priv fn import_remove_cache_entry(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+/// Atomically writes one sealed import-cache envelope, failing with `import.cache_failed`.
+priv fn import_write_cache_entry(
+    cache_dir: str,
+    path: str,
+    move payload: Vec<u8>,
+    source_path: str,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let version_dir: str = join_path(join_path(cache_dir, "v1"), BLOODOT_VERSION)
+    let written: bool = try {
+        std.sys.Fs.make_dir_all(version_dir)?
+        let owned: std.bytes.Bytes = std.bytes.Bytes.from_vec(payload)
+        std.sys.Fs.write_atomic(path, owned)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "could not write import cache entry for '$source_path'",
+            .Project,
+        )
+    }
+}

@@ -63,10 +63,11 @@ driver, compared against checked-in goldens with recorded provenance.
   `metal`, rendering method `forward_plus`), and recorded canonical artifact BLAKE3 digest
   `282864e86dcec6d9f780a86273855ddcfada706255419ba6477ad4dc0d2d551e`. A default/headless Godot
   build reports the same version string but uses the dummy renderer and cannot produce capture
-  frames, so version alone does not identify the oracle: `--oracle` also runs a renderer
-  capability probe before running any case, and capture goldens/provenance record the renderer,
-  build identity, and canonical digest as recorded provenance (the supplied oracle binary's
-  digest is not required to match). Rebuild the pinned render-capable oracle from an existing Godot source
+  frames, so version alone does not identify the oracle: `--oracle` checks the pinned version
+  first and runs the renderer capability probe only when capture cases are selected (structural
+  oracle runs stay headless), and capture goldens/provenance record the renderer, build
+  identity, and canonical digest as recorded provenance (the supplied oracle binary's digest is
+  not required to match). Rebuild the pinned render-capable oracle from an existing Godot source
   checkout at the pinned commit with `conformance/oracle/build_oracle.sh [godot-source-dir]`
   (see "Conformance harness and goldens"). Capture oracle regeneration and verification require
   macOS arm64 with a display-capable Metal session; the tier-one Linux x64 gate is offline and
@@ -201,9 +202,11 @@ This creates and presents the main window with the canonical root-viewport frame
 close/quit and input events, and writes numbered PNGs plus `/tmp/bloodot-smoke.wav`. Pass
 `--audio-driver dummy` when the host has no audio output device. A missing display fails
 cleanly with `window.open_failed` (exit 1) rather than falling back to headless. The live UI
-window host rejects borderless, non-resizable, explicit-position, maximized, and minimized
-windows with `window.setting_unsupported` (exit 3); the memory host used by the contract tests
-supports all of those settings.
+window host honors explicit window position through the public `ui.Window.set_panel_origin` API
+(with the macOS bottom-left Y-axis flip) and rejects borderless, non-resizable, maximized, and
+minimized windows with `window.setting_unsupported` (exit 3) because the pinned `ui` package has
+no setter APIs for them; the memory host used by the contract tests supports all project window
+settings.
 
 `--verify-release` additionally runs every conformance scenario through the given release
 binary headlessly against the original fixture with isolated cache and trace paths, compares
@@ -241,10 +244,15 @@ oracle jobs below.
   command parsing, scenario execution, object-handle and `Callable` dispatch, reflection
   methods, transactional resource loading and UID resolution, VFS/user-data derivation, cache
   management, injected fixed-clock/seeded-random services, capability output, and trace output.
-  Filesystem and environment access are confined here; it has no process capability and no FFI.
+  Filesystem, environment, and standard-stream access are confined here; it has no process
+  capability. Its `caps` are `.Fs`, `.Env`, and `.Stdio`; dependencies are `bloodot.core`,
+  `bloodot.formats`, `bloodot.presentation`, `bloodot.scene`, `ui`, and `audio`. It uses the
+  `ui` package's host FFI (`blood_ui_*`) for the live window layer and the `audio_device.c`
+  C shim (`bloodot_audio_*`) for live audio output.
 - `bloodot.conformance` — test-only golden harness and the explicit oracle verification,
   regeneration, release verification, provenance, and metadata generation commands. Its `caps`
-  include `.Process`; oracle-only driving code (`conformance/oracle/oracle_driver.gd`) and
+  include `.Process`; it depends on `bloodot.runtime`, `bloodot.formats`, and
+  `bloodot.presentation`. Oracle-only driving code (`conformance/oracle/oracle_driver.gd`) and
   checked-in metadata generators live here, outside the runtime packages, and normal tests never
   start a child process.
 
@@ -252,8 +260,8 @@ oracle jobs below.
 
 ```text
 bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
-  [--windowed|--fullscreen|--maximized|--minimized] [--resolution <W>x<H>] [--position <X>,<Y>]
-  [--borderless] [--always-on-top] [--rendering-driver software] [--audio-driver dummy|system]
+  [--windowed|--fullscreen] [--resolution <W>x<H>] [--position <X>,<Y>]
+  [--rendering-driver software] [--audio-driver dummy|system]
   [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
 bloodot capabilities
@@ -281,11 +289,12 @@ bloodot capabilities
   `"mode":"headless"`. `scenario` still requires `--headless` and rejects display options with
   `cli.display_unsupported`.
 - Window overrides are parsed and validated before reading the project: `--windowed`,
-  `--fullscreen`, `--maximized`, and `--minimized` select the window mode; `--resolution <W>x<H>`
+  and `--fullscreen` select the window mode; `--resolution <W>x<H>`
   or `--resolution=<W>x<H>` overrides the window size (positive dimensions, max `16384` per axis
   and `32,000,000` pixels); `--position <X>,<Y>` or `--position=<X>,<Y>` overrides the window
-  position (signed 32-bit integers); `--borderless` and `--always-on-top` enable those flags;
-  `--rendering-driver software` and `--audio-driver dummy|system` are accepted. `--audio-driver`
+  position (signed 32-bit integers); `--rendering-driver software` and
+  `--audio-driver dummy|system` are accepted. Project window settings continue to support
+  borderless, resizable, always-on-top, and maximized/minimized modes. `--audio-driver`
   defaults to `system`: windowed `run` opens the host `AudioSink.Live` adapter, opens it at the
   project mix rate with stereo output, and submits each fixed frame's mixed block asynchronously
   after advancing the frame; dropped, late, or unavailable device blocks never feed back into
@@ -297,9 +306,11 @@ bloodot capabilities
   other `--audio-driver` values, `--screen`, and `=value` forms of flag-only options) fail with
   `cli.display_unsupported` (exit 3) before reading the project or emitting a trace. The live UI
   window layer explicitly reports `window.setting_unsupported` (exit 3) for output-affecting
-  settings the pinned `ui` package cannot express (borderless, non-resizable, explicit position,
-  maximized, minimized); the deterministic memory host used by headless contract tests supports
-  all of them, and exclusive fullscreen (project mode `4`) is rejected during project parsing.
+  settings the pinned `ui` package cannot express (borderless, non-resizable, maximized,
+  minimized). Explicit position is honored by the live host via `ui.Window.set_panel_origin`
+  (converting Godot top-left coordinates to the platform panel origin, flipping Y on macOS
+  bottom-left displays) and by the deterministic memory host used by headless contract tests;
+  exclusive fullscreen (project mode `4`) is rejected during project parsing.
 - `--fixed-fps <n>` or `--fixed-fps=<n>` injects the fixed frame rate used by scenario frame
   deltas (`1 / fixed_fps` seconds); default `60`. The value must be a positive decimal integer;
   zero, non-decimal, negative, or out-of-range values report `cli.invalid_value` (exit 2).
@@ -833,8 +844,12 @@ Value conventions:
   wrong-typed fields report `scenario.malformed`; unknown kinds or out-of-range/invalid values
   report `scenario.argument_invalid`. Input/InputMap methods and properties outside the listed
   surface fail `scenario.method_unsupported`/`scenario.property_unsupported` (for example
-  `Input.parse_input_event`, `InputMap.action_add_event`, and `Input.mouse_mode`); other
-  unsupported host/device events are ignored without diagnostics.
+  `Input.parse_input_event` and `InputMap.action_add_event`); other
+  unsupported host/device events are ignored without diagnostics. `Input.mouse_mode` is a
+  supported reflected property with deterministic state for the Godot MouseMode values
+  (`0` VISIBLE, `1` HIDDEN, `2` CAPTURED, `3` CONFINED, `4` CONFINED_HIDDEN; `5` MAX is rejected
+  as a value); the pinned `ui` package exposes only cursor shapes and no hide/confine API, so a
+  live windowed run records the requested mode in `InputState` without changing the OS cursor.
 - Supported node properties: `name` (read returns `StringName`; writes require a non-empty
   `String` and rename the node and update paths), `unique_name_in_owner`, `scene_file_path`,
   `owner` (read returns the owner node or null), `process_mode` (0 inherit, 1 pausable, 2 when
@@ -1355,16 +1370,19 @@ with install instructions when absent), runs the exact command
 that digest is recorded provenance of the canonical artifact only). It is macOS arm64 only.
 
 Both oracle commands require a binary whose `--version` matches the pinned Godot
-`4.9.dev` commit `b729a56c8...` **and** that passes a renderer capability probe: a temporary
-minimal Godot project is run with `--display-driver macos --rendering-driver metal`, and stdout
-must contain `BLOODOT_ORACLE_PROBE=metal,forward_plus`. A wrong-version oracle or a
-dummy-renderer build with the same version string exits 1 before running cases or writing
-goldens, with a diagnostic naming the render-capable oracle requirement,
-`conformance/oracle/build_oracle.sh`, and the pinned commit. Equivalent render-capable Metal
-Forward+ rebuilds are accepted regardless of binary digest. Capture scenarios require a
-display-capable pinned Godot session; if the
-oracle cannot create a display or exits non-zero, regeneration and verification fail with an
-explicit `oracle capture session unavailable` diagnostic before changing goldens. Regeneration
+`4.9.dev` commit `b729a56c8...`. The renderer capability probe runs only when capture cases are
+selected: a temporary minimal Godot project is run with
+`--display-driver macos --rendering-driver metal`, and stdout must contain
+`BLOODOT_ORACLE_PROBE=metal,forward_plus`. Structural-only oracle runs stay headless and never
+run the display probe. A wrong-version oracle exits 1 before running cases or writing goldens.
+Dummy-renderer builds with the same version string fail with a diagnostic naming the dummy
+renderer, the render-capable oracle requirement, `conformance/oracle/build_oracle.sh`, and the
+pinned commit; missing display-session failures are reported separately as
+`oracle capture session unavailable`. Equivalent render-capable Metal Forward+ rebuilds are
+accepted regardless of binary digest (the canonical artifact digest remains recorded provenance).
+Capture scenarios require a display-capable pinned Godot session; if the oracle cannot create a
+display or exits non-zero, regeneration and verification fail with a case-specific diagnostic
+before changing goldens. Regeneration
   rewrites every golden in `conformance/cases.json` deterministically, copies oracle capture
   sidecars to `conformance/captures/<case>/<name>.png` or `.wav` (extracting canonical WAV
   prefixes from the movie writer), preserves declared image and audio policies, and refreshes
@@ -1375,8 +1393,14 @@ trace, and capture paths, then requires the oracle version to match the golden, 
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-  `ok <case>` line per case and a summary such as `verified 80 conformance cases against oracle
-  4.9.dev.custom_build.b729a56c8`.
+  `ok <case> (oracle)` or `ok <case> (bloodot-only)` line per case and separate counts such as
+  `verified 72 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 10
+  Bloodot-only cases against runtime goldens`. Oracle-derived goldens record
+  `"generator": "bloodot-conformance --oracle"` plus their Godot oracle provenance block;
+  runtime-generated goldens (for Bloodot-only synthetic classes, import/diagnostic traces, and
+  PNG buffer codec bytes) record `"generator": "bloodot-runtime"` without a Godot oracle block
+  and are verified against Bloodot only. Audio-only capture profiles record the fixture
+  project's viewport resolution (Godot default `1152x648` when unset).
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
 Capture oracle regeneration and verification are macOS arm64 jobs (display-capable Metal);
@@ -1422,7 +1446,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   always-on-top, unresizable, current-screen, focus, centering, attention, window-id, and
   pointer-position members (`get_mouse_position` returns the mapped root viewport pointer
   position); `Input` exposes the keyboard/mouse/action state, strength, axis/vector, mask,
-  velocity, `is_anything_pressed`, and action press/release methods listed in the input contract;
+  velocity, `is_anything_pressed`, action press/release methods, and the `mouse_mode` property
+  listed in the input contract;
   `InputMap` exposes `has_action`, `action_get_deadzone`, and `action_set_deadzone`; all other
   Input/InputMap members are reported unsupported;
   `DisplayServer` exposes the deterministic headless screen/window metadata and control methods
@@ -1433,9 +1458,10 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `bloodot-conformance --generate-surface` regenerates it from the manifest and API dump.
   `bloodot capabilities` prints that report without reading host metadata files.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
-  `InputEvent` resources, scripts, `Input.set_mouse_mode`/`warp_mouse`/emulation, and
+  `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
   `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
-  members) are not supported in this stage; project `[input]` actions with unsupported event
+  members) are not supported in this stage; `Input.mouse_mode` state/reflection is supported as
+  noted above without OS cursor capture. Project `[input]` actions with unsupported event
   classes fail explicitly at load, and scenario access to unsupported members reports the
   documented diagnostics.
 - Unsupported classes (everything in ClassDB not claimed by the manifest) and unsupported

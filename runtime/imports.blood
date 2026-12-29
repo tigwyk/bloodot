@@ -9,51 +9,26 @@ pub struct ImportedTexture {
     pub cache: str,
 }
 
-const IMPORT_ENVELOPE_VERSION: u32 = 1u32
-const IMPORT_ENVELOPE_MAGIC: str = "BDIM"
-const IMPORT_HEADER_BYTES: u64 = 89u64
-const IMPORT_DIGEST_BYTES: u64 = 32u64
+priv const IMPORT_ENVELOPE_MAGIC: str = "BDIM"
+priv const IMPORT_HEADER_BYTES: u64 = 89u64
 
+/// Filesystem path of an image import cache artifact.
 pub fn import_cache_path(cache_dir: str, key: str) -> str {
-    let layout_dir: str = join_path(cache_dir, "v1")
-    let version_dir: str = join_path(layout_dir, BLOODOT_VERSION)
-    join_path(version_dir, "import-image-${key}.bin")
+    import_cache_entry_path(cache_dir, "image", key)
 }
 
+/// Content-addressed import cache key covering source bytes, extension, and normalized options.
 pub fn image_import_cache_key(
     source_bytes: [u8],
     extension: str,
     options: view bloodot.formats.ImageImportOptions,
 ) -> str {
-    let content_hash: str = blake3_hex_bytes(source_bytes)
-    let fields: Vec<str> = Vec.new()
-    fields.push("bloodot.image-import")
-    fields.push("1")
-    fields.push(BLOODOT_VERSION.clone())
-    fields.push(extension.clone())
-    fields.push(bloodot.formats.ImageImportOptions.key_text(options))
-    fields.push(content_hash)
-    let material: str = ""
-    for field in fields {
-        material.push("${field.len()}:")
-        material.push(field)
-        material.push("\n")
-    }
-    blake3_hex_bytes(std.bytes.of_str(material))
-}
-
-priv fn push_u32_le(mut out: Vec<u8>, value: u32) {
-    out.push((value & 255u32).to_u8())
-    out.push(((value >> 8u32) & 255u32).to_u8())
-    out.push(((value >> 16u32) & 255u32).to_u8())
-    out.push(((value >> 24u32) & 255u32).to_u8())
-}
-
-priv fn read_u32_le(bytes: [u8], at: u64) -> u32 {
-    bytes[at].to_u32()
-        | (bytes[at + 1u64].to_u32() << 8u32)
-        | (bytes[at + 2u64].to_u32() << 16u32)
-        | (bytes[at + 3u64].to_u32() << 24u32)
+    import_cache_key_hex(
+        "bloodot.image-import",
+        source_bytes,
+        extension,
+        bloodot.formats.ImageImportOptions.key_text(options),
+    )
 }
 
 priv fn envelope_bytes(
@@ -66,32 +41,15 @@ priv fn envelope_bytes(
     for i in 0..4u64 {
         out.push(IMPORT_ENVELOPE_MAGIC.byte(i))
     }
-    push_u32_le(mut out, IMPORT_ENVELOPE_VERSION)
-    push_u32_le(mut out, width)
-    push_u32_le(mut out, height)
-    push_u32_le(mut out, 5u32)
+    import_push_u32_le(mut out, IMPORT_ENVELOPE_VERSION)
+    import_push_u32_le(mut out, width)
+    import_push_u32_le(mut out, height)
+    import_push_u32_le(mut out, bloodot.scene.IMAGE_FORMAT_RGBA8.to_u32())
     out.push(0u8)
-    let i: u64 = 0u64
-    while i < 64u64 {
-        if i < key.len() {
-            out.push(key.byte(i))
-        } else {
-            out.push(0u8)
-        }
-        i += 1u64
-    }
-    push_u32_le(mut out, pixels.len().to_u32())
-    let j: u64 = 0u64
-    while j < pixels.len() {
-        out.push(pixels[j])
-        j += 1u64
-    }
-    let digest: [u8; 32] = std.hash.blake3(out.view_of())
-    let k: u64 = 0u64
-    while k < 32u64 {
-        out.push(digest[k])
-        k += 1u64
-    }
+    import_envelope_key_field(mut out, key)
+    import_push_u32_le(mut out, pixels.len().to_u32())
+    import_envelope_payload(mut out, pixels)
+    import_envelope_append_digest(mut out)
     out
 }
 
@@ -107,30 +65,20 @@ priv fn parse_envelope(
             return .None
         }
     }
-    if read_u32_le(bytes, 4u64) != IMPORT_ENVELOPE_VERSION {
+    if import_read_u32_le(bytes, 4u64) != IMPORT_ENVELOPE_VERSION {
         return .None
     }
-    let width: u32 = read_u32_le(bytes, 8u64)
-    let height: u32 = read_u32_le(bytes, 12u64)
-    let format: u32 = read_u32_le(bytes, 16u64)
+    let width: u32 = import_read_u32_le(bytes, 8u64)
+    let height: u32 = import_read_u32_le(bytes, 12u64)
+    let format: u32 = import_read_u32_le(bytes, 16u64)
     let mipmaps: u8 = bytes[20u64]
-    let pixel_len: u64 = read_u32_le(bytes, 85u64).to_u64()
-    if width == 0u32 || height == 0u32 || format != 5u32 || mipmaps != 0u8 {
+    let pixel_len: u64 = import_read_u32_le(bytes, 85u64).to_u64()
+    if width == 0u32 || height == 0u32
+        || format != bloodot.scene.IMAGE_FORMAT_RGBA8.to_u32() || mipmaps != 0u8
+    {
         return .None
     }
-    if key.len() != 64u64 {
-        return .None
-    }
-    let key_ok: bool = true
-    let key_pos: u64 = 21u64
-    let ki: u64 = 0u64
-    while ki < 64u64 {
-        if bytes[key_pos + ki] != key.byte(ki) {
-            key_ok = false
-        }
-        ki += 1u64
-    }
-    if !key_ok {
+    if !import_envelope_key_matches(bytes, 21u64, key) {
         return .None
     }
     let expected_pixels: u64 = width.to_u64() * height.to_u64() * 4u64
@@ -138,17 +86,8 @@ priv fn parse_envelope(
         return .None
     }
     let total: u64 = IMPORT_HEADER_BYTES + pixel_len + IMPORT_DIGEST_BYTES
-    if bytes.len() != total {
+    if bytes.len() != total || !import_envelope_digest_ok(bytes, total) {
         return .None
-    }
-    let digest: [u8; 32] = std.hash.blake3(bytes[0..bytes.len() - IMPORT_DIGEST_BYTES])
-    let at: u64 = bytes.len() - IMPORT_DIGEST_BYTES
-    let d: u64 = 0u64
-    while d < 32u64 {
-        if bytes[at + d] != digest[d] {
-            return .None
-        }
-        d += 1u64
     }
     let pixels: Vec<u8> = Vec.with_capacity_u8(pixel_len)
     let p: u64 = 0u64
@@ -161,23 +100,9 @@ priv fn parse_envelope(
 }
 
 priv fn read_cache_entry(cache_dir: str, key: str) -> Option<ImportedTexture> needs { std.sys.Fs } {
-    let path: str = import_cache_path(cache_dir, key)
-    let loaded: Option<Vec<u8>> = try {
-        .Some(std.sys.Fs.read(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let .Some(bytes) = loaded else {
-        return .None
-    }
-    parse_envelope(bytes, key)
-}
-
-priv fn remove_cache_entry(cache_dir: str, key: str) needs { std.sys.Fs } {
-    let path: str = import_cache_path(cache_dir, key)
-    match (try std.sys.Fs.remove(path)) {
-        .Ok(_) => (),
-        .Err(_) => (),
+    match import_read_cache_bytes(import_cache_path(cache_dir, key)) {
+        .Some(bytes) => parse_envelope(bytes, key),
+        .None => .None,
     }
 }
 
@@ -203,7 +128,7 @@ pub fn import_texture_source(
         .Some(hit) => return hit,
         .None => (),
     }
-    remove_cache_entry(cache_dir, key)
+    import_remove_cache_entry(import_cache_path(cache_dir, key))
     let decoded: bloodot.formats.DecodedImage = bloodot.formats.decode_image_bytes(
         bytes,
         .Some(extension.clone()),
@@ -217,23 +142,7 @@ pub fn import_texture_source(
         processed.height,
         processed.pixels,
     )
-    let path: str = import_cache_path(cache_dir, key)
-    let version_dir: str = join_path(join_path(cache_dir, "v1"), BLOODOT_VERSION)
-    let written: bool = try {
-        std.sys.Fs.make_dir_all(version_dir)?
-        let owned: std.bytes.Bytes = std.bytes.Bytes.from_vec(move payload)
-        std.sys.Fs.write_atomic(path, owned)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !written {
-        fail bloodot.core.Fault.new(
-            "import.cache_failed",
-            "could not write import cache entry for '$source_path'",
-            .Project,
-        )
-    }
+    import_write_cache_entry(cache_dir, import_cache_path(cache_dir, key), move payload, source_path)?
     ImportedTexture {
         width: processed.width,
         height: processed.height,

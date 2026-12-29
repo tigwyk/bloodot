@@ -1,6 +1,6 @@
 namespace bloodot.conformance
 
-priv const REGENERATE_USAGE: str = "bloodot-conformance --oracle <godot-binary> [--verify]\nbloodot-conformance --verify-release <bloodot-binary>\nbloodot-conformance --generate-classdb [--api-dump <file>] [--out <file>] [--provenance <file>]\nbloodot-conformance --generate-surface [--manifest <file>] [--api-dump <file>] [--out <file>]\nbloodot-conformance --generate-provenance [--out <file>]\n\n--oracle regenerates every checked-in golden from conformance/cases.json by running the pinned\nGodot oracle driver. With --verify it runs every scenario through both the pinned Godot oracle\nand Bloodot, and fails if the oracle trace differs from the checked-in golden, Bloodot's trace\ndiffers from the oracle, the oracle version differs from the pinned build or the renderer\ncapability probe does not report Metal forward_plus (rebuild it with\nconformance/oracle/build_oracle.sh), or a fixture changes.\n--verify-release runs every conformance scenario through <bloodot-binary> with isolated cache\nand trace paths and requires exit status 0, exact golden traces, unchanged fixture digests,\ngolden provenance, and the documented failure exit statuses. --generate-classdb regenerates\ncore/classdb_generated.blood from the pinned metadata/godot_classdb_api.json dump.\n--generate-surface embeds metadata/supported_surface.json into core/surface_generated.blood.\n--generate-provenance writes metadata/provenance_manifest.json for fixtures and derived\nreference data. Run from the repository root. Normal `blood test` never invokes any of these\ncommands.\n"
+priv const REGENERATE_USAGE: str = "bloodot-conformance --oracle <godot-binary> [--verify] [--case <name>]\nbloodot-conformance --verify-release <bloodot-binary>\nbloodot-conformance --generate-classdb [--api-dump <file>] [--out <file>] [--provenance <file>]\nbloodot-conformance --generate-surface [--manifest <file>] [--api-dump <file>] [--out <file>]\nbloodot-conformance --generate-provenance [--out <file>]\n\n--oracle regenerates every checked-in golden from conformance/cases.json; oracle-derived cases\nrun the pinned Godot oracle driver, and Bloodot-only runtime cases regenerate from the Bloodot\nruntime trace with runtime-golden provenance. With --verify it runs every scenario through\nBloodot and, for oracle-derived cases, through the pinned Godot oracle; capture cases also run\nthe renderer capability probe (Metal forward_plus, rebuild it with\nconformance/oracle/build_oracle.sh), while structural-only oracle runs stay headless. It fails\nif the oracle trace differs from the checked-in golden, Bloodot's trace differs from the oracle,\nthe oracle version differs from the pinned build, or a fixture changes.\n--verify-release runs every conformance scenario through <bloodot-binary> with isolated cache\nand trace paths and requires exit status 0, exact golden traces, unchanged fixture digests,\ngolden provenance, and the documented failure exit statuses. --generate-classdb regenerates\ncore/classdb_generated.blood from the pinned metadata/godot_classdb_api.json dump.\n--generate-surface embeds metadata/supported_surface.json into core/surface_generated.blood.\n--generate-provenance writes metadata/provenance_manifest.json for fixtures and derived\nreference data. Run from the repository root. Normal `blood test` never invokes any of these\ncommands.\n"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -38,6 +38,21 @@ priv fn option_value(args: [str], name: str) -> Option<str> {
 priv const ORACLE_PROBE_PROJECT: str = "config_version=5\n"
 priv const ORACLE_PROBE_SCRIPT: str = "extends SceneTree\nfunc _initialize() -> void:\n    print(\"BLOODOT_ORACLE_PROBE=\", RenderingServer.get_current_rendering_driver_name(), \",\", RenderingServer.get_current_rendering_method())\n    quit(0)\n"
 
+/// True when a probe failure's combined output looks like a missing display session rather than a
+/// renderer capability rejection.
+priv fn oracle_output_indicates_display_failure(text: str) -> bool {
+    text.contains("Unable to initialize display")
+        || text.contains("Unable to initialize Display")
+        || text.contains("display server")
+        || text.contains("DisplayServer")
+        || text.contains("window server")
+        || text.contains("WindowServer")
+        || text.contains("NSApplication")
+        || text.contains("CGS")
+        || text.contains("no display")
+        || text.contains("Can't open display")
+}
+
 /// Verifies that the oracle is a render-capable Metal Forward+ build via a tiny probe project.
 priv fn verify_oracle_capability(oracle_path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
     let probe_dir = std.r#test.TempDir.with_prefix("bloodot-oracle-probe")?
@@ -74,24 +89,30 @@ priv fn verify_oracle_capability(oracle_path: str) needs { std.sys.Fs, std.sys.E
     } else {
         ""
     }
+    let combined: str = "${output.stdout}${output.stderr}"
+    if combined.contains("BLOODOT_ORACLE_PROBE=") {
+        fail HarnessFailure {
+            message: "oracle is not a render-capable Metal/Forward+ build (dummy renderer): capability probe expected '${GODOT_ORACLE_PROBE_RESULT}' (${status_text})${detail}; build a render-capable oracle with conformance/oracle/build_oracle.sh from Godot commit ${GODOT_REFERENCE_COMMIT}",
+        }
+    }
+    if oracle_output_indicates_display_failure(combined) {
+        fail HarnessFailure {
+            message: "oracle capture session unavailable: no display-capable macOS Metal session for the renderer capability probe (${status_text})${detail}; structural-only oracle checks run headless, and capture cases need a display session with the render-capable build from conformance/oracle/build_oracle.sh",
+        }
+    }
     fail HarnessFailure {
         message: "oracle is not a render-capable Metal/Forward+ build: capability probe expected '${GODOT_ORACLE_PROBE_RESULT}' (${status_text})${detail}; build a render-capable oracle with conformance/oracle/build_oracle.sh from Godot commit ${GODOT_REFERENCE_COMMIT}",
     }
 }
 
-/// Verifies that an oracle's version matches the pin and it passes the renderer capability probe.
-priv fn verify_oracle_identity(oracle_path: str, version: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+/// Verifies the oracle version pin without running the renderer capability probe.
+priv fn query_pinned_oracle_version(oracle_path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
+    let version: str = query_oracle_version(oracle_path)?
     if !oracle_version_matches_pin(version) {
         fail HarnessFailure {
             message: "oracle version '${version}' does not match pinned Godot ${GODOT_REFERENCE_VERSION} (${GODOT_REFERENCE_COMMIT}); build a render-capable oracle with conformance/oracle/build_oracle.sh",
         }
     }
-    verify_oracle_capability(oracle_path)?
-}
-
-priv fn query_pinned_oracle_version(oracle_path: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, HarnessFailure } {
-    let version: str = query_oracle_version(oracle_path)?
-    verify_oracle_identity(oracle_path, version)?
     version
 }
 
@@ -113,6 +134,82 @@ priv fn query_oracle_version(oracle_path: str) -> str needs { std.sys.Process } 
         fail HarnessFailure { message: "oracle --version produced no version text" }
     }
     version
+}
+
+priv fn clone_case(case: view Case) -> Case {
+    Case {
+        name: case.name.clone(),
+        fixture: case.fixture.clone(),
+        scenario: case.scenario.clone(),
+        golden: case.golden.clone(),
+        scene_override: match case.scene_override {
+            .Some(value) => .Some(value.clone()),
+            .None => .None,
+        },
+        generator: match case.generator {
+            .Some(value) => .Some(value.clone()),
+            .None => .None,
+        },
+    }
+}
+
+/// Restricts loaded cases to `--case <name>` when supplied; an unknown name fails.
+priv fn filter_cases(cases: view Vec<Case>, wanted: Option<str>) -> Vec<Case> fails { HarnessFailure } {
+    let out: Vec<Case> = Vec.new()
+    match wanted {
+        .Some(name) => {
+            let i: u64 = 0u64
+            while i < cases.len() {
+                if cases[i].name == name {
+                    out.push(clone_case(cases[i]))
+                }
+                i += 1u64
+            }
+            if out.len() == 0u64 {
+                fail HarnessFailure { message: "no conformance case named '${name}'" }
+            }
+        },
+        .None => {
+            let i: u64 = 0u64
+            while i < cases.len() {
+                out.push(clone_case(cases[i]))
+                i += 1u64
+            }
+        },
+    }
+    out
+}
+
+/// True when any selected non-runtime case needs the display-capable oracle for captures.
+priv fn cases_need_capture(cases: view Vec<Case>) -> bool needs { std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let case: view Case = cases[i]
+        if case.generator != .Some("bloodot-runtime")
+            && (scenario_is_capture(case.scenario)
+                || scenario_contains_action(case.scenario, "capture_audio"))
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Resolution recorded in the capture profile. Frame captures use frame metadata; audio-only
+/// captures record the fixture project's viewport resolution (Godot default 1152x648 when unset).
+priv fn project_viewport_resolution(fixture_dir: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, HarnessFailure } {
+    let path: str = std.path.join(fixture_dir, "project.godot")
+    let text: str = std.sys.Fs.read_text(path)?
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let settings: bloodot.formats.ProjectSettings = try {
+        bloodot.formats.parse_project(mut store, text)?
+    } catch {
+        bloodot.core.Fault { message, .. } => fail HarnessFailure {
+            message: "could not parse project.godot for capture profile: ${message}",
+        },
+    }
+    (settings.viewport_width, settings.viewport_height)
 }
 
 priv fn scenario_contains_action(scenario_path: str, wanted: str) -> bool needs { std.sys.Fs } {
@@ -434,9 +531,10 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
                 },
             }
             if profile_opt is .None {
+                let viewport: (u64, u64) = project_viewport_resolution(case.fixture)?
                 profile_opt = .Some(capture_profile_json(
-                    0u64,
-                    0u64,
+                    viewport.0,
+                    viewport.1,
                     60u64,
                     "bloodot-conformance --oracle",
                 ))
@@ -493,6 +591,7 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
 
 priv fn regenerate_all(
     oracle_path: str,
+    only_case: Option<str>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails {
     std.sys.IoError,
     std.json.Bad,
@@ -501,7 +600,10 @@ priv fn regenerate_all(
     HarnessFailure,
 } {
     let oracle_version: str = query_pinned_oracle_version(oracle_path)?
-    let cases: Vec<Case> = load_cases()?
+    let cases: Vec<Case> = filter_cases(load_cases()?, only_case)?
+    if cases_need_capture(cases) {
+        verify_oracle_capability(oracle_path)?
+    }
     for case in cases {
         regenerate_case(oracle_path, oracle_version, case)?
     }
@@ -673,29 +775,37 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
     let golden: std.json.Value = std.json.Value.parse(golden_text)?
     let expected_lines: Vec<str> = trace_lines(golden)?
     let capture_case: bool = golden_capture_entries(golden)?.len() > 0u64
-    if !golden_provenance_ok(golden) {
-        fail HarnessFailure {
-            message: "golden for '${case.name}' lacks pinned oracle provenance",
-        }
-    }
-    match golden_oracle_version(golden) {
-        .Some(recorded) => {
-            if recorded != oracle_version {
-                fail HarnessFailure {
-                    message: "oracle version '${oracle_version}' does not match golden for '${case.name}' ('${recorded}')",
-                }
+    let runtime_generated: bool = case.generator == .Some("bloodot-runtime")
+    if runtime_generated {
+        if !golden_runtime_provenance_ok(golden) {
+            fail HarnessFailure {
+                message: "golden for '${case.name}' lacks Bloodot runtime provenance",
             }
-        },
-        .None => fail HarnessFailure {
-            message: "golden for '${case.name}' has no recorded oracle version",
-        },
+        }
+    } else {
+        if !golden_provenance_ok(golden) {
+            fail HarnessFailure {
+                message: "golden for '${case.name}' lacks pinned oracle provenance",
+            }
+        }
+        match golden_oracle_version(golden) {
+            .Some(recorded) => {
+                if recorded != oracle_version {
+                    fail HarnessFailure {
+                        message: "oracle version '${oracle_version}' does not match golden for '${case.name}' ('${recorded}')",
+                    }
+                }
+            },
+            .None => fail HarnessFailure {
+                message: "golden for '${case.name}' has no recorded oracle version",
+            },
+        }
     }
     let before: Vec<FixtureHash> = fixture_hashes(case.fixture)?
     verify_golden_metadata(golden, case, before)?
     let dir = std.r#test.TempDir.with_prefix("bloodot-oracle-verify")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let base: str = std.r#test.TempDir.path(dir)
-    let runtime_generated: bool = case.generator == .Some("bloodot-runtime")
     let oracle_capture_dir: str = std.path.join(base, "oracle-captures")
     let expected_text: str = trace_lines_text(expected_lines)
     let oracle_trace: str = if runtime_generated {
@@ -791,11 +901,13 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
             message: "fixture '${case.fixture}' changed while verifying '${case.name}'",
         }
     }
-    std.sys.Stdio.write_out("ok ${case.name}\n")?
+    let category: str = if runtime_generated { "bloodot-only" } else { "oracle" }
+    std.sys.Stdio.write_out("ok ${case.name} (${category})\n")?
 }
 
 priv fn verify_all(
     oracle_path: str,
+    only_case: Option<str>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails {
     std.sys.IoError,
     std.json.Bad,
@@ -811,12 +923,24 @@ priv fn verify_all(
     }
     let oracle_version: str = query_pinned_oracle_version(oracle_path)?
     let cases: Vec<Case> = load_cases()?
-    let count: u64 = cases.len()
+    let cases: Vec<Case> = filter_cases(cases, only_case)?
+    if cases_need_capture(cases) {
+        verify_oracle_capability(oracle_path)?
+    }
+    let oracle_count: u64 = 0u64
+    let runtime_count: u64 = 0u64
+    for case in cases {
+        if case.generator == .Some("bloodot-runtime") {
+            runtime_count += 1u64
+        } else {
+            oracle_count += 1u64
+        }
+    }
     for case in cases {
         verify_case(oracle_path, oracle_version, case)?
     }
     std.sys.Stdio.write_out(
-        "verified ${count} conformance cases against oracle ${oracle_version}\n",
+        "verified ${oracle_count} conformance cases against oracle ${oracle_version}; verified ${runtime_count} Bloodot-only cases against runtime goldens\n",
     )?
 }
 
@@ -855,7 +979,13 @@ priv fn verify_release_case(binary_path: str, case: Case) needs {
 } {
     let golden_text: str = std.sys.Fs.read_text(case.golden)?
     let golden: std.json.Value = std.json.Value.parse(golden_text)?
-    if !golden_provenance_ok(golden) {
+    if case.generator == .Some("bloodot-runtime") {
+        if !golden_runtime_provenance_ok(golden) {
+            fail HarnessFailure {
+                message: "golden for '${case.name}' lacks Bloodot runtime provenance",
+            }
+        }
+    } else if !golden_provenance_ok(golden) {
         fail HarnessFailure {
             message: "golden for '${case.name}' lacks pinned oracle provenance",
         }
@@ -1363,10 +1493,11 @@ priv fn execute(args: [str]) -> u8 needs {
                 return 2u8
             }
             try {
+                let only_case: Option<str> = option_value(args, "--case")
                 if verify {
-                    verify_all(oracle_path)?
+                    verify_all(oracle_path, only_case)?
                 } else {
-                    regenerate_all(oracle_path)?
+                    regenerate_all(oracle_path, only_case)?
                 }
                 0u8
             } catch {

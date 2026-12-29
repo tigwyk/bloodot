@@ -16,115 +16,54 @@ pub struct ImportedAudio {
     pub cache: str,
 }
 
-const AUDIO_ENVELOPE_VERSION: u32 = 1u32
-const AUDIO_ENVELOPE_MAGIC: str = "BDAU"
-const AUDIO_HEADER_BYTES: u64 = 104u64
-const AUDIO_DIGEST_BYTES: u64 = 32u64
+priv const AUDIO_ENVELOPE_MAGIC: str = "BDAU"
+priv const AUDIO_HEADER_BYTES: u64 = 104u64
 
+/// Filesystem path of an audio import cache artifact.
 pub fn audio_import_cache_path(cache_dir: str, key: str) -> str {
-    let layout_dir: str = join_path(cache_dir, "v1")
-    let version_dir: str = join_path(layout_dir, BLOODOT_VERSION)
-    join_path(version_dir, "import-audio-${key}.bin")
+    import_cache_entry_path(cache_dir, "audio", key)
 }
 
+/// Content-addressed import cache key covering source bytes, extension, and normalized options.
 pub fn audio_import_cache_key(
     source_bytes: [u8],
     extension: str,
     options: view bloodot.formats.AudioImportOptions,
 ) -> str {
-    let content_hash: str = blake3_hex_bytes(source_bytes)
-    let fields: Vec<str> = Vec.new()
-    fields.push("bloodot.audio-import")
-    fields.push("1")
-    fields.push(BLOODOT_VERSION.clone())
-    fields.push(extension.clone())
-    fields.push(bloodot.formats.AudioImportOptions.key_text(options))
-    fields.push(content_hash)
-    let material: str = ""
-    for field in fields {
-        material.push("${field.len()}:")
-        material.push(field)
-        material.push("\n")
-    }
-    blake3_hex_bytes(std.bytes.of_str(material))
+    import_cache_key_hex(
+        "bloodot.audio-import",
+        source_bytes,
+        extension,
+        bloodot.formats.AudioImportOptions.key_text(options),
+    )
 }
 
-priv fn audio_rt_push_u32(mut out: Vec<u8>, value: u32) {
-    out.push((value & 255u32).to_u8())
-    out.push(((value >> 8u32) & 255u32).to_u8())
-    out.push(((value >> 16u32) & 255u32).to_u8())
-    out.push(((value >> 24u32) & 255u32).to_u8())
-}
-
-priv fn audio_rt_push_i32(mut out: Vec<u8>, value: i64) {
-    let wrapped: i32 = value.to_i32()
-    audio_rt_push_u32(mut out, wrapped.to_u32())
-}
-
-priv fn audio_rt_read_u32(bytes: [u8], at: u64) -> u32 {
-    bytes[at].to_u32()
-        | (bytes[at + 1u64].to_u32() << 8u32)
-        | (bytes[at + 2u64].to_u32() << 16u32)
-        | (bytes[at + 3u64].to_u32() << 24u32)
-}
-
-priv fn audio_rt_read_i32(bytes: [u8], at: u64) -> i64 {
-    audio_rt_read_u32(bytes, at).to_i32().to_i64()
-}
-
-priv fn audio_rt_envelope_bytes(
-    key: str,
-    sample_rate: u32,
-    channels: u8,
-    bits: u16,
-    stream_format: i64,
-    loop_mode: i64,
-    loop_begin: i64,
-    loop_end: i64,
-    frames: u64,
-    pcm: [u8],
-) -> Vec<u8> {
+priv fn audio_rt_envelope_bytes(key: str, audio_data: view ImportedAudio) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
     for i in 0..4u64 {
         out.push(AUDIO_ENVELOPE_MAGIC.byte(i))
     }
-    audio_rt_push_u32(mut out, AUDIO_ENVELOPE_VERSION)
-    audio_rt_push_u32(mut out, sample_rate)
-    out.push(channels)
+    import_push_u32_le(mut out, IMPORT_ENVELOPE_VERSION)
+    import_push_u32_le(mut out, audio_data.sample_rate)
+    out.push(audio_data.channels)
     out.push(0u8)
-    out.push((bits & 255u16).to_u8())
-    out.push(((bits >> 8u16) & 255u16).to_u8())
-    audio_rt_push_u32(mut out, stream_format.to_u32())
-    audio_rt_push_u32(mut out, loop_mode.to_u32())
-    audio_rt_push_i32(mut out, loop_begin)
-    audio_rt_push_i32(mut out, loop_end)
-    audio_rt_push_u32(mut out, frames.to_u32())
-    audio_rt_push_u32(mut out, pcm.len().to_u32())
-    let i: u64 = 0u64
-    while i < 64u64 {
-        if i < key.len() {
-            out.push(key.byte(i))
-        } else {
-            out.push(0u8)
-        }
-        i += 1u64
-    }
-    let j: u64 = 0u64
-    while j < pcm.len() {
-        out.push(pcm[j])
-        j += 1u64
-    }
-    let digest: [u8; 32] = std.hash.blake3(out.view_of())
-    let k: u64 = 0u64
-    while k < 32u64 {
-        out.push(digest[k])
-        k += 1u64
-    }
+    out.push((audio_data.bits_per_sample & 255u16).to_u8())
+    out.push(((audio_data.bits_per_sample >> 8u16) & 255u16).to_u8())
+    import_push_u32_le(mut out, audio_data.stream_format.to_u32())
+    import_push_u32_le(mut out, audio_data.loop_mode.to_u32())
+    import_push_i32_le(mut out, audio_data.loop_begin)
+    import_push_i32_le(mut out, audio_data.loop_end)
+    import_push_u32_le(mut out, audio_data.frames.to_u32())
+    import_push_u32_le(mut out, audio_data.data.len().to_u32())
+    import_envelope_key_field(mut out, key)
+    let data: [u8] = audio_data.data.view_of()
+    import_envelope_payload(mut out, data)
+    import_envelope_append_digest(mut out)
     out
 }
 
 priv fn audio_rt_parse_envelope(bytes: [u8], key: str) -> Option<ImportedAudio> {
-    if bytes.len() < AUDIO_HEADER_BYTES + AUDIO_DIGEST_BYTES {
+    if bytes.len() < AUDIO_HEADER_BYTES + IMPORT_DIGEST_BYTES {
         return .None
     }
     for i in 0..4u64 {
@@ -132,36 +71,25 @@ priv fn audio_rt_parse_envelope(bytes: [u8], key: str) -> Option<ImportedAudio> 
             return .None
         }
     }
-    if audio_rt_read_u32(bytes, 4u64) != AUDIO_ENVELOPE_VERSION {
+    if import_read_u32_le(bytes, 4u64) != IMPORT_ENVELOPE_VERSION {
         return .None
     }
-    let sample_rate: u32 = audio_rt_read_u32(bytes, 8u64)
+    let sample_rate: u32 = import_read_u32_le(bytes, 8u64)
     let channels: u8 = bytes[12u64]
     let bits: u16 = bytes[14u64].to_u16() | (bytes[15u64].to_u16() << 8u16)
-    let stream_format: u32 = audio_rt_read_u32(bytes, 16u64)
-    let loop_mode: i64 = audio_rt_read_u32(bytes, 20u64).to_i64()
-    let loop_begin: i64 = audio_rt_read_i32(bytes, 24u64)
-    let loop_end: i64 = audio_rt_read_i32(bytes, 28u64)
-    let frames: u64 = audio_rt_read_u32(bytes, 32u64).to_u64()
-    let pcm_len: u64 = audio_rt_read_u32(bytes, 36u64).to_u64()
+    let stream_format: u32 = import_read_u32_le(bytes, 16u64)
+    let loop_mode: i64 = import_read_u32_le(bytes, 20u64).to_i64()
+    let loop_begin: i64 = import_read_i32_le(bytes, 24u64)
+    let loop_end: i64 = import_read_i32_le(bytes, 28u64)
+    let frames: u64 = import_read_u32_le(bytes, 32u64).to_u64()
+    let pcm_len: u64 = import_read_u32_le(bytes, 36u64).to_u64()
     if sample_rate == 0u32 || sample_rate > 192_000u32 || (channels != 1u8 && channels != 2u8) {
         return .None
     }
     if stream_format > 1u32 || (bits != 8u16 && bits != 16u16) {
         return .None
     }
-    if key.len() != 64u64 {
-        return .None
-    }
-    let key_ok: bool = true
-    let ki: u64 = 0u64
-    while ki < 64u64 {
-        if bytes[40u64 + ki] != key.byte(ki) {
-            key_ok = false
-        }
-        ki += 1u64
-    }
-    if !key_ok {
+    if !import_envelope_key_matches(bytes, 40u64, key) {
         return .None
     }
     let expected_frames: u64 = pcm_len / (channels.to_u64() * (bits.to_u64() / 8u64))
@@ -171,18 +99,9 @@ priv fn audio_rt_parse_envelope(bytes: [u8], key: str) -> Option<ImportedAudio> 
     if frames == 0u64 || frames > bloodot.formats.AUDIO_MAX_SAMPLE_FRAMES {
         return .None
     }
-    let total: u64 = AUDIO_HEADER_BYTES + pcm_len + AUDIO_DIGEST_BYTES
-    if bytes.len() != total {
+    let total: u64 = AUDIO_HEADER_BYTES + pcm_len + IMPORT_DIGEST_BYTES
+    if !import_envelope_digest_ok(bytes, total) {
         return .None
-    }
-    let digest: [u8; 32] = std.hash.blake3(bytes[0..bytes.len() - AUDIO_DIGEST_BYTES])
-    let at: u64 = bytes.len() - AUDIO_DIGEST_BYTES
-    let d: u64 = 0u64
-    while d < 32u64 {
-        if bytes[at + d] != digest[d] {
-            return .None
-        }
-        d += 1u64
     }
     let pcm: Vec<u8> = Vec.with_capacity_u8(pcm_len)
     let p: u64 = 0u64
@@ -206,23 +125,9 @@ priv fn audio_rt_parse_envelope(bytes: [u8], key: str) -> Option<ImportedAudio> 
 }
 
 priv fn audio_rt_read_cache(cache_dir: str, key: str) -> Option<ImportedAudio> needs { std.sys.Fs } {
-    let path: str = audio_import_cache_path(cache_dir, key)
-    let loaded: Option<Vec<u8>> = try {
-        .Some(std.sys.Fs.read(path)?)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
-    let .Some(bytes) = loaded else {
-        return .None
-    }
-    audio_rt_parse_envelope(bytes.view_of(), key)
-}
-
-priv fn audio_rt_remove_cache(cache_dir: str, key: str) needs { std.sys.Fs } {
-    let path: str = audio_import_cache_path(cache_dir, key)
-    match (try std.sys.Fs.remove(path)) {
-        .Ok(_) => (),
-        .Err(_) => (),
+    match import_read_cache_bytes(audio_import_cache_path(cache_dir, key)) {
+        .Some(bytes) => audio_rt_parse_envelope(bytes.view_of(), key),
+        .None => .None,
     }
 }
 
@@ -508,42 +413,15 @@ pub fn import_audio_source(
         .Some(hit) => return hit,
         .None => (),
     }
-    audio_rt_remove_cache(cache_dir, key)
+    import_remove_cache_entry(audio_import_cache_path(cache_dir, key))
     let decoded: ImportedAudio = audio_rt_decode_source(
         source_path,
         bytes,
         extension,
         options,
     )?
-    let payload: Vec<u8> = audio_rt_envelope_bytes(
-        key,
-        decoded.sample_rate,
-        decoded.channels,
-        decoded.bits_per_sample,
-        decoded.stream_format,
-        decoded.loop_mode,
-        decoded.loop_begin,
-        decoded.loop_end,
-        decoded.frames,
-        decoded.data.view_of(),
-    )
-    let path: str = audio_import_cache_path(cache_dir, key)
-    let version_dir: str = join_path(join_path(cache_dir, "v1"), BLOODOT_VERSION)
-    let written: bool = try {
-        std.sys.Fs.make_dir_all(version_dir)?
-        let owned: std.bytes.Bytes = std.bytes.Bytes.from_vec(move payload)
-        std.sys.Fs.write_atomic(path, owned)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !written {
-        fail bloodot.core.Fault.new(
-            "import.cache_failed",
-            "could not write import cache entry for '$source_path'",
-            .Project,
-        )
-    }
+    let payload: Vec<u8> = audio_rt_envelope_bytes(key, decoded)
+    import_write_cache_entry(cache_dir, audio_import_cache_path(cache_dir, key), move payload, source_path)?
     ImportedAudio {
         sample_rate: decoded.sample_rate,
         channels: decoded.channels,
