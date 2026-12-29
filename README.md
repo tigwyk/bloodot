@@ -5,7 +5,8 @@ instantiates nested/instanced `PackedScene` trees with subresources, overrides, 
 unique names, and stored connections, starts a `SceneTree` with Godot-ordered enter/ready/exit/
 free lifecycles, process modes, pause state, priorities, and idle/physics frame phases, advances
 deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
-`Node2D`/`CanvasItem` state, `Sprite2D` textured quad rendering, WAV/FLAC audio import,
+`Node2D`/`CanvasItem` composition and draw order, `Sprite2D` textured quad rendering with
+inherited texture filter/repeat, clipping, and pixel snapping, WAV/FLAC audio import and
 deterministic fixed-frame `AudioStreamPlayer` playback with `AudioBusLayout`/`AudioServer`
 named-bus mixing, and asynchronous windowed audio delivery through a host sink; it emits a
 versioned newline-delimited JSON trace.
@@ -364,13 +365,18 @@ line applies. Stable codes in Stage 1:
   default `0`; exclusive fullscreen `4` fails `project.setting_unsupported`), and boolean
   `display/window/size/resizable` (`true` default), `borderless` (`false` default), and
   `always_on_top` (`false` default). The window title comes from `application/config/name`.
-  Supported rendering settings remain `rendering/environment/defaults/default_clear_color` and
-  `rendering/viewport/transparent_background`. Audio mix rate is taken from
-  `audio/driver/mix_rate` (default `44100`, valid range `1..192000`) and the default bus layout
-  path from `audio/buses/default_bus_layout` (default `res://default_bus_layout.tres`, an empty
-  string or safe `res://` path); the default layout loads at startup when present and a missing
-  default file leaves the Master bus graph unchanged. Any other explicit `display/`, `rendering/`,
-  or `audio/` setting that could affect output fails with `project.setting_unsupported` (exit 3).
+  Supported rendering settings are `rendering/environment/defaults/default_clear_color`,
+  `rendering/viewport/transparent_background`,
+  `rendering/textures/canvas_textures/default_texture_filter` (`0..3`, default `1` linear),
+  `rendering/textures/canvas_textures/default_texture_repeat` (`0..2`, default `0` disabled),
+  `rendering/2d/snap/snap_2d_transforms_to_pixel` (bool, default `false`), and
+  `rendering/2d/snap/snap_2d_vertices_to_pixel` (bool, default `false`). Invalid values report
+  `project.setting_invalid`. Audio mix rate is taken from `audio/driver/mix_rate` (default
+  `44100`, valid range `1..192000`) and the default bus layout path from
+  `audio/buses/default_bus_layout` (default `res://default_bus_layout.tres`, an empty string or
+  safe `res://` path); the default layout loads at startup when present and a missing default
+  file leaves the Master bus graph unchanged. Any other explicit `display/`, `rendering/`, or
+  `audio/` setting that could affect output fails with `project.setting_unsupported` (exit 3).
   Unknown settings outside those namespaces, such as the oracle fixture's
   `[editor] movie_writer/mix_rate`, remain available through lookup.
 
@@ -693,7 +699,23 @@ Value conventions:
   immediate CanvasItem parent chain, setter/method changes emit `visibility_changed` and, when
   hiding a previously visible node, `hidden`, and propagate to direct CanvasItem children;
   entering the tree emits `visibility_changed` for visible-in-tree nodes before `tree_entered`.
-  Ordering properties are stored and reflected without changing tree child order.
+  Ordering properties do not change tree child order; they drive CanvasItem rendering order.
+  Canonical root viewport rendering composes visible CanvasItems like Godot: `modulate` stacks
+  multiplicatively through canvas ancestors (with `self_modulate` applied only to the item's own
+  draw), subtrees with effective modulate alpha below `0.007` are skipped, `show_behind_parent`
+  draws the child before its parent, `top_level` breaks parent transform/modulate/z/filter/
+  repeat inheritance (visibility propagation still follows the parent CanvasItem), `z_index`
+  honors `z_as_relative` and z-bucket insertion order, `y_sort_enabled` sorts direct canvas
+  children by relative y (flattening nested y-sorted children), and `clip_children` modes
+  `1` (clip only) and `2` (clip and draw) composite the clipped subtree through the owner's
+  alpha mask. `texture_filter` and `texture_repeat` inherit from the item through its canvas
+  parent to the root viewport's project-derived defaults; transform/vertex snapping rounds
+  origins, Sprite2D destination offsets, transforms, and quad corners to pixels, and the
+  software renderer supports nearest/linear filtering with disabled/clamped, repeat, and
+  mirror wrapping. `clip_children` nested on a descendant is composed recursively through
+  clip-group layers. Unsupported drawing/material/shader/lighting members (for example
+  `material`, `shader_parameter/*`, `queue_redraw`, and `draw_rect`) remain explicit
+  `scenario.property_unsupported`/`scenario.method_unsupported` failures.
 - Supported `CanvasItem`/`Node2D` methods: `show`, `hide`, `set_visible`, `is_visible`,
   `is_visible_in_tree`, `set_modulate`/`get_modulate`, `set_self_modulate`/`get_self_modulate`,
   `set_draw_behind_parent`/`is_draw_behind_parent_enabled`,
@@ -715,9 +737,11 @@ Value conventions:
   `set_frame` ignores out-of-range frames, `set_frame_coords` bounds-checks, and
   `set_hframes`/`set_vframes` remap or reset the active frame like Godot. Canonical root
   viewport rendering draws visible textured frames/regions as straight-alpha textured quads
-  through the inherited `Node2D` transform, using linear (default) or nearest filtering,
-  centered/offset placement, frame grids, regions, and flips; missing, cleared, empty, or
-  zero-sized region textures draw nothing without partial output.
+  through the inherited `Node2D` transform, using inherited nearest/linear filtering and
+  disabled/repeat/mirror wrapping, centered/offset placement (pixel-snapped when the viewport
+  transform snap setting is enabled), frame grids, regions (including region UV clamping),
+  and flips; missing, cleared, empty, or zero-sized region textures draw nothing without
+  partial output.
 - `Timer` state and behavior match Godot: properties `wait_time` (default 1.0),
   `autostart`, `one_shot`, `paused`, `process_callback` (`0` physics, `1` idle, default idle),
   `ignore_time_scale`, and read-only `time_left`; methods `start([time_sec])`, `stop`,
@@ -945,6 +969,18 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   rotated/scaled parent transform with a declared tolerance policy (`max_channel_delta` 1,
   `max_mismatch_ratio` 0.005); `sprite2d-reflection.json` exercises property/method
   round-trips, invalid frame no-ops, texture clear/restore, and unsupported-member diagnostics.
+- `fixtures/canvasitem-composition`, `fixtures/canvasitem-clipping`,
+  `fixtures/canvasitem-texture-modes`, and `fixtures/canvasitem-pixel-snap` cover CanvasItem
+  composition against the pinned oracle: `canvasitem-composition.json` exercises overlap/tree
+  order, hidden subtrees, modulate/self-modulate stacking, behind-parent ordering, top-level
+  transforms, relative/absolute z ordering, and nested y-sort; `canvasitem-clipping.json`
+  exercises clip-only and clip-and-draw alpha masks with overlapping children;
+  `canvasitem-texture-modes.json` exercises project/parent/item texture filter and repeat
+  inheritance, region clamping, and a runtime filter change across two captures (with declared
+  `max_channel_delta` 1 and `max_mismatch_ratio` 0.005 tolerance for hardware linear-filter
+  rounding); `canvasitem-pixel-snap.json` exercises transform and vertex snapping on rotated,
+  skewed, fractional, and textured sprites (also `max_channel_delta` 1,
+  `max_mismatch_ratio` 0.005).
 - `fixtures/audio`, `fixtures/audio-flac`, and `fixtures/audio-bad` cover audio conformance. The
   oracle-compared scenarios are `audio-streams.json` (resource/player property and method
   reflection, `finished` watch, and silent audio capture), `audio-capture.json` (44.1 kHz
@@ -1046,14 +1082,16 @@ require `.Process`; release verification is the offline `--verify-release` comma
 - `metadata/supported_surface.json` is the checked-in supported-surface manifest. It links each
   supported class and member to conformance or metadata evidence and records supported
   built-ins (`Callable`), formats, and flags (`headless`, `timers`, `node2d-state`,
-  `deterministic-runs`, `audio-streams`, `audio-capture`, `audio-import`, `audio-determinism`,
-  `audio-buses`, `audio-live-output`, and the earlier surface flags). Supported classes include
-  `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
-  `CanvasItem`, `Node2D`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, `DisplayServer`,
-  `AudioServer`, `AudioBusLayout`, `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`,
-  and `AudioStreamPlayer`; every supported class's ancestors are also required to be present in
-  the manifest. Audio formats are `wav_source`, `flac_source`, `audio_import_sidecar`,
-  `audio_import_cache`, and `audio_bus_layout`; unsupported
+  `deterministic-runs`, `canvasitem-composition`, `canvasitem-clipping`,
+  `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `audio-streams`, `audio-capture`,
+  `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`, and the earlier
+  surface flags). Supported classes include `Object`, `RefCounted`, `Resource`, `Gradient`,
+  `PackedScene`, `ConfigFile`, `WeakRef`, `Node`, `CanvasItem`, `Node2D`, `Timer`, `MainLoop`,
+  `SceneTree`, `Viewport`, `Window`, `DisplayServer`, `AudioServer`, `AudioBusLayout`,
+  `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every
+  supported class's ancestors are also required to be present in the manifest. Audio formats
+  are `wav_source`, `flac_source`, `audio_import_sidecar`, `audio_import_cache`, and
+  `audio_bus_layout`; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
   `AudioStreamWAV.load_from_file`, and `AudioStream.can_be_sampled` are reported as
   unsupported. `Window` exposes size, position, mode, title, visibility, borderless, always-on-top,

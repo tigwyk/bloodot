@@ -22,6 +22,31 @@ pub fn CanvasTransform.identity() -> CanvasTransform {
     }
 }
 
+/// Alpha mask sampled from a clipping CanvasItem's final alpha to restrict descendant pixels.
+pub struct ClipMask {
+    pub transform: CanvasTransform,
+    pub dst_x: f32,
+    pub dst_y: f32,
+    pub dst_w: f32,
+    pub dst_h: f32,
+    pub src_x: f32,
+    pub src_y: f32,
+    pub src_w: f32,
+    pub src_h: f32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    pub texture_width: u32,
+    pub texture_height: u32,
+    /// Straight-alpha RGBA8 texture pixels, row-major.
+    pub pixels: Vec<u8>,
+    pub linear_filter: bool,
+    pub region_clip: bool,
+    pub texture_repeat: i64,
+    /// Final alpha multiplier from the clipping item's modulate and self_modulate stack.
+    pub modulate_alpha: f64,
+    pub snap_vertices: bool,
+}
+
 /// One textured quad submitted to the canonical 2D renderer. Rectangles are in sprite-local
 /// pixels (destination) and texture pixels (source); the transform maps local to viewport space.
 pub struct SpriteQuad {
@@ -42,6 +67,29 @@ pub struct SpriteQuad {
     pub pixels: Vec<u8>,
     pub linear_filter: bool,
     pub region_clip: bool,
+    /// Godot canvas item texture repeat value: `1` disabled, `2` enabled, `3` mirror.
+    pub texture_repeat: i64,
+    pub modulate: bloodot.core.Color,
+    pub snap_vertices: bool,
+}
+
+/// A clipped CanvasItem subtree. Draws composite onto the destination together, then the owner
+/// mask alpha blends the resulting layer over the destination.
+pub struct ClipGroup {
+    pub mask: ClipMask,
+    pub draws: Vec<SceneQuadDraw>,
+}
+
+/// One drawable scene command: either a textured quad or a clipped subtree group.
+pub struct SceneQuadDraw {
+    pub quad: Option<SpriteQuad>,
+    pub group: Option<ClipGroup>,
+}
+
+@derive(Copy)
+priv struct QuadLocal {
+    x: f64,
+    y: f64,
 }
 
 priv fn blend_channel_u8(value: f64) -> u8 {
@@ -81,20 +129,8 @@ priv fn fetch_texel(
     x: i64,
     y: i64,
 ) -> [f64; 4] {
-    let cx: i64 = if x < 0i64 {
-        0i64
-    } else if x >= tex_w.to_i64() {
-        tex_w.to_i64() - 1i64
-    } else {
-        x
-    }
-    let cy: i64 = if y < 0i64 {
-        0i64
-    } else if y >= tex_h.to_i64() {
-        tex_h.to_i64() - 1i64
-    } else {
-        y
-    }
+    let cx: i64 = clamp_index_to(x, 0i64, tex_w.to_i64() - 1i64)
+    let cy: i64 = clamp_index_to(y, 0i64, tex_h.to_i64() - 1i64)
     let at: u64 = (cy.to_u64() * tex_w.to_u64() + cx.to_u64()) * 4u64
     [
         pixels[at].to_f64(),
@@ -114,21 +150,99 @@ priv fn clamp_index_to(value: i64, lo: i64, hi: i64) -> i64 {
     }
 }
 
-priv fn sample_clamped(
-    quad: view SpriteQuad,
-    sx: f64,
-    sy: f64,
+priv fn wrap_index(value: i64, size: i64, repeat: i64) -> i64 {
+    if size <= 0i64 {
+        return 0i64
+    }
+    if repeat == 2i64 {
+        let wrapped: i64 = value % size
+        if wrapped < 0i64 {
+            wrapped + size
+        } else {
+            wrapped
+        }
+    } else if repeat == 3i64 {
+        let period: i64 = size * 2i64
+        let wrapped: i64 = value % period
+        let positive: i64 = if wrapped < 0i64 { wrapped + period } else { wrapped }
+        if positive >= size {
+            period - 1i64 - positive
+        } else {
+            positive
+        }
+    } else {
+        clamp_index_to(value, 0i64, size - 1i64)
+    }
+}
+
+priv fn sample_texel_index(
+    pixels: view Vec<u8>,
+    tex_w: u32,
+    tex_h: u32,
+    repeat: i64,
+    clamp_region: bool,
     min_x: i64,
     max_x: i64,
     min_y: i64,
     max_y: i64,
+    x: i64,
+    y: i64,
 ) -> [f64; 4] {
-    let tex_w: u32 = quad.texture_width
-    let tex_h: u32 = quad.texture_height
-    if !quad.linear_filter {
-        let ix: i64 = clamp_index_to(std.f64.floor(sx).to_i64(), min_x, max_x)
-        let iy: i64 = clamp_index_to(std.f64.floor(sy).to_i64(), min_y, max_y)
-        return fetch_texel(quad.pixels, tex_w, tex_h, ix, iy)
+    let ix: i64 = if clamp_region {
+        clamp_index_to(x, min_x, max_x)
+    } else {
+        wrap_index(x, tex_w.to_i64(), repeat)
+    }
+    let iy: i64 = if clamp_region {
+        clamp_index_to(y, min_y, max_y)
+    } else {
+        wrap_index(y, tex_h.to_i64(), repeat)
+    }
+    fetch_texel(pixels, tex_w, tex_h, ix, iy)
+}
+
+priv fn region_bounds(
+    src_x: f32,
+    src_y: f32,
+    src_w: f32,
+    src_h: f32,
+    tex_w: u32,
+    tex_h: u32,
+    region_clip: bool,
+) -> [i64; 4] {
+    if !region_clip {
+        return [0i64, tex_w.to_i64() - 1i64, 0i64, tex_h.to_i64() - 1i64]
+    }
+    let sx: f64 = src_x.to_f64()
+    let sy: f64 = src_y.to_f64()
+    [
+        clamp_index_to(std.f64.floor(sx).to_i64(), 0i64, tex_w.to_i64() - 1i64),
+        clamp_index_to(ceil_f64(sx + src_w.to_f64()).to_i64() - 1i64, 0i64, tex_w.to_i64() - 1i64),
+        clamp_index_to(std.f64.floor(sy).to_i64(), 0i64, tex_h.to_i64() - 1i64),
+        clamp_index_to(ceil_f64(sy + src_h.to_f64()).to_i64() - 1i64, 0i64, tex_h.to_i64() - 1i64),
+    ]
+}
+
+priv fn sample_pixels(
+    pixels: view Vec<u8>,
+    tex_w: u32,
+    tex_h: u32,
+    linear_filter: bool,
+    repeat: i64,
+    clamp_region: bool,
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+    sx: f64,
+    sy: f64,
+) -> [f64; 4] {
+    if !linear_filter {
+        let ix: i64 = std.f64.floor(sx).to_i64()
+        let iy: i64 = std.f64.floor(sy).to_i64()
+        return sample_texel_index(
+            pixels, tex_w, tex_h, repeat, clamp_region, min_x, max_x, min_y, max_y, ix, iy,
+        )
     }
     let fx_raw: f64 = sx - 0.5f64
     let fy_raw: f64 = sy - 0.5f64
@@ -136,14 +250,18 @@ priv fn sample_clamped(
     let y0: i64 = std.f64.floor(fy_raw).to_i64()
     let tx: f64 = fx_raw - x0.to_f64()
     let ty: f64 = fy_raw - y0.to_f64()
-    let ix0: i64 = clamp_index_to(x0, min_x, max_x)
-    let ix1: i64 = clamp_index_to(x0 + 1i64, min_x, max_x)
-    let iy0: i64 = clamp_index_to(y0, min_y, max_y)
-    let iy1: i64 = clamp_index_to(y0 + 1i64, min_y, max_y)
-    let c00: [f64; 4] = fetch_texel(quad.pixels, tex_w, tex_h, ix0, iy0)
-    let c10: [f64; 4] = fetch_texel(quad.pixels, tex_w, tex_h, ix1, iy0)
-    let c01: [f64; 4] = fetch_texel(quad.pixels, tex_w, tex_h, ix0, iy1)
-    let c11: [f64; 4] = fetch_texel(quad.pixels, tex_w, tex_h, ix1, iy1)
+    let c00: [f64; 4] = sample_texel_index(
+        pixels, tex_w, tex_h, repeat, clamp_region, min_x, max_x, min_y, max_y, x0, y0,
+    )
+    let c10: [f64; 4] = sample_texel_index(
+        pixels, tex_w, tex_h, repeat, clamp_region, min_x, max_x, min_y, max_y, x0 + 1i64, y0,
+    )
+    let c01: [f64; 4] = sample_texel_index(
+        pixels, tex_w, tex_h, repeat, clamp_region, min_x, max_x, min_y, max_y, x0, y0 + 1i64,
+    )
+    let c11: [f64; 4] = sample_texel_index(
+        pixels, tex_w, tex_h, repeat, clamp_region, min_x, max_x, min_y, max_y, x0 + 1i64, y0 + 1i64,
+    )
     let w00: f64 = (1.0 - tx) * (1.0 - ty)
     let w10: f64 = tx * (1.0 - ty)
     let w01: f64 = (1.0 - tx) * ty
@@ -154,6 +272,196 @@ priv fn sample_clamped(
         c00[2u64] * w00 + c10[2u64] * w10 + c01[2u64] * w01 + c11[2u64] * w11,
         c00[3u64] * w00 + c10[3u64] * w10 + c01[3u64] * w01 + c11[3u64] * w11,
     ]
+}
+
+priv fn edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+priv fn edge_is_top_left(ax: f64, ay: f64, bx: f64, by: f64) -> bool {
+    let dy: f64 = by - ay
+    let dx: f64 = bx - ax
+    dy < 0.0 || (dy == 0.0 && dx > 0.0)
+}
+
+priv fn edge_includes(
+    value: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> bool {
+    if value > 0.0 {
+        true
+    } else if value < 0.0 {
+        false
+    } else {
+        edge_is_top_left(ax, ay, bx, by)
+    }
+}
+
+priv fn triangle_local(
+    c0x: f64,
+    c0y: f64,
+    c1x: f64,
+    c1y: f64,
+    c2x: f64,
+    c2y: f64,
+    l0x: f64,
+    l0y: f64,
+    l1x: f64,
+    l1y: f64,
+    l2x: f64,
+    l2y: f64,
+    px: f64,
+    py: f64,
+) -> Option<QuadLocal> {
+    let area: f64 = edge_fn(c0x, c0y, c1x, c1y, c2x, c2y)
+    if area == 0.0 {
+        return .None
+    }
+    let (a1x, a1y, al1x, al1y, a2x, a2y, al2x, al2y) = if area < 0.0 {
+        (c2x, c2y, l2x, l2y, c1x, c1y, l1x, l1y)
+    } else {
+        (c1x, c1y, l1x, l1y, c2x, c2y, l2x, l2y)
+    }
+    let abs_area: f64 = std.f64.abs(area)
+    let e0: f64 = edge_fn(a1x, a1y, a2x, a2y, px, py)
+    let e1: f64 = edge_fn(a2x, a2y, c0x, c0y, px, py)
+    let e2: f64 = edge_fn(c0x, c0y, a1x, a1y, px, py)
+    if !edge_includes(e0, a1x, a1y, a2x, a2y) {
+        return .None
+    }
+    if !edge_includes(e1, a2x, a2y, c0x, c0y) {
+        return .None
+    }
+    if !edge_includes(e2, c0x, c0y, a1x, a1y) {
+        return .None
+    }
+    let w0: f64 = e0 / abs_area
+    let w1: f64 = e1 / abs_area
+    let w2: f64 = e2 / abs_area
+    .Some(QuadLocal {
+        x: l0x * w0 + al1x * w1 + al2x * w2,
+        y: l0y * w0 + al1y * w1 + al2y * w2,
+    })
+}
+
+priv fn snapped_quad_local(
+    c0x: f64,
+    c0y: f64,
+    c1x: f64,
+    c1y: f64,
+    c2x: f64,
+    c2y: f64,
+    c3x: f64,
+    c3y: f64,
+    dx0: f64,
+    dy0: f64,
+    dx1: f64,
+    dy1: f64,
+    px: f64,
+    py: f64,
+) -> Option<QuadLocal> {
+    match triangle_local(
+        c0x, c0y, c1x, c1y, c2x, c2y,
+        dx0, dy0, dx1, dy0, dx0, dy1,
+        px, py,
+    ) {
+        .Some(local) => .Some(local),
+        .None => triangle_local(
+            c2x, c2y, c1x, c1y, c3x, c3y,
+            dx0, dy1, dx1, dy0, dx1, dy1,
+            px, py,
+        ),
+    }
+}
+
+priv fn clip_mask_alpha(mask: view ClipMask, px: f64, py: f64) -> f64 {
+    let dst_w: f64 = mask.dst_w.to_f64()
+    let dst_h: f64 = mask.dst_h.to_f64()
+    if dst_w <= 0.0 || dst_h <= 0.0 {
+        return 0.0
+    }
+    if mask.texture_width == 0u32 || mask.texture_height == 0u32 {
+        return 0.0
+    }
+    if mask.pixels.len() < mask.texture_width.to_u64() * mask.texture_height.to_u64() * 4u64 {
+        return 0.0
+    }
+    let t: CanvasTransform = mask.transform
+    let xx: f64 = t.xx.to_f64()
+    let xy: f64 = t.xy.to_f64()
+    let yx: f64 = t.yx.to_f64()
+    let yy: f64 = t.yy.to_f64()
+    let ox: f64 = t.ox.to_f64()
+    let oy: f64 = t.oy.to_f64()
+    let dx0: f64 = mask.dst_x.to_f64()
+    let dy0: f64 = mask.dst_y.to_f64()
+    let dx1: f64 = dx0 + dst_w
+    let dy1: f64 = dy0 + dst_h
+    let found: Option<QuadLocal> = if mask.snap_vertices {
+        let c0x: f64 = std.f64.floor(xx * dx0 + yx * dy0 + ox + 0.5f64)
+        let c1x: f64 = std.f64.floor(xx * dx1 + yx * dy0 + ox + 0.5f64)
+        let c2x: f64 = std.f64.floor(xx * dx0 + yx * dy1 + ox + 0.5f64)
+        let c3x: f64 = std.f64.floor(xx * dx1 + yx * dy1 + ox + 0.5f64)
+        let c0y: f64 = std.f64.floor(xy * dx0 + yy * dy0 + oy + 0.5f64)
+        let c1y: f64 = std.f64.floor(xy * dx1 + yy * dy0 + oy + 0.5f64)
+        let c2y: f64 = std.f64.floor(xy * dx0 + yy * dy1 + oy + 0.5f64)
+        let c3y: f64 = std.f64.floor(xy * dx1 + yy * dy1 + oy + 0.5f64)
+        snapped_quad_local(
+            c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y, dx0, dy0, dx1, dy1, px, py,
+        )
+    } else {
+        let det: f64 = xx * yy - xy * yx
+        if std.f64.abs(det) < 0.000000000001f64 {
+            return 0.0
+        }
+        let vx: f64 = px - ox
+        let vy: f64 = py - oy
+        let lx: f64 = (yy * vx - yx * vy) / det
+        let ly: f64 = (-xy * vx + xx * vy) / det
+        if lx >= dx0 && lx < dx1 && ly >= dy0 && ly < dy1 {
+            .Some(QuadLocal { x: lx, y: ly })
+        } else {
+            .None
+        }
+    }
+    match found {
+        .None => 0.0,
+        .Some(local) => {
+            let raw_u: f64 = (local.x - dx0) / dst_w
+            let raw_v: f64 = (local.y - dy0) / dst_h
+            let u: f64 = if mask.flip_h { 1.0 - raw_u } else { raw_u }
+            let v: f64 = if mask.flip_v { 1.0 - raw_v } else { raw_v }
+            let sx: f64 = mask.src_x.to_f64() + u * mask.src_w.to_f64()
+            let sy: f64 = mask.src_y.to_f64() + v * mask.src_h.to_f64()
+            let bounds: [i64; 4] = region_bounds(
+                mask.src_x,
+                mask.src_y,
+                mask.src_w,
+                mask.src_h,
+                mask.texture_width,
+                mask.texture_height,
+                mask.region_clip,
+            )
+            let src: [f64; 4] = sample_pixels(
+                mask.pixels,
+                mask.texture_width,
+                mask.texture_height,
+                mask.linear_filter,
+                mask.texture_repeat,
+                mask.region_clip,
+                bounds[0u64],
+                bounds[1u64],
+                bounds[2u64],
+                bounds[3u64],
+                sx,
+                sy,
+            )
+            (src[3u64] / 255.0) * mask.modulate_alpha
+        },
+    }
 }
 
 priv fn rasterize_quad(frame: view Frame, mut pixels: Vec<u8>, quad: view SpriteQuad) {
@@ -176,21 +484,29 @@ priv fn rasterize_quad(frame: view Frame, mut pixels: Vec<u8>, quad: view Sprite
     let ox: f64 = t.ox.to_f64()
     let oy: f64 = t.oy.to_f64()
     let det: f64 = xx * yy - xy * yx
-    if std.f64.abs(det) < 0.000000000001f64 {
+    if !quad.snap_vertices && std.f64.abs(det) < 0.000000000001f64 {
         return
     }
     let dx0: f64 = quad.dst_x.to_f64()
     let dy0: f64 = quad.dst_y.to_f64()
     let dx1: f64 = dx0 + dst_w
     let dy1: f64 = dy0 + dst_h
-    let c0x: f64 = xx * dx0 + yx * dy0 + ox
-    let c1x: f64 = xx * dx1 + yx * dy0 + ox
-    let c2x: f64 = xx * dx0 + yx * dy1 + ox
-    let c3x: f64 = xx * dx1 + yx * dy1 + ox
-    let c0y: f64 = xy * dx0 + yy * dy0 + oy
-    let c1y: f64 = xy * dx1 + yy * dy0 + oy
-    let c2y: f64 = xy * dx0 + yy * dy1 + oy
-    let c3y: f64 = xy * dx1 + yy * dy1 + oy
+    let raw_c0x: f64 = xx * dx0 + yx * dy0 + ox
+    let raw_c1x: f64 = xx * dx1 + yx * dy0 + ox
+    let raw_c2x: f64 = xx * dx0 + yx * dy1 + ox
+    let raw_c3x: f64 = xx * dx1 + yx * dy1 + ox
+    let raw_c0y: f64 = xy * dx0 + yy * dy0 + oy
+    let raw_c1y: f64 = xy * dx1 + yy * dy0 + oy
+    let raw_c2y: f64 = xy * dx0 + yy * dy1 + oy
+    let raw_c3y: f64 = xy * dx1 + yy * dy1 + oy
+    let c0x: f64 = if quad.snap_vertices { std.f64.floor(raw_c0x + 0.5f64) } else { raw_c0x }
+    let c1x: f64 = if quad.snap_vertices { std.f64.floor(raw_c1x + 0.5f64) } else { raw_c1x }
+    let c2x: f64 = if quad.snap_vertices { std.f64.floor(raw_c2x + 0.5f64) } else { raw_c2x }
+    let c3x: f64 = if quad.snap_vertices { std.f64.floor(raw_c3x + 0.5f64) } else { raw_c3x }
+    let c0y: f64 = if quad.snap_vertices { std.f64.floor(raw_c0y + 0.5f64) } else { raw_c0y }
+    let c1y: f64 = if quad.snap_vertices { std.f64.floor(raw_c1y + 0.5f64) } else { raw_c1y }
+    let c2y: f64 = if quad.snap_vertices { std.f64.floor(raw_c2y + 0.5f64) } else { raw_c2y }
+    let c3y: f64 = if quad.snap_vertices { std.f64.floor(raw_c3y + 0.5f64) } else { raw_c3y }
     let min_xf: f64 = f64_min(f64_min(c0x, c1x), f64_min(c2x, c3x))
     let max_xf: f64 = f64_max(f64_max(c0x, c1x), f64_max(c2x, c3x))
     let min_yf: f64 = f64_min(f64_min(c0y, c1y), f64_min(c2y, c3y))
@@ -209,68 +525,171 @@ priv fn rasterize_quad(frame: view Frame, mut pixels: Vec<u8>, quad: view Sprite
     let src_y: f64 = quad.src_y.to_f64()
     let src_w: f64 = quad.src_w.to_f64()
     let src_h: f64 = quad.src_h.to_f64()
-    let min_tex_x: i64 = if quad.region_clip {
-        clamp_index_to(std.f64.floor(src_x).to_i64(), 0i64, quad.texture_width.to_i64() - 1i64)
-    } else {
-        0i64
-    }
-    let max_tex_x: i64 = if quad.region_clip {
-        clamp_index_to(ceil_f64(src_x + src_w).to_i64() - 1i64, 0i64, quad.texture_width.to_i64() - 1i64)
-    } else {
-        quad.texture_width.to_i64() - 1i64
-    }
-    let min_tex_y: i64 = if quad.region_clip {
-        clamp_index_to(std.f64.floor(src_y).to_i64(), 0i64, quad.texture_height.to_i64() - 1i64)
-    } else {
-        0i64
-    }
-    let max_tex_y: i64 = if quad.region_clip {
-        clamp_index_to(ceil_f64(src_y + src_h).to_i64() - 1i64, 0i64, quad.texture_height.to_i64() - 1i64)
-    } else {
-        quad.texture_height.to_i64() - 1i64
-    }
+    let bounds: [i64; 4] = region_bounds(
+        quad.src_x,
+        quad.src_y,
+        quad.src_w,
+        quad.src_h,
+        quad.texture_width,
+        quad.texture_height,
+        quad.region_clip,
+    )
+    let min_tex_x: i64 = bounds[0u64]
+    let max_tex_x: i64 = bounds[1u64]
+    let min_tex_y: i64 = bounds[2u64]
+    let max_tex_y: i64 = bounds[3u64]
+    let mod_r: f64 = quad.modulate.r
+    let mod_g: f64 = quad.modulate.g
+    let mod_b: f64 = quad.modulate.b
+    let mod_a: f64 = quad.modulate.a
     let py: i64 = sy0
     while py < sy1 {
         let px: i64 = sx0
         while px < sx1 {
-            let vx: f64 = px.to_f64() + 0.5f64 - ox
-            let vy: f64 = py.to_f64() + 0.5f64 - oy
-            let lx: f64 = (yy * vx - yx * vy) / det
-            let ly: f64 = (-xy * vx + xx * vy) / det
-            if lx >= dx0 && lx < dx1 && ly >= dy0 && ly < dy1 {
-                let raw_u: f64 = (lx - dx0) / dst_w
-                let raw_v: f64 = (ly - dy0) / dst_h
-                let u: f64 = if quad.flip_h { 1.0 - raw_u } else { raw_u }
-                let v: f64 = if quad.flip_v { 1.0 - raw_v } else { raw_v }
-                let sx: f64 = src_x + u * src_w
-                let sy: f64 = src_y + v * src_h
-                let src: [f64; 4] = sample_clamped(
-                    quad,
-                    sx,
-                    sy,
-                    min_tex_x,
-                    max_tex_x,
-                    min_tex_y,
-                    max_tex_y,
+            let pcx: f64 = px.to_f64() + 0.5f64
+            let pcy: f64 = py.to_f64() + 0.5f64
+            let found: Option<QuadLocal> = if quad.snap_vertices {
+                snapped_quad_local(
+                    c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y,
+                    dx0, dy0, dx1, dy1, pcx, pcy,
                 )
-                let sa: f64 = src[3u64]
-                if sa > 0.0 {
-                    let at: u64 = (py.to_u64() * frame.width.to_u64() + px.to_u64()) * 4u64
-                    let a: f64 = sa / 255.0
-                    let inv: f64 = 1.0 - a
-                    let dr: f64 = pixels[at].to_f64()
-                    let dg: f64 = pixels[at + 1u64].to_f64()
-                    let db: f64 = pixels[at + 2u64].to_f64()
-                    let da: f64 = pixels[at + 3u64].to_f64()
-                    pixels[at] = blend_channel_u8(src[0u64] * a + dr * inv)
-                    pixels[at + 1u64] = blend_channel_u8(src[1u64] * a + dg * inv)
-                    pixels[at + 2u64] = blend_channel_u8(src[2u64] * a + db * inv)
-                    pixels[at + 3u64] = blend_channel_u8(sa + da * inv)
+            } else {
+                let vx: f64 = pcx - ox
+                let vy: f64 = pcy - oy
+                let lx: f64 = (yy * vx - yx * vy) / det
+                let ly: f64 = (-xy * vx + xx * vy) / det
+                if lx >= dx0 && lx < dx1 && ly >= dy0 && ly < dy1 {
+                    .Some(QuadLocal { x: lx, y: ly })
+                } else {
+                    .None
                 }
+            }
+            match found {
+                .None => (),
+                .Some(local) => {
+                    let raw_u: f64 = (local.x - dx0) / dst_w
+                    let raw_v: f64 = (local.y - dy0) / dst_h
+                    let u: f64 = if quad.flip_h { 1.0 - raw_u } else { raw_u }
+                    let v: f64 = if quad.flip_v { 1.0 - raw_v } else { raw_v }
+                    let sx: f64 = src_x + u * src_w
+                    let sy: f64 = src_y + v * src_h
+                    let src: [f64; 4] = sample_pixels(
+                        quad.pixels,
+                        quad.texture_width,
+                        quad.texture_height,
+                        quad.linear_filter,
+                        quad.texture_repeat,
+                        quad.region_clip,
+                        min_tex_x,
+                        max_tex_x,
+                        min_tex_y,
+                        max_tex_y,
+                        sx,
+                        sy,
+                    )
+                    let sa: f64 = src[3u64] * mod_a
+                    if sa > 0.0 {
+                        let at: u64 = (py.to_u64() * frame.width.to_u64() + px.to_u64()) * 4u64
+                        let a: f64 = sa / 255.0
+                        let inv: f64 = 1.0 - a
+                        let dr: f64 = pixels[at].to_f64()
+                        let dg: f64 = pixels[at + 1u64].to_f64()
+                        let db: f64 = pixels[at + 2u64].to_f64()
+                        let da: f64 = pixels[at + 3u64].to_f64()
+                        pixels[at] = blend_channel_u8(src[0u64] * mod_r * a + dr * inv)
+                        pixels[at + 1u64] = blend_channel_u8(src[1u64] * mod_g * a + dg * inv)
+                        pixels[at + 2u64] = blend_channel_u8(src[2u64] * mod_b * a + db * inv)
+                        pixels[at + 3u64] = blend_channel_u8(sa + da * inv)
+                    }
+                },
             }
             px += 1i64
         }
         py += 1i64
+    }
+}
+
+priv fn render_draws_into(
+    frame: view Frame,
+    mut pixels: Vec<u8>,
+    draws: view Vec<SceneQuadDraw>,
+) {
+    let i: u64 = 0u64
+    while i < draws.len() {
+        let draw: view SceneQuadDraw = draws[i]
+        match draw.quad {
+            .Some(quad) => rasterize_quad(frame, mut pixels, quad),
+            .None => (),
+        }
+        match draw.group {
+            .Some(group) => composite_clip_group(frame, mut pixels, group),
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn composite_clip_group(
+    frame: view Frame,
+    mut pixels: Vec<u8>,
+    group: view ClipGroup,
+) {
+    let layer: Vec<u8> = pixels.clone()
+    render_draws_into(frame, mut layer, group.draws)
+    let w: u32 = frame.width
+    let h: u32 = frame.height
+    let py: u32 = 0u32
+    while py < h {
+        let px: u32 = 0u32
+        while px < w {
+            let mask_alpha: f64 = clip_mask_alpha(
+                group.mask,
+                px.to_f64() + 0.5f64,
+                py.to_f64() + 0.5f64,
+            )
+            if mask_alpha > 0.0 {
+                let at: u64 = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
+                if mask_alpha >= 1.0 {
+                    pixels[at] = layer[at]
+                    pixels[at + 1u64] = layer[at + 1u64]
+                    pixels[at + 2u64] = layer[at + 2u64]
+                    pixels[at + 3u64] = blend_channel_u8(
+                        mask_alpha * 255.0 + pixels[at + 3u64].to_f64() * (1.0 - mask_alpha),
+                    )
+                } else {
+                    let inv: f64 = 1.0 - mask_alpha
+                    let dr: f64 = pixels[at].to_f64()
+                    let dg: f64 = pixels[at + 1u64].to_f64()
+                    let db: f64 = pixels[at + 2u64].to_f64()
+                    let da: f64 = pixels[at + 3u64].to_f64()
+                    pixels[at] = blend_channel_u8(layer[at].to_f64() * mask_alpha + dr * inv)
+                    pixels[at + 1u64] = blend_channel_u8(layer[at + 1u64].to_f64() * mask_alpha + dg * inv)
+                    pixels[at + 2u64] = blend_channel_u8(layer[at + 2u64].to_f64() * mask_alpha + db * inv)
+                    pixels[at + 3u64] = blend_channel_u8(mask_alpha * 255.0 + da * inv)
+                }
+            }
+            px += 1u32
+        }
+        py += 1u32
+    }
+}
+
+/// Renders the root viewport clear color and then composites ordered scene commands.
+pub fn render_root_viewport_scene_draws(
+    config: view ViewportConfig,
+    draws: view Vec<SceneQuadDraw>,
+) -> Frame fails { FrameError } {
+    let rgba: [u8; 4] = clear_rgba8(config.clear_color, config.transparent_background)
+    let frame: Frame = Frame.filled(config.width, config.height, rgba)?
+    if draws.len() == 0u64 {
+        return frame
+    }
+    let pixels: Vec<u8> = frame.pixels.clone()
+    render_draws_into(frame, mut pixels, draws)
+    Frame {
+        width: frame.width,
+        height: frame.height,
+        pixels,
     }
 }
 
@@ -279,20 +698,14 @@ pub fn render_root_viewport_scene(
     config: view ViewportConfig,
     quads: view Vec<SpriteQuad>,
 ) -> Frame fails { FrameError } {
-    let rgba: [u8; 4] = clear_rgba8(config.clear_color, config.transparent_background)
-    let frame: Frame = Frame.filled(config.width, config.height, rgba)?
-    if quads.len() == 0u64 {
-        return frame
-    }
-    let pixels: Vec<u8> = frame.pixels.clone()
+    let draws: Vec<SceneQuadDraw> = Vec.new()
     let i: u64 = 0u64
     while i < quads.len() {
-        rasterize_quad(frame, mut pixels, quads[i])
+        draws.push(SceneQuadDraw {
+            quad: .Some(quads[i].clone()),
+            group: .None,
+        })
         i += 1u64
     }
-    Frame {
-        width: frame.width,
-        height: frame.height,
-        pixels,
-    }
+    render_root_viewport_scene_draws(config, draws)?
 }

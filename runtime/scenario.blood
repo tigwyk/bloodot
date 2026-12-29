@@ -2024,12 +2024,46 @@ priv fn normalize_capture_target(target: str) -> str fails { bloodot.core.Fault 
     )
 }
 
+priv fn project_canvas_filter(value: i64) -> i64 {
+    if value == 0i64 {
+        1i64
+    } else if value == 1i64 {
+        2i64
+    } else if value == 2i64 {
+        4i64
+    } else {
+        3i64
+    }
+}
+
+priv fn project_canvas_repeat(value: i64) -> i64 {
+    if value == 0i64 {
+        1i64
+    } else if value == 1i64 {
+        2i64
+    } else {
+        3i64
+    }
+}
+
+priv fn root_canvas_defaults(settings: view bloodot.formats.ProjectSettings) -> bloodot.presentation.CanvasDefaults {
+    bloodot.presentation.CanvasDefaults {
+        default_texture_filter: project_canvas_filter(settings.default_texture_filter),
+        default_texture_repeat: project_canvas_repeat(settings.default_texture_repeat),
+        snap_2d_transforms_to_pixel: settings.snap_2d_transforms_to_pixel,
+        snap_2d_vertices_to_pixel: settings.snap_2d_vertices_to_pixel,
+    }
+}
+
 priv fn root_viewport_config(settings: view bloodot.formats.ProjectSettings) -> bloodot.presentation.ViewportConfig {
-    bloodot.presentation.ViewportConfig.new(
-        settings.viewport_width.to_u32(),
-        settings.viewport_height.to_u32(),
-        settings.default_clear_color,
-        settings.transparent_background,
+    bloodot.presentation.ViewportConfig.with_canvas(
+        bloodot.presentation.ViewportConfig.new(
+            settings.viewport_width.to_u32(),
+            settings.viewport_height.to_u32(),
+            settings.default_clear_color,
+            settings.transparent_background,
+        ),
+        root_canvas_defaults(settings),
     )
 }
 
@@ -3173,9 +3207,9 @@ priv fn advance_one_frame(mut state: Execution) fails { bloodot.core.Fault } {
     flush_deferred(mut state)
     flush_pending_free(mut state)?
     let _ = state.tree.advance_frame()
-    let quads: Vec<bloodot.presentation.SpriteQuad> = scene_sprite_quads(state)
+    let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(state)
     let next_frame: bloodot.presentation.Frame = try {
-        bloodot.presentation.render_root_viewport_scene(state.viewport, quads)?
+        bloodot.presentation.render_root_viewport_scene_draws(state.viewport, draws)?
     } catch {
         _ => fail bloodot.core.Fault.new(
             "capture.render_failed",
@@ -4368,9 +4402,11 @@ priv fn canvas_item_method(
             )
         }
         let value: i64 = int_arg(args, 0u64, "CanvasItem.set_texture_filter")?
-        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-        updated.texture_filter = value
-        let _ = install_node_update(mut state, updated)
+        if value >= 0i64 && value <= 6i64 {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.texture_filter = value
+            let _ = install_node_update(mut state, updated)
+        }
         return .Some(bloodot.core.Variant.nil())
     }
     if method == "get_texture_repeat" {
@@ -4386,9 +4422,11 @@ priv fn canvas_item_method(
             )
         }
         let value: i64 = int_arg(args, 0u64, "CanvasItem.set_texture_repeat")?
-        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-        updated.texture_repeat = value
-        let _ = install_node_update(mut state, updated)
+        if value >= 0i64 && value <= 3i64 {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.texture_repeat = value
+            let _ = install_node_update(mut state, updated)
+        }
         return .Some(bloodot.core.Variant.nil())
     }
     if method == "get_use_parent_material" {
@@ -5564,7 +5602,11 @@ priv fn sprite2d_method(
         ensure_no_args(args, "Sprite2D.get_rect")?
         let size: Option<bloodot.core.Vector2> = sprite_texture_size(state, node)
         return .Some(bloodot.core.Variant.Rect2 {
-            value: bloodot.scene.sprite2d_get_rect(node, size),
+            value: bloodot.scene.sprite2d_get_rect(
+                node,
+                size,
+                state.viewport.snap_2d_transforms_to_pixel,
+            ),
         })
     }
     if method == "is_pixel_opaque" {
@@ -5626,7 +5668,12 @@ priv fn sprite_is_pixel_opaque(
         return false
     }
     let src: bloodot.core.Rect2 = bloodot.scene.sprite2d_source_rect(node, tex_w.to_f32(), tex_h.to_f32())
-    let dst: bloodot.core.Rect2 = bloodot.scene.sprite2d_destination_rect(node, tex_w.to_f32(), tex_h.to_f32())
+    let dst: bloodot.core.Rect2 = bloodot.scene.sprite2d_destination_rect(
+        node,
+        tex_w.to_f32(),
+        tex_h.to_f32(),
+        state.viewport.snap_2d_transforms_to_pixel,
+    )
     let dx: f64 = dst.x
     let dy: f64 = dst.y
     let dw: f64 = if dst.w < 0.0 { -dst.w } else { dst.w }
@@ -5640,13 +5687,36 @@ priv fn sprite_is_pixel_opaque(
     let qy: f64 = if node.sprite_flip_v { 1.0 - mut_qy } else { mut_qy }
     let mut_sx: f64 = qx * src.w + src.x
     let mut_sy: f64 = qy * src.h + src.y
-    let sx: f64 = if mut_sx > tex_w.to_f64() - 1.0 {
-        tex_w.to_f64() - 1.0
+    let repeat_mode: i64 = canvas_effective_texture_repeat(state, node)
+    let is_repeat: bool = repeat_mode == 2i64 || repeat_mode == 3i64
+    let is_mirror: bool = repeat_mode == 3i64
+    let tw: f64 = tex_w.to_f64()
+    let th: f64 = tex_h.to_f64()
+    let sx: f64 = if is_repeat {
+        let mirror_x: i64 = if is_mirror { (mut_sx / tw).trunc().to_i64() } else { 0i64 }
+        let quotient_x: f64 = (mut_sx / tw).trunc()
+        let rem_x: f64 = mut_sx - quotient_x * tw
+        if mirror_x % 2i64 == 1i64 {
+            tw - rem_x - 1.0
+        } else {
+            rem_x
+        }
+    } else if mut_sx > tw - 1.0 {
+        tw - 1.0
     } else {
         mut_sx
     }
-    let sy: f64 = if mut_sy > tex_h.to_f64() - 1.0 {
-        tex_h.to_f64() - 1.0
+    let sy: f64 = if is_repeat {
+        let mirror_y: i64 = if is_mirror { (mut_sy / th).trunc().to_i64() } else { 0i64 }
+        let quotient_y: f64 = (mut_sy / th).trunc()
+        let rem_y: f64 = mut_sy - quotient_y * th
+        if mirror_y % 2i64 == 1i64 {
+            th - rem_y - 1.0
+        } else {
+            rem_y
+        }
+    } else if mut_sy > th - 1.0 {
+        th - 1.0
     } else {
         mut_sy
     }
@@ -9455,6 +9525,10 @@ pub fn run_project_scene_trace(
         window_config,
         settings.default_clear_color,
         settings.transparent_background,
+    )
+    bloodot.presentation.WindowSession.set_canvas_settings(
+        mut session,
+        root_canvas_defaults(settings),
     )
     let audio_mix_rate_u32: u32 = settings.audio_mix_rate.to_u32()
     let state = Execution {

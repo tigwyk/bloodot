@@ -321,28 +321,268 @@ priv fn collect_subtree_paths(
     }
 }
 
-/// Resolves the effective CanvasItem texture filter for a tree node (project default is linear).
+priv fn resolve_canvas_filter(raw: i64, parent_filter: i64) -> i64 {
+    if raw >= 1i64 && raw <= 6i64 {
+        raw
+    } else {
+        parent_filter
+    }
+}
+
+priv fn resolve_canvas_repeat(raw: i64, parent_repeat: i64) -> i64 {
+    if raw >= 1i64 && raw <= 3i64 {
+        raw
+    } else {
+        parent_repeat
+    }
+}
+
+/// Resolves the effective CanvasItem texture filter for a tree node against viewport defaults.
 priv fn canvas_effective_texture_filter(state: view Execution, node: view bloodot.scene.Node) -> i64 {
-    let filter: i64 = node.texture_filter
-    if filter != 0i64 {
-        return filter
+    let raw: i64 = node.texture_filter
+    if raw >= 1i64 && raw <= 6i64 {
+        return raw
+    }
+    if node.top_level {
+        return state.viewport.default_texture_filter
     }
     let .Some(parent_id) = node_parent_id_anywhere(state, node.id) else {
-        return 2i64
+        return state.viewport.default_texture_filter
     }
     let .Some(parent) = find_node_anywhere(state, parent_id) else {
-        return 2i64
+        return state.viewport.default_texture_filter
     }
     if bloodot.core.surface_class_inherits(parent.class, "CanvasItem") {
         return canvas_effective_texture_filter(state, parent)
     }
-    2i64
+    state.viewport.default_texture_filter
 }
 
-priv fn sprite_quad_for_node(
-    state: view Execution,
+/// Resolves the effective CanvasItem texture repeat for a tree node against viewport defaults.
+priv fn canvas_effective_texture_repeat(state: view Execution, node: view bloodot.scene.Node) -> i64 {
+    let raw: i64 = node.texture_repeat
+    if raw >= 1i64 && raw <= 3i64 {
+        return raw
+    }
+    if node.top_level {
+        return state.viewport.default_texture_repeat
+    }
+    let .Some(parent_id) = node_parent_id_anywhere(state, node.id) else {
+        return state.viewport.default_texture_repeat
+    }
+    let .Some(parent) = find_node_anywhere(state, parent_id) else {
+        return state.viewport.default_texture_repeat
+    }
+    if bloodot.core.surface_class_inherits(parent.class, "CanvasItem") {
+        return canvas_effective_texture_repeat(state, parent)
+    }
+    state.viewport.default_texture_repeat
+}
+
+/// One CanvasItem in the canvas item hierarchy. Non-CanvasItem nodes and `top_level` items
+/// start a new canvas root, so the hierarchy is intentionally separate from the scene tree.
+priv struct CanvasNode {
+    node: bloodot.scene.Node,
+    children: Vec<CanvasNode>,
+    visible_in_tree: bool,
+    filter: i64,
+    repeat: i64,
+}
+
+@derive(Copy)
+priv struct CanvasRenderConfig {
+    snap_transforms: bool,
+    snap_vertices: bool,
+}
+
+priv struct DrawEntry {
+    z: i64,
+    order: u64,
+    quad: Option<bloodot.presentation.SpriteQuad>,
+    group: Option<bloodot.presentation.ClipGroup>,
+}
+
+priv struct YSortEntry {
+    canvas: CanvasNode,
+    rel: bloodot.scene.Transform2DMat,
+    base_modulate: bloodot.core.Color,
+    parent_abs_z: i64,
+    order: u64,
+}
+
+priv fn placeholder_canvas_node() -> CanvasNode {
+    CanvasNode {
+        node: bloodot.scene.Node.new("", "Node"),
+        children: Vec.new(),
+        visible_in_tree: false,
+        filter: 1i64,
+        repeat: 1i64,
+    }
+}
+
+priv fn clone_canvas_node(source: view CanvasNode) -> CanvasNode {
+    let children: Vec<CanvasNode> = Vec.new()
+    for child in source.children {
+        children.push(clone_canvas_node(child))
+    }
+    CanvasNode {
+        node: bloodot.scene.Node.duplicate(source.node),
+        children,
+        visible_in_tree: source.visible_in_tree,
+        filter: source.filter,
+        repeat: source.repeat,
+    }
+}
+
+priv fn collect_plain_canvas_roots(
+    plain: view bloodot.scene.Node,
+    default_filter: i64,
+    default_repeat: i64,
+    mut roots: Vec<CanvasNode>,
+) {
+    for child in plain.children {
+        if bloodot.core.surface_class_inherits(child.class, "CanvasItem") {
+            let _ = add_root_canvas_node(
+                child,
+                child.visible,
+                default_filter,
+                default_repeat,
+                mut roots,
+            )
+        } else {
+            collect_plain_canvas_roots(child, default_filter, default_repeat, mut roots)
+        }
+    }
+}
+
+priv fn build_canvas_node(
     node: view bloodot.scene.Node,
+    visible_in_tree: bool,
+    parent_filter: i64,
+    parent_repeat: i64,
+    default_filter: i64,
+    default_repeat: i64,
+    mut roots: Vec<CanvasNode>,
+) -> CanvasNode {
+    let filter: i64 = resolve_canvas_filter(node.texture_filter, parent_filter)
+    let repeat: i64 = resolve_canvas_repeat(node.texture_repeat, parent_repeat)
+    let copy: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    copy.children = Vec.new()
+    let children: Vec<CanvasNode> = Vec.new()
+    for child in node.children {
+        if bloodot.core.surface_class_inherits(child.class, "CanvasItem") {
+            let child_visible: bool = visible_in_tree && child.visible
+            if child.top_level {
+                let _ = add_root_canvas_node(
+                    child,
+                    child_visible,
+                    default_filter,
+                    default_repeat,
+                    mut roots,
+                )
+            } else {
+                let built: CanvasNode = build_canvas_node(
+                    child,
+                    child_visible,
+                    filter,
+                    repeat,
+                    default_filter,
+                    default_repeat,
+                    mut roots,
+                )
+                children.push(built)
+            }
+        } else {
+            collect_plain_canvas_roots(child, default_filter, default_repeat, mut roots)
+        }
+    }
+    CanvasNode { node: copy, children, visible_in_tree, filter, repeat }
+}
+
+priv fn add_root_canvas_node(
+    node: view bloodot.scene.Node,
+    visible_in_tree: bool,
+    default_filter: i64,
+    default_repeat: i64,
+    mut roots: Vec<CanvasNode>,
+) -> u64 {
+    let index: u64 = roots.len()
+    roots.push(placeholder_canvas_node())
+    let built: CanvasNode = build_canvas_node(
+        node,
+        visible_in_tree,
+        default_filter,
+        default_repeat,
+        default_filter,
+        default_repeat,
+        mut roots,
+    )
+    roots[index] = built
+    index
+}
+
+priv fn build_canvas_roots(state: view Execution) -> Vec<CanvasNode> {
+    let roots: Vec<CanvasNode> = Vec.new()
+    if !state.loaded {
+        return roots
+    }
+    let .Some(scene_root) = state.tree.find_node_by_id(state.tree.root_id()) else {
+        return roots
+    }
+    let default_filter: i64 = state.viewport.default_texture_filter
+    let default_repeat: i64 = state.viewport.default_texture_repeat
+    if bloodot.core.surface_class_inherits(scene_root.class, "CanvasItem") {
+        let _ = add_root_canvas_node(
+            scene_root,
+            scene_root.visible,
+            default_filter,
+            default_repeat,
+            mut roots,
+        )
+    } else {
+        collect_plain_canvas_roots(scene_root, default_filter, default_repeat, mut roots)
+    }
+    roots
+}
+
+priv fn canvas_color_mul(a: bloodot.core.Color, b: bloodot.core.Color) -> bloodot.core.Color {
+    bloodot.core.Color.new(
+        (a.r.to_f32() * b.r.to_f32()).to_f64(),
+        (a.g.to_f32() * b.g.to_f32()).to_f64(),
+        (a.b.to_f32() * b.b.to_f32()).to_f64(),
+        (a.a.to_f32() * b.a.to_f32()).to_f64(),
+    )
+}
+
+priv fn clamp_canvas_z(value: i64) -> i64 {
+    if value < -4096i64 {
+        -4096i64
+    } else if value > 4096i64 {
+        4096i64
+    } else {
+        value
+    }
+}
+
+priv fn canvas_effective_z(node: view bloodot.scene.Node, parent_z: i64) -> i64 {
+    if node.z_as_relative {
+        clamp_canvas_z(parent_z + node.z_index)
+    } else {
+        clamp_canvas_z(node.z_index)
+    }
+}
+
+priv fn canvas_sprite_quad(
+    state: view Execution,
+    canvas_node: view CanvasNode,
+    xform: bloodot.scene.Transform2DMat,
+    modulate_this: bloodot.core.Color,
+    cfg: view CanvasRenderConfig,
 ) -> Option<bloodot.presentation.SpriteQuad> {
+    let node: view bloodot.scene.Node = canvas_node.node
+    if !bloodot.core.surface_class_inherits(node.class, "Sprite2D") {
+        return .None
+    }
     let .Some(texture_id) = node.sprite_texture else {
         return .None
     }
@@ -374,13 +614,13 @@ priv fn sprite_quad_for_node(
         node,
         tex_w.to_f32(),
         tex_h.to_f32(),
+        cfg.snap_transforms,
     )
     if dst.w <= 0.0 || dst.h <= 0.0 {
         return .None
     }
-    let matrix: bloodot.scene.Transform2DMat = node2d_global_matrix(state, node)
-    let (xx, xy, yx, yy, ox, oy) = bloodot.scene.transform2d_components(matrix)
-    let filter: i64 = canvas_effective_texture_filter(state, node)
+    let (xx, xy, yx, yy, ox, oy) = bloodot.scene.transform2d_components(xform)
+    let filter: i64 = canvas_node.filter
     let linear_filter: bool = filter != 1i64 && filter != 3i64 && filter != 5i64
     .Some(bloodot.presentation.SpriteQuad {
         transform: bloodot.presentation.CanvasTransform {
@@ -406,38 +646,398 @@ priv fn sprite_quad_for_node(
         pixels,
         linear_filter,
         region_clip: node.sprite_region_enabled && node.sprite_region_filter_clip_enabled,
+        texture_repeat: canvas_node.repeat,
+        modulate: canvas_color_mul(modulate_this, node.self_modulate),
+        snap_vertices: cfg.snap_vertices,
     })
 }
 
-priv fn collect_sprite_quads(
-    state: view Execution,
-    node: view bloodot.scene.Node,
-    parent_visible: bool,
-    mut out: Vec<bloodot.presentation.SpriteQuad>,
-) {
-    let visible: bool = parent_visible && node.visible
-    if visible && bloodot.core.surface_class_inherits(node.class, "Sprite2D") {
-        match sprite_quad_for_node(state, node) {
-            .Some(quad) => out.push(quad),
-            .None => (),
-        }
-    }
-    for child in node.children {
-        collect_sprite_quads(state, child, visible, mut out)
+priv fn clip_mask_from_quad(quad: view bloodot.presentation.SpriteQuad) -> bloodot.presentation.ClipMask {
+    bloodot.presentation.ClipMask {
+        transform: quad.transform,
+        dst_x: quad.dst_x,
+        dst_y: quad.dst_y,
+        dst_w: quad.dst_w,
+        dst_h: quad.dst_h,
+        src_x: quad.src_x,
+        src_y: quad.src_y,
+        src_w: quad.src_w,
+        src_h: quad.src_h,
+        flip_h: quad.flip_h,
+        flip_v: quad.flip_v,
+        texture_width: quad.texture_width,
+        texture_height: quad.texture_height,
+        pixels: quad.pixels.clone(),
+        linear_filter: quad.linear_filter,
+        region_clip: quad.region_clip,
+        texture_repeat: quad.texture_repeat,
+        modulate_alpha: quad.modulate.a,
+        snap_vertices: quad.snap_vertices,
     }
 }
 
-/// Collects visible textured Sprite2D quads in scene tree draw order.
-pub fn scene_sprite_quads(state: view Execution) -> Vec<bloodot.presentation.SpriteQuad> {
-    let quads: Vec<bloodot.presentation.SpriteQuad> = Vec.new()
+priv fn emit_quad_entry(
+    mut out: Vec<DrawEntry>,
+    z: i64,
+    quad: Option<bloodot.presentation.SpriteQuad>,
+) {
+    match quad {
+        .Some(value) => {
+            let order: u64 = out.len()
+            out.push(DrawEntry {
+                z,
+                order,
+                quad: .Some(value.clone()),
+                group: .None,
+            })
+        },
+        .None => (),
+    }
+}
+
+priv fn scene_draw_from_entry(entry: view DrawEntry) -> Option<bloodot.presentation.SceneQuadDraw> {
+    match entry.group {
+        .Some(group) => .Some(bloodot.presentation.SceneQuadDraw {
+            quad: .None,
+            group: .Some(group.clone()),
+        }),
+        .None => match entry.quad {
+            .Some(quad) => .Some(bloodot.presentation.SceneQuadDraw {
+                quad: .Some(quad.clone()),
+                group: .None,
+            }),
+            .None => .None,
+        },
+    }
+}
+
+priv fn entries_to_scene_draws(entries: view Vec<DrawEntry>) -> Vec<bloodot.presentation.SceneQuadDraw> {
+    let draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        match scene_draw_from_entry(entries[i]) {
+            .Some(draw) => draws.push(draw),
+            .None => (),
+        }
+        i += 1u64
+    }
+    draws
+}
+
+priv fn emit_group_entry(
+    mut out: Vec<DrawEntry>,
+    z: i64,
+    mask: bloodot.presentation.ClipMask,
+    group_draws: view Vec<bloodot.presentation.SceneQuadDraw>,
+) {
+    let order: u64 = out.len()
+    out.push(DrawEntry {
+        z,
+        order,
+        quad: .None,
+        group: .Some(bloodot.presentation.ClipGroup {
+            mask: mask.clone(),
+            draws: group_draws.to_owned(),
+        }),
+    })
+}
+
+priv fn collect_ysort_children(
+    parent: view CanvasNode,
+    parent_rel: bloodot.scene.Transform2DMat,
+    accum_modulate: bloodot.core.Color,
+    parent_effective_z: i64,
+    snap_transforms: bool,
+    mut entries: Vec<YSortEntry>,
+) {
+    for child in parent.children {
+        if !child.visible_in_tree {
+            continue
+        }
+        let local: bloodot.scene.Transform2DMat = bloodot.scene.node2d_local_transform(child.node)
+        let child_local: bloodot.scene.Transform2DMat = if snap_transforms {
+            bloodot.scene.transform2d_snap_origin(local)
+        } else {
+            local
+        }
+        let rel: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(parent_rel, child_local)
+        let child_effective_z: i64 = canvas_effective_z(child.node, parent_effective_z)
+        let order: u64 = entries.len()
+        entries.push(YSortEntry {
+            canvas: clone_canvas_node(child),
+            rel,
+            base_modulate: accum_modulate,
+            parent_abs_z: parent_effective_z,
+            order,
+        })
+        if child.node.y_sort_enabled {
+            let child_accum: bloodot.core.Color = canvas_color_mul(accum_modulate, child.node.modulate)
+            collect_ysort_children(
+                child,
+                rel,
+                child_accum,
+                child_effective_z,
+                snap_transforms,
+                mut entries,
+            )
+        }
+    }
+}
+
+priv fn ysort_entry_y(entry: view YSortEntry) -> f32 {
+    let (_, _, _, _, _, oy) = bloodot.scene.transform2d_components(entry.rel)
+    oy
+}
+
+priv fn sort_ysort_entries(mut entries: Vec<YSortEntry>) {
+    entries.sort_by(|a: YSortEntry, b: YSortEntry| -> std.Ordering {
+        let ay: f32 = ysort_entry_y(a)
+        let by: f32 = ysort_entry_y(b)
+        let diff: f32 = ay - by
+        let abs_diff: f32 = if diff < 0.0f32 { -diff } else { diff }
+        let abs_a: f32 = if ay < 0.0f32 { -ay } else { ay }
+        let abs_b: f32 = if by < 0.0f32 { -by } else { by }
+        let scale: f32 = if abs_a > abs_b { abs_a } else { abs_b }
+        let epsilon: f32 = 0.00001f32 * (if scale > 1.0f32 { scale } else { 1.0f32 })
+        if abs_diff < epsilon {
+            a.order.cmp(b.order)
+        } else if ay < by {
+            std.Ordering.Less
+        } else {
+            std.Ordering.Greater
+        }
+    })
+}
+
+priv fn cull_resolved_item(
+    state: view Execution,
+    canvas_node: view CanvasNode,
+    final_xform: bloodot.scene.Transform2DMat,
+    modulate_this: bloodot.core.Color,
+    parent_abs_z: i64,
+    effective_z: i64,
+    already_sorted: bool,
+    cfg: view CanvasRenderConfig,
+    mut out: Vec<DrawEntry>,
+) {
+    let node: view bloodot.scene.Node = canvas_node.node
+    if node.y_sort_enabled {
+        if !already_sorted {
+            let entries: Vec<YSortEntry> = Vec.new()
+            let root_entry: YSortEntry = YSortEntry {
+                canvas: clone_canvas_node(canvas_node),
+                rel: bloodot.scene.transform2d_identity(),
+                base_modulate: modulate_this,
+                parent_abs_z,
+                order: 0u64,
+            }
+            entries.push(root_entry)
+            collect_ysort_children(
+                canvas_node,
+                bloodot.scene.transform2d_identity(),
+                modulate_this,
+                effective_z,
+                cfg.snap_transforms,
+                mut entries,
+            )
+            sort_ysort_entries(mut entries)
+            for entry in entries {
+                let entry_xform: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(
+                    final_xform,
+                    entry.rel,
+                )
+                let entry_modulate: bloodot.core.Color = canvas_color_mul(
+                    entry.canvas.node.modulate,
+                    entry.base_modulate,
+                )
+                if entry_modulate.a < 0.007f64 {
+                    continue
+                }
+                let entry_z: i64 = canvas_effective_z(entry.canvas.node, entry.parent_abs_z)
+                cull_resolved_item(
+                    state,
+                    entry.canvas,
+                    entry_xform,
+                    entry_modulate,
+                    entry.parent_abs_z,
+                    entry_z,
+                    true,
+                    cfg,
+                    mut out,
+                )
+            }
+            return
+        }
+        let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
+            state,
+            canvas_node,
+            final_xform,
+            modulate_this,
+            cfg,
+        )
+        emit_quad_entry(mut out, effective_z, own_quad)
+        return
+    }
+
+    let clip_mode: i64 = node.clip_children
+    if clip_mode == 1i64 || clip_mode == 2i64 {
+        let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
+            state,
+            canvas_node,
+            final_xform,
+            modulate_this,
+            cfg,
+        )
+        match own_quad {
+            .Some(quad) => {
+                let mask: bloodot.presentation.ClipMask = clip_mask_from_quad(quad)
+                let child_entries: Vec<DrawEntry> = Vec.new()
+                for child in canvas_node.children {
+                    cull_canvas_node(
+                        state,
+                        child,
+                        final_xform,
+                        modulate_this,
+                        effective_z,
+                        cfg,
+                        mut child_entries,
+                    )
+                }
+                sort_draw_entries(mut child_entries)
+                let child_draws: Vec<bloodot.presentation.SceneQuadDraw> = entries_to_scene_draws(
+                    child_entries,
+                )
+                let group_draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
+                if clip_mode == 2i64 {
+                    group_draws.push(bloodot.presentation.SceneQuadDraw {
+                        quad: .Some(quad.clone()),
+                        group: .None,
+                    })
+                }
+                for draw in child_draws {
+                    group_draws.push(draw.clone())
+                }
+                emit_group_entry(mut out, effective_z, mask, group_draws)
+                return
+            },
+            .None => (),
+        }
+    }
+
+    for child in canvas_node.children {
+        if child.node.show_behind_parent {
+            cull_canvas_node(
+                state,
+                child,
+                final_xform,
+                modulate_this,
+                effective_z,
+                cfg,
+                mut out,
+            )
+        }
+    }
+    let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
+        state,
+        canvas_node,
+        final_xform,
+        modulate_this,
+        cfg,
+    )
+    emit_quad_entry(mut out, effective_z, own_quad)
+    for child in canvas_node.children {
+        if !child.node.show_behind_parent {
+            cull_canvas_node(
+                state,
+                child,
+                final_xform,
+                modulate_this,
+                effective_z,
+                cfg,
+                mut out,
+            )
+        }
+    }
+}
+
+priv fn cull_canvas_node(
+    state: view Execution,
+    canvas_node: view CanvasNode,
+    parent_xform: bloodot.scene.Transform2DMat,
+    parent_modulate: bloodot.core.Color,
+    parent_z: i64,
+    cfg: view CanvasRenderConfig,
+    mut out: Vec<DrawEntry>,
+) {
+    if !canvas_node.visible_in_tree {
+        return
+    }
+    let node: view bloodot.scene.Node = canvas_node.node
+    let local_raw: bloodot.scene.Transform2DMat = bloodot.scene.node2d_local_transform(node)
+    let local: bloodot.scene.Transform2DMat = if cfg.snap_transforms {
+        bloodot.scene.transform2d_snap_origin(local_raw)
+    } else {
+        local_raw
+    }
+    let parent_snapped: bloodot.scene.Transform2DMat = if cfg.snap_transforms {
+        bloodot.scene.transform2d_snap_origin(parent_xform)
+    } else {
+        parent_xform
+    }
+    let final_xform: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(
+        parent_snapped,
+        local,
+    )
+    let modulate_this: bloodot.core.Color = canvas_color_mul(node.modulate, parent_modulate)
+    if modulate_this.a < 0.007f64 {
+        return
+    }
+    let effective_z: i64 = canvas_effective_z(node, parent_z)
+    cull_resolved_item(
+        state,
+        canvas_node,
+        final_xform,
+        modulate_this,
+        parent_z,
+        effective_z,
+        false,
+        cfg,
+        mut out,
+    )
+}
+
+priv fn sort_draw_entries(mut entries: Vec<DrawEntry>) {
+    entries.sort_by(|a: DrawEntry, b: DrawEntry| -> std.Ordering {
+        let z_order: std.Ordering = a.z.cmp(b.z)
+        z_order.then(a.order.cmp(b.order))
+    })
+}
+
+/// Collects CanvasItem scene draw commands in Godot composition and draw order.
+pub fn scene_render_draws(state: view Execution) -> Vec<bloodot.presentation.SceneQuadDraw> {
+    let draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
     if !state.loaded {
-        return quads
+        return draws
     }
-    let .Some(root) = state.tree.find_node_by_id(state.tree.root_id()) else {
-        return quads
+    let cfg: CanvasRenderConfig = CanvasRenderConfig {
+        snap_transforms: state.viewport.snap_2d_transforms_to_pixel,
+        snap_vertices: state.viewport.snap_2d_vertices_to_pixel,
     }
-    collect_sprite_quads(state, root, true, mut quads)
-    quads
+    let roots: Vec<CanvasNode> = build_canvas_roots(state)
+    let entries: Vec<DrawEntry> = Vec.new()
+    for root in roots {
+        cull_canvas_node(
+            state,
+            root,
+            bloodot.scene.transform2d_identity(),
+            bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
+            0i64,
+            cfg,
+            mut entries,
+        )
+    }
+    sort_draw_entries(mut entries)
+    entries_to_scene_draws(entries)
 }
 
 priv fn node_handle_for_id(state: view Execution, node_id: u64) -> Option<u64> {
