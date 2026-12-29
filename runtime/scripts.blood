@@ -343,7 +343,17 @@ impl bloodot.scripting.ScriptHost for Execution {
         value: bloodot.core.Variant,
         type_name: str,
     ) -> bool {
-        bloodot.scripting.script_store_value_is_type(host.native.store, value, type_name)
+        if bloodot.scripting.script_store_value_is_type(
+            host.native.store,
+            value.clone(),
+            type_name.clone(),
+        ) {
+            return true
+        }
+        match value {
+            .Object { id } => runtime_object_matches_script_type(host, id, type_name),
+            _ => false,
+        }
     }
 
     fn cast_value(
@@ -351,7 +361,18 @@ impl bloodot.scripting.ScriptHost for Execution {
         value: bloodot.core.Variant,
         type_name: str,
     ) -> bloodot.core.Variant {
-        bloodot.scripting.script_store_cast_value(host.native.store, value, type_name)
+        match value.clone() {
+            .Object { id } => if bloodot.scripting.script_store_value_is_type(
+                host.native.store,
+                value.clone(),
+                type_name.clone(),
+            ) || runtime_object_matches_script_type(host, id, type_name) {
+                value
+            } else {
+                bloodot.core.Variant.nil()
+            },
+            _ => bloodot.scripting.script_store_cast_value(host.native.store, value, type_name),
+        }
     }
 
     fn allocate_script_object(mut host: Self, base_class: str) -> bloodot.core.Variant {
@@ -1641,6 +1662,121 @@ priv fn script_object_module(
     bloodot.scripting.decode_module(text)
 }
 
+priv fn runtime_module_has_static_function(
+    module: view bloodot.scripting.ScriptModule,
+    name: str,
+) -> bool {
+    if module.classes.len() == 0u64 {
+        return false
+    }
+    for func in module.classes[0u64].functions {
+        if func.name == name && func.is_static && !func.name.starts_with("@") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn runtime_module_for_path(
+    state: view Execution,
+    path: str,
+) -> Option<bloodot.scripting.ScriptModule> {
+    match script_module_index(state, path.clone()) {
+        .Some(index) => return .Some(state.scripts.modules[index].module.clone()),
+        .None => (),
+    }
+    match state.loader.cached_resource_handle(state.native.store, path) {
+        .Some(handle) => if state.native.store.object_is_valid(handle) {
+            script_object_module(state.native.store, handle)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn runtime_module_matches_type(
+    state: view Execution,
+    module: bloodot.scripting.ScriptModule,
+    type_name: str,
+) -> bool {
+    let current: bloodot.scripting.ScriptModule = module.clone()
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        let meta: bloodot.scripting.ClassMeta = current.class_meta()
+        if meta.name == type_name || meta.base_script_class == type_name {
+            return true
+        }
+        if state.loader.global_class_name_for_path(current.path.clone()) is .Some(global_name) {
+            if global_name == type_name {
+                return true
+            }
+        }
+        if meta.base_script_path.len() == 0u64 {
+            return false
+        }
+        let next_module: Option<bloodot.scripting.ScriptModule> = runtime_module_for_path(
+            state,
+            meta.base_script_path.clone(),
+        )
+        let .Some(found) = next_module else {
+            return false
+        }
+        current = found
+    }
+    false
+}
+
+priv fn runtime_object_matches_script_type(
+    state: view Execution,
+    object_id: u64,
+    type_name: str,
+) -> bool {
+    match script_object_script_handle(state.native.store, object_id) {
+        .Some(first_script) => {
+            let current_script: u64 = first_script
+            let depth: u64 = 0u64
+            while depth < 64u64 {
+                if state.native.store.object_is_valid(current_script) {
+                    match script_object_module(state.native.store, current_script) {
+                        .Some(module) => if runtime_module_matches_type(
+                            state,
+                            module,
+                            type_name.clone(),
+                        ) {
+                            return true
+                        },
+                        .None => (),
+                    }
+                    match state.native.store.object_get_property(current_script, "_script_base") {
+                        .Some(.Object { id: base_id }) => if state.native.store.object_is_valid(base_id) {
+                            current_script = base_id
+                        } else {
+                            break
+                        },
+                        _ => break,
+                    }
+                } else {
+                    break
+                }
+                depth += 1u64
+            }
+            return false
+        },
+        .None => (),
+    }
+    match script_entry_for_object(state, object_id) {
+        .Some(entry_index) => {
+            let path: str = state.scripts.instances[entry_index].path.clone()
+            match runtime_module_for_path(state, path) {
+                .Some(module) => return runtime_module_matches_type(state, module, type_name),
+                .None => return false,
+            }
+        },
+        .None => return false,
+    }
+}
+
 priv fn script_object_script_handle(
     store: view bloodot.core.ValueStore,
     id: u64,
@@ -2716,6 +2852,48 @@ pub fn script_object_get_property(
             }
             return .Some(script_value_string(text))
         }
+        match script_object_module(state.native.store, target_id) {
+            .Some(module) => if module.classes.len() > 0u64 {
+                let root: bloodot.scripting.CompiledClass = module.classes[0u64].clone()
+                for constant in root.meta.constants {
+                    if constant.name == property {
+                        return .Some(script_constant_variant(constant))
+                    }
+                }
+                for enum_meta in root.meta.enums {
+                    if enum_meta.name == property {
+                        let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+                        let i: u64 = 0u64
+                        while i < enum_meta.member_names.len()
+                            && i < enum_meta.member_values.len()
+                        {
+                            entries.push(script_dict_pair(
+                                enum_meta.member_names[i].clone(),
+                                bloodot.core.Variant.from_int(enum_meta.member_values[i]),
+                            ))
+                            i += 1u64
+                        }
+                        return .Some(state.native.store.dict_new(entries))
+                    }
+                }
+                for static_var in root.static_vars {
+                    if static_var.name == property {
+                        let _ = script_install_module_from_handle(
+                            mut state,
+                            target_id,
+                            module.clone(),
+                            { (mut _st: Execution, _p: str, _f: str) -> u64 => 0u64 },
+                        )?
+                        let key: str = "${static_var.owner_key}::${property}"
+                        match state.scripts.statics.lookup(key) {
+                            .Some(value) => return .Some(value.clone()),
+                            .None => return .Some(bloodot.core.Variant.nil()),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
         fail bloodot.core.Fault.new(
             "scenario.property_unsupported",
             "property '$property' is not supported on GDScript",
@@ -2811,6 +2989,25 @@ pub fn script_object_set_property(
             )
             return .Some(value.clone())
         }
+        match script_object_module(state.native.store, target_id) {
+            .Some(module) => if module.classes.len() > 0u64 {
+                let root: bloodot.scripting.CompiledClass = module.classes[0u64].clone()
+                for static_var in root.static_vars {
+                    if static_var.name == property {
+                        let _ = script_install_module_from_handle(
+                            mut state,
+                            target_id,
+                            module.clone(),
+                            { (mut _st: Execution, _p: str, _f: str) -> u64 => 0u64 },
+                        )?
+                        let key: str = "${static_var.owner_key}::${property}"
+                        let _ = state.scripts.statics.insert(key, value.clone())
+                        return .Some(value.clone())
+                    }
+                }
+            },
+            .None => (),
+        }
         fail bloodot.core.Fault.new(
             "scenario.property_unsupported",
             "property '$property' is not supported on GDScript",
@@ -2891,11 +3088,17 @@ priv fn script_reload_source(
         state.native.store,
         handle,
     )
-    let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_base(
+    let global_resolution: ScriptGlobalResolution = state.loader.cached_script_globals_for_source(
+        state.native.store,
+        path.clone(),
+        source.clone(),
+    )
+    let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_globals(
         path.clone(),
         source.clone(),
         script_supported_bases(),
         base_opt,
+        global_resolution.bindings.clone(),
     )
     match outcome {
         .Err { diagnostics } => {
@@ -2913,12 +3116,37 @@ priv fn script_reload_source(
         .Ok { module } => {
             let source_hash: str = script_source_hash(path.clone(), source)
             let base_hash: str = script_object_base_hash(state.native.store, handle)
-            let effective_hash: str = if base_hash.len() > 0u64 {
+            let mut_effective_hash: str = if base_hash.len() > 0u64 {
                 let material: str = "${source_hash}\n${base_hash}"
                 let bytes: Vec<u8> = std.bytes.of_str(material)
                 bloodot.runtime.blake3_hex_bytes(bytes.view_of())
             } else {
                 source_hash
+            }
+            if global_resolution.bindings.len() > 0u64 {
+                let global_digest: str = "".clone()
+                for binding in global_resolution.bindings {
+                    let state_tag: str = match binding.state {
+                        .Resolved => "R",
+                        .Missing => "M",
+                        .Failed => "F",
+                        .Invalid => "I",
+                    }
+                    global_digest = "${global_digest}${binding.entry.name}|${binding.entry.path}|${state_tag}|${binding.source_hash}\n"
+                }
+                let global_material: str = "${mut_effective_hash}\n${global_digest}"
+                let global_bytes: Vec<u8> = std.bytes.of_str(global_material)
+                mut_effective_hash = bloodot.runtime.blake3_hex_bytes(global_bytes.view_of())
+            }
+            let effective_hash: str = mut_effective_hash
+            if global_resolution.base_handle != 0u64
+                && state.native.store.object_is_valid(global_resolution.base_handle)
+            {
+                let _ = state.native.store.object_set_property(
+                    handle,
+                    "_script_base",
+                    bloodot.core.Variant.from_object(global_resolution.base_handle),
+                )
             }
             let module_text: str = bloodot.scripting.encode_module(module.clone())
             let _ = state.native.store.object_set_property(
@@ -3367,6 +3595,29 @@ priv fn script_resource_call(
     if method == "unreference" {
         let freed: bool = state.native.store.object_release(target_id)
         return .Some(bloodot.core.Variant.from_bool(freed))
+    }
+    match module_opt.clone() {
+        .Some(static_module) => {
+            if runtime_module_has_static_function(static_module.clone(), method.clone()) {
+                let _ = script_install_module_from_handle(
+                    mut state,
+                    target_id,
+                    static_module.clone(),
+                    load_miss,
+                )?
+                let result: bloodot.core.Variant = bloodot.scripting.call_function_with_loader(
+                    mut state,
+                    static_module,
+                    mut bloodot.scripting.ScriptInstance.new(),
+                    bloodot.core.Variant.nil(),
+                    method.clone(),
+                    args,
+                    load_miss,
+                )?
+                return .Some(result)
+            }
+        },
+        .None => (),
     }
     fail bloodot.core.Fault.new(
         "scenario.method_unsupported",

@@ -74,6 +74,7 @@ pub const OP_MAKE_LAMBDA: u8 = 69u8;
 pub const OP_MAKE_CONSTRUCTOR: u8 = 70u8;
 pub const OP_AWAIT: u8 = 71u8;
 pub const OP_NEW_NATIVE: u8 = 72u8;
+pub const OP_LOAD_GLOBAL_CLASS: u8 = 73u8;
 
 /// One compiled VM instruction with its source position.
 pub struct Instr {
@@ -949,14 +950,36 @@ priv fn compile_expr(
                         false,
                         combine_static_key(meta.owner_key, name),
                     ),
-                    .None => if raw_property_name(function) == name {
-                        emit(mut e, OP_LOAD_FIELD_RAW, span, 0, 0.0, false, name)
-                    } else if bloodot.core.extension_api_find_global_constant(name.clone()) is .Some(_) {
-                        emit(mut e, OP_LOAD_GLOBAL_CONST, span, 0, 0.0, false, name)
-                    } else if global_connect_flag_value(name.clone()) is .Some(flag) {
-                        emit(mut e, OP_PUSH_INT, span, flag, 0.0, false, "")
-                    } else {
-                        emit(mut e, OP_LOAD_NAME, span, 0, 0.0, false, name)
+                    .None => match global_binding_lookup(analysis.global_bindings, name.clone()) {
+                        .Some(binding) => if binding.state == .Resolved {
+                            emit(
+                                mut e,
+                                OP_LOAD_GLOBAL_CLASS,
+                                span,
+                                0,
+                                0.0,
+                                false,
+                                binding.entry.path.clone(),
+                            )
+                        } else {
+                            fail compile_error(
+                                path,
+                                span,
+                                function,
+                                "script.analyze_error",
+                                global_reference_message(binding, name.clone(), "identifier"),
+                                .Project,
+                            )
+                        },
+                        .None => if raw_property_name(function) == name {
+                            emit(mut e, OP_LOAD_FIELD_RAW, span, 0, 0.0, false, name)
+                        } else if bloodot.core.extension_api_find_global_constant(name.clone()) is .Some(_) {
+                            emit(mut e, OP_LOAD_GLOBAL_CONST, span, 0, 0.0, false, name)
+                        } else if global_connect_flag_value(name.clone()) is .Some(flag) {
+                            emit(mut e, OP_PUSH_INT, span, flag, 0.0, false, "")
+                        } else {
+                            emit(mut e, OP_LOAD_NAME, span, 0, 0.0, false, name)
+                        },
                     },
                 },
             },
@@ -3333,6 +3356,7 @@ priv struct CompileState {
     entries: Vec<ClassEntry>,
     refs: Vec<ClassRefEntry>,
     known_classes: Vec<KnownClass>,
+    globals: Vec<GlobalClassBinding>,
     compiled: Vec<Option<CompiledClass>>,
     visiting: Vec<str>,
 }
@@ -3360,7 +3384,55 @@ priv fn compile_entry(mut state: CompileState, entry_index: u64) fails { ScriptE
     let mut_direct_base: str = ast.base_class.clone()
     let mut_base_script_path: str = ast.base_path.clone()
     let mut_base_script_class: str = ""
-    if ast.base_path.len() > 0u64 {
+    let global_base_opt: Option<GlobalClassBinding> = if ast.base_path.len() == 0u64
+        && ast.base_class.len() > 0u64
+    {
+        global_binding_lookup(state.globals, ast.base_class.clone())
+    } else {
+        .None
+    }
+    if global_base_opt is .Some(global_base) {
+        if global_base.state != .Resolved {
+            fail analyze_error(
+                path,
+                ast.base_span,
+                "",
+                "script.analyze_error",
+                global_reference_message(global_base, ast.base_class.clone(), "extends"),
+                .Project,
+            )
+        }
+        let .Some(global_module) = global_base.module.clone() else {
+            fail analyze_error(
+                path,
+                ast.base_span,
+                "",
+                "script.analyze_error",
+                global_reference_message(global_base, ast.base_class.clone(), "extends"),
+                .Project,
+            )
+        }
+        if global_module.classes.len() == 0u64 {
+            fail analyze_error(
+                path,
+                ast.base_span,
+                "",
+                "script.analyze_error",
+                global_reference_message(global_base, ast.base_class.clone(), "extends"),
+                .Project,
+            )
+        }
+        let base_root: CompiledClass = global_module.classes[0u64].clone()
+        mut_base_native = base_root.base_class.clone()
+        mut_direct_base = ast.base_class.clone()
+        mut_base_script_path = global_module.path.clone()
+        mut_base_script_class = if base_root.meta.name.len() > 0u64 {
+            base_root.meta.name.clone()
+        } else {
+            global_base.entry.name.clone()
+        }
+        mut_base_compiled = .Some(base_root)
+    } else if ast.base_path.len() > 0u64 {
         match state.base_module.clone() {
             .Some(base_mod) => if base_mod.path == ast.base_path && base_mod.classes.len() > 0u64 {
                 let base_root: CompiledClass = base_mod.classes[0u64].clone()
@@ -3473,7 +3545,7 @@ priv fn compile_entry(mut state: CompileState, entry_index: u64) fails { ScriptE
                 ast.base_span,
                 "",
                 "script.analyze_error",
-                "Could not resolve class \"${ast.base_class}\".",
+                "Could not find base class \"${ast.base_class}\".",
                 .Project,
             )
         }
@@ -3485,6 +3557,7 @@ priv fn compile_entry(mut state: CompileState, entry_index: u64) fails { ScriptE
         entry.is_root,
         mut_base_compiled.clone(),
         state.known_classes.clone(),
+        state.globals.clone(),
         entry.key.clone(),
     )?
     analyzed.analysis.compile_class_index = entry_index
@@ -3592,6 +3665,17 @@ pub fn compile_script_with_base(
     supported_bases: view Vec<str>,
     base_module: Option<ScriptModule>,
 ) -> CompileOutcome {
+    compile_script_with_globals(path, source, supported_bases, base_module, Vec.new())
+}
+
+/// Compiles one script source with optional base module and resolved global class bindings.
+pub fn compile_script_with_globals(
+    path: str,
+    source: str,
+    supported_bases: view Vec<str>,
+    base_module: Option<ScriptModule>,
+    globals: Vec<GlobalClassBinding>,
+) -> CompileOutcome {
     let outcome: Result<ScriptModule, Vec<ScriptDiagnostic>> = try {
         let tokens: Vec<Token> = tokenize(path, source)?
         let ast: ScriptAst = parse_tokens(path, tokens)?
@@ -3619,6 +3703,7 @@ pub fn compile_script_with_base(
             entries,
             refs,
             known_classes: known,
+            globals: globals.clone(),
             compiled,
             visiting: Vec.new(),
         }

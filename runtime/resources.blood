@@ -153,6 +153,7 @@ pub struct ResourceLoaderState {
     priv cache_dir: Option<str>,
     priv import_reports: Vec<ImageImportReport>,
     priv diagnostics: Vec<bloodot.scripting.ScriptDiagnostic>,
+    priv global_classes: Option<Vec<bloodot.scripting.GlobalClassEntry>>,
 }
 
 pub fn ResourceLoaderState.new() -> ResourceLoaderState {
@@ -163,6 +164,7 @@ pub fn ResourceLoaderState.new() -> ResourceLoaderState {
         cache_dir: .None,
         import_reports: Vec.new(),
         diagnostics: Vec.new(),
+        global_classes: .None,
     }
 }
 
@@ -184,6 +186,27 @@ pub fn ResourceLoaderState.cache_dir_path(loader: view ResourceLoaderState) -> O
     loader.cache_dir.clone()
 }
 
+/// Returns the cached global class name that points at `path`, if any.
+pub fn ResourceLoaderState.global_class_name_for_path(
+    loader: view ResourceLoaderState,
+    path: str,
+) -> Option<str> {
+    match loader.global_classes {
+        .Some(entries) => {
+            let found: Option<str> = .None
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if entries[i].path == path {
+                    found = .Some(entries[i].name.clone())
+                }
+                i += 1u64
+            }
+            found
+        },
+        .None => .None,
+    }
+}
+
 /// Appends a script diagnostic observed during resource loading.
 pub fn ResourceLoaderState.push_diagnostic(
     mut loader: ResourceLoaderState,
@@ -197,6 +220,515 @@ pub fn ResourceLoaderState.take_diagnostics(
     mut loader: ResourceLoaderState,
 ) -> Vec<bloodot.scripting.ScriptDiagnostic> {
     std.mem.take<Vec<bloodot.scripting.ScriptDiagnostic>>(mut loader.diagnostics)
+}
+
+priv struct PreparedGlobalClass {
+    binding: bloodot.scripting.GlobalClassBinding,
+    handle: u64,
+}
+
+/// Result of resolving the global classes referenced by one script source.
+pub struct ScriptGlobalResolution {
+    pub bindings: Vec<bloodot.scripting.GlobalClassBinding>,
+    pub base_handle: u64,
+}
+
+priv fn cache_text_value(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Option<str> {
+    match value {
+        .String { value: text } => .Some(bloodot.core.GodotString.to_str_lossy(text)),
+        .StringName { value: name } => .Some(
+            bloodot.core.GodotString.to_str_lossy(store.string_name_text(name)),
+        ),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .NodePath { .. }
+            | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+            | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn cache_bool_value(value: bloodot.core.Variant) -> Option<bool> {
+    match value {
+        .Bool { value: flag } => .Some(flag),
+        .Int { value: number } => .Some(number != 0i64),
+        .Float { value: number } => .Some(number != 0.0),
+        .String { .. } | .StringName { .. } => .Some(true),
+        .Null => .Some(false),
+        .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn cache_required_text(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<str> {
+    let .Some(value) = bundle_lookup(store, dict_id, key) else {
+        return .None
+    }
+    cache_text_value(store, value)
+}
+
+priv fn cache_required_bool(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<bool> {
+    let .Some(value) = bundle_lookup(store, dict_id, key) else {
+        return .None
+    }
+    cache_bool_value(value)
+}
+
+priv fn cache_optional_icon(store: view bloodot.core.ValueStore, dict_id: u64) -> str {
+    match bundle_lookup(store, dict_id, "icon") {
+        .Some(value) => match cache_text_value(store, value) {
+            .Some(text) => text,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn parse_global_cache_entry(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+) -> Option<bloodot.scripting.GlobalClassEntry> {
+    let .Some(name) = cache_required_text(store, dict_id, "class") else {
+        return .None
+    }
+    let .Some(language) = cache_required_text(store, dict_id, "language") else {
+        return .None
+    }
+    let .Some(path) = cache_required_text(store, dict_id, "path") else {
+        return .None
+    }
+    let .Some(base) = cache_required_text(store, dict_id, "base") else {
+        return .None
+    }
+    let .Some(is_abstract) = cache_required_bool(store, dict_id, "is_abstract") else {
+        return .None
+    }
+    let .Some(is_tool) = cache_required_bool(store, dict_id, "is_tool") else {
+        return .None
+    }
+    if name.len() == 0u64 {
+        return .None
+    }
+    .Some(bloodot.scripting.GlobalClassEntry {
+        name,
+        path,
+        base,
+        language,
+        icon: cache_optional_icon(store, dict_id),
+        is_abstract,
+        is_tool,
+    })
+}
+
+priv fn global_cache_find(
+    entries: view Vec<bloodot.scripting.GlobalClassEntry>,
+    name: str,
+) -> Option<bloodot.scripting.GlobalClassEntry> {
+    let found: Option<bloodot.scripting.GlobalClassEntry> = .None
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            found = .Some(entries[i].clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn global_cache_would_cycle(
+    entries: view Vec<bloodot.scripting.GlobalClassEntry>,
+    name: str,
+    base: str,
+) -> bool {
+    let current: str = base.clone()
+    let guard: u64 = 0u64
+    while guard < 1024u64 {
+        if current == name {
+            return true
+        }
+        let found: Option<bloodot.scripting.GlobalClassEntry> = .None
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].name == current && entries[i].name != name {
+                found = .Some(entries[i].clone())
+            }
+            i += 1u64
+        }
+        let .Some(entry) = found else {
+            return false
+        }
+        if entry.base == current {
+            return false
+        }
+        current = entry.base.clone()
+    }
+    false
+}
+
+priv fn parse_global_class_cache(text: str) -> Vec<bloodot.scripting.GlobalClassEntry> {
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = Vec.new()
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let config: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    let parsed: bool = try {
+        config.parse(mut store, bloodot.core.GodotString.from_str(text))?
+        true
+    } catch {
+        bloodot.core.Fault { .. } => false,
+    }
+    if !parsed {
+        return entries
+    }
+    let list_value: bloodot.core.Variant = config.get_value(
+        bloodot.core.GodotString.empty(),
+        bloodot.core.GodotString.from_str("list"),
+        bloodot.core.Variant.nil(),
+    )
+    let .Array { id: array_id } = list_value else {
+        return entries
+    }
+    let items: Vec<bloodot.core.Variant> = store.array_items(array_id)
+    for item in items {
+        let .Dictionary { id: dict_id } = item else {
+            continue
+        }
+        let .Some(entry) = parse_global_cache_entry(store, dict_id) else {
+            continue
+        }
+        if global_cache_would_cycle(entries, entry.name.clone(), entry.base.clone()) {
+            continue
+        }
+        let mut_index: i64 = -1i64
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].name == entry.name {
+                mut_index = i.to_i64()
+            }
+            i += 1u64
+        }
+        if mut_index >= 0i64 {
+            entries[mut_index.to_u64()] = entry
+        } else {
+            entries.push(entry)
+        }
+    }
+    entries
+}
+
+priv fn ensure_global_classes(
+    mut loader: ResourceLoaderState,
+    project_path: str,
+) -> Vec<bloodot.scripting.GlobalClassEntry> needs { std.sys.Fs } {
+    match loader.global_classes.clone() {
+        .Some(entries) => return entries,
+        .None => (),
+    }
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = Vec.new()
+    match contained_project_path(project_path, ".godot/global_script_class_cache.cfg") {
+        .Some(cache_path) => match optional_read_text(cache_path) {
+            .Some(text) => {
+                let parsed: Vec<bloodot.scripting.GlobalClassEntry> = parse_global_class_cache(text)
+                loader.global_classes = .Some(parsed.clone())
+                return parsed
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    loader.global_classes = .Some(entries.clone())
+    entries
+}
+
+priv fn discard_tx_tail(
+    mut store: bloodot.core.ValueStore,
+    mut tx: LoadTransaction,
+    entries_before: u64,
+) {
+    let i: u64 = entries_before
+    while i < tx.entries.len() {
+        let _ = store.object_free_if_unreferenced(tx.entries[i].handle)
+        i += 1u64
+    }
+    tx.entries.truncate(entries_before)
+}
+
+priv fn script_module_from_handle(
+    store: view bloodot.core.ValueStore,
+    handle: u64,
+) -> Option<(bloodot.scripting.ScriptModule, str)> {
+    let module_text: Option<str> = match store.object_get_property(
+        handle,
+        "_script_module",
+    ) {
+        .Some(.String { value }) => .Some(bloodot.core.GodotString.to_str_lossy(value)),
+        .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. }) | .None => .None,
+    }
+    let .Some(module_text_value) = module_text else {
+        return .None
+    }
+    let .Some(module) = bloodot.scripting.decode_module(module_text_value) else {
+        return .None
+    }
+    let source_hash: str = match store.object_get_property(handle, "_script_source_hash") {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. }) | .None => "".clone(),
+    }
+    .Some((module, source_hash))
+}
+
+priv fn prepare_script_globals(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    source: str,
+    mut tx: LoadTransaction,
+) -> Vec<PreparedGlobalClass> needs { std.sys.Fs } {
+    let prepared: Vec<PreparedGlobalClass> = Vec.new()
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = ensure_global_classes(
+        mut loader,
+        project_path.clone(),
+    )
+    if entries.len() == 0u64 {
+        return prepared
+    }
+    let names: Vec<str> = Vec.new()
+    let name_i: u64 = 0u64
+    while name_i < entries.len() {
+        names.push(entries[name_i].name.clone())
+        name_i += 1u64
+    }
+    let refs: Vec<str> = bloodot.scripting.script_global_class_refs(source, names)
+    for ref_name in refs {
+        let .Some(entry) = global_cache_find(entries, ref_name.clone()) else {
+            continue
+        }
+        if entry.path == res_path {
+            continue
+        }
+        let diagnostics_before: u64 = loader.diagnostics.len()
+        let active_before: u64 = tx.active.len()
+        let entries_before: u64 = tx.entries.len()
+        let templates_before: u64 = tx.templates.len()
+        let state: bloodot.scripting.GlobalClassState = .Invalid
+        let module_opt: Option<bloodot.scripting.ScriptModule> = .None
+        let source_hash: str = "".clone()
+        let handle: u64 = 0u64
+        if bloodot.formats.res_file_path(entry.path.clone()) is .None
+            || !entry.path.ends_with(".gd")
+        {
+            ()
+        } else {
+            let loaded: Result<LoadedDocument, bloodot.core.Fault> = try {
+                .Ok(load_document(
+                    mut loader,
+                    mut store,
+                    project_path.clone(),
+                    entry.path.clone(),
+                    .Some("GDScript"),
+                    mut tx,
+                    true,
+                )?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => {
+                    discard_tx_tail(mut store, mut tx, entries_before)
+                    tx.active.truncate(active_before)
+                    tx.templates.truncate(templates_before)
+                    loader.diagnostics.truncate(diagnostics_before)
+                    .Err(bloodot.core.Fault { code, message, line, class })
+                },
+            }
+            match loaded {
+                .Ok(doc) => {
+                    match script_module_from_handle(store, doc.handle) {
+                        .Some((module, hash)) => {
+                            state = .Resolved
+                            module_opt = .Some(module)
+                            source_hash = hash
+                            handle = doc.handle
+                        },
+                        .None => state = .Failed,
+                    }
+                },
+                .Err(fault) => if fault.code == "script.file_missing"
+                    || fault.code == "resource.path_invalid"
+                {
+                    state = .Missing
+                } else {
+                    state = .Failed
+                },
+            }
+        }
+        prepared.push(PreparedGlobalClass {
+            binding: bloodot.scripting.GlobalClassBinding {
+                entry: entry.clone(),
+                state,
+                module: module_opt,
+                source_hash,
+            },
+            handle,
+        })
+    }
+    prepared
+}
+
+/// Resolves global class bindings from the loader cache for script reloads without disk I/O.
+pub fn ResourceLoaderState.cached_script_globals_for_source(
+    loader: view ResourceLoaderState,
+    store: view bloodot.core.ValueStore,
+    res_path: str,
+    source: str,
+) -> ScriptGlobalResolution {
+    let bindings: Vec<bloodot.scripting.GlobalClassBinding> = Vec.new()
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = match loader.global_classes {
+        .Some(cached) => cached.clone(),
+        .None => Vec.new(),
+    }
+    let names: Vec<str> = Vec.new()
+    let name_i: u64 = 0u64
+    while name_i < entries.len() {
+        names.push(entries[name_i].name.clone())
+        name_i += 1u64
+    }
+    let refs: Vec<str> = bloodot.scripting.script_global_class_refs(source, names)
+    let extends_global: Option<str> = bloodot.scripting.script_extends_identifier(source)
+    let base_handle: u64 = 0u64
+    for ref_name in refs {
+        let .Some(entry) = global_cache_find(entries, ref_name) else {
+            continue
+        }
+        if entry.path == res_path {
+            continue
+        }
+        let state: bloodot.scripting.GlobalClassState = .Invalid
+        let module_opt: Option<bloodot.scripting.ScriptModule> = .None
+        let source_hash: str = ""
+        let handle: u64 = 0u64
+        if bloodot.formats.res_file_path(entry.path.clone()) is .None
+            || !entry.path.ends_with(".gd")
+        {
+            ()
+        } else {
+            match loader.cached_resource_handle(store, entry.path) {
+                .Some(cached_handle) => if store.object_is_valid(cached_handle) {
+                    match script_module_from_handle(store, cached_handle) {
+                        .Some((module, hash)) => {
+                            state = .Resolved
+                            module_opt = .Some(module)
+                            source_hash = hash
+                            handle = cached_handle
+                        },
+                        .None => state = .Failed,
+                    }
+                } else {
+                    state = .Missing
+                },
+                .None => state = .Missing,
+            }
+        }
+        if handle != 0u64 && extends_global is .Some(base_name) {
+            if entry.name == base_name {
+                base_handle = handle
+            }
+        }
+        bindings.push(bloodot.scripting.GlobalClassBinding {
+            entry,
+            state,
+            module: module_opt,
+            source_hash,
+        })
+    }
+    ScriptGlobalResolution {
+        bindings,
+        base_handle,
+    }
+}
+
+/// Resolves global class bindings for script reloads, committing loaded global scripts.
+pub fn ResourceLoaderState.prepare_script_globals_for(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    source: str,
+) -> ScriptGlobalResolution needs { std.sys.Fs } {
+    let tx: LoadTransaction = LoadTransaction {
+        entries: Vec.new(),
+        active: Vec.new(),
+        templates: Vec.new(),
+    }
+    let prepared: Vec<PreparedGlobalClass> = prepare_script_globals(
+        mut loader,
+        mut store,
+        project_path,
+        res_path,
+        source,
+        mut tx,
+    )
+    let bindings: Vec<bloodot.scripting.GlobalClassBinding> = Vec.new()
+    let base_name_opt: Option<str> = bloodot.scripting.script_extends_identifier(source)
+    let base_handle: u64 = 0u64
+    for item in prepared {
+        if base_name_opt is .Some(base_name) {
+            if item.binding.entry.name == base_name {
+                base_handle = item.handle
+            }
+        }
+        bindings.push(item.binding.clone())
+    }
+    apply_transaction(mut store, tx)
+    commit_cache_entries(mut loader, tx)
+    register_templates(mut loader, tx)
+    let retained: Vec<u64> = Vec.new()
+    for entry in tx.entries {
+        if !retained.contains(entry.handle) {
+            let _ = store.object_retain(entry.handle)
+            retained.push(entry.handle)
+        }
+    }
+    ScriptGlobalResolution {
+        bindings,
+        base_handle,
+    }
 }
 
 priv fn find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
@@ -2747,6 +3279,36 @@ priv fn load_script_document(
     let base_module_opt: Option<bloodot.scripting.ScriptModule> = .None
     let base_handle_opt: Option<u64> = .None
     let effective_hash: str = source_hash.clone()
+    let prepared_globals: Vec<PreparedGlobalClass> = prepare_script_globals(
+        mut loader,
+        mut store,
+        project_path.clone(),
+        res_path.clone(),
+        text.clone(),
+        mut tx,
+    )
+    let global_bindings: Vec<bloodot.scripting.GlobalClassBinding> = Vec.new()
+    let global_handles: Vec<u64> = Vec.new()
+    let global_digest: str = "".clone()
+    let extends_global: Option<str> = bloodot.scripting.script_extends_identifier(text.clone())
+    for prepared in prepared_globals {
+        let state_tag: str = match prepared.binding.state {
+            .Resolved => "R",
+            .Missing => "M",
+            .Failed => "F",
+            .Invalid => "I",
+        }
+        global_digest = "${global_digest}${prepared.binding.entry.name}|${prepared.binding.entry.path}|${state_tag}|${prepared.binding.source_hash}\n"
+        if prepared.handle != 0u64 {
+            push_unique_handle(mut global_handles, prepared.handle)
+            if extends_global is .Some(base_name) {
+                if prepared.binding.entry.name == base_name {
+                    base_handle_opt = .Some(prepared.handle)
+                }
+            }
+        }
+        global_bindings.push(prepared.binding.clone())
+    }
     match bloodot.scripting.script_base_path(text.clone()) {
         .Some(raw_base) => {
             let resolved_base: Option<str> = loader.resolve_script_reference(
@@ -2842,6 +3404,11 @@ priv fn load_script_document(
         },
         .None => (),
     }
+    if global_bindings.len() > 0u64 {
+        let global_material: str = "${effective_hash}\n${global_digest}"
+        let global_material_bytes: Vec<u8> = std.bytes.of_str(global_material)
+        effective_hash = bloodot.runtime.blake3_hex_bytes(global_material_bytes.view_of())
+    }
     let preload_handles: Vec<u64> = validate_script_preloads(
         mut loader,
         mut store,
@@ -2859,11 +3426,12 @@ priv fn load_script_document(
         .Some(found) => found,
         .None => {
             let bases: Vec<str> = script_supported_bases()
-            let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_base(
+            let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_globals(
                 res_path.clone(),
                 text.clone(),
                 bases,
                 base_module_opt,
+                global_bindings.clone(),
             )
             match outcome {
                 .Ok { module } => {
@@ -2912,11 +3480,17 @@ priv fn load_script_document(
         .None => bloodot.core.Variant.nil(),
     }
     let _ = store.object_set_property(handle, "_script_base", base_value)
+    let held_handles: Vec<u64> = preload_handles
+    for global_handle in global_handles {
+        if !held_handles.contains(global_handle) {
+            held_handles.push(global_handle)
+        }
+    }
     tx.entries.push(StagedEntry {
         handle,
         cache_key: res_path.clone(),
         properties: Vec.new(),
-        held: preload_handles,
+        held: held_handles,
     })
     LoadedDocument { handle }
 }
