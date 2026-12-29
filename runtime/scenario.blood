@@ -888,7 +888,9 @@ priv fn node_property_variant(
         }
         if property == "volume_linear" {
             return bloodot.core.Variant.from_float(
-                bloodot.presentation.audio_db_to_linear(node.audio_volume_db),
+                bloodot.presentation.audio_db_to_linear_f32(
+                    node.audio_volume_db.to_f32(),
+                ).to_f64(),
             )
         }
         if property == "pitch_scale" {
@@ -1144,7 +1146,7 @@ priv fn node_apply_class_property(
                 .Null => (),
                 _ => (),
             }
-            updated.apply_property("stream", value.clone())
+            updated.apply_property("stream", value)
             audio_player_stop_into(mut updated)
             let _ = install_node_update(mut state, updated)
             match old_stream {
@@ -2120,8 +2122,11 @@ priv fn audio_player_play_into(
     node.audio_finished_pending = false
     node.audio_stream_paused = false
     node.audio_position = offset
+    node.audio_reported_frames = offset + 128.0f64
+    node.audio_mix_offset = 0.0f64
+    node.audio_looped = false
     node.audio_direction = 1i64
-    node.audio_delay = 66u64
+    node.audio_delay = 64u64
     true
 }
 
@@ -2130,11 +2135,14 @@ priv fn audio_player_stop_into(mut node: bloodot.scene.Node) {
     node.audio_finished_pending = false
     node.audio_stream_paused = false
     node.audio_position = 0.0f64
+    node.audio_reported_frames = 0.0f64
+    node.audio_mix_offset = 0.0f64
+    node.audio_looped = false
     node.audio_direction = 1i64
     node.audio_delay = 0u64
 }
 
-priv fn audio_player_enter_tree(mut state: Execution, node_id: u64) fails { bloodot.core.Fault } {
+priv fn audio_player_enter_tree(mut state: Execution, node_id: u64) {
     let .Some(node) = find_node_anywhere(state, node_id) else {
         return
     }
@@ -2239,39 +2247,76 @@ priv fn audio_mix_frame_samples(
     (l, r)
 }
 
+priv fn audio_mix_cubic_at(
+    data: [u8],
+    source_index: i64,
+    frames: u64,
+    channels: u64,
+    stream_format: i64,
+    loop_mode: i64,
+    loop_begin: i64,
+    loop_end: i64,
+    looped: bool,
+) -> (f32, f32) {
+    let loop_span: i64 = loop_end - loop_begin
+    if source_index < 0i64 {
+        if !looped || loop_mode == 0i64 || loop_span <= 0i64 {
+            return (0.0f32, 0.0f32)
+        }
+    }
+    let index: i64 = if loop_mode != 0i64 && loop_span > 0i64
+            && (source_index >= loop_end || source_index < 0i64)
+        {
+        let rel: i64 = (source_index - loop_begin) % loop_span
+        let wrapped: i64 = if rel < 0i64 { rel + loop_span } else { rel }
+        loop_begin + wrapped
+    } else {
+        source_index
+    }
+    if index < 0i64 || index.to_u64() >= frames {
+        return (0.0f32, 0.0f32)
+    }
+    audio_mix_frame_samples(data, index.to_u64(), channels, stream_format)
+}
+
+
 priv fn audio_mix_interpolated(
     data: [u8],
     position: f64,
     frames: u64,
     channels: u64,
     stream_format: i64,
+    loop_mode: i64,
+    loop_begin: i64,
+    loop_end: i64,
+    looped: bool,
 ) -> (f32, f32) {
     let base: i64 = std.f64.floor(position).to_i64()
-    let next: i64 = base + 1i64
-    let frac: f32 = (position - base.to_f64()).to_f32()
-    let b: u64 = if base < 0i64 {
-        0u64
-    } else if base.to_u64() >= frames {
-        frames - 1u64
-    } else {
-        base.to_u64()
-    }
-    let n: u64 = if next < 0i64 {
-        0u64
-    } else if next.to_u64() >= frames {
-        frames - 1u64
-    } else {
-        next.to_u64()
-    }
-    let a: (f32, f32) = audio_mix_frame_samples(data, b, channels, stream_format)
-    if b == n {
-        return a
-    }
-    let c: (f32, f32) = audio_mix_frame_samples(data, n, channels, stream_format)
-    (
-        a.0 + (c.0 - a.0) * frac,
-        a.1 + (c.1 - a.1) * frac,
+    let mu: f32 = (position - base.to_f64()).to_f32()
+    let y0: (f32, f32) = audio_mix_cubic_at(
+        data, base - 3i64, frames, channels, stream_format, loop_mode, loop_begin, loop_end, looped,
     )
+    let y1: (f32, f32) = audio_mix_cubic_at(
+        data, base - 2i64, frames, channels, stream_format, loop_mode, loop_begin, loop_end, looped,
+    )
+    let y2: (f32, f32) = audio_mix_cubic_at(
+        data, base - 1i64, frames, channels, stream_format, loop_mode, loop_begin, loop_end, looped,
+    )
+    let y3: (f32, f32) = audio_mix_cubic_at(
+        data, base, frames, channels, stream_format, loop_mode, loop_begin, loop_end, looped,
+    )
+    let mu2: f32 = mu * mu
+    let h11: f32 = mu2 * (mu - 1.0f32)
+    let z: f32 = mu2 - h11
+    let h01: f32 = z - h11
+    let h10: f32 = mu - z
+    let l: f32 = y1.0
+        + (y2.0 - y1.0) * h01
+        + ((y2.0 - y0.0) * h10 + (y3.0 - y1.0) * h11) * 0.5f32
+    let r: f32 = y1.1
+        + (y2.1 - y1.1) * h01
+        + ((y2.1 - y0.1) * h10 + (y3.1 - y1.1) * h11) * 0.5f32
+    (l, r)
 }
 
 priv fn mix_audio_player(
@@ -2279,6 +2324,7 @@ priv fn mix_audio_player(
     node: bloodot.scene.Node,
     budget: u64,
     output_rate: u32,
+    chunks_this_frame: u64,
     mut out: Vec<f32>,
 ) fails { bloodot.core.Fault } {
     if node.audio_stream_paused {
@@ -2366,7 +2412,9 @@ priv fn mix_audio_player(
     let step: f64 = pitch * stream_rate.to_f64() / output_rate.to_f64()
     let _ = begin_limit
     let _ = end_limit
-    let volume: f32 = bloodot.presentation.audio_db_to_linear(node.audio_volume_db).to_f32()
+    let volume: f32 = bloodot.presentation.audio_db_to_linear_f32(
+        node.audio_volume_db.to_f32(),
+    )
     let block: Vec<f32> = Vec.with_capacity(budget * 2u64)
     let z: u64 = 0u64
     while z < budget * 2u64 {
@@ -2382,6 +2430,7 @@ priv fn mix_audio_player(
         node.audio_direction
     }
     let mut_direction: i64 = direction
+    let mut_looped: bool = node.audio_looped
     let delay: u64 = node.audio_delay
     let ended: bool = false
     let i: u64 = 0u64
@@ -2398,8 +2447,10 @@ priv fn mix_audio_player(
                 if loop_mode == 2i64 {
                     position = loop_begin_f + (loop_begin_f - position)
                     mut_direction = -mut_direction
+                    mut_looped = true
                 } else {
                     position = loop_end_f - (loop_begin_f - position)
+                    mut_looped = true
                 }
             } else if position < 0.0f64 {
                 ended = true
@@ -2410,8 +2461,10 @@ priv fn mix_audio_player(
                 if loop_mode == 2i64 {
                     position = loop_end_f - (position - loop_end_f)
                     mut_direction = -mut_direction
+                    mut_looped = true
                 } else {
                     position = loop_begin_f + (position - loop_end_f)
+                    mut_looped = true
                 }
             } else if position >= len_f {
                 ended = true
@@ -2426,31 +2479,42 @@ priv fn mix_audio_player(
             ended = true
             break
         }
-        let sample: (f32, f32) = if step == 1.0f64 {
-            let idx: u64 = position.to_i64().to_u64()
-            let pair: (f32, f32) = audio_mix_frame_samples(data, idx, channels, stream_format)
-            position = position + mut_direction.to_f64()
-            pair
-        } else {
-            let pair: (f32, f32) = audio_mix_interpolated(
-                data,
-                position,
-                frames,
-                channels,
-                stream_format,
-            )
-            position = position + step * mut_direction.to_f64()
-            pair
-        }
+        let sample: (f32, f32) = audio_mix_interpolated(
+            data,
+            position,
+            frames,
+            channels,
+            stream_format,
+            loop_mode,
+            loop_begin,
+            loop_end,
+            mut_looped,
+        )
+        position = position + step * mut_direction.to_f64()
         block[i * 2u64] = sample.0 * volume
         block[i * 2u64 + 1u64] = sample.1 * volume
         i += 1u64
     }
+    let prefetch: (f64, f64, bool) = audio_advance_prefetch(
+        node,
+        frames,
+        stream_rate,
+        loop_mode,
+        loop_begin,
+        loop_end,
+        pitch,
+        output_rate,
+        chunks_this_frame,
+    )
     let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
     updated.audio_delay = if ended { 0u64 } else { delay }
     updated.audio_direction = mut_direction
     updated.audio_position = if ended { 0.0f64 } else { position }
-    if ended {
+    updated.audio_looped = mut_looped
+    let playback_ended: bool = ended || prefetch.2
+    updated.audio_reported_frames = if playback_ended { 0.0f64 } else { prefetch.0 }
+    updated.audio_mix_offset = prefetch.1
+    if playback_ended {
         updated.audio_playing = false
         updated.audio_finished_pending = true
     }
@@ -2462,6 +2526,56 @@ priv fn mix_audio_player(
     }
 }
 
+priv fn audio_advance_prefetch(
+    node: bloodot.scene.Node,
+    frames: u64,
+    stream_rate: u32,
+    loop_mode: i64,
+    loop_begin: i64,
+    loop_end: i64,
+    pitch: f64,
+    output_rate: u32,
+    chunks: u64,
+) -> (f64, f64, bool) {
+    let len_f: f64 = frames.to_f64()
+    let mut_offset: f64 = node.audio_reported_frames
+    let mut_mix: f64 = node.audio_mix_offset
+    let span: f64 = (128u64 << 16u64).to_f64()
+    let rate_scale: f32 = stream_rate.to_f32() * pitch.to_f32()
+    let mix_increment: f64 = ((rate_scale.to_f64() / output_rate.to_f64()) * 65536.0f64)
+        .to_i64()
+        .to_u64()
+        .to_f64()
+    let loop_span: f64 = if loop_mode != 0i64 && loop_end > loop_begin {
+        (loop_end - loop_begin).to_f64()
+    } else {
+        1.0f64
+    }
+    let loop_begin_f: f64 = loop_begin.to_f64()
+    let chunk: u64 = 0u64
+    while chunk < chunks {
+        let total: f64 = mut_mix + 512.0f64 * mix_increment
+        let refills: u64 = (total / span).to_i64().to_u64()
+        mut_mix = total - (refills * (128u64 << 16u64)).to_f64()
+        let refill: u64 = 0u64
+        while refill < refills {
+            if loop_mode == 0i64 {
+                if mut_offset >= len_f || mut_offset + 128.0f64 > len_f {
+                    return (0.0f64, mut_mix, true)
+                }
+                mut_offset = mut_offset + 128.0f64
+            } else {
+                let advanced: f64 = mut_offset - loop_begin_f + 128.0f64
+                mut_offset = loop_begin_f + advanced - (advanced / loop_span).to_i64().to_f64() * loop_span
+            }
+            refill = refill + 1u64
+        }
+        chunk = chunk + 1u64
+    }
+    (mut_offset, mut_mix, false)
+}
+
+
 priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
     let budget: u64 = bloodot.presentation.audio_frame_budget(
         state.settings.audio_mix_rate,
@@ -2471,6 +2585,11 @@ priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
         return
     }
     let output_rate: u32 = state.settings.audio_mix_rate.to_u32()
+    let total_before: u64 = state.frames * budget
+    let total_after: u64 = total_before + budget
+    let chunks_before: u64 = (total_before + 511u64) / 512u64
+    let chunks_after: u64 = (total_after + 511u64) / 512u64
+    let chunks_this_frame: u64 = chunks_after - chunks_before
     let out: Vec<f32> = Vec.with_capacity(budget * 2u64)
     let z: u64 = 0u64
     while z < budget * 2u64 {
@@ -2491,7 +2610,14 @@ priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
         if !node_can_process(state, id) {
             continue
         }
-        mix_audio_player(mut state, node, budget, output_rate, mut out)?
+        mix_audio_player(
+            mut state,
+            node,
+            budget,
+            output_rate,
+            chunks_this_frame,
+            mut out,
+        )?
     }
     let s: u64 = 0u64
     while s < budget * 2u64 {
@@ -3058,6 +3184,8 @@ priv fn audio_player_method(
         }
         let from_pos: f64 = if args.len() == 1u64 {
             numeric_f64_arg(args, 0u64, "AudioStreamPlayer.play")?
+                .to_f32()
+                .to_f64()
         } else {
             0.0f64
         }
@@ -3085,6 +3213,8 @@ priv fn audio_player_method(
             )
         }
         let to_pos: f64 = numeric_f64_arg(args, 0u64, "AudioStreamPlayer.seek")?
+            .to_f32()
+            .to_f64()
         if inside && node.audio_playing && !node.audio_stream_paused {
             let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
             if audio_player_play_into(state, mut updated, to_pos) {
@@ -3115,13 +3245,14 @@ priv fn audio_player_method(
         if rate <= 0i64 {
             return .Some(bloodot.core.Variant.from_float(0.0f64))
         }
-        return .Some(bloodot.core.Variant.from_float(
-            node.audio_position / rate.to_f64(),
-        ))
+        let reported: f64 = (node.audio_reported_frames / rate.to_f64()).to_f32().to_f64()
+        return .Some(bloodot.core.Variant.from_float(reported))
     }
     if method == "has_stream_playback" {
         ensure_no_args(args, "AudioStreamPlayer.has_stream_playback")?
-        return .Some(bloodot.core.Variant.from_bool(node.audio_playing))
+        return .Some(bloodot.core.Variant.from_bool(
+            node.audio_playing || node.audio_finished_pending,
+        ))
     }
     if method == "get_stream" {
         ensure_no_args(args, "AudioStreamPlayer.get_stream")?

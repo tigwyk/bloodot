@@ -24,6 +24,7 @@ var _waiting_signal: String = ""
 var _wait_signal_initial: int = 0
 var _capture_dir: String = ""
 var _capture_names: Dictionary = {}
+var _audio_resources: Dictionary = {}
 
 
 class WatchSink extends RefCounted:
@@ -279,6 +280,8 @@ func _run_until_block() -> void:
 func _execute_step(step: Dictionary, action: String):
 	if action == "capture_frame":
 		return _step_capture_frame(step)
+	if action == "capture_audio":
+		return _step_capture_audio(step)
 	if action == "load_scene":
 		var scene = step.get("scene")
 		if typeof(scene) != TYPE_STRING or str(scene) == "":
@@ -1364,6 +1367,20 @@ func _timer_property_kind(prop: String) -> String:
 	return ""
 
 
+func _audio_player_property_kind(prop: String) -> String:
+	if prop in ["playing", "autoplay", "stream_paused"]:
+		return "bool"
+	if prop in ["max_polyphony", "mix_target", "playback_type"]:
+		return "int"
+	if prop in ["volume_db", "volume_linear", "pitch_scale"]:
+		return "float"
+	if prop == "stream":
+		return "object"
+	if prop == "bus":
+		return "string_name"
+	return ""
+
+
 func _node_property_read(node, prop: String):
 	if prop == "name" or prop == "unique_name_in_owner" or prop == "scene_file_path":
 		return {"value": node.get(prop)}
@@ -1381,6 +1398,8 @@ func _node_property_read(node, prop: String):
 	if cls_name == "Sprite2D" and _sprite2d_property_kind(prop) != "":
 		return {"value": node.get(prop)}
 	if cls_name == "Timer" and (prop == "time_left" or _timer_property_kind(prop) != ""):
+		return {"value": node.get(prop)}
+	if cls_name == "AudioStreamPlayer" and _audio_player_property_kind(prop) != "":
 		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
@@ -1424,6 +1443,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _sprite2d_property_kind(prop)
 	elif kind == "" and cls_name == "Timer":
 		kind = _timer_property_kind(prop)
+	elif kind == "" and cls_name == "AudioStreamPlayer":
+		kind = _audio_player_property_kind(prop)
 	if kind != "":
 		if kind == "bool":
 			if typeof(raw) != TYPE_BOOL:
@@ -1454,9 +1475,18 @@ func _node_property_write(node, prop: String, raw):
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
 		elif kind == "object":
-			if raw != null and not (raw is Texture2D):
+			var object_ok := raw == null
+			if raw is Texture2D and cls_name == "Sprite2D":
+				object_ok = true
+			if raw is AudioStream and cls_name == "AudioStreamPlayer":
+				object_ok = true
+			if not object_ok:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
+		elif kind == "string_name":
+			if typeof(raw) != TYPE_STRING and typeof(raw) != TYPE_STRING_NAME:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, StringName(str(raw)))
 		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
@@ -1543,7 +1573,7 @@ func _step_get_property(target: Dictionary, prop: String, into):
 	if not (target_value is Resource):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
-	if cls_name != "Resource" and cls_name != "Gradient" and cls_name != "PackedScene":
+	if not _resource_class_supported(cls_name):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	if not _resource_property_allowed(cls_name, prop):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
@@ -1571,7 +1601,17 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 	if cls_name == "Gradient":
 		return prop == "interpolation_mode" or prop == "interpolation_color_space" \
 			or prop == "offsets" or prop == "colors"
+	if cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC":
+		return prop == "data" or prop == "format" or prop == "loop_begin" \
+			or prop == "loop_end" or prop == "loop_mode" \
+			or prop == "mix_rate" or prop == "stereo"
 	return false
+
+
+func _resource_class_supported(cls_name: String) -> bool:
+	return cls_name == "Resource" or cls_name == "Gradient" \
+		or cls_name == "PackedScene" or cls_name == "AudioStream" \
+		or cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -1680,7 +1720,7 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 	if not (target_value is Resource):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
-	if cls_name != "Resource" and cls_name != "Gradient" and cls_name != "PackedScene":
+	if not _resource_class_supported(cls_name):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	if not _resource_property_allowed(cls_name, prop):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
@@ -1860,6 +1900,47 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		if args.size() == 2 and typeof(args[1]) != TYPE_BOOL:
 			return _err("scenario.argument_invalid", "Node2D." + method + " argument 1 must be a bool")
 		return null
+	if method == "play":
+		if args.size() > 1:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer.play accepts at most one argument")
+		if args.size() == 1 and typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer.play argument 0 must be a number")
+		return null
+	if method == "seek" or method == "set_volume_db" or method == "set_volume_linear" or method == "set_pitch_scale":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer." + method + " requires one argument")
+		if typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer." + method + " argument 0 must be a number")
+		if method == "set_pitch_scale" and float(args[0]) <= 0.0:
+			return _err("scenario.argument_invalid", "property 'pitch_scale' must be positive")
+		return null
+	if method == "set_playing" or method == "set_stream_paused" or method == "set_autoplay":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer." + method + " requires one bool argument")
+		return null
+	if method == "set_max_polyphony" or method == "set_mix_target" or method == "set_playback_type":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer." + method + " requires one int argument")
+		return null
+	if method == "set_stream":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer.set_stream requires one argument")
+		if args[0] != null and not (args[0] is AudioStream):
+			return _err("scenario.argument_invalid", "AudioStreamPlayer.set_stream argument 0 must be an AudioStream or null")
+		return null
+	if method == "set_bus":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer.set_bus requires one argument")
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer.set_bus argument 0 must be a string")
+		return null
+	if method in ["stop", "is_playing", "get_playback_position", "has_stream_playback",
+			"get_stream", "get_stream_paused", "get_bus", "get_volume_db",
+			"get_volume_linear", "get_pitch_scale", "is_autoplay_enabled",
+			"get_max_polyphony", "get_mix_target", "get_playback_type"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "AudioStreamPlayer." + method + " takes no arguments")
+		return null
 	if _is_node2d_cls(cls_name):
 		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
 	if cls_name == "Timer":
@@ -1867,7 +1948,33 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 	return null
 
 
+func _audio_player_method_supported(method: String) -> bool:
+	return method in [
+		"play", "stop", "seek", "is_playing", "get_playback_position",
+		"has_stream_playback", "get_stream", "set_stream", "set_playing",
+		"get_stream_paused", "set_stream_paused", "get_bus", "set_bus",
+		"get_volume_db", "get_volume_linear", "set_volume_db",
+		"set_volume_linear", "get_pitch_scale", "set_pitch_scale",
+		"is_autoplay_enabled", "set_autoplay", "get_max_polyphony",
+		"set_max_polyphony", "get_mix_target", "set_mix_target",
+		"get_playback_type", "set_playback_type",
+	]
+
+
+func _audio_stream_method_supported(method: String) -> bool:
+	return method == "get_length" or method == "get_data" \
+		or method == "set_data" or method == "get_format" \
+		or method == "set_format" or method == "get_loop_begin" \
+		or method == "set_loop_begin" or method == "get_loop_end" \
+		or method == "set_loop_end" or method == "get_loop_mode" \
+		or method == "set_loop_mode" or method == "get_mix_rate" \
+		or method == "set_mix_rate" or method == "is_stereo" \
+		or method == "set_stereo"
+
+
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "AudioStreamPlayer":
+		return _audio_player_method_supported(method)
 	if cls_name == "Sprite2D":
 		return _node_class_method_supported("Node2D", method) or method in [
 			"set_texture", "get_texture", "set_centered", "is_centered",
@@ -1928,6 +2035,10 @@ func _node_class_call(node, method: String, args: Array):
 		call_args[0] = float(args[0])
 	elif method == "move_local_x" or method == "move_local_y":
 		call_args[0] = float(args[0])
+	elif method in ["play", "seek", "set_volume_db", "set_volume_linear", "set_pitch_scale"] and call_args.size() == 1:
+		call_args[0] = float(args[0])
+	elif method == "set_bus" and call_args.size() == 1:
+		call_args[0] = StringName(str(args[0]))
 	return {"value": node.callv(method, call_args)}
 
 
@@ -2411,7 +2522,7 @@ func _reflection_property_allowed(target, prop: String) -> bool:
 	if not (target is Resource):
 		return false
 	var cls_name := str(target.get_class())
-	if cls_name != "Resource" and cls_name != "Gradient" and cls_name != "PackedScene":
+	if not _resource_class_supported(cls_name):
 		return false
 	return _resource_property_allowed(cls_name, prop)
 
@@ -2453,6 +2564,8 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif str(target.get_class()) == "DisplayServer" and _display_server_method_allowed(method):
 		pass
 	elif target is Resource and resource_only:
+		pass
+	elif target is AudioStream and _audio_stream_method_supported(method):
 		pass
 	else:
 		return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
@@ -2508,6 +2621,15 @@ func _object_method_args_ok(target, method: String, args: Array):
 			return {"error": _err("scenario.argument_invalid", "duplicate accepts at most one argument")}
 		if args.size() == 1 and typeof(args[0]) != TYPE_BOOL:
 			return {"error": _err("scenario.argument_invalid", "duplicate argument must be a bool")}
+	elif target is AudioStream and _audio_stream_method_supported(method):
+		if method == "get_length" or method == "get_data" or method == "get_format" \
+				or method == "get_loop_begin" or method == "get_loop_end" \
+				or method == "get_loop_mode" or method == "get_mix_rate" or method == "is_stereo":
+			if args.size() != 0:
+				return {"error": _err("scenario.argument_invalid", "AudioStream." + method + " takes no arguments")}
+		else:
+			if args.size() != 1:
+				return {"error": _err("scenario.argument_invalid", "AudioStream." + method + " requires one argument")}
 	elif gradient_only:
 		if method == "get_offsets" or method == "get_colors" \
 				or method == "get_interpolation_mode" or method == "get_interpolation_color_space":
@@ -2642,6 +2764,22 @@ func _invoke_callable(target: Callable, args: Array):
 func _step_load_resource(path: String, into):
 	if not _valid_res_path(path):
 		return _err("scenario.malformed", "resource '" + path + "' must name a file under res://")
+	if path.ends_with(".wav"):
+		if not FileAccess.file_exists(path):
+			return _err("resource.file_missing", "resource '" + path + "' was not found or could not be read")
+		var stream: AudioStreamWAV = null
+		if _audio_resources.has(path):
+			stream = _audio_resources[path]
+		else:
+			stream = AudioStreamWAV.load_from_file(ProjectSettings.globalize_path(path))
+			if stream != null:
+				stream.resource_path = path
+				_audio_resources[path] = stream
+		if stream == null:
+			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
+		if into != null:
+			_vars[str(into)] = stream
+		return null
 	if not path.ends_with(".tres") and not path.ends_with(".tscn") and not path.ends_with(".res") and not path.ends_with(".scn"):
 		return _err("resource.type_unsupported", "resource '" + path + "' does not name a supported resource file")
 	if not FileAccess.file_exists(path):
@@ -3555,6 +3693,34 @@ func _step_capture_frame(step: Dictionary):
 		+ ',"height":' + str(height)
 		+ ',"format":"png"'
 		+ ',"pixel_format":"rgba8"}'
+	)
+	return null
+
+
+func _step_capture_audio(step: Dictionary):
+	var raw_name = step.get("name")
+	if typeof(raw_name) != TYPE_STRING or not _valid_capture_name(str(raw_name)):
+		return _err(
+			"capture.name_invalid",
+			"capture_audio requires a safe name containing only letters, digits, '.', '_' or '-'"
+		)
+	var name := str(raw_name)
+	if _capture_names.has(name):
+		return _err("capture.name_duplicate", "capture name '" + name + "' is already used")
+	_capture_names[name] = true
+	var mix_rate := int(ProjectSettings.get_setting("audio/driver/mix_rate", 44100))
+	var fps := int(round(1.0 / _process_delta)) if _process_delta > 0.0 else 60
+	if fps <= 0:
+		fps = 60
+	var budget := mix_rate / fps
+	var sample_count := _frames * budget
+	_trace_lines.append(
+		'{"v":1,"event":"audio_captured","name":' + _js(name)
+		+ ',"frame":' + str(_frames)
+		+ ',"sample_rate":' + str(mix_rate)
+		+ ',"channels":2'
+		+ ',"sample_count":' + str(sample_count)
+		+ ',"format":"wav_pcm_s32le"}'
 	)
 	return null
 
