@@ -171,6 +171,26 @@ The same assertions fail if an evidence file is missing or outside
 `conformance/scenarios/`, `conformance/goldens/`, or `metadata/`, or if a golden lacks the
 pinned upstream provenance.
 
+### Optional real-display smoke check
+
+The tier-one gate is headless and display-free; windowed and live-audio behavior is covered
+without a display server by the `WindowHost.Memory` and `AudioSink.Memory` contract tests
+(`runtime/windowed_tests.blood`, `runtime/audio_sink_tests.blood`). On a host with a working
+display server, the live window and input polling path can be exercised manually (not part of
+the gating CI run):
+
+```sh
+./bloodot run --path fixtures/movie --fixed-fps 60 --quit-after 2 --write-movie /tmp/bloodot-smoke.png
+```
+
+This creates and presents the main window with the canonical root-viewport frames, polls
+close/quit and input events, and writes numbered PNGs plus `/tmp/bloodot-smoke.wav`. Pass
+`--audio-driver dummy` when the host has no audio output device. A missing display fails
+cleanly with `window.open_failed` (exit 1) rather than falling back to headless. The live UI
+window host rejects borderless, non-resizable, explicit-position, maximized, and minimized
+windows with `window.setting_unsupported` (exit 3); the memory host used by the contract tests
+supports all of those settings.
+
 `--verify-release` additionally runs every conformance scenario through the given release
 binary headlessly against the original fixture with isolated cache and trace paths, compares
 its trace byte-for-byte with the golden, requires exit status 0 with empty stdout/stderr, and
@@ -320,7 +340,7 @@ bloodot capabilities
 | Status | Meaning | Examples |
 | --- | --- | --- |
 | `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
-| `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); I/O failure |
+| `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure (`cache.*`, `import.cache_failed`); trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); I/O failure |
 | `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
 | `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`) |
 
@@ -335,7 +355,7 @@ line applies. Stable codes in Stage 1:
   `cli.movie_unsupported`, `cli.display_unsupported`, `cli.scene_invalid`, `cli.scene_unsupported`
 - `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
   `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
-  `project.setting_unsupported`
+  `project.setting_unsupported`, `project.input_event_unsupported`
 - `window.open_failed`, `window.present_failed`, `window.render_failed`,
   `window.setting_unsupported`, `window.mode_unsupported`, `window.size_invalid`
 - `path.invalid`, `path.unsupported`
@@ -363,7 +383,8 @@ line applies. Stable codes in Stage 1:
 - `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
   `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
-  `import.sidecar_malformed`, and `audio.effect_unsupported` (unsupported `AudioEffect*`
+  `import.sidecar_malformed`, `import.cache_failed` (no import cache directory or an atomic
+  cache write failure, exit 1), and `audio.effect_unsupported` (unsupported `AudioEffect*`
   resources or `AudioBusLayout` effect properties)
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
@@ -1348,7 +1369,8 @@ require `.Process`; release verification is the offline `--verify-release` comma
   `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every
   supported class's ancestors are also required to be present in the manifest. Audio formats
   are `wav_source`, `flac_source`, `audio_import_sidecar`, `audio_import_cache`, and
-  `audio_bus_layout`; `input_map_project_settings` records project `[input]` action/binding
+  `audio_bus_layout`; capture and movie output formats are `png_capture`, `wav_capture`, and
+  `movie_png_wav`; `input_map_project_settings` records project `[input]` action/binding
   support; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
   `AudioStreamWAV.load_from_file`, `Camera2D.limit_enabled`, `Camera2D.get_limit`,
@@ -1388,8 +1410,9 @@ require `.Process`; release verification is the offline `--verify-release` comma
 - `LICENSE` is the MIT license for Bloodot. `THIRD_PARTY_NOTICES.md` records the Godot Engine
   MIT copyright and license for the pinned reference baseline and identifies the derived
   reference data: `metadata/godot_classdb_api.json`,
-  `metadata/godot_classdb_provenance.json`, and `conformance/goldens/*.json`. Fixtures under
-  `fixtures/` are original Bloodot projects; no upstream fixture files are copied.
+  `metadata/godot_classdb_provenance.json`, `conformance/goldens/*.json`, and the
+  oracle-captured PNG/WAV sidecars under `conformance/captures/`. Fixtures under `fixtures/`
+  are original Bloodot projects; no upstream fixture files are copied.
 - `metadata/provenance_manifest.json` records the project license, upstream repository,
   reference commit/version, oracle version, and an entry for every fixture file and derived
   reference artifact with its origin, upstream commit/version where derived, generator, license,
