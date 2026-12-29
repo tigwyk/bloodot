@@ -76,6 +76,8 @@ blood build bloodot.runtime.main -o ./bloodot
   --scenario conformance/scenarios/subviewport-render.json --capture-dir /tmp/subviewport-captures
 ./bloodot scenario --headless --path fixtures/audio \
   --scenario conformance/scenarios/audio-capture.json --capture-dir /tmp/audio-captures
+./bloodot run --headless --path fixtures/movie \
+  --fixed-fps 60 --quit-after 2 --write-movie /tmp/movie.png
 ```
 
 `fixtures/hello` is the minimal walking-skeleton fixture: a `project.godot` selecting
@@ -106,7 +108,9 @@ conformance; `fixtures/audio-buses` adds a project `audio/buses/default_bus_layo
 named `Music`/`Effects` bus players for oracle-compared bus mixing, mute, solo, volume, fallback,
 and unsupported-layout diagnostics; `fixtures/audio-flac` supplies a FLAC source with a `.import`
 sidecar; and `fixtures/audio-bad` supplies malformed, unsupported-container/format,
-limit-exceeded, and invalid sidecar diagnostics.
+limit-exceeded, and invalid sidecar diagnostics. `fixtures/movie` combines a rendered `Sprite2D`
+with an autoplaying embedded `AudioStreamWAV` resource for PNG+WAV movie capture and CLI
+`--write-movie` parity checks.
 `fixtures/binary` supplies uncompressed binary `.res`/`.scn` equivalents for the same supported
 resource and composed-scene surface, including binary external dependencies, UIDs, real-double
 and big-endian payload variants, a binary main scene, and a rejection corpus.
@@ -193,6 +197,7 @@ oracle jobs below.
 bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
   [--windowed|--fullscreen|--maximized|--minimized] [--resolution <W>x<H>] [--position <X>,<Y>]
   [--borderless] [--always-on-top] [--rendering-driver software] [--audio-driver dummy|system]
+  [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
 bloodot capabilities
 ```
@@ -241,6 +246,26 @@ bloodot capabilities
 - `--fixed-fps <n>` or `--fixed-fps=<n>` injects the fixed frame rate used by scenario frame
   deltas (`1 / fixed_fps` seconds); default `60`. The value must be a positive decimal integer;
   zero, non-decimal, negative, or out-of-range values report `cli.invalid_value` (exit 2).
+- `--write-movie <base>.png` or `--write-movie=<base>.png` records a `run` as a Godot PNG+WAV
+  movie from the root viewport: each executed frame writes a canonical RGBA8 PNG named
+  `<base-without-.png><8-digit-frame>.png` (`00000000`, `00000001`, …) and the run writes a
+  matching canonical 32-bit stereo PCM WAV named `<base-without-.png>.wav`. Each fixed frame
+  mixes exactly `audio/driver/mix_rate / fixed_fps` sample frames (integer division), so the WAV
+  sample budget and rate follow the project mix rate and effective fixed fps. Movie recording
+  uses the fixed clock rather than wall time: `fixed_fps` defaults to `60` (also the movie
+  default) and `--fixed-fps <n>` may override it in either option order; invalid fixed-fps
+  values still fail `cli.invalid_value` (exit 2). Both headless and windowed runs record movies
+  through the same canonical renderer and deterministic audio mixer as scenario captures, with
+  deterministic file naming/order and byte-identical output across repeated runs. Only the
+  `.png` extension is supported (case-insensitive); other containers such as `.avi` or `.ogv`
+  fail with `cli.movie_unsupported` (exit 3). The base path must be a filesystem path outside
+  the project; `res://`, `user://`, and paths equal to or inside the project fail with
+  `cli.movie_invalid` (exit 2). Missing parent directories are created recursively; all frames
+  and the WAV are staged in memory and published atomically with temporary sibling files and
+  rename only after the run succeeds, rolling back already written files on failure
+  (`capture.write_failed`, exit 1) so a failed recording leaves no partial movie or trace. The
+  project tree remains byte-for-byte unchanged; movie and scenario capture output share capture
+  path validation and atomic batch writing. `--write-movie` is accepted by `run` only.
 - `--quit-after <frames>` or `--quit-after=<frames>` sets how many frames `run` advances before
   quitting; default `1`, positive decimal integer, `run` only (the `scenario` command rejects it
   as `cli.unknown_option`). The trace ends with `run_finished` carrying the advanced frame count.
@@ -273,8 +298,8 @@ bloodot capabilities
 | --- | --- | --- |
 | `0` | Success or help | Fixture run, scenario run, `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting; malformed project, scene, resource, ConfigFile, or text Variant; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure; trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); I/O failure |
-| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`) |
+| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
+| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`) |
 
 ## Diagnostics
 
@@ -283,8 +308,8 @@ line applies. Stable codes in Stage 1:
 
 - `cli.missing_command`, `cli.unknown_command`, `cli.unknown_option`, `cli.missing_value`,
   `cli.missing_path`, `cli.missing_scenario`, `cli.unexpected_argument`,
-  `cli.invalid_value`, `cli.trace_invalid`, `cli.capture_invalid`, `cli.display_unsupported`,
-  `cli.scene_invalid`, `cli.scene_unsupported`
+  `cli.invalid_value`, `cli.trace_invalid`, `cli.capture_invalid`, `cli.movie_invalid`,
+  `cli.movie_unsupported`, `cli.display_unsupported`, `cli.scene_invalid`, `cli.scene_unsupported`
 - `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
   `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
   `project.setting_unsupported`
@@ -311,7 +336,7 @@ line applies. Stable codes in Stage 1:
   `scenario.tree_invalid`, `scenario.internal`
 - `capture.name_invalid`, `capture.name_duplicate`, `capture.target_unsupported`,
   `capture.target_invalid`, `capture.path_invalid`, `capture.render_failed`,
-  `capture.encode_failed`, `capture.write_failed`
+  `capture.encode_failed`, `capture.write_failed` (shared by scenario capture sidecars and CLI movie output)
 - `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
   `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
@@ -1115,6 +1140,16 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `audio-bus-fallback.json` routing cases, plus the runtime-generated `audio-bus-diagnostics.json`
   for unsupported layout effects and unknown bus properties. All audio capture sidecars use
   exact policies; repeated runs produce byte-identical traces and WAV sidecars.
+- `fixtures/movie` covers the PNG+WAV movie workflow against the pinned oracle:
+  `movie-capture.json` loads a `Sprite2D` plus autoplaying embedded `AudioStreamWAV` scene,
+  advances two fixed frames, and captures both root-viewport frames and cumulative stereo audio.
+  The golden `captures` sidecars (`frame-0.png`, `frame-1.png`, `audio-0.wav`, `audio-1.wav`) are
+  oracle-derived through Godot's PNG+WAV movie profile and covered by the provenance manifest.
+  Offline `blood test` also runs `run --headless --write-movie` twice on this fixture, checks
+  numbered frame naming/count, WAV sample count and stereo rate/budget, byte-identical repeated
+  output, and compares the CLI movie frames and WAV against the oracle-derived golden sidecars;
+  `--verify-release` repeats the CLI movie parity probe through the release binary and checks
+  `cli.movie_unsupported`/`cli.movie_invalid` statuses.
 - `fixtures/node2d` covers `Node2D`/`CanvasItem` state without drawing; the scenario
   `node2d-state.json` exercises nested transforms, global transform extraction/setters,
   `translate`/`global_translate`/`rotate`/`apply_scale`/`move_local_x`/`move_local_y`,
@@ -1184,7 +1219,7 @@ trace, and capture paths, then requires the oracle version to match the golden, 
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-  `ok <case>` line per case and a summary such as `verified 65 conformance cases against oracle
+  `ok <case>` line per case and a summary such as `verified 66 conformance cases against oracle
   4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
@@ -1207,8 +1242,8 @@ require `.Process`; release verification is the offline `--verify-release` comma
   `deterministic-runs`, `canvasitem-composition`, `canvasitem-clipping`,
   `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `camera2d-framing`,
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-streams`, `audio-capture`,
-  `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`, and the earlier
-  surface flags). Supported classes include `Object`, `RefCounted`, `Resource`, `Gradient`,
+  `audio-import`, `audio-determinism`, `audio-buses`, `audio-live-output`, `write-movie`,
+  `capture-output-safety`, and the earlier surface flags). Supported classes include `Object`, `RefCounted`, `Resource`, `Gradient`,
   `PackedScene`, `ConfigFile`, `WeakRef`, `Node`, `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`,
   `CanvasLayer`, `Timer`, `MainLoop`, `SceneTree`, `Viewport`, `Window`, `DisplayServer`,
   `AudioServer`, `AudioBusLayout`,

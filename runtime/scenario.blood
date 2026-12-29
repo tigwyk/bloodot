@@ -3394,18 +3394,6 @@ priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
     state.last_audio_block = out
 }
 
-priv fn rollback_captures(written: [str]) needs { std.sys.Fs, std.sys.Stdio } {
-    for path in written {
-        try {
-            std.sys.Fs.remove(path)?
-        } catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln(
-                "bloodot: warning: could not remove partially written capture sidecar '$path'",
-            ),
-        }
-    }
-}
-
 priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
     let .Some(capture_dir) = state.capture_dir else {
         return
@@ -3413,42 +3401,15 @@ priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sy
     if state.captures.len() == 0u64 {
         return
     }
-    try {
-        std.sys.Fs.make_dir_all(capture_dir)?
-    } catch {
-        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
-            "capture.write_failed",
-            "could not create capture directory '$capture_dir'",
-            .Project,
-        ),
-    }
-    let written: Vec<str> = Vec.new()
+    ensure_output_dir(capture_dir, "capture directory")?
+    let files: Vec<OutputFile> = Vec.new()
     for capture in state.captures {
-        let path: str = join_path(capture_dir, "${capture.name}.${capture.extension}")
-        if project_path_write_forbidden(state.project_path, path) {
-            rollback_captures(written.view_of())
-            fail bloodot.core.Fault.new(
-                "capture.path_invalid",
-                "capture path '$path' must be outside the project directory",
-                .Project,
-            )
-        }
-        let write_failed: bool = try {
-            std.sys.Fs.write_atomic(path, capture.bytes.view_of())?
-            false
-        } catch {
-            std.sys.IoError { .. } => true,
-        }
-        if write_failed {
-            rollback_captures(written.view_of())
-            fail bloodot.core.Fault.new(
-                "capture.write_failed",
-                "could not write capture sidecar '$path'",
-                .Project,
-            )
-        }
-        written.push(path)
+        files.push(OutputFile {
+            path: join_path(capture_dir, "${capture.name}.${capture.extension}"),
+            bytes: capture.bytes.clone(),
+        })
     }
+    write_output_files(state.project_path, files, "capture", "capture sidecar")?
 }
 
 priv fn exec_load_scene(scene: str, mut state: Execution) needs { std.sys.Fs } fails { bloodot.core.Fault } {
@@ -10266,11 +10227,48 @@ priv fn run_scenario(
     state.trace
 }
 
+priv fn stage_movie_frame(
+    base_path: str,
+    index: u64,
+    frame: view bloodot.presentation.Frame,
+    mut files: Vec<OutputFile>,
+) fails { bloodot.core.Fault } {
+    let png: Vec<u8> = try {
+        bloodot.presentation.encode_png(frame)?
+    } catch {
+        _ => fail bloodot.core.Fault.new(
+            "capture.encode_failed",
+            "could not encode the root viewport frame as PNG for movie output",
+            .Project,
+        ),
+    }
+    files.push(OutputFile {
+        path: movie_frame_path(base_path, index),
+        bytes: png,
+    })
+}
+
+priv fn write_movie_outputs(
+    project_path: str,
+    base_path: str,
+    mut files: Vec<OutputFile>,
+    audio: view bloodot.presentation.AudioBuffer,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
+    files.push(OutputFile {
+        path: movie_wav_path(base_path),
+        bytes: bloodot.presentation.encode_capture_wav(audio),
+    })
+    ensure_output_dir(movie_parent_dir(base_path), "movie output directory")?
+    write_output_files(project_path, files, "movie output", "movie output")?
+}
+
 /// Runs an already validated project scene for `quit_after` frames through the deterministic
 /// lifecycle, signal, deferred-call, and timer engine without scenario steps. Headless runs
 /// advance all frames directly; windowed runs open the main window through `WindowHost`, present
 /// the canonical root-viewport frame for every frame, apply host resize events to the root
-/// viewport, and stop cleanly on close/quit requests.
+/// viewport, and stop cleanly on close/quit requests. When `movie_base` is present, each executed
+/// frame is staged as `<base><8-digit-frame>.png` plus a matching `<base>.wav` root-viewport
+/// audio track and published atomically after the run succeeds.
 pub fn run_project_scene_trace(
     project_path: str,
     move settings: bloodot.formats.ProjectSettings,
@@ -10285,7 +10283,8 @@ pub fn run_project_scene_trace(
     windowed: bool,
     audio_driver: str,
     overrides: bloodot.presentation.WindowOverrides,
-) -> str needs { std.sys.Fs, WindowHost, AudioSink } fails { bloodot.core.Fault } {
+    movie_base: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Stdio, WindowHost, AudioSink } fails { bloodot.core.Fault } {
     let trace: str = ""
     if windowed {
         trace.push(run_started_windowed())
@@ -10387,9 +10386,26 @@ pub fn run_project_scene_trace(
     }
     defer AudioSink.close()
     load_default_audio_bus_layout(mut state)?
+    let movie_files: Vec<OutputFile> = Vec.new()
     if !windowed {
         install_scene_node(move loaded_node, mut state)?
-        exec_advance_frames(quit_after, mut state)?
+        match movie_base {
+            .Some(base) => {
+                let i: u64 = 0u64
+                while i < quit_after {
+                    advance_one_frame(mut state)?
+                    stage_movie_frame(base, i, state.viewport_frame, mut movie_files)?
+                    i += 1u64
+                }
+                write_movie_outputs(
+                    project_path,
+                    base,
+                    mut movie_files,
+                    state.audio_capture,
+                )?
+            },
+            .None => exec_advance_frames(quit_after, mut state)?,
+        }
         state.trace.push(run_finished(state.frames))
         state.trace.push("\n")
         return state.trace
@@ -10430,6 +10446,17 @@ pub fn run_project_scene_trace(
             break
         }
         exec_advance_frames(1u64, mut state)?
+        match movie_base {
+            .Some(base) => {
+                stage_movie_frame(
+                    base,
+                    state.frames - 1u64,
+                    state.viewport_frame,
+                    mut movie_files,
+                )?
+            },
+            .None => (),
+        }
         if state.audio_sink_enabled {
             let _ = AudioSink.submit(state.last_audio_block.clone())
         }
@@ -10440,6 +10467,15 @@ pub fn run_project_scene_trace(
                 .Project,
             )
         }
+    }
+    match movie_base {
+        .Some(base) => write_movie_outputs(
+            project_path,
+            base,
+            mut movie_files,
+            state.audio_capture,
+        )?,
+        .None => (),
     }
     state.trace.push(run_finished(state.frames))
     state.trace.push("\n")
@@ -10472,21 +10508,7 @@ priv fn sync_window_session_to_host(session: view bloodot.presentation.WindowSes
 }
 
 priv fn validate_capture_dir(path: str, project_path: str) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
-    if path.contains("://") {
-        fail bloodot.core.Fault.new(
-            "cli.capture_invalid",
-            "--capture-dir path must be a filesystem path outside the project",
-            .Cli,
-        )
-    }
-    if project_path_write_forbidden(project_path, path) {
-        fail bloodot.core.Fault.new(
-            "cli.capture_invalid",
-            "--capture-dir path must not be the project directory or inside it",
-            .Cli,
-        )
-    }
-    path.clone()
+    validate_output_path(path, project_path, .CaptureDir)?
 }
 
 priv fn run_scenario_command(
