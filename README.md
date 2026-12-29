@@ -1425,9 +1425,28 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   class count. `core/classdb_generated.blood` embeds the same descriptors and provenance
   constants; `bloodot-conformance --generate-classdb` regenerates it deterministically from the
   API dump and refreshes `metadata/provenance_manifest.json` when using the default paths.
+- `metadata/godot_extension_api.json` is the checked-in built-in value/utility baseline derived
+  offline from the pinned Godot source documentation (`doc/classes/@GlobalScope.xml`,
+  `modules/gdscript/doc_classes/@GDScript.xml`, `core/variant/variant_utility.cpp`, and the
+  built-in class XML files) because the pinned template-debug binary has no editor-only
+  `--dump-extension-api`. It records the pinned commit/version, license, per-source-file SHA-256
+  hashes, source digest, 38 built-in classes, 130 utility functions, 15 global constants, and 22
+  global enums. `metadata/godot_extension_api_provenance.json` records the generator and
+  provenance, `core/extension_api_generated.blood` embeds the same descriptors and provenance
+  constants, and `bloodot-conformance --generate-extension-api` regenerates both deterministically
+  from the metadata. Stage 3 scripting implements constructors, members, methods, operators,
+  constants/enums, typed containers, packed arrays, and global utilities for the supported
+  built-in value types (`bool`, `int`, `float`, `String`, `StringName`, `NodePath`, vectors,
+  `Rect2`, `Transform2D`, `Color`, `Array`, `Dictionary`, and `Packed*Array`); metadata-known but
+  unimplemented built-ins and utilities fail with stable `.Unsupported` diagnostics
+  (`script.builtin_unsupported`, `script.utility_unsupported`) and analyzer errors, while unknown
+  names follow ordinary script diagnostics. `print` emits `script_output`; `printerr` and
+  `push_error` emit nonfatal `runtime` diagnostics (`script.printerr`, `script.push_error`) and
+  `push_warning` emits `script.push_warning` with warning severity. `_to_string` is consulted for
+  script objects in print, `str`, and string formatting.
 - `metadata/supported_surface.json` is the checked-in supported-surface manifest. It links each
   supported class and member to conformance or metadata evidence and records supported
-  built-ins (`Callable`, `Transform2D`), formats, and flags (`headless`, `timers`, `node2d-state`,
+  built-ins, supported global utilities, formats, and flags (`headless`, `timers`, `node2d-state`,
   `deterministic-runs`, `canvasitem-composition`, `canvasitem-clipping`,
   `canvasitem-texture-modes`, `canvasitem-pixel-snap`, `camera2d-framing`,
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-streams`, `audio-capture`,
