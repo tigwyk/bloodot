@@ -86,6 +86,51 @@ test "binary main scene runs through the project run path and binary bytes key t
     }
 }
 
+priv fn verify_captures_against_golden(
+    golden: std.json.Value,
+    capture_dir: str,
+) needs { std.sys.Fs } fails { std.sys.IoError, NotFound, HarnessFailure } {
+    let entries: Vec<std.json.Value> = golden_capture_entries(golden)?
+    if entries.len() == 0u64 {
+        return
+    }
+    let lines: Vec<str> = trace_lines(golden)?
+    let metas: Vec<CaptureMeta> = trace_frame_captures(lines)?
+    if metas.len() != entries.len() {
+        fail HarnessFailure {
+            message: "golden capture count ${entries.len()} differs from frame_captured trace event count ${metas.len()}",
+        }
+    }
+    for meta in metas {
+        let entry: std.json.Value = match find_capture_entry(entries, meta.name) {
+            .Some(found) => found,
+            .None => fail HarnessFailure {
+                message: "golden is missing capture entry for '${meta.name}'",
+            },
+        }
+        if !capture_meta_matches_entry(meta, entry)? {
+            fail HarnessFailure {
+                message: "golden capture metadata differs from frame_captured event for '${meta.name}'",
+            }
+        }
+        let golden_path: str = capture_str_field(entry, "file", "golden capture entry")?
+        let recorded_digest: str = capture_str_field(entry, "blake3", "golden capture entry")?
+        let recomputed_digest: str = blake3_hex(golden_path)?
+        if recomputed_digest != recorded_digest {
+            fail HarnessFailure {
+                message: "golden capture sidecar '${golden_path}' digest differs from golden entry",
+            }
+        }
+        let actual_path: str = std.path.join(capture_dir, "${meta.name}.png")
+        let outcome: (bool, str) = compare_capture_files(entry, actual_path, golden_path)?
+        if !outcome.0 {
+            fail HarnessFailure {
+                message: "capture comparison failed for '${meta.name}': ${outcome.1}",
+            }
+        }
+    }
+}
+
 test "walking skeleton golden matches Bloodot and carries verified provenance" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
         let cases: Vec<Case> = load_cases()?
@@ -141,6 +186,7 @@ test "walking skeleton golden matches Bloodot and carries verified provenance" {
             let recomputed_hashes: Vec<FixtureHash> = fixture_hashes(case.fixture)?
             assert golden_fixture_hashes_match(golden_files, recomputed_hashes)
 
+            let golden_captures: Vec<std.json.Value> = golden_capture_entries(golden)?
             let expected_lines: Vec<str> = trace_lines(golden)?
             assert expected_lines.len() > 0u64
             for line in expected_lines {
@@ -151,6 +197,9 @@ test "walking skeleton golden matches Bloodot and carries verified provenance" {
             std.sys.Stdio.Capture.clear_stderr()
             let cache_dir = std.r#test.TempDir.with_prefix("bloodot-cache")?
             defer std.r#test.TempDir.close_quiet(move cache_dir)
+            let capture_dir = std.r#test.TempDir.with_prefix("bloodot-captures")?
+            defer std.r#test.TempDir.close_quiet(move capture_dir)
+            let capture_path: str = std.r#test.TempDir.path(capture_dir)
             let args: Vec<str> = Vec.new()
             args.push("scenario")
             args.push("--headless")
@@ -160,6 +209,10 @@ test "walking skeleton golden matches Bloodot and carries verified provenance" {
             args.push(case.scenario.clone())
             args.push("--cache-dir")
             args.push(std.r#test.TempDir.path(cache_dir))
+            if golden_captures.len() > 0u64 {
+                args.push("--capture-dir")
+                args.push(capture_path.clone())
+            }
             match case.scene_override {
                 .Some(override_value) => {
                     let override_scene: str = override_value.clone()
@@ -172,6 +225,9 @@ test "walking skeleton golden matches Bloodot and carries verified provenance" {
             assert result.0 == 0u8
             assert result.2 == ""
             assert trace_matches(expected_lines, result.1)
+            if golden_captures.len() > 0u64 {
+                verify_captures_against_golden(golden, capture_path)?
+            }
             assert golden_fixture_hashes_match(golden_files, fixture_hashes(case.fixture)?)
         }
     }
@@ -241,6 +297,164 @@ test "lifecycle, processing, timer, and Node2D traces are deterministic across r
             assert first.1.len() > 0u64
             assert first.1 == second.1
         }
+    }
+}
+
+test "capture scenarios produce deterministic canonically encoded sidecars" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let cases: Vec<Case> = load_cases()?
+        let capture_cases: u64 = 0u64
+        for case in cases {
+            let golden_text: str = std.sys.Fs.read_text(case.golden)?
+            let golden: std.json.Value = std.json.Value.parse(golden_text)?
+            let entries: Vec<std.json.Value> = golden_capture_entries(golden)?
+            if entries.len() == 0u64 {
+                continue
+            }
+            capture_cases += 1u64
+            let before: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let cache_one = std.r#test.TempDir.with_prefix("bloodot-capture-cache")?
+            defer std.r#test.TempDir.close_quiet(move cache_one)
+            let sidecars_one = std.r#test.TempDir.with_prefix("bloodot-sidecars-one")?
+            defer std.r#test.TempDir.close_quiet(move sidecars_one)
+            let args_one: Vec<str> = Vec.new()
+            args_one.push("scenario")
+            args_one.push("--headless")
+            args_one.push("--path")
+            args_one.push(case.fixture.clone())
+            args_one.push("--scenario")
+            args_one.push(case.scenario.clone())
+            args_one.push("--cache-dir")
+            args_one.push(std.r#test.TempDir.path(cache_one))
+            args_one.push("--capture-dir")
+            args_one.push(std.r#test.TempDir.path(sidecars_one))
+            args_one.push("--fixed-fps")
+            args_one.push("60")
+            args_one.push("--seed")
+            args_one.push("7")
+            let first = run_case(args_one)?
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let cache_two = std.r#test.TempDir.with_prefix("bloodot-capture-cache")?
+            defer std.r#test.TempDir.close_quiet(move cache_two)
+            let sidecars_two = std.r#test.TempDir.with_prefix("bloodot-sidecars-two")?
+            defer std.r#test.TempDir.close_quiet(move sidecars_two)
+            let args_two: Vec<str> = Vec.new()
+            args_two.push("scenario")
+            args_two.push("--headless")
+            args_two.push("--path")
+            args_two.push(case.fixture.clone())
+            args_two.push("--scenario")
+            args_two.push(case.scenario.clone())
+            args_two.push("--cache-dir")
+            args_two.push(std.r#test.TempDir.path(cache_two))
+            args_two.push("--capture-dir")
+            args_two.push(std.r#test.TempDir.path(sidecars_two))
+            args_two.push("--fixed-fps")
+            args_two.push("60")
+            args_two.push("--seed")
+            args_two.push("7")
+            let second = run_case(args_two)?
+
+            assert first.0 == 0u8
+            assert second.0 == 0u8
+            assert first.2 == ""
+            assert second.2 == ""
+            assert first.1 == second.1
+            for entry in entries {
+                let name: str = capture_str_field(entry, "name", "golden capture entry")?
+                let first_bytes: Vec<u8> = std.sys.Fs.read(
+                    std.path.join(std.r#test.TempDir.path(sidecars_one), "${name}.png"),
+                )?
+                let second_bytes: Vec<u8> = std.sys.Fs.read(
+                    std.path.join(std.r#test.TempDir.path(sidecars_two), "${name}.png"),
+                )?
+                assert first_bytes == second_bytes
+            }
+            verify_captures_against_golden(
+                golden,
+                std.r#test.TempDir.path(sidecars_one),
+            )?
+            let after: Vec<FixtureHash> = fixture_hashes(case.fixture)?
+            assert fixture_hashes_equal(before, after)
+        }
+        assert capture_cases >= 2u64
+    }
+}
+
+test "offline capture comparison reports dimensions, channel deltas, mismatch ratio, and dirty rect" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("bloodot-compare")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let expected = bloodot.presentation.Frame.filled(2u32, 2u32, [10u8, 20u8, 30u8, 255u8])?
+        let actual = bloodot.presentation.Frame.filled(2u32, 2u32, [10u8, 20u8, 30u8, 255u8])?
+        actual.pixels[0u64] = 200u8
+        let expected_png: Vec<u8> = bloodot.presentation.encode_png(expected)?
+        let actual_png: Vec<u8> = bloodot.presentation.encode_png(actual)?
+        let golden_path: str = std.path.join(base, "golden.png")
+        let actual_path: str = std.path.join(base, "actual.png")
+        std.sys.Fs.write(golden_path, expected_png)?
+        std.sys.Fs.write(actual_path, actual_png)?
+
+        let exact_entry: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"exact\"}}",
+        )?
+        let exact = compare_capture_files(exact_entry, actual_path, golden_path)?
+        assert !exact.0
+        assert exact.1.contains("expected 2x2 actual 2x2")
+        assert exact.1.contains("max_channel_delta [190,0,0,0]")
+        assert exact.1.contains("mismatched 1/4 pixels (ratio 0.25")
+        assert exact.1.contains("dirty_rect (0,0,1x1)")
+
+        let tolerant_entry: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"tolerance\",\"max_channel_delta\":200,\"max_mismatch_ratio\":0.25}}",
+        )?
+        let tolerant = compare_capture_files(tolerant_entry, actual_path, golden_path)?
+        assert tolerant.0
+
+        let channel_strict_entry: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"tolerance\",\"max_channel_delta\":5,\"max_mismatch_ratio\":0.0}}",
+        )?
+        let channel_strict = compare_capture_files(
+            channel_strict_entry,
+            actual_path,
+            golden_path,
+        )?
+        assert !channel_strict.0
+        assert channel_strict.1.contains("mismatched 1/4 pixels (ratio 0.25")
+
+        let delta_tolerant_entry: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"tolerance\",\"max_channel_delta\":200,\"max_mismatch_ratio\":0.0}}",
+        )?
+        let delta_tolerant = compare_capture_files(
+            delta_tolerant_entry,
+            actual_path,
+            golden_path,
+        )?
+        assert delta_tolerant.0
+
+        let ratio_strict_entry: std.json.Value = std.json.Value.parse(
+            "{\"policy\":{\"mode\":\"tolerance\",\"max_channel_delta\":100,\"max_mismatch_ratio\":0.2}}",
+        )?
+        let ratio_strict = compare_capture_files(
+            ratio_strict_entry,
+            actual_path,
+            golden_path,
+        )?
+        assert !ratio_strict.0
+
+        let smaller = bloodot.presentation.Frame.filled(2u32, 3u32, [10u8, 20u8, 30u8, 255u8])?
+        let smaller_png: Vec<u8> = bloodot.presentation.encode_png(smaller)?
+        let smaller_path: str = std.path.join(base, "smaller.png")
+        std.sys.Fs.write(smaller_path, smaller_png)?
+        let dimension_diff = compare_capture_files(exact_entry, smaller_path, golden_path)?
+        assert !dimension_diff.0
+        assert dimension_diff.1.contains("expected 2x2 actual 2x3")
     }
 }
 
@@ -314,8 +528,16 @@ test "provenance manifest covers fixtures and derived reference data with matchi
                 assert items.len() > 0u64
                 let fixture_files: u64 = fixture_hashes("fixtures")?.len()
                 let cases: Vec<Case> = load_cases()?
+                let expected_captures: u64 = 0u64
+                for case in cases {
+                    let golden_text: str = std.sys.Fs.read_text(case.golden)?
+                    let golden: std.json.Value = std.json.Value.parse(golden_text)?
+                    expected_captures += golden_capture_entries(golden)?.len()
+                }
+                assert expected_captures > 0u64
                 let fixture_count: u64 = 0u64
                 let golden_count: u64 = 0u64
+                let capture_count: u64 = 0u64
                 let i: u64 = 0u64
                 while i < items.len() {
                     let entry = items.get(i)
@@ -347,6 +569,24 @@ test "provenance manifest covers fixtures and derived reference data with matchi
                                 if entry_path.starts_with("conformance/goldens/") {
                                     golden_count += 1u64
                                 }
+                            } else if value == "capture_sidecar" {
+                                assert origin == .Some("original") || origin == .Some("derived")
+                                assert entry_path.starts_with("conformance/captures/")
+                                assert entry.get("upstream_commit")?.as_str() == .Some(GODOT_REFERENCE_COMMIT)
+                                assert entry.get("upstream_version")?.as_str() == .Some(GODOT_REFERENCE_VERSION)
+                                match entry.get("profile")?.as_str() {
+                                    .Some(profile) => assert profile == CAPTURE_PROFILE_NAME,
+                                    .None => assert false,
+                                }
+                                match entry.get("generator")?.as_str() {
+                                    .Some(generator) => assert generator.len() > 0u64,
+                                    .None => assert false,
+                                }
+                                match entry.get("source")?.as_str() {
+                                    .Some(source) => assert source.len() > 0u64,
+                                    .None => assert false,
+                                }
+                                capture_count += 1u64
                             }
                         },
                         .None => assert false,
@@ -355,6 +595,7 @@ test "provenance manifest covers fixtures and derived reference data with matchi
                 }
                 assert fixture_count == fixture_files
                 assert golden_count == cases.len()
+                assert capture_count == expected_captures
             },
             .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => assert false,
         }

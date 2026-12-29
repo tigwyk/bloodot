@@ -22,6 +22,8 @@ var _watch_sinks: Array = []
 var _signal_counts: Dictionary = {}
 var _waiting_signal: String = ""
 var _wait_signal_initial: int = 0
+var _capture_dir: String = ""
+var _capture_names: Dictionary = {}
 
 
 class WatchSink extends RefCounted:
@@ -80,6 +82,7 @@ func _initialize() -> void:
 	var scenario_path := ""
 	_out_path = ""
 	_effective_main_scene = ""
+	_capture_dir = ""
 	var args := OS.get_cmdline_user_args()
 	var i := 0
 	while i < args.size():
@@ -92,6 +95,9 @@ func _initialize() -> void:
 			i += 2
 		elif arg == "--scene-override" and i + 1 < args.size():
 			_effective_main_scene = args[i + 1]
+			i += 2
+		elif arg == "--capture-dir" and i + 1 < args.size():
+			_capture_dir = args[i + 1]
 			i += 2
 		else:
 			i += 1
@@ -271,6 +277,8 @@ func _run_until_block() -> void:
 
 
 func _execute_step(step: Dictionary, action: String):
+	if action == "capture_frame":
+		return _step_capture_frame(step)
 	if action == "load_scene":
 		var scene = step.get("scene")
 		if typeof(scene) != TYPE_STRING or str(scene) == "":
@@ -3304,6 +3312,70 @@ func _register_project_uids() -> void:
 				ResourceUID.add_id(bin_uid, path)
 
 
+func _valid_capture_name(name: String) -> bool:
+	if name == "" or name == "." or name == "..":
+		return false
+	if name.begins_with(".") or name.ends_with("."):
+		return false
+	for i in range(name.length()):
+		var code := name.unicode_at(i)
+		var is_alpha := (code >= 65 and code <= 90) or (code >= 97 and code <= 122)
+		var is_digit := code >= 48 and code <= 57
+		if not (is_alpha or is_digit or code == 46 or code == 95 or code == 45):
+			return false
+	return true
+
+
+func _step_capture_frame(step: Dictionary):
+	var raw_name = step.get("name")
+	if typeof(raw_name) != TYPE_STRING or not _valid_capture_name(str(raw_name)):
+		return _err(
+			"capture.name_invalid",
+			"capture_frame requires a safe name containing only letters, digits, '.', '_' or '-'"
+		)
+	var name := str(raw_name)
+	var raw_target = step.get("target")
+	var target := "/root"
+	if raw_target != null:
+		if typeof(raw_target) != TYPE_STRING:
+			return _err("scenario.malformed", "capture_frame field 'target' must be a string")
+		var target_text := str(raw_target)
+		if target_text != "root" and target_text != "/root":
+			return _err("capture.target_unsupported", "capture target '" + target_text + "' is not supported")
+	if _capture_names.has(name):
+		return _err("capture.name_duplicate", "capture name '" + name + "' is already used")
+	_capture_names[name] = true
+	var width := int(ProjectSettings.get_setting("display/window/size/viewport_width", 1152))
+	var height := int(ProjectSettings.get_setting("display/window/size/viewport_height", 648))
+	if _capture_dir != "":
+		var root := get_root()
+		if root == null:
+			return _err("capture.render_failed", "root viewport is unavailable")
+		var texture := root.get_texture()
+		if texture == null:
+			return _err("capture.render_failed", "root viewport texture is unavailable")
+		var image := texture.get_image()
+		if image == null or image.is_empty():
+			return _err("capture.render_failed", "could not read root viewport image")
+		var dir_err := DirAccess.make_dir_recursive_absolute(_capture_dir)
+		if dir_err != OK:
+			return _err("capture.encode_failed", "could not create capture directory '" + _capture_dir + "'")
+		var sidecar_path := _capture_dir.path_join(name + ".png")
+		var save_err := image.save_png(sidecar_path)
+		if save_err != OK:
+			return _err("capture.encode_failed", "could not write capture sidecar '" + sidecar_path + "'")
+	_trace_lines.append(
+		'{"v":1,"event":"frame_captured","name":' + _js(name)
+		+ ',"frame":' + str(_frames)
+		+ ',"target":"/root"'
+		+ ',"width":' + str(width)
+		+ ',"height":' + str(height)
+		+ ',"format":"png"'
+		+ ',"pixel_format":"rgba8"}'
+	)
+	return null
+
+
 func _optional_string(value):
 	if value == null:
 		return null
@@ -3338,6 +3410,8 @@ func _exit_code_for(code: String) -> int:
 	if code.ends_with("_unsupported") or code == "resource.binary_compressed":
 		return 3
 	if code == "scenario.variable_missing" or code == "scenario.argument_invalid" or code == "scenario.malformed" or code == "scenario.action_unknown":
+		return 2
+	if code == "capture.name_invalid" or code == "capture.name_duplicate":
 		return 2
 	return 1
 
