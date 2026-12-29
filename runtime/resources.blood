@@ -37,12 +37,23 @@ priv struct LoadedDocument {
     handle: u64,
 }
 
+/// One imported source image observed during a top-level load.
+pub struct ImageImportReport {
+    pub path: str,
+    pub cache: str,
+    pub key: str,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Per-run resource cache, template registry, and UID index. Cache entries are non-owning and
 /// validated against the object store; templates are immutable parsed scene data.
 pub struct ResourceLoaderState {
     priv uid_index: Option<Vec<(str, str)>>,
     priv cache: Vec<(str, u64)>,
     priv templates: Vec<bloodot.scene.SceneTemplateEntry>,
+    priv cache_dir: Option<str>,
+    priv import_reports: Vec<ImageImportReport>,
 }
 
 pub fn ResourceLoaderState.new() -> ResourceLoaderState {
@@ -50,7 +61,22 @@ pub fn ResourceLoaderState.new() -> ResourceLoaderState {
         uid_index: .None,
         cache: Vec.new(),
         templates: Vec.new(),
+        cache_dir: .None,
+        import_reports: Vec.new(),
     }
+}
+
+pub fn ResourceLoaderState.new_with_cache(cache_dir: str) -> ResourceLoaderState {
+    let loader: ResourceLoaderState = ResourceLoaderState.new()
+    loader.cache_dir = .Some(cache_dir.clone())
+    loader
+}
+
+/// Takes and clears the import reports observed since the previous top-level load.
+pub fn ResourceLoaderState.take_import_reports(
+    mut loader: ResourceLoaderState,
+) -> Vec<ImageImportReport> {
+    std.mem.take<Vec<ImageImportReport>>(mut loader.import_reports)
 }
 
 priv fn find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
@@ -104,6 +130,40 @@ priv fn header_uid_from_text(text: str) -> Option<str> {
         return .None
     }
     .None
+}
+
+priv fn sidecar_uid_from_text(text: str) -> Option<str> {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let config: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    let parsed: bool = try {
+        config.parse(mut store, bloodot.core.GodotString.from_str(text))?
+        true
+    } catch {
+        bloodot.core.Fault { .. } => false,
+    }
+    if !parsed {
+        return .None
+    }
+    let value: bloodot.core.Variant = config.get_value(
+        bloodot.core.GodotString.from_str("remap"),
+        bloodot.core.GodotString.from_str("uid"),
+        bloodot.core.Variant.nil(),
+    )
+    match value {
+        .String { value: raw } => {
+            let text_uid: str = bloodot.core.GodotString.to_str_lossy(raw)
+            bloodot.formats.canonical_uid(text_uid)
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Array { .. }
+            | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. } => .None,
+    }
 }
 
 priv fn optional_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -209,6 +269,22 @@ priv fn ensure_uid_index(mut loader: ResourceLoaderState, project_path: str) nee
                         }
                     },
                     .None => (),
+                },
+                .None => (),
+            }
+        } else if rel.ends_with(".import") {
+            let full: str = join_path(project_path, rel)
+            match optional_read_text(full) {
+                .Some(content) => {
+                    match sidecar_uid_from_text(content) {
+                        .Some(uid) => {
+                            if !uid_in_index(index, uid) {
+                                let target: str = rel[..rel.len() - 7u64].clone()
+                                index.push((uid, "res://${target}"))
+                            }
+                        },
+                        .None => (),
+                    }
                 },
                 .None => (),
             }
@@ -724,6 +800,137 @@ priv fn build_scene_template(
     }
 }
 
+priv fn load_image_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if expected_type is .Some(expected) {
+        if !bloodot.scene.resource_class_inherits("CompressedTexture2D", expected) {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'CompressedTexture2D', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(cache_dir) = loader.cache_dir else {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "no import cache directory is available for '$res_path'",
+            .Project,
+        )
+    }
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
+            .Project,
+        ),
+    }
+    let extension: str = match bloodot.formats.image_source_extension(res_path) {
+        .Some(ext) => ext,
+        .None => fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource '$res_path' does not name a supported image source",
+            .Unsupported,
+        ),
+    }
+    let sidecar_path: str = "${full}.import"
+    let sidecar_exists: bool = try {
+        std.sys.Fs.exists(sidecar_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let options: bloodot.formats.ImageImportOptions = if sidecar_exists {
+        let sidecar_text: str = try {
+            std.sys.Fs.read_text(sidecar_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' could not be read",
+                .Project,
+            ),
+            std.Malformed { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' is not valid UTF-8",
+                .Project,
+            ),
+        }
+        bloodot.formats.parse_image_import_sidecar(sidecar_text)?
+    } else {
+        bloodot.formats.ImageImportOptions.default()
+    }
+    let imported: ImportedTexture = import_texture_source(
+        cache_dir,
+        res_path,
+        bytes,
+        extension,
+        options,
+    )?
+    let handle_opt: Option<u64> = bloodot.scene.resource_create(mut store, "CompressedTexture2D")
+    let .Some(handle) = handle_opt else {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type 'CompressedTexture2D' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    if expected_type is .Some(expected) {
+        if !bloodot.scene.resource_class_inherits("CompressedTexture2D", expected) {
+            let _ = store.object_discard(handle)
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'CompressedTexture2D', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    bloodot.scene.texture_set_state(
+        mut store,
+        handle,
+        imported.width.to_i64(),
+        imported.height.to_i64(),
+        bloodot.scene.IMAGE_FORMAT_RGBA8,
+        false,
+        move imported.pixels,
+    )
+    tx.entries.push(StagedEntry {
+        handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+    loader.import_reports.push(ImageImportReport {
+        path: res_path.clone(),
+        cache: imported.cache,
+        key: imported.key,
+        width: imported.width,
+        height: imported.height,
+    })
+    LoadedDocument { handle }
+}
+
 priv fn load_document(
     mut loader: ResourceLoaderState,
     mut store: bloodot.core.ValueStore,
@@ -756,6 +963,16 @@ priv fn load_document(
             },
             .None => (),
         }
+    }
+    if bloodot.formats.is_image_source_path(res_path) {
+        return load_image_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            mut tx,
+        )?
     }
     if resource_is_binary_path(res_path) {
         fail resource_binary_fault(res_path)
@@ -1037,6 +1254,7 @@ pub fn ResourceLoaderState.load_resource(
     res_path: str,
 ) -> u64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
     ensure_uid_index(mut loader, project_path)
+    loader.import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),
@@ -1086,6 +1304,7 @@ pub fn ResourceLoaderState.load_scene_node(
             .Unsupported,
         )
     }
+    loader.import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),

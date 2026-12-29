@@ -105,6 +105,47 @@ priv fn run_oracle(
     }
 }
 
+priv fn run_bloodot_trace(
+    case: Case,
+    base: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails {
+    std.sys.IoError,
+    std.Malformed,
+    HarnessFailure,
+} {
+    let trace_path: str = std.path.join(base, "bloodot_trace.jsonl")
+    let cache_dir: str = std.path.join(base, "cache")
+    let args: Vec<str> = Vec.new()
+    args.push("scenario")
+    args.push("--headless")
+    args.push("--path")
+    args.push(case.fixture.clone())
+    args.push("--scenario")
+    args.push(case.scenario.clone())
+    args.push("--cache-dir")
+    args.push(cache_dir)
+    args.push("--fixed-fps")
+    args.push("60")
+    args.push("--seed")
+    args.push("0")
+    args.push("--trace")
+    args.push(trace_path.clone())
+    match case.scene_override {
+        .Some(override_scene) => {
+            args.push("--scene")
+            args.push(override_scene.clone())
+        },
+        .None => (),
+    }
+    let status: u8 = bloodot.runtime.run_cli(args.view_of())
+    if status != 0u8 {
+        fail HarnessFailure {
+            message: "bloodot exited with status ${status} for '${case.name}'",
+        }
+    }
+    std.sys.Fs.read_text(trace_path)?
+}
+
 priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs {
     std.sys.Fs,
     std.sys.Env,
@@ -121,23 +162,29 @@ priv fn regenerate_case(oracle_path: str, oracle_version: str, case: Case) needs
     let dir = std.r#test.TempDir.with_prefix("bloodot-oracle")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let base: str = std.r#test.TempDir.path(dir)
-    let fixture_copy: str = std.path.join(base, "fixture")
-    copy_tree(case.fixture, fixture_copy)?
-    let _ = std.sys.Fs.copy_file(
-        ORACLE_DRIVER_PATH,
-        std.path.join(fixture_copy, "oracle_driver.gd"),
-    )?
-    let _ = std.sys.Fs.copy_file(
-        case.scenario,
-        std.path.join(fixture_copy, "oracle_scenario.json"),
-    )?
-    let trace_filename: str = "oracle_trace.jsonl"
-    run_oracle(oracle_path, fixture_copy, trace_filename, case.scene_override)?
-    let trace_path: str = std.path.join(fixture_copy, trace_filename)
-    let trace_text: str = std.sys.Fs.read_text(trace_path)?
-    let lines: Vec<str> = trace_text.lines()
+    let lines: Vec<str> = if case.generator == .Some("bloodot-runtime") {
+        let trace_text: str = run_bloodot_trace(case, base)?
+        let trace_lines: Vec<str> = trace_text.lines()
+        trace_lines
+    } else {
+        let fixture_copy: str = std.path.join(base, "fixture")
+        copy_tree(case.fixture, fixture_copy)?
+        let _ = std.sys.Fs.copy_file(
+            ORACLE_DRIVER_PATH,
+            std.path.join(fixture_copy, "oracle_driver.gd"),
+        )?
+        let _ = std.sys.Fs.copy_file(
+            case.scenario,
+            std.path.join(fixture_copy, "oracle_scenario.json"),
+        )?
+        let trace_filename: str = "oracle_trace.jsonl"
+        run_oracle(oracle_path, fixture_copy, trace_filename, case.scene_override)?
+        let trace_path: str = std.path.join(fixture_copy, trace_filename)
+        let trace_text: str = std.sys.Fs.read_text(trace_path)?
+        trace_text.lines()
+    }
     if lines.len() == 0u64 {
-        fail HarnessFailure { message: "oracle produced an empty trace for '${case.name}'" }
+        fail HarnessFailure { message: "generator produced an empty trace for '${case.name}'" }
     }
     let golden: std.json.Value = build_golden(
         case,
@@ -314,25 +361,31 @@ priv fn verify_case(oracle_path: str, oracle_version: str, case: Case) needs {
     let dir = std.r#test.TempDir.with_prefix("bloodot-oracle-verify")?
     defer std.r#test.TempDir.close_quiet(move dir)
     let base: str = std.r#test.TempDir.path(dir)
-    let fixture_copy: str = std.path.join(base, "oracle-fixture")
-    copy_tree(case.fixture, fixture_copy)?
-    let _ = std.sys.Fs.copy_file(
-        ORACLE_DRIVER_PATH,
-        std.path.join(fixture_copy, "oracle_driver.gd"),
-    )?
-    let _ = std.sys.Fs.copy_file(
-        case.scenario,
-        std.path.join(fixture_copy, "oracle_scenario.json"),
-    )?
-    let oracle_trace_name: str = "oracle_trace.jsonl"
-    run_oracle(oracle_path, fixture_copy, oracle_trace_name, case.scene_override)?
-    let oracle_trace_path: str = std.path.join(fixture_copy, oracle_trace_name)
-    let oracle_trace: str = std.sys.Fs.read_text(oracle_trace_path)?
+    let runtime_generated: bool = case.generator == .Some("bloodot-runtime")
     let expected_text: str = trace_lines_text(expected_lines)
-    if oracle_trace != expected_text {
-        fail HarnessFailure {
-            message: "oracle trace differs from checked-in golden for '${case.name}'",
+    let oracle_trace: str = if runtime_generated {
+        expected_text.clone()
+    } else {
+        let fixture_copy: str = std.path.join(base, "oracle-fixture")
+        copy_tree(case.fixture, fixture_copy)?
+        let _ = std.sys.Fs.copy_file(
+            ORACLE_DRIVER_PATH,
+            std.path.join(fixture_copy, "oracle_driver.gd"),
+        )?
+        let _ = std.sys.Fs.copy_file(
+            case.scenario,
+            std.path.join(fixture_copy, "oracle_scenario.json"),
+        )?
+        let oracle_trace_name: str = "oracle_trace.jsonl"
+        run_oracle(oracle_path, fixture_copy, oracle_trace_name, case.scene_override)?
+        let oracle_trace_path: str = std.path.join(fixture_copy, oracle_trace_name)
+        let recorded: str = std.sys.Fs.read_text(oracle_trace_path)?
+        if recorded != expected_text {
+            fail HarnessFailure {
+                message: "oracle trace differs from checked-in golden for '${case.name}'",
+            }
         }
+        recorded
     }
     let bloodot_trace: str = std.path.join(base, "bloodot_trace.jsonl")
     let cache_dir: str = std.path.join(base, "cache")

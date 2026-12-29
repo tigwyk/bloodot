@@ -1,0 +1,403 @@
+namespace bloodot.runtime
+
+priv fn import_write_bytes(
+    path: str,
+    move bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn import_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn import_rgba() -> Vec<u8> {
+    let pixels: Vec<u8> = Vec.new()
+    pixels.push(255u8)
+    pixels.push(0u8)
+    pixels.push(0u8)
+    pixels.push(0u8)
+    pixels.push(0u8)
+    pixels.push(255u8)
+    pixels.push(0u8)
+    pixels.push(255u8)
+    pixels.push(0u8)
+    pixels.push(0u8)
+    pixels.push(255u8)
+    pixels.push(255u8)
+    pixels.push(255u8)
+    pixels.push(255u8)
+    pixels.push(255u8)
+    pixels.push(255u8)
+    pixels
+}
+
+priv fn import_png_bytes() -> Vec<u8> fails { bloodot.core.Fault } {
+    let pixels: Vec<u8> = import_rgba()
+    bloodot.formats.encode_png_rgba(2u32, 2u32, move pixels)?
+}
+
+priv fn import_project_setup(sidecar: Option<str>) needs { std.sys.Fs } fails {
+    std.sys.IoError,
+    bloodot.core.Fault,
+} {
+    std.sys.Fs.make_dir_all("/project/.godot/imported")?
+    std.sys.Fs.write(
+        "/project/project.godot",
+        std.bytes.of_str("config_version=5\n\n[application]\n\nconfig/name=\"Images\"\nrun/main_scene=\"res://scene.tscn\"\n"),
+    )?
+    std.sys.Fs.write(
+        "/project/scene.tscn",
+        std.bytes.of_str("[gd_scene format=3]\n\n[ext_resource type=\"Texture2D\" path=\"res://icon.png\" id=\"1\"]\n\n[node name=\"Main\" type=\"Node\"]\nmetadata/tex = ExtResource(\"1\")\n"),
+    )?
+    std.sys.Fs.write(
+        "/project/bundle.tres",
+        std.bytes.of_str("[gd_resource type=\"Resource\" format=3]\n\n[ext_resource type=\"Texture2D\" path=\"res://icon.png\" id=\"1\"]\n\n[resource]\n\nmetadata/tex = ExtResource(\"1\")\n"),
+    )?
+    std.sys.Fs.write(
+        "/project/.godot/imported/icon.png-deadbeef.ctex",
+        std.bytes.of_str("godot-import-sentinel"),
+    )?
+    let png: Vec<u8> = import_png_bytes()?
+    import_write_bytes("/project/icon.png", move png)?
+    match sidecar {
+        .Some(text) => std.sys.Fs.write("/project/icon.png.import", std.bytes.of_str(text))?,
+        .None => (),
+    }
+}
+
+test "image import cache key is deterministic and option/content sensitive" {
+    let png: Vec<u8> = import_png_bytes()?
+    let defaults: bloodot.formats.ImageImportOptions = bloodot.formats.ImageImportOptions.default()
+    let first: str = image_import_cache_key(png, "png", defaults)
+    let second: str = image_import_cache_key(png, "png", defaults)
+    assert first == second
+    assert first.len() == 64u64
+    let no_fix: bloodot.formats.ImageImportOptions = bloodot.formats.ImageImportOptions {
+        fix_alpha_border: false,
+        premult_alpha: false,
+        mipmaps: false,
+    }
+    let different_options: str = image_import_cache_key(png, "png", no_fix)
+    assert different_options != first
+    let other_png: Vec<u8> = import_png_bytes()?
+    let other: str = image_import_cache_key(other_png, "png", defaults)
+    assert other == first
+    let changed: Vec<u8> = png.clone()
+    changed[0u64] = 0u8
+    let changed_key: str = image_import_cache_key(changed, "png", defaults)
+    assert changed_key != first
+}
+
+test "import_texture_source caches, hits, rebuilds corrupt and version-mismatched entries" {
+    provide { std.sys.MemFs } {
+        let png: Vec<u8> = import_png_bytes()?
+        let defaults: bloodot.formats.ImageImportOptions = bloodot.formats.ImageImportOptions.default()
+        let first: ImportedTexture = import_texture_source("/cache", "res://icon.png", png, "png", defaults)?
+        assert first.cache == "rebuilt"
+        assert first.width == 2u32 && first.height == 2u32
+        assert first.pixels.len() == 16u64
+        assert first.pixels[0u64] == 0u8 && first.pixels[1u64] == 255u8 && first.pixels[2u64] == 0u8
+        assert first.pixels[3u64] == 0u8
+        let entry: str = import_cache_path("/cache", first.key)
+        assert entry == "/cache/v1/0.1.0/import-image-${first.key}.bin"
+        assert std.sys.Fs.exists(entry)?
+
+        let second: ImportedTexture = import_texture_source("/cache", "res://icon.png", png, "png", defaults)?
+        assert second.cache == "hit"
+        assert second.pixels == first.pixels
+
+        import_write_bytes(entry, std.bytes.of_str("corrupt"))?
+        let rebuilt: ImportedTexture = import_texture_source("/cache", "res://icon.png", png, "png", defaults)?
+        assert rebuilt.cache == "rebuilt"
+        assert rebuilt.pixels == first.pixels
+
+        let valid: Vec<u8> = std.sys.Fs.read(entry)?
+        let truncated: Vec<u8> = Vec.new()
+        for i in 0..valid.len() - 8u64 { truncated.push(valid[i]) }
+        import_write_bytes(entry, move truncated)?
+        let rebuilt_truncated: ImportedTexture = import_texture_source("/cache", "res://icon.png", png, "png", defaults)?
+        assert rebuilt_truncated.cache == "rebuilt"
+
+        let valid_again: Vec<u8> = std.sys.Fs.read(entry)?
+        let mismatch: Vec<u8> = valid_again.clone()
+        mismatch[4u64] = 2u8
+        import_write_bytes(entry, move mismatch)?
+        let rebuilt_version: ImportedTexture = import_texture_source("/cache", "res://icon.png", png, "png", defaults)?
+        assert rebuilt_version.cache == "rebuilt"
+        assert rebuilt_version.pixels == first.pixels
+    }
+}
+
+test "import cache directories are isolated and options change output" {
+    provide { std.sys.MemFs } {
+        let png: Vec<u8> = import_png_bytes()?
+        let defaults: bloodot.formats.ImageImportOptions = bloodot.formats.ImageImportOptions.default()
+        let no_fix: bloodot.formats.ImageImportOptions = bloodot.formats.ImageImportOptions {
+            fix_alpha_border: false,
+            premult_alpha: false,
+            mipmaps: false,
+        }
+        let a: ImportedTexture = import_texture_source("/cache-a", "res://icon.png", png, "png", defaults)?
+        let b: ImportedTexture = import_texture_source("/cache-b", "res://icon.png", png, "png", defaults)?
+        assert a.cache == "rebuilt" && b.cache == "rebuilt"
+        assert a.key == b.key
+        assert std.sys.Fs.exists(import_cache_path("/cache-a", a.key))?
+        assert std.sys.Fs.exists(import_cache_path("/cache-b", b.key))?
+        let a2: ImportedTexture = import_texture_source("/cache-a", "res://icon.png", png, "png", defaults)?
+        assert a2.cache == "hit"
+        let unfixed: ImportedTexture = import_texture_source("/cache-a", "res://icon.png", png, "png", no_fix)?
+        assert unfixed.cache == "rebuilt"
+        assert unfixed.key != a.key
+        assert unfixed.pixels[0u64] == 255u8
+        assert unfixed.pixels[1u64] == 0u8
+        assert unfixed.pixels[2u64] == 0u8
+        assert unfixed.pixels[3u64] == 0u8
+    }
+}
+
+priv fn import_push_u32_be(mut out: Vec<u8>, value: u32) {
+    out.push(((value >> 24u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push((value & 255u32).to_u8())
+}
+
+priv fn import_oversized_png_header() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(137u8)
+    out.push(80u8)
+    out.push(78u8)
+    out.push(71u8)
+    out.push(13u8)
+    out.push(10u8)
+    out.push(26u8)
+    out.push(10u8)
+    import_push_u32_be(mut out, 13u32)
+    out.push(73u8)
+    out.push(72u8)
+    out.push(68u8)
+    out.push(82u8)
+    import_push_u32_be(mut out, 10000u32)
+    import_push_u32_be(mut out, 10000u32)
+    out.push(8u8)
+    out.push(6u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    let crc: u32 = std.hash.crc32(out[12u64..29u64])
+    import_push_u32_be(mut out, crc)
+    out
+}
+
+priv fn import_animated_webp() -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..4u64 { out.push("RIFF".byte(i)) }
+    out.push(22u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    for i in 0..4u64 { out.push("WEBP".byte(i)) }
+    for i in 0..4u64 { out.push("VP8X".byte(i)) }
+    out.push(10u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(2u8)
+    for i in 0..9u8 { out.push(0u8) }
+    out
+}
+
+test "import failures expose stable diagnostics and no cache artifact" {
+    provide { std.sys.MemFs } {
+        let png: Vec<u8> = import_png_bytes()?
+        let defaults: bloodot.formats.ImageImportOptions = bloodot.formats.ImageImportOptions.default()
+        let key: str = image_import_cache_key(png, "png", defaults)
+        let entry: str = import_cache_path("/cache", key)
+        let truncated: Vec<u8> = Vec.new()
+        for i in 0..png.len() - 8u64 { truncated.push(png[i]) }
+        let truncated_code: str = try {
+            let _ = import_texture_source("/cache", "res://bad.png", truncated, "png", defaults)?
+            "none"
+        } catch {
+            bloodot.core.Fault { code, .. } => code,
+        }
+        assert truncated_code == "image.malformed"
+        assert !std.sys.Fs.exists(entry)?
+
+        let gif: Vec<u8> = std.bytes.of_str("GIF89a\x01\x00\x01\x00")
+        let gif_code: str = try {
+            let _ = import_texture_source("/cache", "res://anim.gif", gif, "png", defaults)?
+            "none"
+        } catch {
+            bloodot.core.Fault { code, .. } => code,
+        }
+        assert gif_code == "image.unsupported"
+
+        let webp: Vec<u8> = import_animated_webp()
+        let webp_code: str = try {
+            let _ = import_texture_source("/cache", "res://anim.webp", webp, "webp", defaults)?
+            "none"
+        } catch {
+            bloodot.core.Fault { code, .. } => code,
+        }
+        assert webp_code == "image.animated"
+
+        let oversized: Vec<u8> = import_oversized_png_header()
+        let oversized_code: str = try {
+            let _ = import_texture_source("/cache", "res://huge.png", oversized, "png", defaults)?
+            "none"
+        } catch {
+            bloodot.core.Fault { code, .. } => code,
+        }
+        assert oversized_code == "image.limit_exceeded"
+    }
+}
+
+test "resource loader imports source images with sidecars and reports cache state" {
+    provide { std.sys.MemFs } {
+        let sidecar: str = "[remap]\nimporter=\"texture\"\ntype=\"CompressedTexture2D\"\nuid=\"uid://bloodoticon\"\n[params]\ncompress/mode=0\nmipmaps/generate=false\nprocess/fix_alpha_border=false\nprocess/premult_alpha=false\nprocess/size_limit=0\n"
+        import_project_setup(.Some(sidecar))?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let handle: u64 = loader.load_resource(mut store, "/project", "res://icon.png")?
+        assert store.object_class_name(handle) == .Some("CompressedTexture2D")
+        assert bloodot.scene.texture_width(store, handle) == 2i64
+        assert bloodot.scene.texture_height(store, handle) == 2i64
+        assert bloodot.scene.texture_format(store, handle) == 5i64
+        assert bloodot.scene.texture_has_alpha(store, handle, "CompressedTexture2D")
+        assert bloodot.scene.resource_path_text(store, handle) == "res://icon.png"
+        let pixels: Vec<u8> = bloodot.scene.texture_data(store, handle)
+        assert pixels[0u64] == 255u8 && pixels[1u64] == 0u8 && pixels[2u64] == 0u8
+        assert pixels[3u64] == 0u8
+        let reports: Vec<ImageImportReport> = loader.take_import_reports()
+        assert reports.len() == 1u64
+        assert reports[0u64].path == "res://icon.png"
+        assert reports[0u64].cache == "rebuilt"
+        assert reports[0u64].width == 2u32
+        assert reports[0u64].height == 2u32
+        assert reports[0u64].key.len() == 64u64
+        assert std.sys.Fs.exists(import_cache_path("/cache", reports[0u64].key.clone()))?
+        let same: u64 = loader.load_resource(mut store, "/project", "res://icon.png")?
+        assert same == handle
+        assert loader.take_import_reports().len() == 0u64
+        assert std.sys.Fs.read_text("/project/.godot/imported/icon.png-deadbeef.ctex")? == "godot-import-sentinel"
+        assert !std.sys.Fs.exists("/project/.godot/imported/icon.png-other.ctex")?
+
+        let loader2: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let again: u64 = loader2.load_resource(mut store, "/project", "res://icon.png")?
+        assert again != handle
+        let hit_reports: Vec<ImageImportReport> = loader2.take_import_reports()
+        assert hit_reports.len() == 1u64
+        assert hit_reports[0u64].cache == "hit"
+
+        let loader3: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let bundle: u64 = loader3.load_resource(mut store, "/project", "res://bundle.tres")?
+        assert store.object_class_name(bundle) == .Some("Resource")
+        let bundle_reports: Vec<ImageImportReport> = loader3.take_import_reports()
+        assert bundle_reports.len() == 1u64
+        assert bundle_reports[0u64].path == "res://icon.png"
+        assert bundle_reports[0u64].cache == "hit"
+        let meta_value: Option<bloodot.core.Variant> = bloodot.scene.resource_get_property(
+            mut store,
+            bundle,
+            "metadata/tex",
+        )
+        match meta_value {
+            .Some(.Object { id }) => {
+                assert store.object_class_name(id) == .Some("CompressedTexture2D")
+                assert bloodot.scene.texture_width(store, id) == 2i64
+                let _ = again
+            },
+            _ => assert false,
+        }
+        let loader4: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let scene: bloodot.scene.Node = loader4.load_scene_node(mut store, "/project", "res://scene.tscn")?
+        assert scene.name == "Main"
+        let scene_reports: Vec<ImageImportReport> = loader4.take_import_reports()
+        assert scene_reports.len() == 1u64
+        assert scene_reports[0u64].cache == "hit"
+    }
+}
+
+test "resource loader rejects bad sidecars and bad sources without partial state" {
+    provide { std.sys.MemFs } {
+        let bad_option: str = "[params]\ncompress/mode=2\n"
+        import_project_setup(.Some(bad_option))?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let option_code: str = try {
+            let _ = loader.load_resource(mut store, "/project", "res://icon.png")?
+            "none"
+        } catch {
+            bloodot.core.Fault { code, .. } => code,
+        }
+        assert option_code == "import.option_unsupported"
+        assert loader.take_import_reports().len() == 0u64
+        assert !std.sys.Fs.exists("/cache/v1/0.1.0")?
+        std.sys.Fs.write("/project/icon.png.import", std.bytes.of_str("[params\nbroken"))?
+        let malformed_code: str = try {
+            let _ = loader.load_resource(mut store, "/project", "res://icon.png")?
+            "none"
+        } catch {
+            bloodot.core.Fault { code, .. } => code,
+        }
+        assert malformed_code == "import.sidecar_malformed"
+        std.sys.Fs.write(
+            "/project/icon.png.import",
+            std.bytes.of_str("[params]\nprocess/fix_alpha_border=true\n"),
+        )?
+        let png: Vec<u8> = import_png_bytes()?
+        let truncated: Vec<u8> = Vec.new()
+        for i in 0..png.len() - 8u64 { truncated.push(png[i]) }
+        import_write_bytes("/project/icon.png", move truncated)?
+        let broken_code: str = try {
+            let _ = loader.load_resource(mut store, "/project", "res://icon.png")?
+            "none"
+        } catch {
+            bloodot.core.Fault { code, .. } => code,
+        }
+        assert broken_code == "image.malformed"
+        assert loader.take_import_reports().len() == 0u64
+        assert !std.sys.Fs.exists("/cache/v1/0.1.0")?
+    }
+}
+
+test "imported texture identity, lifetime invalidation, and reload through cache" {
+    provide { std.sys.MemFs } {
+        import_project_setup(.None)?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let first: u64 = loader.load_resource(mut store, "/project", "res://icon.png")?
+        let weak: u64 = store.object_new_weakref(first)
+        assert store.object_release(first)
+        assert !store.object_is_valid(first)
+        assert store.object_weak_get_ref(weak) is .Null
+        let reloaded: u64 = loader.load_resource(mut store, "/project", "res://icon.png")?
+        assert reloaded != first
+        let reports: Vec<ImageImportReport> = loader.take_import_reports()
+        assert reports.len() == 1u64
+        assert reports[0u64].cache == "hit"
+        assert bloodot.scene.texture_width(store, reloaded) == 2i64
+    }
+}
+
+test "resource loader rebuilds corrupt cached image entries" {
+    provide { std.sys.MemFs } {
+        import_project_setup(.None)?
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let loader: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let first: u64 = loader.load_resource(mut store, "/project", "res://icon.png")?
+        let first_reports: Vec<ImageImportReport> = loader.take_import_reports()
+        assert first_reports.len() == 1u64
+        let entry: str = import_cache_path("/cache", first_reports[0u64].key.clone())
+        import_write_bytes(entry, std.bytes.of_str("corrupt"))?
+        let loader2: ResourceLoaderState = ResourceLoaderState.new_with_cache("/cache")
+        let rebuilt: u64 = loader2.load_resource(mut store, "/project", "res://icon.png")?
+        assert rebuilt != first
+        let rebuilt_reports: Vec<ImageImportReport> = loader2.take_import_reports()
+        assert rebuilt_reports.len() == 1u64
+        assert rebuilt_reports[0u64].cache == "rebuilt"
+        assert bloodot.scene.texture_width(store, rebuilt) == 2i64
+    }
+}
