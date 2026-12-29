@@ -66,6 +66,10 @@ pub const OP_CALL_STATIC: u8 = 61u8;
 pub const OP_NEW_OBJECT: u8 = 62u8;
 pub const OP_LOAD_FIELD_RAW: u8 = 63u8;
 pub const OP_STORE_FIELD_RAW: u8 = 64u8;
+pub const OP_LOAD_BUILTIN_CONST: u8 = 65u8;
+pub const OP_LOAD_GLOBAL_CONST: u8 = 66u8;
+pub const OP_CALL_BUILTIN_STATIC: u8 = 67u8;
+pub const OP_SET_MEMBER_VALUE: u8 = 68u8;
 
 /// One compiled VM instruction with its source position.
 pub struct Instr {
@@ -462,6 +466,89 @@ priv fn target_type_lookup(
     }
 }
 
+priv fn analysis_value_name_known(analysis: view Analysis, name: str) -> bool {
+    if named_const_lookup(analysis, name.clone()) is .Some(_) {
+        return true
+    }
+    for item in analysis.field_types {
+        if item.name == name {
+            return true
+        }
+    }
+    for item in analysis.static_types {
+        if item.name == name {
+            return true
+        }
+    }
+    for item in analysis.static_vars {
+        if item.name == name {
+            return true
+        }
+    }
+    for item in analysis.enums {
+        if item.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn builtin_static_receiver(
+    analysis: view Analysis,
+    locals: view Vec<str>,
+    object: view Expr,
+) -> Option<str> {
+    match object {
+        .Ident { name, .. } => {
+            if locals_index(locals, name.clone()) is .Some(_) {
+                return .None
+            }
+            if analysis_value_name_known(analysis, name.clone()) {
+                return .None
+            }
+            if bloodot.core.extension_api_builtin_exists(name.clone())
+                || bloodot.core.extension_api_global_enum(name.clone()) is .Some(_)
+            {
+                return .Some(name.clone())
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn builtin_local_member_slot(
+    analysis: view Analysis,
+    locals: view Vec<str>,
+    function: str,
+    object: view Expr,
+    property: str,
+) -> Option<u64> {
+    match object {
+        .Ident { name, .. } => {
+            let .Some(slot) = locals_index(locals, name.clone()) else {
+                return .None
+            }
+            let .Some(type_name) = local_type_lookup(analysis, function, name.clone()) else {
+                return .None
+            }
+            let base: str = type_annotation_base(type_name)
+            let mutable: bool = base == "Vector2" || base == "Vector2i"
+                || base == "Vector3" || base == "Vector3i" || base == "Vector4"
+                || base == "Vector4i" || base == "Color" || base == "Rect2"
+                || base == "Transform2D"
+            if !mutable {
+                return .None
+            }
+            if !bloodot.core.extension_api_builtin_has_member(base, property.clone()) {
+                return .None
+            }
+            .Some(slot)
+        },
+        _ => .None,
+    }
+}
+
 priv fn emit_convert_assign(mut e: Emitter, type_name: Option<str>, span: Span) {
     match type_name {
         .Some(text) => if text.len() > 0u64 {
@@ -771,6 +858,8 @@ priv fn compile_expr(
                     ),
                     .None => if raw_property_name(function) == name {
                         emit(mut e, OP_LOAD_FIELD_RAW, span, 0, 0.0, false, name)
+                    } else if bloodot.core.extension_api_find_global_constant(name.clone()) is .Some(_) {
+                        emit(mut e, OP_LOAD_GLOBAL_CONST, span, 0, 0.0, false, name)
                     } else {
                         emit(mut e, OP_LOAD_NAME, span, 0, 0.0, false, name)
                     },
@@ -869,6 +958,28 @@ priv fn compile_expr(
                             )
                         },
                         _ => {
+                            match builtin_static_receiver(analysis, locals, object.view()) {
+                                .Some(class_name) => {
+                                    for arg in args {
+                                        compile_expr(
+                                            mut e,
+                                            arg,
+                                            mut locals,
+                                            analysis,
+                                            path,
+                                            function,
+                                        )?
+                                    }
+                                    emit_aux(
+                                        mut e,
+                                        OP_CALL_BUILTIN_STATIC,
+                                        span,
+                                        args.len().to_i64(),
+                                        0,
+                                        "${class_name}.${member_name}",
+                                    )
+                                },
+                                .None => {
                             if member_name == "new" {
                                 match target_class_ref(analysis, object.view()) {
                                     .Some(target) => {
@@ -984,6 +1095,8 @@ priv fn compile_expr(
                                     },
                                 }
                             }
+                                },
+                            }
                         },
                     }
                 },
@@ -1021,7 +1134,33 @@ priv fn compile_expr(
                             emit_const_value(mut e, value, span)
                             resolved = true
                         },
-                        .None => (),
+                        .None => match builtin_static_receiver(analysis, locals, object.view()) {
+                            .Some(class_name) => {
+                                if bloodot.core.extension_api_global_enum(class_name.clone()) is .Some(_) {
+                                    emit(
+                                        mut e,
+                                        OP_LOAD_GLOBAL_CONST,
+                                        span,
+                                        0,
+                                        0.0,
+                                        false,
+                                        "${class_name}.${property}",
+                                    )
+                                } else {
+                                    emit(
+                                        mut e,
+                                        OP_LOAD_BUILTIN_CONST,
+                                        span,
+                                        0,
+                                        0.0,
+                                        false,
+                                        "${class_name}.${property}",
+                                    )
+                                }
+                                resolved = true
+                            },
+                            .None => (),
+                        },
                     }
                 },
                 _ => (),
@@ -1211,6 +1350,31 @@ priv fn compile_compound_member(
     path: str,
     function: str,
 )     fails { ScriptError } {
+    match builtin_local_member_slot(
+        analysis,
+        locals,
+        function,
+        object,
+        property.clone(),
+    ) {
+        .Some(slot) => {
+            let obj_slot: u64 = allocate_temp(mut e, mut locals, "obj")
+            emit(mut e, OP_LOAD_LOCAL, span, slot.to_i64(), 0.0, false, "")
+            emit(mut e, OP_STORE_LOCAL, span, obj_slot.to_i64(), 0.0, false, "")
+            emit(mut e, OP_LOAD_LOCAL, span, obj_slot.to_i64(), 0.0, false, "")
+            emit(mut e, OP_GET_MEMBER, span, 0, 0.0, false, property.clone())
+            compile_expr(mut e, value, mut locals, analysis, path, function)?
+            emit_binary_op(mut e, base_assign_op(op), span, path, function)?
+            let result_slot: u64 = allocate_temp(mut e, mut locals, "res")
+            emit(mut e, OP_STORE_LOCAL, span, result_slot.to_i64(), 0.0, false, "")
+            emit(mut e, OP_LOAD_LOCAL, span, obj_slot.to_i64(), 0.0, false, "")
+            emit(mut e, OP_LOAD_LOCAL, span, result_slot.to_i64(), 0.0, false, "")
+            emit(mut e, OP_SET_MEMBER_VALUE, span, 0, 0.0, false, property.clone())
+            emit(mut e, OP_STORE_LOCAL, span, slot.to_i64(), 0.0, false, "")
+            return
+        },
+        .None => (),
+    }
     match object {
         .SelfRef { .. } => if raw_property_name(function) == property {
             emit(mut e, OP_LOAD_FIELD_RAW, span, 0, 0.0, false, property)
@@ -1497,7 +1661,28 @@ priv fn compile_stmt(
                     },
                     .Member { object, property, .. } => {
                         let member_name: str = property.clone()
-                        match object.view() {
+                        match builtin_local_member_slot(
+                            analysis,
+                            locals,
+                            function,
+                            object.view(),
+                            member_name.clone(),
+                        ) {
+                            .Some(slot) => {
+                                emit(mut e, OP_LOAD_LOCAL, span, slot.to_i64(), 0.0, false, "")
+                                compile_expr(mut e, value, mut locals, analysis, path, function)?
+                                emit(
+                                    mut e,
+                                    OP_SET_MEMBER_VALUE,
+                                    span,
+                                    0,
+                                    0.0,
+                                    false,
+                                    member_name,
+                                )
+                                emit(mut e, OP_STORE_LOCAL, span, slot.to_i64(), 0.0, false, "")
+                            },
+                            .None => match object.view() {
                             .SelfRef { .. } => if raw_property_name(function) == member_name {
                                 compile_expr(
                                     mut e,
@@ -1620,6 +1805,7 @@ priv fn compile_stmt(
                                     )
                                 },
                             },
+                        },
                         }
                     },
                     .Index { object, index, .. } => {
