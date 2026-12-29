@@ -535,11 +535,13 @@ line applies. Stable codes in Stage 1:
   (`20`) script output is suppressed from scenario traces.
 - Supported-surface metadata records `autoload_project_settings` and the
   `autoload-singletons` flag, with oracle-derived goldens (`autoload-order`,
-  `autoload-dependencies`) and the Bloodot-runtime `autoload-no-global` diagnostic golden.
-  Limitations: validation is stricter than Godot's error-recovery startup (invalid autoload
-  declarations reject startup instead of continuing), only supported script/PackedScene targets
-  and supported node base classes are accepted, and `@tool`/editor-only autoload behavior is not
-  implemented.
+  `autoload-dependencies`) and Bloodot-runtime diagnostic goldens (`autoload-no-global` plus
+  transactional startup-failure cases `autoload-invalid-duplicate`, `autoload-invalid-path`,
+  `autoload-invalid-missing`, `autoload-invalid-base`, `autoload-invalid-compile`, and
+  `autoload-invalid-scene`). Limitations: validation is stricter than Godot's error-recovery
+  startup (invalid autoload declarations reject startup instead of continuing), only supported
+  script/PackedScene targets and supported node base classes are accepted, and `@tool`/editor-only
+  autoload behavior is not implemented.
 
 ## Text scenes, resources, and UIDs
 
@@ -785,7 +787,12 @@ line applies. Stable codes in Stage 1:
 A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`, and array
 `steps`. Each step is an object with a string `action`. Unknown actions are rejected with
 `scenario.action_unknown`; any other schema version is rejected with
-`scenario.schema_unsupported`.
+`scenario.schema_unsupported`. An optional top-level string `expect_startup_diagnostic` declares
+that project/autoload/main-scene startup must fail with that normalized diagnostic code before any
+step runs: Bloodot emits `run_started`, `diagnostic` with the expected code, and `run_finished`
+with zero frames instead of executing steps or exposing nodes. A different diagnostic or a
+successful startup fails `scenario.startup_expected`; conformance verification also checks that
+the fixture tree is byte-for-byte unchanged.
 
 | Action | Fields | Behavior |
 | --- | --- | --- |
