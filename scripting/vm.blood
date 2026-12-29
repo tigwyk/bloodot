@@ -1477,6 +1477,217 @@ priv fn builtin_call<H: ScriptHost>(
     }
 }
 
+priv fn vm_is_object_type(name: str) -> bool {
+    if name == "Object" {
+        return true
+    }
+    if bloodot.core.surface_class_is_supported(name) {
+        return true
+    }
+    bloodot.core.classdb_exists(name)
+}
+
+priv fn script_basename(path: str) -> str {
+    let i: u64 = 0u64
+    let last_slash: i64 = -1i64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            last_slash = i.to_i64()
+        }
+        i += 1u64
+    }
+    if last_slash < 0i64 {
+        return path.clone()
+    }
+    path[(last_slash + 1i64).to_u64()..].clone()
+}
+
+priv fn script_base_display(module: view ScriptModule) -> str {
+    "${module.base_class} (${script_basename(module.path)})"
+}
+
+priv fn same_object(a: bloodot.core.Variant, b: bloodot.core.Variant) -> bool {
+    match (a, b) {
+        (.Object { id: left }, .Object { id: right }) => left == right,
+        _ => false,
+    }
+}
+
+priv fn convert_to_type<H: ScriptHost>(
+    mut host: H,
+    value: bloodot.core.Variant,
+    type_name: str,
+) -> Option<bloodot.core.Variant> {
+    if type_name.len() == 0u64 || type_name == "Variant" {
+        return .Some(value.clone())
+    }
+    let base: str = type_annotation_base(type_name)
+    if base == "int" {
+        return match value {
+            .Int { .. } => .Some(value.clone()),
+            .Float { value: f } => .Some(bloodot.core.Variant.from_int(f.to_i64())),
+            .Bool { value: b } => .Some(bloodot.core.Variant.from_int(
+                if b { 1i64 } else { 0i64 },
+            )),
+            _ => .None,
+        }
+    }
+    if base == "float" {
+        return match value {
+            .Float { .. } => .Some(value.clone()),
+            .Int { value: i } => .Some(bloodot.core.Variant.from_float(i.to_f64())),
+            .Bool { value: b } => .Some(bloodot.core.Variant.from_float(
+                if b { 1.0 } else { 0.0 },
+            )),
+            _ => .None,
+        }
+    }
+    if base == "bool" {
+        return match value {
+            .Bool { .. } => .Some(value.clone()),
+            .Int { value: i } => .Some(bloodot.core.Variant.from_bool(i != 0i64)),
+            .Float { value: f } => .Some(bloodot.core.Variant.from_bool(f != 0.0)),
+            _ => .None,
+        }
+    }
+    if base == "String" {
+        return match value {
+            .String { .. } => .Some(value.clone()),
+            .StringName { .. } | .NodePath { .. } => .Some(bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.from_str(host.format_value(value)),
+            )),
+            _ => .None,
+        }
+    }
+    if base == "StringName" {
+        return match value {
+            .StringName { .. } => .Some(value.clone()),
+            .String { value: text } => .Some(host.make_string_name(
+                bloodot.core.GodotString.to_str_lossy(text),
+            )),
+            _ => .None,
+        }
+    }
+    if base == "NodePath" {
+        return match value {
+            .NodePath { .. } => .Some(value.clone()),
+            .String { value: text } => .Some(bloodot.core.Variant.from_node_path(
+                bloodot.core.NodePath.from_string(text),
+            )),
+            .StringName { .. } => .Some(bloodot.core.Variant.from_node_path(
+                bloodot.core.NodePath.from_string(bloodot.core.GodotString.from_str(
+                    host.format_value(value),
+                )),
+            )),
+            _ => .None,
+        }
+    }
+    if base == "Array" {
+        let .Array { .. } = value else {
+            return .None
+        }
+        let targs: Vec<str> = type_annotation_args(type_name)
+        if targs.len() == 1u64 {
+            let elem_type: str = targs[0u64].clone()
+            let items: Vec<bloodot.core.Variant> = host.collection_items(value.clone()) ?? Vec.new()
+            for item in items {
+                if convert_to_type(mut host, item, elem_type).is_none() {
+                    return .None
+                }
+            }
+        }
+        return .Some(value.clone())
+    }
+    if base == "Dictionary" {
+        let .Dictionary { .. } = value else {
+            return .None
+        }
+        let targs: Vec<str> = type_annotation_args(type_name)
+        if targs.len() == 2u64 {
+            let key_type: str = targs[0u64].clone()
+            let value_type: str = targs[1u64].clone()
+            let keys: Vec<bloodot.core.Variant> = host.dict_keys(value.clone()) ?? Vec.new()
+            let values: Vec<bloodot.core.Variant> = host.dict_values(value.clone()) ?? Vec.new()
+            let i: u64 = 0u64
+            while i < keys.len() && i < values.len() {
+                if convert_to_type(mut host, keys[i].clone(), key_type).is_none() {
+                    return .None
+                }
+                if convert_to_type(mut host, values[i].clone(), value_type).is_none() {
+                    return .None
+                }
+                i += 1u64
+            }
+        }
+        return .Some(value.clone())
+    }
+    if vm_is_object_type(base) {
+        if value is .Null {
+            return .Some(value.clone())
+        }
+        if value is .Object && host.value_is_type(value.clone(), base) {
+            return .Some(value.clone())
+        }
+        return .None
+    }
+    if host.value_is_type(value.clone(), base) {
+        return .Some(value.clone())
+    }
+    .None
+}
+
+priv fn default_value_for_type<H: ScriptHost>(
+    mut host: H,
+    type_name: str,
+) -> bloodot.core.Variant {
+    let base: str = type_annotation_base(type_name)
+    if base == "int" {
+        return bloodot.core.Variant.from_int(0i64)
+    }
+    if base == "float" {
+        return bloodot.core.Variant.from_float(0.0)
+    }
+    if base == "bool" {
+        return bloodot.core.Variant.from_bool(false)
+    }
+    if base == "String" {
+        return bloodot.core.Variant.from_string(bloodot.core.GodotString.empty())
+    }
+    if base == "StringName" {
+        return host.make_string_name("")
+    }
+    if base == "NodePath" {
+        return bloodot.core.Variant.from_node_path(bloodot.core.NodePath.empty())
+    }
+    if base == "Array" {
+        return host.make_array(Vec.new())
+    }
+    if base == "Dictionary" {
+        return host.make_dict(Vec.new())
+    }
+    if base == "Vector2" {
+        return bloodot.core.Variant.Vector2 {
+            value: bloodot.core.Vector2.new(0.0, 0.0),
+        }
+    }
+    if base == "Vector2i" {
+        return bloodot.core.Variant.Vector2i {
+            value: bloodot.core.Vector2i.new(0i32, 0i32),
+        }
+    }
+    if base == "Vector3" {
+        return bloodot.core.Variant.Vector3 {
+            value: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        }
+    }
+    if base == "Vector3i" {
+        return bloodot.core.Variant.Vector3i {
+            value: bloodot.core.Vector3i.new(0i32, 0i32, 0i32),
+        }
+    }
+    bloodot.core.Variant.nil()
+}
+
 priv fn find_function_index(module: view ScriptModule, name: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < module.functions.len() {
@@ -1496,6 +1707,9 @@ priv fn call_script_function<H: ScriptHost>(
     function_index: u64,
     args: Vec<bloodot.core.Variant>,
     depth: u64,
+    call_path: str,
+    call_function: str,
+    call_span: Span,
 ) -> bloodot.core.Variant fails { VmAbort } {
     if depth > MAX_CALL_DEPTH {
         fail VmAbort.Fault {
@@ -1507,37 +1721,105 @@ priv fn call_script_function<H: ScriptHost>(
         }
     }
     let func: CompiledFunction = module.functions[function_index].clone()
+    let argc: u64 = args.len()
+    let fixed_count: u64 = if func.variadic {
+        func.params.len() - 1u64
+    } else {
+        func.params.len()
+    }
+    if argc < func.required_params {
+        fail runtime_abort(
+            call_path,
+            call_function,
+            call_span,
+            "Invalid call to function '${func.name}'. Expected at least ${func.required_params} argument(s).",
+        )
+    }
+    if !func.variadic && argc > fixed_count {
+        fail runtime_abort(
+            call_path,
+            call_function,
+            call_span,
+            "Too many arguments for \"${func.name}()\" call. Expected at most ${fixed_count} but received ${argc}.",
+        )
+    }
+    let needed_locals: u64 = if func.local_count > func.params.len() + 1u64 {
+        func.local_count
+    } else {
+        func.params.len() + 1u64
+    }
     let locals: Vec<bloodot.core.Variant> = Vec.new()
     let i: u64 = 0u64
-    while i < func.local_count {
+    while i < needed_locals {
         locals.push(bloodot.core.Variant.nil())
         i += 1u64
     }
-    if args.len() != func.params.len() {
-        fail runtime_abort(
-            module.path.clone(),
-            func.name,
-            func.span,
-            "function '${func.name}' expects ${func.params.len()} arguments",
-        )
-    }
     let pi: u64 = 0u64
-    while pi < func.params.len() {
-        if pi < locals.len() {
-            locals[pi] = args[pi].clone()
+    while pi < fixed_count {
+        let declared_type: str = if pi < func.param_types.len() {
+            func.param_types[pi].clone()
+        } else {
+            ""
+        }
+        if pi < argc {
+            let value: bloodot.core.Variant = args[pi].clone()
+            if declared_type.len() > 0u64 {
+                match convert_to_type(mut host, value.clone(), declared_type.clone()) {
+                    .Some(converted) => locals[pi] = converted,
+                    .None => fail VmAbort.Runtime {
+                        diagnostic: ScriptDiagnostic.error(
+                            .Runtime,
+                            "script.runtime_error",
+                            call_path,
+                            call_span,
+                            call_function,
+                            "Invalid type in function '${func.name}' in base '${script_base_display(module)}'. Cannot convert argument ${pi + 1u64} from ${script_runtime_type_name(value)} to $declared_type.",
+                            .Project,
+                        ),
+                    },
+                }
+            } else {
+                locals[pi] = value
+            }
         }
         pi += 1u64
     }
-    exec_code(
-        mut host,
-        module,
-        mut instance,
-        self_object,
-        func.name.clone(),
-        func.code.view_of(),
-        mut locals,
-        depth,
-    )?
+    if func.variadic {
+        let rest_items: Vec<bloodot.core.Variant> = Vec.new()
+        let ri: u64 = fixed_count
+        while ri < argc {
+            rest_items.push(args[ri].clone())
+            ri += 1u64
+        }
+        locals[fixed_count] = host.make_array(rest_items)
+    }
+    locals[func.params.len()] = bloodot.core.Variant.from_int(argc.to_i64())
+    let outcome: Result<bloodot.core.Variant, VmAbort> = try {
+        .Ok(exec_code(
+            mut host,
+            module,
+            mut instance,
+            self_object,
+            func.name.clone(),
+            func.return_type.clone(),
+            func.code.view_of(),
+            mut locals,
+            depth,
+        )?)
+    } catch {
+        VmAbort.Fault { fault } => .Err(VmAbort.Fault { fault }),
+        VmAbort.Runtime { diagnostic } => .Err(VmAbort.Runtime { diagnostic }),
+    }
+    match outcome {
+        .Ok { value } => value,
+        .Err { error } => match error {
+            VmAbort.Fault { fault } => fail VmAbort.Fault { fault },
+            VmAbort.Runtime { diagnostic } => {
+                host.report_diagnostic(diagnostic)
+                default_value_for_type(mut host, func.return_type.clone())
+            },
+        },
+    }
 }
 
 priv fn execute_binary_numeric<H: ScriptHost>(
@@ -1573,6 +1855,7 @@ priv fn exec_code<H: ScriptHost>(
     mut instance: ScriptInstance,
     self_object: bloodot.core.Variant,
     function: str,
+    return_type: str,
     instructions: [Instr],
     mut locals: Vec<bloodot.core.Variant>,
     depth: u64,
@@ -1608,6 +1891,20 @@ priv fn exec_code<H: ScriptHost>(
             stack.push(bloodot.core.Variant.from_string(
                 bloodot.core.GodotString.from_str(instr.text),
             ))
+        } else if instr.op == OP_PUSH_DEFAULT {
+            stack.push(default_value_for_type(mut host, instr.text.clone()))
+        } else if instr.op == OP_CONVERT_ASSIGN {
+            let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
+            let source_type: str = script_runtime_type_name(value)
+            match convert_to_type(mut host, value, instr.text.clone()) {
+                .Some(converted) => stack.push(converted),
+                .None => fail runtime_abort(
+                    path,
+                    function,
+                    span,
+                    "Trying to assign value of type '$source_type' to a variable of type '${instr.text}'.",
+                ),
+            }
         } else if instr.op == OP_MAKE_STRING_NAME {
             stack.push(host.make_string_name(instr.text.clone()))
         } else if instr.op == OP_MAKE_NODE_PATH {
@@ -1670,7 +1967,13 @@ priv fn exec_code<H: ScriptHost>(
             let _ = instance.fields.insert(instr.text.clone(), value)
         } else if instr.op == OP_GET_MEMBER {
             let target: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            if target is .Dictionary {
+            if same_object(target, self_object) && instance.has_field(instr.text) {
+                let value: bloodot.core.Variant = match instance.fields.lookup(instr.text.clone()) {
+                    .Some(found) => found.clone(),
+                    .None => bloodot.core.Variant.nil(),
+                }
+                stack.push(value)
+            } else if target is .Dictionary {
                 let key: bloodot.core.Variant = bloodot.core.Variant.from_string(
                     bloodot.core.GodotString.from_str(instr.text),
                 )
@@ -1715,7 +2018,9 @@ priv fn exec_code<H: ScriptHost>(
         } else if instr.op == OP_SET_MEMBER {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
             let target: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            if target is .Dictionary {
+            if same_object(target, self_object) && instance.has_field(instr.text) {
+                let _ = instance.fields.insert(instr.text.clone(), value)
+            } else if target is .Dictionary {
                 let key: bloodot.core.Variant = bloodot.core.Variant.from_string(
                     bloodot.core.GodotString.from_str(instr.text),
                 )
@@ -1832,7 +2137,29 @@ priv fn exec_code<H: ScriptHost>(
             let args: Vec<bloodot.core.Variant> = stack.slice(start, stack.len())
             stack.truncate(start)
             let target: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            if target is .Object {
+            if same_object(target, self_object) && module.has_function(instr.text) {
+                let .Some(fn_index) = find_function_index(module, instr.text) else {
+                    fail runtime_abort(
+                        path,
+                        function,
+                        span,
+                        "script function '${instr.text}' was not found",
+                    )
+                }
+                let result: bloodot.core.Variant = call_script_function(
+                    mut host,
+                    module,
+                    mut instance,
+                    self_object,
+                    fn_index,
+                    args,
+                    depth + 1u64,
+                    path,
+                    function,
+                    span,
+                )?
+                stack.push(result)
+            } else if target is .Object {
                 let result: bloodot.core.Variant = try {
                     host.call_method(target, instr.text.clone(), args)?
                 } catch {
@@ -2054,7 +2381,27 @@ priv fn exec_code<H: ScriptHost>(
                 ip = instr.int_arg.to_u64()
             }
         } else if instr.op == OP_RETURN {
-            return pop_value(mut stack, path, function, span)?
+            let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
+            if return_type.len() == 0u64 || return_type == "Variant" {
+                return value
+            }
+            if return_type == "void" {
+                return bloodot.core.Variant.nil()
+            }
+            match convert_to_type(mut host, value.clone(), return_type.clone()) {
+                .Some(converted) => return converted,
+                .None => fail VmAbort.Runtime {
+                    diagnostic: ScriptDiagnostic.error(
+                        .Runtime,
+                        "script.runtime_error",
+                        path,
+                        span,
+                        function,
+                        "Trying to return a value of type \"${script_runtime_type_name(value)}\" from a function whose return type is \"${return_type}\".",
+                        .Project,
+                    ),
+                },
+            }
         } else {
             fail runtime_abort(path, function, span, "unknown bytecode instruction")
         }
@@ -2361,6 +2708,9 @@ priv fn call_name<H: ScriptHost>(
             index,
             args,
             depth + 1u64,
+            path.clone(),
+            function.clone(),
+            span,
         )?
     }
     try {
@@ -2395,6 +2745,7 @@ pub fn instantiate<H: ScriptHost>(
             mut instance,
             self_object,
             "__init_fields__",
+            "",
             module.init_code.view_of(),
             mut empty_locals,
             0u64,
@@ -2426,6 +2777,8 @@ pub fn call_function<H: ScriptHost>(
     let .Some(index) = find_function_index(module, name) else {
         return bloodot.core.Variant.nil()
     }
+    let return_type: str = module.functions[index].return_type.clone()
+    let func_span: Span = module.functions[index].span
     try {
         call_script_function(
             mut host,
@@ -2435,12 +2788,15 @@ pub fn call_function<H: ScriptHost>(
             index,
             args,
             0u64,
+            module.path.clone(),
+            name.clone(),
+            func_span,
         )?
     } catch {
         VmAbort.Fault { fault } => fail fault,
         VmAbort.Runtime { diagnostic } => {
             host.report_diagnostic(diagnostic)
-            bloodot.core.Variant.nil()
+            default_value_for_type(mut host, return_type)
         },
     }
 }
