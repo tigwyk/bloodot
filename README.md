@@ -57,6 +57,19 @@ driver, compared against checked-in goldens with recorded provenance.
   `015cec89e8eb3684cdd9a42a863fb1b3dbbdc6d9`.
 - **Godot reference:** 4.9 development checkout commit
   `b729a56c899680fdc5093270d727c5c8f31479a9`.
+- **Oracle binary:** macOS arm64 `template_debug` render-capable build of the pinned Godot
+  source (`scons platform=macos target=template_debug arch=arm64 metal=yes vulkan=no opengl3=no disable_path_overrides=no`),
+  version `4.9.dev.custom_build.b729a56c8`, renderer `Metal 4.0 - Forward+` (rendering driver
+  `metal`, rendering method `forward_plus`), BLAKE3 digest
+  `282864e86dcec6d9f780a86273855ddcfada706255419ba6477ad4dc0d2d551e`. A default/headless Godot
+  build reports the same version string but uses the dummy renderer and cannot produce capture
+  frames, so version alone does not identify the oracle: `--oracle` also verifies the BLAKE3
+  digest before running any case, and capture goldens/provenance record the renderer, build
+  identity, and digest. Rebuild the pinned render-capable oracle from an existing Godot source
+  checkout at the pinned commit with `conformance/oracle/build_oracle.sh [godot-source-dir]`
+  (see "Conformance harness and goldens"). Capture oracle regeneration and verification require
+  macOS arm64 with a display-capable Metal session; the tier-one Linux x64 gate is offline and
+  uses the checked-in oracle-derived goldens and sidecars without launching Godot.
 - **License and provenance:** MIT project license in `LICENSE`, Godot Engine MIT attribution
   in `THIRD_PARTY_NOTICES.md`, and the checked-in origin/digest manifest
   `metadata/provenance_manifest.json`.
@@ -1182,7 +1195,10 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   settings. The scenarios are `root-viewport-capture.json` and
   `root-viewport-transparent-capture.json`; their golden `capture_profile` records the mirrored
   Godot PNG+WAV movie profile (`godot_png_wav_movie`, fixed 60 fps, mix rate 44100, RGBA8 PNG
-  frames, 32-bit PCM WAV audio, pinned commit/version, license, digest algorithm, generator),
+  frames, 32-bit PCM WAV audio, pinned commit/version, renderer `Metal 4.0 - Forward+`,
+  rendering driver `metal`, rendering method `forward_plus`, build
+  `template_debug arm64 render-capable`, pinned oracle BLAKE3 digest, license, digest algorithm,
+  generator),
   and each `captures` entry records frame metadata, sidecar path and BLAKE3 digest, exact or
   tolerance image policy (`max_channel_delta`, `max_mismatch_ratio`), profile, origin,
   generator, and license. Sidecars live under `conformance/captures/<case>/<name>.png` and are
@@ -1285,8 +1301,10 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `AudioStreamWAV.load_from_file`, restricts audio properties/methods to the supported surface,
   and handles loop/prefetch playback positions from Godot's public API.
  - `conformance/goldens/*.json` record the scenario path and BLAKE3, the fixture path and per-file
-  BLAKE3 hashes, the pinned Godot reference commit/version, the oracle binary version, and the
-  expected trace lines. Capture goldens additionally record `capture_profile` and `captures`;
+  BLAKE3 hashes, the pinned Godot reference commit/version, the oracle binary version, renderer,
+  rendering driver, build identity, and BLAKE3 digest, and the expected trace lines. Capture
+  goldens additionally record `capture_profile` (with the same oracle identity/digest) and
+  `captures`;
   offline tests decode sidecars, verify BLAKE3 digests and trace-event metadata, run Bloodot with
   an isolated `--capture-dir` twice for determinism, compare image pixels under the declared
   policy, and report dimensions, per-channel maximum deltas, mismatch count/ratio, and dirty
@@ -1316,14 +1334,28 @@ binary. Run from the repository root:
 
 ```sh
 blood build bloodot.conformance.main -o ./bloodot-conformance
-./bloodot-conformance --oracle /path/to/Godot
-./bloodot-conformance --oracle /path/to/Godot --verify
+conformance/oracle/build_oracle.sh /path/to/godot-source-checkout   # optional rebuild
+./bloodot-conformance --oracle /tmp/godot-pinned/bin/godot.macos.template_debug.arm64
+./bloodot-conformance --oracle /tmp/godot-pinned/bin/godot.macos.template_debug.arm64 --verify
 ./bloodot-conformance --verify-release ./bloodot
 ```
 
+`conformance/oracle/build_oracle.sh` reproduces the pinned render-capable oracle from an
+existing Godot source checkout (default `$GODOT_SOURCE` or `/tmp/godot-pinned`; no cloning or
+network access). It verifies the checkout HEAD is the pinned commit
+`b729a56c899680fdc5093270d727c5c8f31479a9`, requires SCons on `PATH` or via `$SCONS` (failing
+with install instructions when absent), runs the exact command
+`scons platform=macos target=template_debug arch=arm64 metal=yes vulkan=no opengl3=no disable_path_overrides=no`,
+and checks the built binary reports `4.9.dev.custom_build.b729a56c8` (printing its BLAKE3 when
+`b3sum` is available). It is macOS arm64 only.
+
 Both oracle commands require a binary whose `--version` matches the pinned Godot
-`4.9.dev` commit `b729a56c8...`; a mismatched oracle exits 1 before writing goldens or
-claiming verification. Capture scenarios require a display-capable pinned Godot session; if the
+`4.9.dev` commit `b729a56c8...` **and** whose BLAKE3 digest matches the pinned render-capable
+oracle `282864e86dcec6d9f780a86273855ddcfada706255419ba6477ad4dc0d2d551e`; a wrong-version or
+wrong-digest oracle (including a dummy-renderer build with the same version string) exits 1
+before running cases or writing goldens, with a diagnostic naming the supplied digest,
+`conformance/oracle/build_oracle.sh`, and the pinned commit. Capture scenarios require a
+display-capable pinned Godot session; if the
 oracle cannot create a display or exits non-zero, regeneration and verification fail with an
 explicit `oracle capture session unavailable` diagnostic before changing goldens. Regeneration
   rewrites every golden in `conformance/cases.json` deterministically, copies oracle capture
@@ -1336,10 +1368,13 @@ trace, and capture paths, then requires the oracle version to match the golden, 
 to match the checked-in golden, Bloodot's trace to match the oracle, capture sidecars to match
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
-  `ok <case>` line per case and a summary such as `verified 70 conformance cases against oracle
+  `ok <case>` line per case and a summary such as `verified 80 conformance cases against oracle
   4.9.dev.custom_build.b729a56c8`.
 Normal `blood test` runs remain offline, never invoke the oracle binary or network, and do not
 require `.Process`; release verification is the offline `--verify-release` command above.
+Capture oracle regeneration and verification are macOS arm64 jobs (display-capable Metal);
+the Linux x64 tier-one gate runs the same offline tests and release verification against the
+checked-in oracle-derived goldens/captures and never needs Godot or a display server.
 
 ## ClassDB descriptors, provenance, and supported surface
 
@@ -1414,7 +1449,8 @@ require `.Process`; release verification is the offline `--verify-release` comma
   oracle-captured PNG/WAV sidecars under `conformance/captures/`. Fixtures under `fixtures/`
   are original Bloodot projects; no upstream fixture files are copied.
 - `metadata/provenance_manifest.json` records the project license, upstream repository,
-  reference commit/version, oracle version, and an entry for every fixture file and derived
+  reference commit/version, oracle version, oracle renderer/rendering driver/rendering method,
+  build identity, BLAKE3 digest, and an entry for every fixture file and derived
   reference artifact with its origin, upstream commit/version where derived, generator, license,
   and BLAKE3 digest. Regenerate it after fixture, golden, or derived metadata changes with:
   ```sh
