@@ -10,6 +10,7 @@ pub struct ScriptModuleEntry {
 
 /// One script instance attached to a scene node or standalone runner object.
 pub struct ScriptInstanceEntry {
+    pub generation: u64,
     pub node_id: u64,
     pub path: str,
     pub self_object: bloodot.core.Variant,
@@ -34,6 +35,7 @@ pub struct ScriptRuntime {
     pub module_objects: Map<str, u64>,
     pub coroutines: Vec<CoroutineEntry>,
     pub next_coroutine_id: u64,
+    pub next_instance_generation: u64,
     pub preloaded: Map<str, u64>,
     pub attaching: Vec<u64>,
 }
@@ -48,9 +50,16 @@ pub fn ScriptRuntime.new() -> ScriptRuntime {
         module_objects: Map.new(),
         coroutines: Vec.new(),
         next_coroutine_id: 1u64,
+        next_instance_generation: 1u64,
         preloaded: Map.new(),
         attaching: Vec.new(),
     }
+}
+
+priv fn alloc_instance_generation(mut runtime: ScriptRuntime) -> u64 {
+    let generation: u64 = runtime.next_instance_generation
+    runtime.next_instance_generation += 1u64
+    generation
 }
 
 impl bloodot.scripting.ScriptHost for Execution {
@@ -137,6 +146,9 @@ impl bloodot.scripting.ScriptHost for Execution {
         }
         if method == "emit_signal" {
             return dispatch_runtime_emit_signal(mut host, id, args, load_miss)?
+        }
+        if host.native.store.object_is_node(id) {
+            return invoke_object_method(mut host, id, method.clone(), args, load_miss)?
         }
         match script_object_method_dispatch(mut host, id, method.clone(), args.clone(), load_miss)? {
             .Some(value) => return value,
@@ -2290,7 +2302,9 @@ pub fn script_attach_object(
     } else {
         0u64
     }
+    let generation: u64 = alloc_instance_generation(mut state.scripts)
     state.scripts.instances.push(ScriptInstanceEntry {
+        generation,
         node_id,
         path: module.path.clone(),
         self_object,
@@ -2935,7 +2949,9 @@ priv fn script_resource_new(
         self_object.clone(),
         load_miss,
     )?
+    let generation: u64 = alloc_instance_generation(mut state.scripts)
     state.scripts.instances.push(ScriptInstanceEntry {
+        generation,
         node_id: 0u64,
         path: module.path.clone(),
         self_object: self_object.clone(),
@@ -3776,7 +3792,9 @@ pub fn invoke_callable_runtime_applied(
             .None => {
                 if script_kind == 1u8 || script_kind == 2u8 {
                     let index: u64 = state.scripts.instances.len()
+                    let generation: u64 = alloc_instance_generation(mut state.scripts)
                     state.scripts.instances.push(ScriptInstanceEntry {
+                        generation,
                         node_id: 0u64,
                         path: mut_module_path.clone(),
                         self_object: bloodot.core.Variant.nil(),
@@ -3799,6 +3817,15 @@ pub fn invoke_callable_runtime_applied(
                         )
                     }
                     let method_text: str = state.native.store.string_name_text(method_name).to_str_lossy()
+                    if state.native.store.object_is_node(target) {
+                        return invoke_object_method(
+                            mut state,
+                            target,
+                            method_text,
+                            applied_args,
+                            load_miss,
+                        )?
+                    }
                     return bloodot.binding.NativeBinding.call_method(
                         mut state.native,
                         bloodot.binding.NativeTarget.Object { id: target },
@@ -4607,6 +4634,23 @@ pub fn compile_scene_scripts(
     }
     validate_scene_runtime_properties(mut state, root)?
     validate_scene_connections(state, root)?
+}
+
+/// Emits one `script_loaded` event per unique attached script path in tree pre-order.
+pub fn emit_scene_script_loaded_events(mut state: Execution) {
+    let paths: Vec<str> = Vec.new()
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    for node_id in ids {
+        let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
+            continue
+        }
+        let .Some(path) = node.script_path.clone() else {
+            continue
+        }
+        if !paths.contains(path.clone()) {
+            paths.push(path.clone())
+        }
+    }
     for path in paths {
         state.native.trace.push(script_loaded_event(path))
         state.native.trace.push("\n")
@@ -4677,55 +4721,72 @@ pub fn create_scene_script_instances(
 ) fails { bloodot.core.Fault } {
     clear_runtime_coroutines(mut state)
     state.scripts.instances.clear()
+    let root_id: u64 = state.native.tree.root_id()
     let ids: Vec<u64> = state.native.tree.node_ids_preorder()
     for node_id in ids {
         let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
             continue
         }
-        let .Some(path) = node.script_path.clone() else {
-            continue
+        match node.script_path.clone() {
+            .Some(path) => {
+                let .Some(index) = script_module_index(state, path.clone()) else {
+                    continue
+                }
+                let module: bloodot.scripting.ScriptModule = state.scripts.modules[index].module.clone()
+                let self_object: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
+                    mut state.native,
+                    node_id,
+                )?
+                let object_id: u64 = match self_object.clone() {
+                    .Object { id } => id,
+                    _ => 0u64,
+                }
+                state.scripts.attaching.push(object_id)
+                let instantiated: Result<bloodot.scripting.ScriptInstance, bloodot.core.Fault> = try {
+                    .Ok(bloodot.scripting.instantiate_with_loader(
+                        mut state,
+                        module,
+                        self_object.clone(),
+                        load_miss,
+                    )?)
+                } catch {
+                    bloodot.core.Fault { code, message, line, class } => .Err(
+                        bloodot.core.Fault { code, message, line, class },
+                    ),
+                }
+                try {
+                    let _ = state.scripts.attaching.pop()?
+                } catch {
+                    std.NotFound { .. } => (),
+                }
+                let instance: bloodot.scripting.ScriptInstance = match instantiated {
+                    .Ok(value) => value,
+                    .Err(fault) => fail fault,
+                }
+                let generation: u64 = alloc_instance_generation(mut state.scripts)
+                state.scripts.instances.push(ScriptInstanceEntry {
+                    generation,
+                    node_id,
+                    path,
+                    self_object,
+                    instance,
+                })
+            },
+            .None => (),
         }
-        let .Some(index) = script_module_index(state, path) else {
-            continue
+        if node_id != root_id {
+            script_node_notification(mut state, node_id, 18i64, load_miss)?
+            if state.native.tree.parent_id_by_id(node_id) is .Some(parent_id) {
+                script_node_notification(mut state, parent_id, 24i64, load_miss)?
+            }
         }
-        let module: bloodot.scripting.ScriptModule = state.scripts.modules[index].module.clone()
-        let self_object: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
-            mut state.native,
-            node_id,
-        )?
-        let object_id: u64 = match self_object.clone() {
-            .Object { id } => id,
-            _ => 0u64,
-        }
-        state.scripts.attaching.push(object_id)
-        let instantiated: Result<bloodot.scripting.ScriptInstance, bloodot.core.Fault> = try {
-            .Ok(bloodot.scripting.instantiate_with_loader(
-                mut state,
-                module,
-                self_object.clone(),
-                load_miss,
-            )?)
-        } catch {
-            bloodot.core.Fault { code, message, line, class } => .Err(
-                bloodot.core.Fault { code, message, line, class },
-            ),
-        }
-        try {
-            let _ = state.scripts.attaching.pop()?
-        } catch {
-            std.NotFound { .. } => (),
-        }
-        let instance: bloodot.scripting.ScriptInstance = match instantiated {
-            .Ok(value) => value,
-            .Err(fault) => fail fault,
-        }
-        state.scripts.instances.push(ScriptInstanceEntry {
-            node_id,
-            path,
-            self_object,
-            instance,
-        })
     }
+    script_node_notification(mut state, root_id, 20i64, load_miss)?
+}
+
+/// Whether the node has any attached script instance.
+pub fn script_instance_exists(state: view Execution, node_id: u64) -> bool {
+    script_instance_index(state, node_id) is .Some
 }
 
 priv fn script_instance_index(state: view Execution, node_id: u64) -> Option<u64> {
@@ -4739,7 +4800,93 @@ priv fn script_instance_index(state: view Execution, node_id: u64) -> Option<u64
     .None
 }
 
-priv fn run_node_script_ready(
+/// Whether the node's currently attached script defines `name`.
+pub fn script_node_has_callback(state: view Execution, node_id: u64, name: str) -> bool {
+    let .Some(instance_index) = script_instance_index(state, node_id) else {
+        return false
+    }
+    let path: str = state.scripts.instances[instance_index].path.clone()
+    let .Some(module_index) = script_module_index(state, path) else {
+        return false
+    }
+    state.scripts.modules[module_index].module.has_function(name)
+}
+
+/// Dispatches one notification id to the node's script chain (base to derived).
+pub fn script_node_notification(
+    mut state: Execution,
+    node_id: u64,
+    what: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> () fails { bloodot.core.Fault } {
+    let .Some(instance_index) = script_instance_index(state, node_id) else {
+        return
+    }
+    let generation: u64 = state.scripts.instances[instance_index].generation
+    let path: str = state.scripts.instances[instance_index].path.clone()
+    let self_object: bloodot.core.Variant = state.scripts.instances[instance_index].self_object.clone()
+    let mut_instance: bloodot.scripting.ScriptInstance = state.scripts.instances[instance_index].instance.clone()
+    let .Some(module_index) = script_module_index(state, path) else {
+        return
+    }
+    let module: bloodot.scripting.ScriptModule = state.scripts.modules[module_index].module.clone()
+    bloodot.scripting.call_notification_with_loader(
+        mut state,
+        module,
+        mut mut_instance,
+        self_object,
+        what,
+        load_miss,
+    )?
+    match script_instance_index(state, node_id) {
+        .Some(current) => if state.scripts.instances[current].generation == generation {
+            state.scripts.instances[current].instance = mut_instance
+        },
+        .None => (),
+    }
+}
+
+/// Invokes one lifecycle/process callback virtual on the node's currently attached script.
+pub fn script_node_callback(
+    mut state: Execution,
+    node_id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> () fails { bloodot.core.Fault } {
+    let .Some(instance_index) = script_instance_index(state, node_id) else {
+        return
+    }
+    let generation: u64 = state.scripts.instances[instance_index].generation
+    let path: str = state.scripts.instances[instance_index].path.clone()
+    let self_object: bloodot.core.Variant = state.scripts.instances[instance_index].self_object.clone()
+    let mut_instance: bloodot.scripting.ScriptInstance = state.scripts.instances[instance_index].instance.clone()
+    let .Some(module_index) = script_module_index(state, path) else {
+        return
+    }
+    let module: bloodot.scripting.ScriptModule = state.scripts.modules[module_index].module.clone()
+    if !module.has_function(method.clone()) {
+        return
+    }
+    let _ = bloodot.scripting.call_function_with_loader(
+        mut state,
+        module,
+        mut mut_instance,
+        self_object,
+        method,
+        args,
+        load_miss,
+    )?
+    match script_instance_index(state, node_id) {
+        .Some(current) => if state.scripts.instances[current].generation == generation {
+            state.scripts.instances[current].instance = mut_instance
+        },
+        .None => (),
+    }
+}
+
+/// Runs the node script's deferred `@onready` initializers in base-to-derived order.
+pub fn script_node_ready_initializers(
     mut state: Execution,
     node_id: u64,
     load_miss: (mut Execution, str, str) -> u64,
@@ -4747,49 +4894,69 @@ priv fn run_node_script_ready(
     let .Some(instance_index) = script_instance_index(state, node_id) else {
         return
     }
+    let generation: u64 = state.scripts.instances[instance_index].generation
     let path: str = state.scripts.instances[instance_index].path.clone()
     let self_object: bloodot.core.Variant = state.scripts.instances[instance_index].self_object.clone()
-    let instance: bloodot.scripting.ScriptInstance = state.scripts.instances[instance_index].instance.clone()
+    let mut_instance: bloodot.scripting.ScriptInstance = state.scripts.instances[instance_index].instance.clone()
     let .Some(module_index) = script_module_index(state, path) else {
         return
     }
     let module: bloodot.scripting.ScriptModule = state.scripts.modules[module_index].module.clone()
-    if !module.has_function("_ready") {
-        return
-    }
-    let _ = bloodot.scripting.call_function_with_loader(
+    bloodot.scripting.run_ready_initializers_with_loader(
         mut state,
         module,
-        mut instance,
+        mut mut_instance,
         self_object,
-        "_ready",
-        Vec.new(),
         load_miss,
     )?
-    state.scripts.instances[instance_index].instance = instance
+    match script_instance_index(state, node_id) {
+        .Some(current) => if state.scripts.instances[current].generation == generation {
+            state.scripts.instances[current].instance = mut_instance
+        },
+        .None => (),
+    }
 }
 
-priv fn run_script_ready_node(
-    mut state: Execution,
-    node: view bloodot.scene.Node,
-    load_miss: (mut Execution, str, str) -> u64,
-) fails { bloodot.core.Fault } {
-    for child in node.children {
-        run_script_ready_node(mut state, child, load_miss)?
+/// Removes all script state and cancels coroutines for every node id in a freed subtree.
+pub fn script_cleanup_node_ids(mut state: Execution, move ids: Vec<u64>) {
+    let handles: Vec<u64> = Vec.new()
+    let hi: u64 = 0u64
+    while hi < ids.len() {
+        match bloodot.binding.node_handle_for_id(state.native, ids[hi]) {
+            .Some(handle) => handles.push(handle),
+            .None => (),
+        }
+        hi += 1u64
     }
-    run_node_script_ready(mut state, node.id, load_miss)?
-}
-
-/// Runs `_ready` on every attached script in children-first tree order.
-pub fn run_script_ready_subtree(
-    mut state: Execution,
-    root: view bloodot.scene.Node,
-    load_miss: (mut Execution, str, str) -> u64,
-) fails { bloodot.core.Fault } {
-    if state.scripts.instances.len() == 0u64 {
-        return
+    let entries: Vec<ScriptInstanceEntry> = state.scripts.instances.clone()
+    for entry in entries {
+        match entry.self_object.clone() {
+            .Object { id } => {
+                let node_matches: bool = if entry.node_id != 0u64 {
+                    ids.contains(entry.node_id)
+                } else if state.native.store.object_is_node(id) {
+                    match state.native.store.object_node_id(id) {
+                        .Some(node_id) => ids.contains(node_id),
+                        .None => false,
+                    }
+                } else {
+                    false
+                }
+                if handles.contains(id) || node_matches {
+                    script_detach_object(mut state, id)
+                }
+            },
+            _ => (),
+        }
     }
-    run_script_ready_node(mut state, root, load_miss)?
+    let kept: Vec<ScriptInstanceEntry> = Vec.new()
+    for entry in state.scripts.instances {
+        let drop_it: bool = entry.node_id != 0u64 && ids.contains(entry.node_id)
+        if !drop_it {
+            kept.push(entry.clone())
+        }
+    }
+    state.scripts.instances = kept
 }
 
 /// Runs one standalone script method on a detached temporary node object.
@@ -4858,7 +5025,9 @@ pub fn run_standalone_script(
         .Err(fault) => fail fault,
     }
     let entry_index: u64 = state.scripts.instances.len()
+    let generation: u64 = alloc_instance_generation(mut state.scripts)
     state.scripts.instances.push(ScriptInstanceEntry {
+        generation,
         node_id: 0u64,
         path: path.clone(),
         self_object: self_object.clone(),

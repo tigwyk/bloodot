@@ -17,6 +17,126 @@ pub fn emit_tree_signal(
     let _ = emit_signal_on(mut state, state.tree_handle, signal, args)?
 }
 
+/// Per-node lifecycle host hooks invoked by the single binding tree traversal.
+pub trait LifecycleHooks {
+    fn take_native(mut host: Self) -> NativeState;
+    fn put_native(mut host: Self, move native: NativeState);
+    fn script_notification(
+        mut host: Self,
+        node_id: u64,
+        what: i64,
+        load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault };
+    fn script_callback(
+        mut host: Self,
+        node_id: u64,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+        load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault };
+    fn script_ready_initializers(
+        mut host: Self,
+        node_id: u64,
+        load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault };
+    fn script_ready_enable_processing(mut host: Self, node_id: u64) -> ();
+    fn dispatch_node_signal(
+        mut host: Self,
+        node_id: u64,
+        signal: str,
+        args: Vec<bloodot.core.Variant>,
+        load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault };
+    fn dispatch_tree_signal(
+        mut host: Self,
+        signal: str,
+        args: Vec<bloodot.core.Variant>,
+        load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault };
+    fn cleanup_freed_nodes(mut host: Self, move ids: Vec<u64>) -> ();
+}
+
+/// Native-only host used by the legacy binding entry points and binding unit tests.
+pub struct NativeLifecycleHost {
+    state: NativeState,
+    spare: Option<NativeState>,
+}
+
+impl LifecycleHooks for NativeLifecycleHost {
+    fn take_native(mut host: Self) -> NativeState {
+        let spare_opt: Option<NativeState> = std.mem.replace(mut host.spare, .None)
+        let placeholder: NativeState = match spare_opt {
+            .Some(value) => value,
+            .None => NativeState.empty(),
+        }
+        std.mem.replace(mut host.state, move placeholder)
+    }
+
+    fn put_native(mut host: Self, move native: NativeState) {
+        let displaced: NativeState = std.mem.replace(mut host.state, move native)
+        let old_opt: Option<NativeState> = std.mem.replace(mut host.spare, .Some(displaced))
+        let _ = old_opt
+    }
+
+    fn script_notification(
+        mut host: Self,
+        node_id: u64,
+        what: i64,
+        _load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault } {
+        let _ = node_id
+        let _ = what
+    }
+
+    fn script_callback(
+        mut host: Self,
+        node_id: u64,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+        _load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault } {
+        let _ = node_id
+        let _ = method
+        let _ = args
+    }
+
+    fn script_ready_initializers(
+        mut host: Self,
+        node_id: u64,
+        _load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault } {
+        let _ = node_id
+    }
+
+    fn script_ready_enable_processing(mut host: Self, node_id: u64) {
+        let _ = node_id
+    }
+
+    fn dispatch_node_signal(
+        mut host: Self,
+        node_id: u64,
+        signal: str,
+        args: Vec<bloodot.core.Variant>,
+        _load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault } {
+        emit_node_signal_ensured(mut host.state, node_id, signal, args)?
+    }
+
+    fn dispatch_tree_signal(
+        mut host: Self,
+        signal: str,
+        args: Vec<bloodot.core.Variant>,
+        _load_miss: (mut Self, str, str) -> u64,
+    ) -> () fails { bloodot.core.Fault } {
+        emit_tree_signal(mut host.state, signal, args)?
+    }
+
+    fn cleanup_freed_nodes(mut host: Self, move ids: Vec<u64>) {
+        let _ = host
+        let _ = ids
+    }
+}
+
 /// Collects scene draw commands for the root viewport or one SubViewport render target.
 pub fn scene_render_draws_for(
     state: view NativeState,
@@ -173,8 +293,8 @@ priv fn emit_group_entry(
     })
 }
 
-/// Attaches a detached subtree below an in-tree parent with full enter/ready ordering.
-pub fn attach_node_with_lifecycle(
+/// Attaches a detached subtree below an in-tree parent without running enter/ready callbacks.
+pub fn attach_node_structure(
     mut state: NativeState,
     parent_id: u64,
     node: bloodot.scene.Node,
@@ -194,15 +314,207 @@ pub fn attach_node_with_lifecycle(
     for id in ids {
         let _ = ensure_node_state(mut state, id)
     }
-    let parent_state: NodeState = node_state_value(state, parent_id)
-    emit_enter_ready_subtree(mut state, attached, .Some(parent_id), parent_state.ready_notified)?
-    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
-    sync_current_camera(mut state)
-    let _ = ensure_subviewport_targets(mut state)?
-    let _ = resolve_viewport_texture_bindings(mut state)?
     .Some(attached)
 }
 
+/// Detaches a subtree from the scene tree without emitting lifecycle signals or callbacks.
+pub fn detach_node_tree(
+    mut state: NativeState,
+    node_id: u64,
+) -> Option<(u64, bloodot.scene.Node)> {
+    let .Some(parent_id) = state.tree.parent_id_by_id(node_id) else {
+        return .None
+    }
+    let .Some((_parent, detached)) = state.tree.detach_node_by_id(node_id) else {
+        return .None
+    }
+    refresh_subtree_handle_paths(mut state, detached, .None)
+    .Some((parent_id, detached))
+}
+
+/// Returns the ids of a subtree in pre-order.
+pub fn subtree_ids_of(node: view bloodot.scene.Node) -> Vec<u64> {
+    let ids: Vec<u64> = Vec.new()
+    collect_subtree_ids(node, mut ids)
+    ids
+}
+
+/// Clears owner references that point outside a detached subtree.
+pub fn clean_detached_root(
+    node: view bloodot.scene.Node,
+    ids: view Vec<u64>,
+) -> bloodot.scene.Node {
+    clean_owners_outside_subtree(node, ids)
+}
+
+/// Stores a detached subtree in the native detached-node registry.
+pub fn store_detached_root(mut state: NativeState, node: view bloodot.scene.Node) {
+    state.detached_nodes.push(DetachedNode { id: node.id, node: bloodot.scene.Node.duplicate(node) })
+}
+
+/// Extracts a detached subtree root from the native detached-node registry.
+pub fn extract_detached_root(mut state: NativeState, node_id: u64) -> Option<bloodot.scene.Node> {
+    extract_detached_node(mut state, node_id)
+}
+
+/// Removes the scene tree root without lifecycle callbacks, refreshing handle paths.
+pub fn remove_root_node_structure(
+    mut state: NativeState,
+    node_id: u64,
+) -> Option<bloodot.scene.Node> {
+    if state.tree.root_id() != node_id {
+        return .None
+    }
+    let path: str = state.tree.root_path()
+    let .Some(removed) = state.tree.remove_node(path) else {
+        return .None
+    }
+    refresh_subtree_handle_paths(mut state, removed, .None)
+    .Some(removed)
+}
+
+/// Sets ready flags for one node.
+pub fn set_ready_state_flags(
+    mut state: NativeState,
+    node_id: u64,
+    ready_notified: bool,
+    ready_first: Option<bool>,
+) {
+    set_node_ready_flags(mut state, node_id, ready_notified, ready_first)
+}
+
+/// Returns the signal handle variant for a node, ensuring a handle exists.
+pub fn node_handle_variant(
+    mut state: NativeState,
+    node_id: u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    node_handle_arg(mut state, node_id)?
+}
+
+
+/// Frees per-node binding state after lifecycle callbacks have completed.
+pub fn finalize_freed_subtree(
+    mut state: NativeState,
+    root: view bloodot.scene.Node,
+    ids: view Vec<u64>,
+) {
+    invalidate_viewports_for_subtree(mut state, root)
+    invalidate_subtree_handles(mut state, ids)
+    remove_node_states_for_ids(mut state, ids)
+    release_node_values(mut state.store, root)
+}
+
+/// Queues a node handle for deletion at the next pending-free flush.
+pub fn queue_free_handle(mut state: NativeState, handle: u64) -> bool {
+    queue_free_node_by_id(mut state, handle)
+}
+
+/// Computes a Node2D node's global transform option for reparent preservation.
+pub fn node2d_global_transform_for(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> bloodot.scene.Transform2DMat {
+    node2d_global_matrix(state, node)
+}
+
+/// Applies a preserved global transform after reparenting a Node2D.
+pub fn apply_reparent_global_transform(
+    mut state: NativeState,
+    attached: view bloodot.scene.Node,
+    global: bloodot.scene.Transform2DMat,
+) {
+    let parent_matrix: Option<bloodot.scene.Transform2DMat> = node2d_parent_matrix(state, attached)
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(attached)
+    bloodot.scene.node2d_set_global_transform(mut updated, parent_matrix, global)
+    let _ = install_node_update(mut state, updated)
+}
+
+/// Attaches a detached subtree below an in-tree parent with full enter/ready ordering.
+pub fn attach_node_with_lifecycle(
+    mut state: NativeState,
+    parent_id: u64,
+    node: bloodot.scene.Node,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    let moved: NativeState = std.mem.replace(mut state, NativeState.empty())
+    let host = NativeLifecycleHost { state: moved, spare: .None }
+    let outcome: Result<Option<bloodot.scene.Node>, bloodot.core.Fault> = try {
+        .Ok(attach_node_with_hooks(mut host, parent_id, node, { (mut _h: NativeLifecycleHost, _p: str, _f: str) -> u64 => 0u64 })?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    let back: NativeState = std.mem.replace(mut host.state, NativeState.empty())
+    let _ = std.mem.replace(mut state, move back)
+    match outcome {
+        .Ok(value) => value,
+        .Err(fault) => fail fault,
+    }
+}
+
+/// Single hook-driven subtree attach traversal.
+pub fn attach_node_with_hooks<H: LifecycleHooks>(
+    mut host: H,
+    parent_id: u64,
+    node: bloodot.scene.Node,
+    load_miss: (mut H, str, str) -> u64,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    let native: NativeState = host.take_native()
+    if native.tree.find_node_by_id(parent_id) is .None {
+        host.put_native(move native)
+        return .None
+    }
+    let parent_ready: bool = node_state_value(native, parent_id).ready_notified
+    let attach_outcome: Result<Option<bloodot.scene.Node>, bloodot.core.Fault> = try {
+        .Ok(attach_node_structure(mut native, parent_id, node)?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    host.put_native(move native)
+    let .Some(attached) = match attach_outcome {
+        .Ok(value) => value,
+        .Err(fault) => fail fault,
+    } else {
+        return .None
+    }
+    let native: NativeState = host.take_native()
+    emit_probe_phase(mut native, attached.id, "parented")
+    host.put_native(move native)
+    host.script_notification(attached.id, 18i64, load_miss)?
+    enter_tree_with_hooks(mut host, attached.clone(), .Some(parent_id), load_miss)?
+    let native: NativeState = host.take_native()
+    let still_attached: bool = native.loaded
+        && native.tree.find_node_by_id(attached.id) is .Some(_)
+    host.put_native(move native)
+    if !still_attached {
+        return .None
+    }
+    if parent_ready {
+        ready_tree_with_hooks(mut host, attached.clone(), load_miss)?
+    }
+    host.dispatch_tree_signal("tree_changed", Vec.new(), load_miss)?
+    host.script_notification(parent_id, 24i64, load_miss)?
+    host.dispatch_node_signal(parent_id, "child_order_changed", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    sync_current_camera(mut native)
+    let finish: Result<(), bloodot.core.Fault> = try {
+        let _ = ensure_subviewport_targets(mut native)?
+        let _ = resolve_viewport_texture_bindings(mut native)?
+        .Ok(())
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    host.put_native(move native)
+    match finish {
+        .Ok { .. } => (),
+        .Err(fault) => fail fault,
+    }
+    .Some(attached)
+}
 /// Replaces the active Camera2D for one viewport key (0 is the root viewport).
 pub fn set_current_camera(mut state: NativeState, key: u64, camera_id: Option<u64>) {
     let kept: Vec<(u64, u64)> = Vec.new()
@@ -327,36 +639,93 @@ priv fn refresh_subtree_handle_paths(
     }
 }
 
-/// Detaches a node subtree from the tree with full exit signal ordering. The detached subtree is
-/// returned so callers can drop it (free) or immediately reattach it (reparent).
-priv fn detach_node_with_lifecycle(
-    mut state: NativeState,
+/// Single hook-driven tree lifecycle start: enter, ready, then tree_changed and camera sync.
+pub fn start_tree_lifecycle_with_hooks<H: LifecycleHooks>(
+    mut host: H,
+    root: bloodot.scene.Node,
+    load_miss: (mut H, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let native: NativeState = host.take_native()
+    let ids: Vec<u64> = Vec.new()
+    collect_subtree_ids(root, mut ids)
+    for id in ids {
+        let _ = ensure_node_state(mut native, id)
+    }
+    host.put_native(move native)
+    host.script_notification(root.id, 18i64, load_miss)?
+    enter_tree_with_hooks(mut host, root.clone(), .None, load_miss)?
+    ready_tree_with_hooks(mut host, root.clone(), load_miss)?
+    host.dispatch_tree_signal("tree_changed", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    sync_current_camera(mut native)
+    host.put_native(move native)
+}
+
+/// Detaches a node subtree through the hook-driven traversal and stores it detached.
+pub fn detach_node_with_hooks<H: LifecycleHooks>(
+    mut host: H,
     node_id: u64,
+    load_miss: (mut H, str, str) -> u64,
 ) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
-    let .Some(node) = state.tree.find_node_by_id(node_id) else {
+    let native: NativeState = host.take_native()
+    let .Some(node) = native.tree.find_node_by_id(node_id) else {
+        host.put_native(move native)
         return .None
     }
-    let .Some(parent_id) = state.tree.parent_id_by_id(node_id) else {
+    let .Some(parent_id) = native.tree.parent_id_by_id(node_id) else {
+        host.put_native(move native)
         fail tree_invalid_fault("the scene tree root cannot be removed")
     }
-    emit_exit_pre_subtree(mut state, node, .Some(parent_id))?
-    let .Some((detached_parent, detached)) = state.tree.detach_node_by_id(node_id) else {
+    host.put_native(move native)
+    exit_pre_tree_with_hooks(mut host, node, .Some(parent_id), load_miss)?
+    let native: NativeState = host.take_native()
+    let .Some((detached_parent, detached)) = native.tree.detach_node_by_id(node_id) else {
+        host.put_native(move native)
         return .None
     }
     let _ = detached_parent
     let ids: Vec<u64> = Vec.new()
     collect_subtree_ids(detached, mut ids)
-    refresh_subtree_handle_paths(mut state, detached, .None)
-    emit_tree_signal(mut state, "tree_changed", Vec.new())?
-    emit_probe_phase(mut state, detached.id, "unparented")
-    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
+    refresh_subtree_handle_paths(mut native, detached, .None)
     let cleaned: bloodot.scene.Node = clean_owners_outside_subtree(detached, ids)
-    emit_exit_post_subtree(mut state, cleaned)?
-    state.detached_nodes.push(DetachedNode { id: cleaned.id, node: cleaned.clone() })
-    sync_current_camera(mut state)
+    native.detached_nodes.push(DetachedNode { id: cleaned.id, node: cleaned.clone() })
+    host.put_native(move native)
+    host.dispatch_tree_signal("tree_changed", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    emit_probe_phase(mut native, cleaned.id, "unparented")
+    host.put_native(move native)
+    host.script_notification(cleaned.id, 19i64, load_miss)?
+    host.script_notification(parent_id, 24i64, load_miss)?
+    host.script_notification(cleaned.id, 24i64, load_miss)?
+    host.dispatch_node_signal(parent_id, "child_order_changed", Vec.new(), load_miss)?
+    exit_post_tree_with_hooks(mut host, cleaned.clone(), load_miss)?
+    let native: NativeState = host.take_native()
+    sync_current_camera(mut native)
+    host.put_native(move native)
     .Some(cleaned)
 }
 
+/// Legacy binding detach entry point backed by the single hook-driven traversal.
+priv fn detach_node_with_lifecycle(
+    mut state: NativeState,
+    node_id: u64,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    let moved: NativeState = std.mem.replace(mut state, NativeState.empty())
+    let host = NativeLifecycleHost { state: moved, spare: .None }
+    let outcome: Result<Option<bloodot.scene.Node>, bloodot.core.Fault> = try {
+        .Ok(detach_node_with_hooks(mut host, node_id, { (mut _h: NativeLifecycleHost, _p: str, _f: str) -> u64 => 0u64 })?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    let back: NativeState = std.mem.replace(mut host.state, NativeState.empty())
+    let _ = std.mem.replace(mut state, move back)
+    match outcome {
+        .Ok(value) => value,
+        .Err(fault) => fail fault,
+    }
+}
 priv fn clamp_canvas_z(value: i64) -> i64 {
     if value < -4096i64 {
         -4096i64
@@ -557,30 +926,70 @@ priv fn replace_node_in_subtree(
     .Some(current)
 }
 
-pub fn emit_enter_subtree(
-    mut state: NativeState,
+/// Single hook-driven enter-tree traversal; preserves binding probe/signal ordering.
+pub fn enter_tree_with_hooks<H: LifecycleHooks>(
+    mut host: H,
     node: bloodot.scene.Node,
     parent_id: Option<u64>,
+    load_miss: (mut H, str, str) -> u64,
 ) fails { bloodot.core.Fault } {
-    emit_probe_phase(mut state, node.id, "enter_tree")
-    if bloodot.core.surface_class_inherits(node.class, "AudioStreamPlayer") {
-        audio_player_enter_tree(mut state, node.id)
+    let native: NativeState = host.take_native()
+    let exists: bool = native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)
+    host.put_native(move native)
+    if !exists {
+        return
     }
-    emit_enter_visibility(mut state, node)?
-    emit_node_signal_ensured(mut state, node.id, "tree_entered", Vec.new())?
-    let node_arg: bloodot.core.Variant = node_handle_arg(mut state, node.id)?
-    emit_tree_signal(mut state, "node_added", vec_new_variant(node_arg))?
+    host.script_notification(node.id, 10i64, load_miss)?
+    let native: NativeState = host.take_native()
+    let still_here: bool = native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)
+    if !still_here {
+        host.put_native(move native)
+        return
+    }
+    emit_probe_phase(mut native, node.id, "enter_tree")
+    host.put_native(move native)
+    host.script_callback(node.id, "_enter_tree", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    let .Some(fresh) = native.tree.find_node_by_id(node.id) else {
+        host.put_native(move native)
+        return
+    }
+    if bloodot.core.surface_class_inherits(fresh.class, "AudioStreamPlayer") {
+        audio_player_enter_tree(mut native, node.id)
+    }
+    let emit_visibility: bool = enter_visibility_needed(native, fresh)
+    host.put_native(move native)
+    if emit_visibility {
+        host.dispatch_node_signal(node.id, "visibility_changed", Vec.new(), load_miss)?
+    }
+    host.dispatch_node_signal(node.id, "tree_entered", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    let node_handle_opt: Option<u64> = ensure_node_signal_handle(mut native, node.id)
+    let .Some(handle) = node_handle_opt else {
+        host.put_native(move native)
+        return
+    }
+    let node_arg: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    host.put_native(move native)
+    let args: Vec<bloodot.core.Variant> = Vec.new()
+    args.push(node_arg.clone())
+    host.dispatch_tree_signal("node_added", args.clone(), load_miss)?
     match parent_id {
-        .Some(pid) => {
-            emit_node_signal_ensured(mut state, pid, "child_entered_tree", vec_new_variant(node_arg))?
-        },
+        .Some(pid) => host.dispatch_node_signal(pid, "child_entered_tree", args, load_miss)?,
         .None => (),
     }
     for child in node.children {
-        emit_enter_subtree(mut state, child, .Some(node.id))?
+        enter_tree_with_hooks(mut host, child, .Some(node.id), load_miss)?
     }
 }
-
 priv fn set_detached_node_name(
     mut state: NativeState,
     node_id: u64,
@@ -704,19 +1113,6 @@ priv fn add_root_to_bucket(
     collector.buckets[bucket_index].roots[index] = built
 }
 
-priv fn emit_enter_ready_subtree(
-    mut state: NativeState,
-    node: bloodot.scene.Node,
-    parent_id: Option<u64>,
-    parent_ready: bool,
-) fails { bloodot.core.Fault } {
-    emit_probe_phase(mut state, node.id, "parented")
-    emit_enter_subtree(mut state, node, parent_id)?
-    if parent_ready {
-        emit_ready_subtree(mut state, node)?
-    }
-    emit_tree_signal(mut state, "tree_changed", Vec.new())?
-}
 
 priv fn canvas_effective_z(node: view bloodot.scene.Node, parent_z: i64) -> i64 {
     if node.z_as_relative {
@@ -811,34 +1207,96 @@ priv fn canvas_parent_visible(state: view NativeState, node_id: u64, node: view 
     canvas_visible_in_tree(state, parent_id)
 }
 
+/// Single hook-driven ready traversal; preserves binding probe/signal ordering.
+pub fn ready_tree_with_hooks<H: LifecycleHooks>(
+    mut host: H,
+    node: bloodot.scene.Node,
+    load_miss: (mut H, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    set_node_ready_flags(mut native, node.id, true, .None)
+    host.put_native(move native)
+    for child in node.children.clone() {
+        ready_tree_with_hooks(mut host, child, load_miss)?
+    }
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    emit_probe_phase(mut native, node.id, "post_enter_tree")
+    host.put_native(move native)
+    host.script_notification(node.id, 27i64, load_miss)?
+    host.script_ready_enable_processing(node.id)
+    let native: NativeState = host.take_native()
+    let .Some(index) = node_state_index(native, node.id) else {
+        host.put_native(move native)
+        return
+    }
+    let ready_first: bool = native.node_states[index].ready_first
+    if !ready_first {
+        host.put_native(move native)
+        return
+    }
+    set_node_ready_flags(mut native, node.id, true, .Some(false))
+    emit_probe_phase(mut native, node.id, "ready")
+    host.put_native(move native)
+    host.script_ready_initializers(node.id, load_miss)?
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    host.put_native(move native)
+    host.script_callback(node.id, "_ready", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    host.put_native(move native)
+    host.script_notification(node.id, 13i64, load_miss)?
+    let native: NativeState = host.take_native()
+    let .Some(fresh) = find_node_anywhere(native, node.id) else {
+        host.put_native(move native)
+        return
+    }
+    if fresh.class == "Timer" && fresh.timer_autostart {
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(fresh)
+        updated.timer_start(-1.0)
+        updated.timer_autostart = false
+        let _ = install_node_update(mut native, updated)
+    }
+    host.put_native(move native)
+    host.dispatch_node_signal(node.id, "ready", Vec.new(), load_miss)?
+}
+
+/// Legacy binding ready entry point backed by the single hook-driven traversal.
 pub fn emit_ready_subtree(
     mut state: NativeState,
     node: bloodot.scene.Node,
 ) fails { bloodot.core.Fault } {
-    set_node_ready_flags(mut state, node.id, true, .None)
-    for child in node.children {
-        emit_ready_subtree(mut state, child)?
+    let moved: NativeState = std.mem.replace(mut state, NativeState.empty())
+    let host = NativeLifecycleHost { state: moved, spare: .None }
+    let outcome: Result<(), bloodot.core.Fault> = try {
+        ready_tree_with_hooks(mut host, node, { (mut _h: NativeLifecycleHost, _p: str, _f: str) -> u64 => 0u64 })?
+        .Ok(())
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
     }
-    emit_probe_phase(mut state, node.id, "post_enter_tree")
-    let current: NodeState = node_state_value(state, node.id)
-    if current.ready_first {
-        set_node_ready_flags(mut state, node.id, true, .Some(false))
-        emit_probe_phase(mut state, node.id, "ready")
-        if node.class == "Timer" {
-            let .Some(fresh) = find_node_anywhere(state, node.id) else {
-                return
-            }
-            if fresh.timer_autostart {
-                let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(fresh)
-                updated.timer_start(-1.0)
-                updated.timer_autostart = false
-                let _ = install_node_update(mut state, updated)
-            }
-        }
-        emit_node_signal_ensured(mut state, node.id, "ready", Vec.new())?
+    let back: NativeState = std.mem.replace(mut host.state, NativeState.empty())
+    let _ = std.mem.replace(mut state, move back)
+    match outcome {
+        .Ok { .. } => (),
+        .Err(fault) => fail fault,
     }
 }
-
 priv fn detach_subtree_in_node(
     n: bloodot.scene.Node,
     node_id: u64,
@@ -1051,15 +1509,12 @@ priv fn ensure_node_handle_for_node(
     }
 }
 
-priv fn emit_enter_visibility(mut state: NativeState, node: view bloodot.scene.Node) fails { bloodot.core.Fault } {
+priv fn enter_visibility_needed(state: view NativeState, node: view bloodot.scene.Node) -> bool {
     if !bloodot.core.surface_class_inherits(node.class, "CanvasItem") || !node.visible {
-        return
+        return false
     }
-    if canvas_parent_visible(state, node.id, node) {
-        emit_node_signal_ensured(mut state, node.id, "visibility_changed", Vec.new())?
-    }
+    canvas_parent_visible(state, node.id, node)
 }
-
 pub fn node_can_process(state: view NativeState, node_id: u64) -> bool {
     if !state.loaded || state.tree.find_node_by_id(node_id) is .None {
         return false
@@ -1111,23 +1566,29 @@ priv fn set_node_process_mode(mut state: NativeState, node_id: u64, mode: i64) {
     state.node_states[index].process_mode = mode
 }
 
-priv fn destroy_detached_child(
-    mut state: NativeState,
+priv fn destroy_detached_child_with_hooks<H: LifecycleHooks>(
+    mut host: H,
     child: bloodot.scene.Node,
     parent_id: u64,
+    load_miss: (mut H, str, str) -> u64,
 ) fails { bloodot.core.Fault } {
-    emit_probe_phase(mut state, child.id, "predelete")
-    emit_probe_phase(mut state, child.id, "unparented")
-    emit_node_signal_ensured(mut state, parent_id, "child_order_changed", Vec.new())?
+    let native: NativeState = host.take_native()
+    emit_probe_phase(mut native, child.id, "predelete")
+    host.put_native(move native)
+    host.script_notification(child.id, 1i64, load_miss)?
+    let native: NativeState = host.take_native()
+    emit_probe_phase(mut native, child.id, "unparented")
+    host.put_native(move native)
+    host.script_notification(child.id, 19i64, load_miss)?
+    host.dispatch_node_signal(parent_id, "child_order_changed", Vec.new(), load_miss)?
     let children: Vec<bloodot.scene.Node> = child.children.clone()
     let count: u64 = children.len()
     let i: u64 = count
     while i > 0u64 {
         i -= 1u64
-        destroy_detached_child(mut state, children[i].clone(), child.id)?
+        destroy_detached_child_with_hooks(mut host, children[i].clone(), child.id, load_miss)?
     }
 }
-
 priv fn remove_node_states_for_ids(mut state: NativeState, ids: view Vec<u64>) {
     let kept: Vec<NodeState> = Vec.new()
     for item in state.node_states {
@@ -1195,20 +1656,20 @@ pub fn viewport_target_index(state: view NativeState, node_id: u64) -> Option<u6
     .None
 }
 
-priv fn emit_exit_post_subtree(
-    mut state: NativeState,
+priv fn exit_post_tree_with_hooks<H: LifecycleHooks>(
+    mut host: H,
     node: bloodot.scene.Node,
+    load_miss: (mut H, str, str) -> u64,
 ) fails { bloodot.core.Fault } {
     let children: Vec<bloodot.scene.Node> = node.children.clone()
     let count: u64 = children.len()
     let i: u64 = count
     while i > 0u64 {
         i -= 1u64
-        emit_exit_post_subtree(mut state, children[i].clone())?
+        exit_post_tree_with_hooks(mut host, children[i].clone(), load_miss)?
     }
-    emit_node_signal_ensured(mut state, node.id, "tree_exited", Vec.new())?
+    host.dispatch_node_signal(node.id, "tree_exited", Vec.new(), load_miss)?
 }
-
 pub fn node_handle_for_id(state: view NativeState, node_id: u64) -> Option<u64> {
     for handle in state.node_handles {
         if state.store.object_is_valid(handle)
@@ -1360,32 +1821,63 @@ priv fn set_detached_node_unique(mut state: NativeState, node_id: u64, flag: boo
     changed
 }
 
-priv fn emit_exit_pre_subtree(
-    mut state: NativeState,
+priv fn exit_pre_tree_with_hooks<H: LifecycleHooks>(
+    mut host: H,
     node: bloodot.scene.Node,
     parent_id: Option<u64>,
+    load_miss: (mut H, str, str) -> u64,
 ) fails { bloodot.core.Fault } {
     let children: Vec<bloodot.scene.Node> = node.children.clone()
     let count: u64 = children.len()
     let i: u64 = count
     while i > 0u64 {
         i -= 1u64
-        emit_exit_pre_subtree(mut state, children[i].clone(), .Some(node.id))?
+        exit_pre_tree_with_hooks(mut host, children[i].clone(), .Some(node.id), load_miss)?
     }
-    emit_probe_phase(mut state, node.id, "exit_tree")
-    emit_node_signal_ensured(mut state, node.id, "tree_exiting", Vec.new())?
-    let node_arg: bloodot.core.Variant = node_handle_arg(mut state, node.id)?
-    emit_tree_signal(mut state, "node_removed", vec_new_variant(node_arg))?
-    match parent_id {
-        .Some(pid) => {
-            emit_node_signal_ensured(mut state, pid, "child_exiting_tree", vec_new_variant(node_arg))?
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    emit_probe_phase(mut native, node.id, "exit_tree")
+    host.put_native(move native)
+    host.script_callback(node.id, "_exit_tree", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    if !(native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)) {
+        host.put_native(move native)
+        return
+    }
+    host.put_native(move native)
+    host.dispatch_node_signal(node.id, "tree_exiting", Vec.new(), load_miss)?
+    host.script_notification(node.id, 11i64, load_miss)?
+    let native: NativeState = host.take_native()
+    let exists: bool = native.loaded && native.tree.find_node_by_id(node.id) is .Some(_)
+    if exists {
+        set_node_ready_flags(mut native, node.id, false, .None)
+    }
+    let node_arg_opt: Option<bloodot.core.Variant> = if exists {
+        match ensure_node_signal_handle(mut native, node.id) {
+            .Some(handle) => .Some(bloodot.core.Variant.from_object(handle)),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    host.put_native(move native)
+    match node_arg_opt {
+        .Some(node_arg) => {
+            let args: Vec<bloodot.core.Variant> = Vec.new()
+            args.push(node_arg)
+            host.dispatch_tree_signal("node_removed", args.clone(), load_miss)?
+            match parent_id {
+                .Some(pid) => host.dispatch_node_signal(pid, "child_exiting_tree", args, load_miss)?,
+                .None => (),
+            }
+            host.dispatch_tree_signal("tree_changed", Vec.new(), load_miss)?
         },
         .None => (),
     }
-    emit_tree_signal(mut state, "tree_changed", Vec.new())?
-    set_node_ready_flags(mut state, node.id, false, .None)
 }
-
 pub fn contains_node_id(ids: view Vec<u64>, id: u64) -> bool {
     let i: u64 = 0u64
     while i < ids.len() {
@@ -1795,40 +2287,84 @@ priv fn set_node_visible(
     true
 }
 
-/// Frees an in-tree or detached node subtree immediately with Godot's predelete/exit ordering.
-pub fn free_node_by_id(mut state: NativeState, node_id: u64) -> bool fails { bloodot.core.Fault } {
-    if state.loaded && state.tree.find_node_by_id(node_id) is .Some(_) {
-        emit_probe_phase(mut state, node_id, "predelete")
-        if node_id == state.tree.root_id() {
-            let .Some(root_node) = state.tree.find_node_by_id(node_id) else {
-                return false
-            }
-            emit_exit_pre_subtree(mut state, root_node, .None)?
-            let path: str = state.tree.root_path()
-            let .Some(removed) = state.tree.remove_node(path) else {
-                return false
-            }
-            refresh_subtree_handle_paths(mut state, removed, .None)
-            emit_exit_post_subtree(mut state, removed)?
-            free_detached_root(mut state, removed, true)?
-            return true
-        }
-        let .Some(detached) = detach_node_with_lifecycle(mut state, node_id)? else {
+/// Single hook-driven immediate free traversal for in-tree and detached subtrees.
+pub fn free_node_with_hooks<H: LifecycleHooks>(
+    mut host: H,
+    node_id: u64,
+    load_miss: (mut H, str, str) -> u64,
+) -> bool fails { bloodot.core.Fault } {
+    let native: NativeState = host.take_native()
+    let in_tree: bool = native.loaded && native.tree.find_node_by_id(node_id) is .Some(_)
+    let is_root: bool = in_tree && node_id == native.tree.root_id()
+    let root_opt: Option<bloodot.scene.Node> = if in_tree {
+        native.tree.find_node_by_id(node_id)
+    } else {
+        .None
+    }
+    let .Some(root_node) = root_opt else {
+        if in_tree {
+            host.put_native(move native)
             return false
         }
-        let _ = extract_detached_node(mut state, detached.id)
-        free_detached_root(mut state, detached, true)?
+        let .Some(orphan) = extract_detached_node(mut native, node_id) else {
+            host.put_native(move native)
+            return false
+        }
+        native.detached_nodes.push(DetachedNode { id: orphan.id, node: orphan.clone() })
+        host.put_native(move native)
+        free_detached_root_with_hooks(mut host, orphan, false, true, load_miss)?
+        return true
+    };
+    let _ = in_tree
+    emit_probe_phase(mut native, node_id, "predelete")
+    host.put_native(move native)
+    host.script_notification(node_id, 1i64, load_miss)?
+    if is_root {
+        exit_pre_tree_with_hooks(mut host, root_node, .None, load_miss)?
+        let native: NativeState = host.take_native()
+        if !(native.loaded && native.tree.find_node_by_id(node_id) is .Some(_)) {
+            host.put_native(move native)
+            return true
+        }
+        let path: str = native.tree.root_path()
+        let .Some(removed) = native.tree.remove_node(path) else {
+            host.put_native(move native)
+            return false
+        }
+        refresh_subtree_handle_paths(mut native, removed, .None)
+        host.put_native(move native)
+        exit_post_tree_with_hooks(mut host, removed.clone(), load_miss)?
+        free_detached_root_with_hooks(mut host, removed, true, false, load_miss)?
+        let native: NativeState = host.take_native()
+        sync_current_camera(mut native)
+        host.put_native(move native)
         return true
     }
-    match extract_detached_node(mut state, node_id) {
-        .Some(orphan) => {
-            free_detached_root(mut state, orphan, false)?
-            true
-        },
-        .None => false,
+    let .Some(detached) = detach_node_with_hooks(mut host, node_id, load_miss)? else {
+        return false
     }
+    free_detached_root_with_hooks(mut host, detached, true, true, load_miss)?
+    true
 }
 
+/// Legacy binding free entry point backed by the single hook-driven traversal.
+pub fn free_node_by_id(mut state: NativeState, node_id: u64) -> bool fails { bloodot.core.Fault } {
+    let moved: NativeState = std.mem.replace(mut state, NativeState.empty())
+    let host = NativeLifecycleHost { state: moved, spare: .None }
+    let outcome: Result<bool, bloodot.core.Fault> = try {
+        .Ok(free_node_with_hooks(mut host, node_id, { (mut _h: NativeLifecycleHost, _p: str, _f: str) -> u64 => 0u64 })?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    let back: NativeState = std.mem.replace(mut host.state, NativeState.empty())
+    let _ = std.mem.replace(mut state, move back)
+    match outcome {
+        .Ok(value) => value,
+        .Err(fault) => fail fault,
+    }
+}
 priv fn queue_free_node_by_id(mut state: NativeState, handle: u64) -> bool {
     if !state.store.object_is_valid(handle) {
         return false
@@ -2445,25 +2981,42 @@ priv fn node2d_parent_matrix(state: view NativeState, node: view bloodot.scene.N
     .Some(node2d_global_matrix(state, parent))
 }
 
-priv fn free_detached_root(mut state: NativeState, root: bloodot.scene.Node, predelete_emitted: bool) fails { bloodot.core.Fault } {
+priv fn free_detached_root_with_hooks<H: LifecycleHooks>(
+    mut host: H,
+    root: bloodot.scene.Node,
+    predelete_emitted: bool,
+    registered: bool,
+    load_miss: (mut H, str, str) -> u64,
+) fails { bloodot.core.Fault } {
     let ids: Vec<u64> = Vec.new()
     collect_subtree_ids(root, mut ids)
     if !predelete_emitted {
-        emit_probe_phase(mut state, root.id, "predelete")
+        let native: NativeState = host.take_native()
+        emit_probe_phase(mut native, root.id, "predelete")
+        host.put_native(move native)
+        host.script_notification(root.id, 1i64, load_miss)?
     }
     let children: Vec<bloodot.scene.Node> = root.children.clone()
     let count: u64 = children.len()
     let i: u64 = count
     while i > 0u64 {
         i -= 1u64
-        destroy_detached_child(mut state, children[i].clone(), root.id)?
+        destroy_detached_child_with_hooks(mut host, children[i].clone(), root.id, load_miss)?
     }
-    invalidate_viewports_for_subtree(mut state, root)
-    invalidate_subtree_handles(mut state, ids)
-    remove_node_states_for_ids(mut state, ids)
-    release_node_values(mut state.store, root)
+    host.script_notification(root.id, 24i64, load_miss)?
+    if registered {
+        let native: NativeState = host.take_native()
+        let _ = extract_detached_node(mut native, root.id)
+        host.put_native(move native)
+    }
+    host.cleanup_freed_nodes(ids.clone())
+    let native: NativeState = host.take_native()
+    invalidate_viewports_for_subtree(mut native, root)
+    invalidate_subtree_handles(mut native, ids)
+    remove_node_states_for_ids(mut native, ids)
+    release_node_values(mut native.store, root)
+    host.put_native(move native)
 }
-
 priv fn canvas_collector_new(default_filter: i64, default_repeat: i64) -> CanvasCollector {
     let buckets: Vec<CanvasBucket> = Vec.new()
     buckets.push(CanvasBucket {

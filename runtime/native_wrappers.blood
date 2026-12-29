@@ -1,13 +1,5 @@
 namespace bloodot.runtime
 
-/// Runtime adapter forwarding to the shared native binding layer.
-priv fn attach_node_with_lifecycle(
-    mut state: Execution,
-    parent_id: u64,
-    node: bloodot.scene.Node,
-) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
-    bloodot.binding.attach_node_with_lifecycle(mut state.native, parent_id, node)?
-}
 
 /// Runtime adapter forwarding to the shared native binding layer.
 priv fn audio_server_property_value(
@@ -76,14 +68,6 @@ priv fn display_set_property_value(
     bloodot.binding.display_set_property_value(mut state.native, property, value)?
 }
 
-/// Runtime adapter forwarding to the shared native binding layer.
-priv fn emit_enter_subtree(
-    mut state: Execution,
-    node: bloodot.scene.Node,
-    parent_id: Option<u64>,
-) fails { bloodot.core.Fault } {
-    bloodot.binding.emit_enter_subtree(mut state.native, node, parent_id)?
-}
 
 /// Dispatches one signal to native and script callables plus suspended coroutine waiters.
 priv fn dispatch_runtime_signal(
@@ -188,13 +172,6 @@ priv fn emit_probe_phase(mut state: Execution, node_id: u64, phase: str) {
     bloodot.binding.emit_probe_phase(mut state.native, node_id, phase)
 }
 
-/// Runtime adapter forwarding to the shared native binding layer.
-priv fn emit_ready_subtree(
-    mut state: Execution,
-    node: bloodot.scene.Node,
-) fails { bloodot.core.Fault } {
-    bloodot.binding.emit_ready_subtree(mut state.native, node)?
-}
 
 /// Runtime adapter routing through the runtime signal dispatcher.
 priv fn emit_signal_on(
@@ -255,10 +232,6 @@ priv fn find_node_anywhere(state: view Execution, node_id: u64) -> Option<bloodo
     bloodot.binding.find_node_anywhere(state.native, node_id)
 }
 
-/// Runtime adapter forwarding to the shared native binding layer.
-priv fn free_node_by_id(mut state: Execution, node_id: u64) -> bool fails { bloodot.core.Fault } {
-    bloodot.binding.free_node_by_id(mut state.native, node_id)?
-}
 
 /// Runtime adapter forwarding to the shared native binding layer.
 priv fn input_property_value(
@@ -326,6 +299,18 @@ priv fn invoke_callable_now(
                         .None => (),
                     }
                 }
+                if state.native.store.object_is_node(target_id) {
+                    match state.native.store.callable_apply_args(callable_id, raw_args.clone()) {
+                        .Some(final_args) => return invoke_object_method(
+                            mut state,
+                            target_id,
+                            method_text,
+                            final_args,
+                            load_miss,
+                        )?,
+                        .None => (),
+                    }
+                }
             },
             .None => (),
         },
@@ -344,6 +329,24 @@ priv fn invoke_object_method(
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
     if method == "emit_signal" {
         return dispatch_runtime_emit_signal(mut state, target_id, args, load_miss)?
+    }
+    if state.native.store.object_is_node(target_id) {
+        let .Some(node_id) = state.native.store.object_node_id(target_id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let .Some(node) = find_node_anywhere(state, node_id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let path: Option<str> = node_handle_path(state, target_id)
+        return node_method(path, node, method, args, mut state, load_miss)?
     }
     match script_object_method_dispatch(mut state, target_id, method.clone(), args.clone(), load_miss)? {
         .Some(value) => return value,
@@ -403,6 +406,211 @@ priv fn node_method(
             }
         },
         .None => (),
+    }
+    if method == "free" {
+        ensure_no_args(args, "Object.free")?
+        let _ = runtime_free_node_by_id(mut state, node.id, load_miss)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "queue_free" {
+        ensure_no_args(args, "Node.queue_free")?
+        let handle: u64 = match handle_opt {
+            .Some(found) => found,
+            .None => match bloodot.binding.ensure_node_signal_handle(mut state.native, node.id) {
+                .Some(found) => found,
+                .None => return bloodot.core.Variant.nil(),
+            },
+        }
+        let _ = runtime_queue_free_handle(mut state, handle)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "add_child" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.add_child requires one or two arguments",
+                .Cli,
+            )
+        }
+        let child_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args.clone(),
+            0u64,
+            "Node.add_child",
+        )?
+        if args.len() == 2u64 {
+            let _readable: bool = bloodot.binding.bool_argument(
+                args.clone(),
+                1u64,
+                "Node.add_child",
+            )?
+        }
+        if !state.native.loaded || state.native.tree.find_node_by_id(node.id) is .None {
+            fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree")
+        }
+        if child_id == node.id {
+            fail bloodot.binding.tree_invalid_fault("a node cannot be added as its own child")
+        }
+        if state.native.tree.find_node_by_id(child_id) is .Some(_) {
+            fail bloodot.binding.tree_invalid_fault("node already has a parent")
+        }
+        let .Some(child) = bloodot.binding.extract_detached_root(
+            mut state.native,
+            child_id,
+        ) else {
+            fail bloodot.binding.tree_invalid_fault("node is not an orphan")
+        }
+        match runtime_attach_node_with_lifecycle(mut state, node.id, child, load_miss)? {
+            .Some(_) => (),
+            .None => fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree"),
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "remove_child" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.remove_child requires one argument",
+                .Cli,
+            )
+        }
+        let child_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args.clone(),
+            0u64,
+            "Node.remove_child",
+        )?
+        if state.native.tree.parent_id_by_id(child_id) != .Some(node.id) {
+            fail bloodot.binding.tree_invalid_fault("node is not a child of this parent")
+        }
+        let _ = runtime_detach_node_with_lifecycle(mut state, child_id, load_miss)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "reparent" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.reparent requires one or two arguments",
+                .Cli,
+            )
+        }
+        let new_parent_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args.clone(),
+            0u64,
+            "Node.reparent",
+        )?
+        let keep_global_transform: bool = if args.len() == 2u64 {
+            bloodot.binding.bool_argument(args.clone(), 1u64, "Node.reparent")?
+        } else {
+            true
+        }
+        let .Some(fresh) = state.native.tree.find_node_by_id(node.id) else {
+            fail bloodot.binding.tree_invalid_fault("node is not in the scene tree")
+        }
+        if fresh.id == new_parent_id {
+            fail bloodot.binding.tree_invalid_fault("a node cannot be reparented to itself")
+        }
+        if fresh.id == state.native.tree.root_id() {
+            fail bloodot.binding.tree_invalid_fault("the scene tree root cannot be reparented")
+        }
+        if state.native.tree.find_node_by_id(new_parent_id) is .None {
+            fail bloodot.binding.tree_invalid_fault("new parent is not in the scene tree")
+        }
+        if state.native.tree.is_ancestor_id(fresh.id, new_parent_id) {
+            fail bloodot.binding.tree_invalid_fault(
+                "a node cannot be reparented below its own descendant",
+            )
+        }
+        if state.native.tree.parent_id_by_id(fresh.id) == .Some(new_parent_id) {
+            return bloodot.core.Variant.nil()
+        }
+        let saved_global: Option<bloodot.scene.Transform2DMat> =
+            if keep_global_transform
+                && bloodot.core.surface_class_inherits(fresh.class, "Node2D")
+            {
+                .Some(bloodot.binding.node2d_global_transform_for(state.native, fresh))
+            } else {
+                .None
+            }
+        let .Some(detached) = runtime_detach_node_with_lifecycle(
+            mut state,
+            fresh.id,
+            load_miss,
+        )? else {
+            fail bloodot.binding.tree_invalid_fault("node is not in the scene tree")
+        }
+        let _ = bloodot.binding.extract_detached_root(mut state.native, detached.id)
+        let .Some(attached) = runtime_attach_node_with_lifecycle(
+            mut state,
+            new_parent_id,
+            detached,
+            load_miss,
+        )? else {
+            fail bloodot.binding.tree_invalid_fault("new parent is not in the scene tree")
+        }
+        match saved_global {
+            .Some(global) => bloodot.binding.apply_reparent_global_transform(
+                mut state.native,
+                attached,
+                global,
+            ),
+            .None => (),
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "call" {
+        if args.len() < 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.call requires a method name",
+                .Cli,
+            )
+        }
+        let called_godot: bloodot.core.GodotString = string_arg(args.clone(), 0u64, "Node.call")?
+        let called: str = bloodot.core.GodotString.to_str_lossy(called_godot)
+        let rest: Vec<bloodot.core.Variant> = Vec.new()
+        let ai: u64 = 1u64
+        while ai < args.len() {
+            rest.push(args[ai].clone())
+            ai += 1u64
+        }
+        let .Some(fresh) = find_node_anywhere(state, node.id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        return node_method(path, fresh, called, rest, mut state, load_miss)?
+    }
+    if method == "callv" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.callv requires two arguments",
+                .Cli,
+            )
+        }
+        let called_godot: bloodot.core.GodotString = string_arg(args.clone(), 0u64, "Node.callv")?
+        let called: str = bloodot.core.GodotString.to_str_lossy(called_godot)
+        let iface: bloodot.core.Variant = variant_arg(args, 1u64, "Node.callv")?
+        let .Array { id: array_id } = iface else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.callv requires an Array argument",
+                .Cli,
+            )
+        }
+        let items: Vec<bloodot.core.Variant> = state.native.store.array_items(array_id)
+        let .Some(fresh) = find_node_anywhere(state, node.id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        return node_method(path, fresh, called, items, mut state, load_miss)?
     }
     bloodot.binding.node_method(path, node, method, args, mut state.native)?
 }
