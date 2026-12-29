@@ -47,6 +47,7 @@ priv struct Analysis {
     compile_base_alias: str,
     base_class: str,
     global_bindings: Vec<GlobalClassBinding>,
+    autoloads: Vec<AutoloadBinding>,
 }
 
 priv struct LocalInfo {
@@ -107,6 +108,7 @@ priv struct AnalyzeCtx {
     consts: Vec<NamedConst>,
     known_classes: Vec<KnownClass>,
     global_bindings: Vec<GlobalClassBinding>,
+    autoloads: Vec<AutoloadBinding>,
     in_await: bool,
 }
 
@@ -982,6 +984,69 @@ priv fn global_binding_of(ctx: view AnalyzeCtx, name: str) -> Option<GlobalClass
     global_binding_lookup(ctx.global_bindings, name)
 }
 
+priv fn autoload_of(ctx: view AnalyzeCtx, name: str) -> Option<AutoloadBinding> {
+    autoload_binding_lookup(ctx.autoloads, name)
+}
+
+priv fn autoload_call_return_type(
+    binding: view AutoloadBinding,
+    method_name: str,
+) -> Option<str> {
+    match binding.module.clone() {
+        .Some(module) => if module.classes.len() > 0u64 {
+            let root: CompiledClass = module.classes[0u64].clone()
+            let fi: u64 = 0u64
+            while fi < root.functions.len() {
+                if root.functions[fi].name == method_name {
+                    return .Some(root.functions[fi].return_type.clone())
+                }
+                fi += 1u64
+            }
+            .None
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn autoload_member_type(
+    binding: view AutoloadBinding,
+    property: str,
+) -> Option<str> {
+    match binding.module.clone() {
+        .Some(module) => if module.classes.len() > 0u64 {
+            let root: CompiledClass = module.classes[0u64].clone()
+            let pi: u64 = 0u64
+            while pi < root.meta.properties.len() {
+                if root.meta.properties[pi].name == property {
+                    if root.meta.properties[pi].type_name.len() > 0u64 {
+                        return .Some(root.meta.properties[pi].type_name.clone())
+                    }
+                    return .None
+                }
+                pi += 1u64
+            }
+            let fi: u64 = 0u64
+            while fi < root.functions.len() {
+                if root.functions[fi].name == property && !property.starts_with("@") {
+                    return .Some("Callable")
+                }
+                fi += 1u64
+            }
+            for sig in root.meta.signals {
+                if sig.name == property {
+                    return .Some("Signal")
+                }
+            }
+            .None
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
 priv fn fail_global_reference(
     ctx: view AnalyzeCtx,
     name: str,
@@ -1829,6 +1894,32 @@ priv fn check_call_expr(
                         },
                         .None => (),
                     }
+                    if autoload_of(ctx, class_name_text.clone()) is .Some(binding) {
+                        for arg in args {
+                            let _ = check_expr(ctx, locals, arg)?
+                        }
+                        match autoload_call_return_type(binding, property.clone()) {
+                            .Some(ret) => if ret == "void" {
+                                if !allow_void_result {
+                                    fail analyze_error(
+                                        ctx.path.clone(),
+                                        span,
+                                        ctx.function.clone(),
+                                        "script.analyze_error",
+                                        "Cannot get return value of call to \"${property}()\" because it returns \"void\".",
+                                        .Project,
+                                    )
+                                }
+                                return .Some("void")
+                            } else {
+                                return .Some(ret.clone())
+                            },
+                            .None => if binding.base_class.len() > 0u64 {
+                                return classdb_method_return_type(binding.base_class.clone(), property.clone())
+                            },
+                        }
+                        return .None
+                    }
                     if known_class_of(ctx, class_name_text) is .Some(known) {
                         if property == "new" {
                             if known.is_abstract {
@@ -2073,6 +2164,12 @@ priv fn check_expr(
                     return .None
                 },
                 .None => (),
+            }
+            if autoload_of(ctx, ident_name) is .Some(binding) {
+                if binding.base_class.len() > 0u64 {
+                    return .Some(binding.base_class.clone())
+                }
+                return .None
             }
             if bloodot.core.surface_script_class_supported(ident_name.clone()) {
                 return .None
@@ -2361,6 +2458,25 @@ priv fn check_expr(
                             return global_static_member_type(binding, property.clone())
                         },
                         .None => (),
+                    }
+                    if autoload_of(ctx, name.clone()) is .Some(binding) {
+                        match autoload_member_type(binding, property.clone()) {
+                            .Some(t) => return .Some(t.clone()),
+                            .None => (),
+                        }
+                        if binding.base_class.len() > 0u64 {
+                            match classdb_property_type(binding.base_class.clone(), property.clone()) {
+                                .Some(t) => return .Some(t.clone()),
+                                .None => (),
+                            }
+                            if bloodot.core.classdb_has_method(binding.base_class.clone(), property.clone()) {
+                                return .Some("Callable")
+                            }
+                            if bloodot.core.classdb_find_signal(binding.base_class.clone(), property.clone()) is .Some(_) {
+                                return .Some("Signal")
+                            }
+                        }
+                        return .None
                     }
                     if bloodot.core.surface_script_class_supported(name.clone()) {
                         if bloodot.core.classdb_integer_constant(
@@ -3110,6 +3226,7 @@ priv fn evaluate_enums_and_constants(
                             consts: ctx.consts.clone(),
                             known_classes: ctx.known_classes.clone(),
                             global_bindings: ctx.global_bindings.clone(),
+                            autoloads: ctx.autoloads.clone(),
                             in_await: false,
                         }
                         check_expr(enum_ctx, no_locals_enum, expr)?
@@ -3980,6 +4097,7 @@ priv fn static_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
         global_bindings: ctx.global_bindings.clone(),
+        autoloads: ctx.autoloads.clone(),
         in_await: false,
     }
 }
@@ -4006,6 +4124,7 @@ priv fn await_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
         global_bindings: ctx.global_bindings.clone(),
+        autoloads: ctx.autoloads.clone(),
         in_await: true,
     }
 }
@@ -4036,6 +4155,7 @@ priv fn function_variant(
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
         global_bindings: ctx.global_bindings.clone(),
+        autoloads: ctx.autoloads.clone(),
         in_await: false,
     }
 }
@@ -4048,6 +4168,7 @@ priv fn analyze_class(
     base: Option<CompiledClass>,
     known_classes: Vec<KnownClass>,
     globals: Vec<GlobalClassBinding>,
+    autoloads: Vec<AutoloadBinding>,
     class_key: str,
 ) -> AnalyzerResult fails { ScriptError } {
     let class_ann: ClassAnnInfo = validate_class_annotations(path, ast.annotations, is_root)?
@@ -4286,6 +4407,7 @@ priv fn analyze_class(
         compile_base_alias: "",
         base_class: base_native.clone(),
         global_bindings: globals.clone(),
+        autoloads: autoloads.clone(),
     }
     let all_functions: Vec<FunctionSig> = base_functions.clone()
     let fsi: u64 = 0u64
@@ -4321,6 +4443,7 @@ priv fn analyze_class(
         consts: base_consts.clone(),
         known_classes: known,
         global_bindings: globals.clone(),
+        autoloads: autoloads.clone(),
         in_await: false,
     }
     let signals_meta: Vec<SignalMeta> = Vec.new()

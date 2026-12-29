@@ -34,6 +34,26 @@ pub struct ProjectInputAction {
     pub bindings: Vec<ProjectInputBinding>,
 }
 
+/// Kind of resource a project autoload entry instantiates.
+@derive(Copy, Eq)
+pub enum ProjectAutoloadKind {
+    Script,
+    Scene,
+}
+
+/// One `[autoload]` or `[autoload_prepend]` singleton definition in Godot startup order.
+pub struct ProjectAutoload {
+    pub name: str,
+    /// Full `res://...` target path without the leading `*` singleton marker.
+    pub path: str,
+    /// Target path relative to the project root.
+    pub relative_path: str,
+    pub kind: ProjectAutoloadKind,
+    /// Whether the entry carried Godot's `*` marker that exposes it as a global.
+    pub singleton: bool,
+    pub prepend: bool,
+}
+
 /// The project.godot settings consumed by Stage 1 and Stage 2 headless rendering.
 pub struct ProjectSettings {
     pub project_name: str,
@@ -66,6 +86,8 @@ pub struct ProjectSettings {
     pub audio_default_bus_layout: str,
     /// Project-defined input actions in declaration order.
     pub input_actions: Vec<ProjectInputAction>,
+    /// Autoload entries in Godot startup order: reversed `[autoload_prepend]`, then `[autoload]`.
+    pub autoloads: Vec<ProjectAutoload>,
     priv config: ConfigFile,
 }
 
@@ -691,6 +713,199 @@ priv fn parse_project_input_binding(
     )
 }
 
+priv fn autoload_identifier_char(byte: u8, first: bool) -> bool {
+    let letter: bool = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+    if letter || byte == 95u8 {
+        return true
+    }
+    !first && byte >= 48u8 && byte <= 57u8
+}
+
+priv fn autoload_name_keyword(name: str) -> bool {
+    name == "extends" || name == "func" || name == "var" || name == "const"
+        || name == "if" || name == "elif" || name == "else" || name == "for"
+        || name == "while" || name == "match" || name == "break" || name == "continue"
+        || name == "return" || name == "pass" || name == "class" || name == "class_name"
+        || name == "signal" || name == "enum" || name == "static" || name == "await"
+        || name == "true" || name == "false" || name == "null" || name == "self"
+        || name == "and" || name == "or" || name == "not" || name == "is" || name == "in"
+        || name == "as" || name == "super" || name == "preload" || name == "yield"
+        || name == "when" || name == "trait"
+}
+
+priv fn valid_autoload_name(name: str) -> bool {
+    if name.len() == 0u64 || autoload_name_keyword(name.clone()) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        if !autoload_identifier_char(name.byte(i), i == 0u64) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn autoload_line_key(line: str) -> Option<str> {
+    let eq: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < line.len() {
+        if line.byte(i) == 61u8 {
+            eq = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(eq_index) = eq else {
+        return .None
+    }
+    let raw: str = line[0u64..eq_index].trim()
+    if raw.len() >= 2u64 && raw.byte(0u64) == 34u8 && raw.byte(raw.len() - 1u64) == 34u8 {
+        return .Some(raw[1u64..raw.len() - 1u64].clone())
+    }
+    .Some(raw.clone())
+}
+
+/// Rejects duplicate `[autoload]`/`[autoload_prepend]` names before ConfigFile's last-wins
+/// overwrite hides same-section duplicates.
+priv fn validate_autoload_duplicates(text: str) fails { bloodot.core.Fault } {
+    let seen: Vec<str> = Vec.new()
+    let in_autoload: bool = false
+    let lines: Vec<str> = text.split("\n")
+    let index: u64 = 0u64
+    while index < lines.len() {
+        let line: str = lines[index].trim()
+        if line.len() > 0u64 && line.byte(0u64) != 59u8 {
+            if line.byte(0u64) == 91u8 {
+                let close: Option<u64> = .None
+                let i: u64 = 1u64
+                while i < line.len() {
+                    if line.byte(i) == 93u8 {
+                        close = .Some(i)
+                        break
+                    }
+                    i += 1u64
+                }
+                match close {
+                    .Some(end) => {
+                        let section: str = line[1u64..end].trim()
+                        in_autoload = section == "autoload" || section == "autoload_prepend"
+                    },
+                    .None => in_autoload = false,
+                }
+            } else if in_autoload {
+                match autoload_line_key(line.clone()) {
+                    .Some(name) => {
+                        if name.len() > 0u64 && seen.contains(name.clone()) {
+                            fail bloodot.core.Fault.at(
+                                "project.autoload_duplicate",
+                                "autoload '$name' is declared more than once",
+                                index + 1u64,
+                                .Project,
+                            )
+                        }
+                        if name.len() > 0u64 {
+                            seen.push(name)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        index += 1u64
+    }
+}
+
+priv fn parse_project_autoloads(config: view ConfigFile) -> Vec<ProjectAutoload> fails { bloodot.core.Fault } {
+    let prepends: Vec<ProjectAutoload> = Vec.new()
+    let normals: Vec<ProjectAutoload> = Vec.new()
+    let s: u64 = 0u64
+    while s < config.sections.len() {
+        let section: bloodot.core.GodotString = config.sections[s].name
+        let prepend: bool = key_is(section, "autoload_prepend")
+        let normal: bool = key_is(section, "autoload")
+        if prepend || normal {
+            let entries: Vec<CfgEntry> = config.sections[s].entries.clone()
+            for entry in entries {
+                let name: str = bloodot.core.GodotString.to_str_lossy(entry.key)
+                if !valid_autoload_name(name.clone()) {
+                    fail bloodot.core.Fault.new(
+                        "project.autoload_name_invalid",
+                        "autoload name '$name' must be a valid GDScript identifier",
+                        .Project,
+                    )
+                }
+                let section_name: str = if prepend { "autoload_prepend" } else { "autoload" }
+                let raw: str = match entry.value {
+                    .String { value } => bloodot.core.GodotString.to_str_lossy(value),
+                    .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+                        | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+                        | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+                        | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+                        | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                        | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                        | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                        | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                        | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                        | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                            "project.setting_invalid",
+                            "project setting '${section_name}/${name}' must be a string",
+                            .Project,
+                        ),
+                }
+                let singleton: bool = raw.len() > 0u64 && raw.byte(0u64) == 42u8
+                let path_text: str = if singleton { raw[1u64..].clone() } else { raw.clone() }
+                let relative: str = match res_file_path(path_text.clone()) {
+                    .Some(value) => value,
+                    .None => fail bloodot.core.Fault.new(
+                        "project.setting_invalid",
+                        "autoload '$name' must name a file under res:// without '.' or '..' segments",
+                        .Project,
+                    ),
+                }
+                let kind: ProjectAutoloadKind = if path_text.ends_with(".gd") {
+                    .Script
+                } else if path_text.ends_with(".tscn") || path_text.ends_with(".scn")
+                    || path_text.ends_with(".res")
+                {
+                    .Scene
+                } else {
+                    fail bloodot.core.Fault.new(
+                        "project.autoload_unsupported_type",
+                        "autoload '$name' target '$path_text' must be a .gd script or PackedScene (.tscn, .scn, or .res)",
+                        .Unsupported,
+                    )
+                }
+                let item: ProjectAutoload = ProjectAutoload {
+                    name,
+                    path: path_text,
+                    relative_path: relative,
+                    kind,
+                    singleton,
+                    prepend,
+                }
+                if prepend {
+                    prepends.push(item)
+                } else {
+                    normals.push(item)
+                }
+            }
+        }
+        s += 1u64
+    }
+    let ordered: Vec<ProjectAutoload> = Vec.new()
+    let pi: u64 = prepends.len()
+    while pi > 0u64 {
+        ordered.push(prepends[pi - 1u64].clone())
+        pi -= 1u64
+    }
+    for item in normals {
+        ordered.push(item.clone())
+    }
+    ordered
+}
+
 priv fn parse_project_input_actions(
     store: view bloodot.core.ValueStore,
     config: view ConfigFile,
@@ -1062,7 +1277,9 @@ pub fn parse_project(
             ),
         }
     }
+    validate_autoload_duplicates(text)?
     let input_actions: Vec<ProjectInputAction> = parse_project_input_actions(store, config)?
+    let autoloads: Vec<ProjectAutoload> = parse_project_autoloads(config)?
     ProjectSettings {
         project_name,
         main_scene,
@@ -1089,6 +1306,7 @@ pub fn parse_project(
         audio_mix_rate,
         audio_default_bus_layout,
         input_actions,
+        autoloads,
         config,
     }
 }

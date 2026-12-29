@@ -42,6 +42,8 @@ pub struct ScriptRuntime {
     pub input_map_singleton: u64,
     pub audio_server_singleton: u64,
     pub display_server_singleton: u64,
+    /// Singleton autoload name to live object handle.
+    pub autoload_handles: Map<str, u64>,
 }
 
 pub fn ScriptRuntime.new() -> ScriptRuntime {
@@ -61,6 +63,7 @@ pub fn ScriptRuntime.new() -> ScriptRuntime {
         input_map_singleton: 0u64,
         audio_server_singleton: 0u64,
         display_server_singleton: 0u64,
+        autoload_handles: Map.new(),
     }
 }
 
@@ -1139,6 +1142,17 @@ impl bloodot.scripting.ScriptHost for Execution {
             .Some(bloodot.core.Variant.from_object(handle))
         } else {
             .None
+        }
+    }
+
+    fn load_autoload(mut host: Self, name: str) -> Option<bloodot.core.Variant> {
+        match host.scripts.autoload_handles.lookup(name) {
+            .Some(handle) => if host.native.store.object_is_valid(handle) {
+                .Some(bloodot.core.Variant.from_object(handle))
+            } else {
+                .None
+            },
+            .None => .None,
         }
     }
 
@@ -3115,12 +3129,13 @@ priv fn script_reload_source(
         path.clone(),
         source.clone(),
     )
-    let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_globals(
+    let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_globals_and_autoloads(
         path.clone(),
         source.clone(),
         script_supported_bases(),
         base_opt,
         global_resolution.bindings.clone(),
+        state.loader.autoload_bindings(),
     )
     match outcome {
         .Err { diagnostics } => {
@@ -3159,6 +3174,14 @@ priv fn script_reload_source(
                 let global_material: str = "${mut_effective_hash}\n${global_digest}"
                 let global_bytes: Vec<u8> = std.bytes.of_str(global_material)
                 mut_effective_hash = bloodot.runtime.blake3_hex_bytes(global_bytes.view_of())
+            }
+            let autoload_digest: str = bloodot.runtime.autoload_bindings_digest(
+                state.loader.autoloads,
+            )
+            if autoload_digest.len() > 0u64 {
+                let autoload_material: str = "${mut_effective_hash}\n${autoload_digest}"
+                let autoload_bytes: Vec<u8> = std.bytes.of_str(autoload_material)
+                mut_effective_hash = bloodot.runtime.blake3_hex_bytes(autoload_bytes.view_of())
             }
             let effective_hash: str = mut_effective_hash
             if global_resolution.base_handle != 0u64
@@ -5038,10 +5061,11 @@ pub fn compile_scene_scripts(
     validate_scene_connections(state, root)?
 }
 
-/// Emits one `script_loaded` event per unique attached script path in tree pre-order.
-pub fn emit_scene_script_loaded_events(mut state: Execution) {
+/// Emits one `script_loaded` event per unique attached script path in the subtree rooted at
+/// `root_id`, in pre-order.
+pub fn emit_scene_script_loaded_events(mut state: Execution, root_id: u64) {
     let paths: Vec<str> = Vec.new()
-    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    let ids: Vec<u64> = state.native.tree.subtree_node_ids_preorder(root_id)
     for node_id in ids {
         let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
             continue
@@ -5060,11 +5084,12 @@ pub fn emit_scene_script_loaded_events(mut state: Execution) {
 }
 
 /// Applies deferred script-sensitive scene properties after script instances exist and before
-/// entering the tree lifecycle.
+/// entering the tree lifecycle, for the subtree rooted at `root_id`.
 pub fn apply_scene_runtime_properties(
     mut state: Execution,
+    root_id: u64,
 ) fails { bloodot.core.Fault } {
-    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    let ids: Vec<u64> = state.native.tree.subtree_node_ids_preorder(root_id)
     for node_id in ids {
         let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
             continue
@@ -5116,6 +5141,63 @@ pub fn apply_scene_runtime_properties(
     }
 }
 
+/// Instantiates script state for one in-tree node that carries a compiled script.
+pub fn instantiate_script_for_node(
+    mut state: Execution,
+    node_id: u64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
+        return
+    }
+    let .Some(path) = node.script_path.clone() else {
+        return
+    }
+    let .Some(index) = script_module_index(state, path) else {
+        return
+    }
+    let module: bloodot.scripting.ScriptModule = state.scripts.modules[index].module.clone()
+    let self_object: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
+        mut state.native,
+        node_id,
+    )?
+    let object_id: u64 = match self_object.clone() {
+        .Object { id } => id,
+        _ => 0u64,
+    }
+    state.scripts.attaching.push(object_id)
+    let instantiated: Result<bloodot.scripting.ScriptInstance, bloodot.core.Fault> = try {
+        .Ok(bloodot.scripting.instantiate_with_loader(
+            mut state,
+            module,
+            self_object.clone(),
+            load_miss,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    let _popped: Option<u64> = try {
+        .Some(state.scripts.attaching.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    let _ = _popped
+    let instance: bloodot.scripting.ScriptInstance = match instantiated {
+        .Ok(value) => value,
+        .Err(fault) => fail fault,
+    }
+    let generation: u64 = alloc_instance_generation(mut state.scripts)
+    state.scripts.instances.push(ScriptInstanceEntry {
+        generation,
+        node_id,
+        path,
+        self_object,
+        instance,
+    })
+}
+
 /// Instantiates script state for every node in the active tree that carries a compiled script.
 pub fn create_scene_script_instances(
     mut state: Execution,
@@ -5126,57 +5208,7 @@ pub fn create_scene_script_instances(
     let root_id: u64 = state.native.tree.root_id()
     let ids: Vec<u64> = state.native.tree.node_ids_preorder()
     for node_id in ids {
-        let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
-            continue
-        }
-        match node.script_path.clone() {
-            .Some(path) => {
-                let .Some(index) = script_module_index(state, path) else {
-                    continue
-                }
-                let module: bloodot.scripting.ScriptModule = state.scripts.modules[index].module.clone()
-                let self_object: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
-                    mut state.native,
-                    node_id,
-                )?
-                let object_id: u64 = match self_object.clone() {
-                    .Object { id } => id,
-                    _ => 0u64,
-                }
-                state.scripts.attaching.push(object_id)
-                let instantiated: Result<bloodot.scripting.ScriptInstance, bloodot.core.Fault> = try {
-                    .Ok(bloodot.scripting.instantiate_with_loader(
-                        mut state,
-                        module,
-                        self_object.clone(),
-                        load_miss,
-                    )?)
-                } catch {
-                    bloodot.core.Fault { code, message, line, class } => .Err(
-                        bloodot.core.Fault { code, message, line, class },
-                    ),
-                }
-                let _popped: Option<u64> = try {
-                    .Some(state.scripts.attaching.pop()?)
-                } catch {
-                    std.NotFound { .. } => .None,
-                }
-                let _ = _popped
-                let instance: bloodot.scripting.ScriptInstance = match instantiated {
-                    .Ok(value) => value,
-                    .Err(fault) => fail fault,
-                }
-                let generation: u64 = alloc_instance_generation(mut state.scripts)
-                state.scripts.instances.push(ScriptInstanceEntry {
-                    generation,
-                    node_id,
-                    path,
-                    self_object,
-                    instance,
-                })
-            },
-            .None => (),
-        }
+        instantiate_script_for_node(mut state, node_id, load_miss)?
         if node_id != root_id {
             script_node_notification(mut state, node_id, 18i64, load_miss)?
             if state.native.tree.parent_id_by_id(node_id) is .Some(parent_id) {
@@ -5185,6 +5217,37 @@ pub fn create_scene_script_instances(
         }
     }
     script_node_notification(mut state, root_id, 20i64, load_miss)?
+}
+
+/// Instantiates scripts and notifications for a main scene subtree attached under a project root.
+pub fn create_scene_subtree_script_instances(
+    mut state: Execution,
+    root_id: u64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let ids: Vec<u64> = state.native.tree.subtree_node_ids_preorder(root_id)
+    for node_id in ids {
+        instantiate_script_for_node(mut state, node_id, load_miss)?
+        if node_id != root_id {
+            script_node_notification(mut state, node_id, 18i64, load_miss)?
+            if state.native.tree.parent_id_by_id(node_id) is .Some(parent_id) {
+                script_node_notification(mut state, parent_id, 24i64, load_miss)?
+            }
+        }
+    }
+    script_node_notification(mut state, root_id, 20i64, load_miss)?
+}
+
+/// Instantiates scripts for every node in the subtree rooted at `root_id` without notifications.
+pub fn instantiate_scene_subtree_scripts(
+    mut state: Execution,
+    root_id: u64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let ids: Vec<u64> = state.native.tree.subtree_node_ids_preorder(root_id)
+    for node_id in ids {
+        instantiate_script_for_node(mut state, node_id, load_miss)?
+    }
 }
 
 /// Whether the node has any attached script instance.
@@ -5462,6 +5525,17 @@ pub fn load_script_resource_handle(
         state.project_path,
         path,
     )?
+}
+
+/// Renumbers a loaded scene subtree to fresh tree ids and remaps owner/connection references.
+pub fn renumber_scene_for_tree(
+    mut state: Execution,
+    node: view bloodot.scene.Node,
+) -> bloodot.scene.Node {
+    let map: Vec<(u64, u64)> = Vec.new()
+    let updated: bloodot.scene.Node = renumber_scene_subtree(mut state, node, mut map)
+    remap_scene_subtree_refs(mut updated, map)
+    updated
 }
 
 priv fn remapped_node_id(map: view Vec<(u64, u64)>, old_id: u64) -> Option<u64> {
