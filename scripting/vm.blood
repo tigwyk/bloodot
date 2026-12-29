@@ -92,6 +92,67 @@ pub struct ScriptSignalConnection {
     pub flags: i64,
 }
 
+/// Maximum suspended frames in one coroutine chain.
+pub const MAX_COROUTINE_FRAMES: u64 = 64u64;
+/// Maximum live suspended coroutines owned by one script object.
+pub const MAX_COROUTINES_PER_OWNER: u64 = 16u64;
+
+/// A signal awaited by a suspended coroutine.
+pub struct SignalWait {
+    pub object: u64,
+    pub signal: str,
+}
+
+/// One suspended VM call frame. Frames are stored outermost to innermost.
+pub struct CoroutineFrame {
+    pub module_path: str,
+    pub class_index: u64,
+    pub function_index: u64,
+    pub owner_depth: u64,
+    pub function: str,
+    pub return_type: str,
+    pub ip: u64,
+    pub stack: Vec<bloodot.core.Variant>,
+    pub locals: Vec<bloodot.core.Variant>,
+    pub self_object: bloodot.core.Variant,
+    pub depth: u64,
+}
+
+/// Per-object script member storage. Keys are `${object_id}::${name}`.
+pub struct ScriptInstance {
+    priv fields: Map<str, bloodot.core.Variant>,
+}
+
+pub fn ScriptInstance.new() -> ScriptInstance {
+    ScriptInstance { fields: Map.new() }
+}
+
+pub fn ScriptInstance.has_field(instance: view ScriptInstance, name: str) -> bool {
+    instance.fields.contains(name)
+}
+
+pub fn ScriptInstance.object_class(
+    instance: view ScriptInstance,
+    object: bloodot.core.Variant,
+) -> Option<u64> {
+    script_object_class(instance, object)
+}
+
+/// One suspended coroutine with its owning instance and pending signal wait.
+pub struct CoroutineState {
+    pub module_path: str,
+    pub instance: ScriptInstance,
+    pub owner: bloodot.core.Variant,
+    pub frames: Vec<CoroutineFrame>,
+    pub wait: Option<SignalWait>,
+}
+
+/// Result of resuming a suspended coroutine with one signal payload.
+pub enum CoroutineResumeOutcome {
+    Completed { value: bloodot.core.Variant },
+    Suspended { state: CoroutineState },
+}
+
 /// Narrow injected host interface for the pure scripting VM.
 ///
 /// Native property/method dispatch, value formatting, printed output, and diagnostic reporting
@@ -350,26 +411,15 @@ pub trait ScriptHost {
     fn mark_static_initialized(mut host: Self, key: str) -> ();
     fn static_get(mut host: Self, key: str) -> bloodot.core.Variant;
     fn static_set(mut host: Self, key: str, value: bloodot.core.Variant) -> ();
-}
-
-/// Per-object script member storage. Keys are `${object_id}::${name}`.
-pub struct ScriptInstance {
-    priv fields: Map<str, bloodot.core.Variant>,
-}
-
-pub fn ScriptInstance.new() -> ScriptInstance {
-    ScriptInstance { fields: Map.new() }
-}
-
-pub fn ScriptInstance.has_field(instance: view ScriptInstance, name: str) -> bool {
-    instance.fields.contains(name)
-}
-
-pub fn ScriptInstance.object_class(
-    instance: view ScriptInstance,
-    object: bloodot.core.Variant,
-) -> Option<u64> {
-    script_object_class(instance, object)
+    fn coroutine_spawn(
+        mut host: Self,
+        state: CoroutineState,
+    ) -> u64 fails { bloodot.core.Fault };
+    fn coroutine_signal_emit(
+        mut host: Self,
+        coroutine_id: u64,
+        args: Vec<bloodot.core.Variant>,
+    ) -> () fails { bloodot.core.Fault };
 }
 
 /// Shared pure value helpers used by host adapters. They keep all Godot container semantics in
@@ -981,6 +1031,11 @@ priv fn builtin_member_get(
 priv enum VmAbort {
     Fault { fault: bloodot.core.Fault },
     Runtime { diagnostic: ScriptDiagnostic },
+}
+
+priv enum ExecOutcome {
+    Value { value: bloodot.core.Variant },
+    Suspend { frames: Vec<CoroutineFrame>, wait: Option<SignalWait> },
 }
 
 priv fn runtime_abort(
@@ -2384,7 +2439,217 @@ priv fn initialize_class_statics<H: ScriptHost>(
     }
 }
 
-priv fn call_script_function<H: ScriptHost>(
+priv fn suspend_frame(
+    module: view ScriptModule,
+    self_object: bloodot.core.Variant,
+    class_index: u64,
+    function_index: u64,
+    owner_depth: u64,
+    function: str,
+    return_type: str,
+    ip: u64,
+    stack: view Vec<bloodot.core.Variant>,
+    locals: view Vec<bloodot.core.Variant>,
+    depth: u64,
+) -> CoroutineFrame {
+    CoroutineFrame {
+        module_path: module.path.clone(),
+        class_index,
+        function_index,
+        owner_depth,
+        function: function.clone(),
+        return_type: return_type.clone(),
+        ip,
+        stack: stack.to_owned(),
+        locals: locals.to_owned(),
+        self_object: self_object.clone(),
+        depth,
+    }
+}
+
+priv fn spawn_coroutine_frames<H: ScriptHost>(
+    mut host: H,
+    instance: ScriptInstance,
+    fallback_self: bloodot.core.Variant,
+    frames: Vec<CoroutineFrame>,
+    wait: Option<SignalWait>,
+    path: str,
+    function: str,
+    span: Span,
+) -> () fails { VmAbort } {
+    if frames.len() > MAX_COROUTINE_FRAMES {
+        fail VmAbort.Fault {
+            fault: bloodot.core.Fault.at(
+                "script.limit_exceeded",
+                "coroutine frame depth exceeds ${MAX_COROUTINE_FRAMES}",
+                span.line,
+                .Project,
+            ),
+        }
+    }
+    if frames.len() == 0u64 {
+        return
+    }
+    let first_self: bloodot.core.Variant = frames[0u64].self_object.clone()
+    let owner: bloodot.core.Variant = if first_self is .Object {
+        first_self
+    } else if fallback_self is .Object {
+        fallback_self
+    } else {
+        bloodot.core.Variant.nil()
+    }
+    let module_path: str = frames[0u64].module_path.clone()
+    let state: CoroutineState = CoroutineState {
+        module_path,
+        instance: instance.clone(),
+        owner,
+        frames: frames.clone(),
+        wait: wait.clone(),
+    }
+    let result: Result<u64, bloodot.core.Fault> = try {
+        .Ok(host.coroutine_spawn(state)?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match result {
+        .Ok { .. } => (),
+        .Err { error } => if error.code == "script.limit_exceeded"
+            || error.class is .Unsupported
+        {
+            fail VmAbort.Fault { fault: error }
+        } else {
+            fail host_fault_abort(path, function, span, error)
+        },
+    }
+}
+
+priv fn suspend_call_outcome<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    instance: ScriptInstance,
+    self_object: bloodot.core.Variant,
+    class_index: u64,
+    function_index: u64,
+    owner_depth: u64,
+    function: str,
+    return_type: str,
+    ip: u64,
+    stack: view Vec<bloodot.core.Variant>,
+    locals: view Vec<bloodot.core.Variant>,
+    depth: u64,
+    callee_frames: Vec<CoroutineFrame>,
+    wait: Option<SignalWait>,
+    awaited: bool,
+    allow_suspend: bool,
+    path: str,
+    caller_function: str,
+    span: Span,
+) -> ExecOutcome fails { VmAbort } {
+    if awaited {
+        if !allow_suspend {
+            fail runtime_abort(
+                path,
+                caller_function,
+                span,
+                "Trying to call an async function without \"await\".",
+            )
+        }
+        let own: CoroutineFrame = suspend_frame(
+            module,
+            self_object,
+            class_index,
+            function_index,
+            owner_depth,
+            function,
+            return_type,
+            ip,
+            stack,
+            locals,
+            depth,
+        )
+        let combined: Vec<CoroutineFrame> = Vec.new()
+        combined.push(own)
+        for frame in callee_frames {
+            combined.push(frame.clone())
+        }
+        if combined.len() > MAX_COROUTINE_FRAMES {
+            fail VmAbort.Fault {
+                fault: bloodot.core.Fault.at(
+                    "script.limit_exceeded",
+                    "coroutine frame depth exceeds ${MAX_COROUTINE_FRAMES}",
+                    span.line,
+                    .Project,
+                ),
+            }
+        }
+        return ExecOutcome.Suspend {
+            frames: combined,
+            wait: wait.clone(),
+        }
+    }
+    spawn_coroutine_frames(
+        mut host,
+        instance,
+        self_object,
+        callee_frames,
+        wait,
+        path,
+        caller_function,
+        span,
+    )?
+    ExecOutcome.Value { value: bloodot.core.Variant.nil() }
+}
+
+priv fn absorb_call_outcome<H: ScriptHost>(
+    mut host: H,
+    outcome: ExecOutcome,
+    module: view ScriptModule,
+    instance: ScriptInstance,
+    self_object: bloodot.core.Variant,
+    class_index: u64,
+    function_index: u64,
+    owner_depth: u64,
+    function: str,
+    return_type: str,
+    ip: u64,
+    stack: view Vec<bloodot.core.Variant>,
+    locals: view Vec<bloodot.core.Variant>,
+    depth: u64,
+    awaited: bool,
+    allow_suspend: bool,
+    path: str,
+    span: Span,
+) -> ExecOutcome fails { VmAbort } {
+    match outcome {
+        .Value { value } => ExecOutcome.Value { value: value.clone() },
+        .Suspend { frames, wait } => suspend_call_outcome(
+            mut host,
+            module,
+            instance,
+            self_object,
+            class_index,
+            function_index,
+            owner_depth,
+            function,
+            return_type,
+            ip,
+            stack,
+            locals,
+            depth,
+            frames,
+            wait,
+            awaited,
+            allow_suspend,
+            path,
+            function,
+            span,
+        )?,
+    }
+}
+
+priv fn call_script_function_outcome<H: ScriptHost>(
     mut host: H,
     module: view ScriptModule,
     mut instance: ScriptInstance,
@@ -2396,8 +2661,8 @@ priv fn call_script_function<H: ScriptHost>(
     call_path: str,
     call_function: str,
     call_span: Span,
-) -> bloodot.core.Variant fails { VmAbort } {
-    call_script_function_captures(
+) -> ExecOutcome fails { VmAbort } {
+    call_script_function_captures_outcome(
         mut host,
         module,
         mut instance,
@@ -2411,6 +2676,42 @@ priv fn call_script_function<H: ScriptHost>(
         call_function,
         call_span,
     )?
+}
+
+priv fn call_script_function<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    mut instance: ScriptInstance,
+    self_object: bloodot.core.Variant,
+    class_index: u64,
+    function_index: u64,
+    args: Vec<bloodot.core.Variant>,
+    depth: u64,
+    call_path: str,
+    call_function: str,
+    call_span: Span,
+) -> bloodot.core.Variant fails { VmAbort } {
+    match call_script_function_outcome(
+        mut host,
+        module,
+        mut instance,
+        self_object,
+        class_index,
+        function_index,
+        args,
+        depth,
+        call_path.clone(),
+        call_function.clone(),
+        call_span,
+    )? {
+        .Value { value } => value,
+        .Suspend { .. } => fail runtime_abort(
+            call_path,
+            call_function,
+            call_span,
+            "Trying to call an async function without \"await\".",
+        ),
+    }
 }
 
 priv fn call_script_function_captures<H: ScriptHost>(
@@ -2427,6 +2728,44 @@ priv fn call_script_function_captures<H: ScriptHost>(
     call_function: str,
     call_span: Span,
 ) -> bloodot.core.Variant fails { VmAbort } {
+    match call_script_function_captures_outcome(
+        mut host,
+        module,
+        mut instance,
+        self_object,
+        class_index,
+        function_index,
+        args,
+        captures,
+        depth,
+        call_path.clone(),
+        call_function.clone(),
+        call_span,
+    )? {
+        .Value { value } => value,
+        .Suspend { .. } => fail runtime_abort(
+            call_path,
+            call_function,
+            call_span,
+            "Trying to call an async function without \"await\".",
+        ),
+    }
+}
+
+priv fn call_script_function_captures_outcome<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    mut instance: ScriptInstance,
+    self_object: bloodot.core.Variant,
+    class_index: u64,
+    function_index: u64,
+    args: Vec<bloodot.core.Variant>,
+    captures: Vec<bloodot.core.Variant>,
+    depth: u64,
+    call_path: str,
+    call_function: str,
+    call_span: Span,
+) -> ExecOutcome fails { VmAbort } {
     if depth > MAX_CALL_DEPTH {
         fail VmAbort.Fault {
             fault: bloodot.core.Fault.new(
@@ -2526,19 +2865,25 @@ priv fn call_script_function_captures<H: ScriptHost>(
         locals[capture_count + fixed_count] = host.make_array(rest_items)
     }
     locals[capture_count + func.params.len()] = bloodot.core.Variant.from_int(argc.to_i64())
-    let outcome: Result<bloodot.core.Variant, VmAbort> = try {
-        .Ok(exec_code(
+    let initial_stack: Vec<bloodot.core.Variant> = Vec.new()
+    let initial_ip: u64 = 0u64
+    let outcome: Result<ExecOutcome, VmAbort> = try {
+        .Ok(exec_code_frames(
             mut host,
             module,
             mut instance,
             self_object,
             class_index,
+            function_index,
             func.owner_depth,
             func.name.clone(),
             func.return_type.clone(),
             func.code.view_of(),
             mut locals,
+            mut initial_stack,
+            mut initial_ip,
             depth,
+            true,
         )?)
     } catch {
         VmAbort.Fault { fault } => .Err(VmAbort.Fault { fault }),
@@ -2550,7 +2895,9 @@ priv fn call_script_function_captures<H: ScriptHost>(
             VmAbort.Fault { fault } => fail VmAbort.Fault { fault },
             VmAbort.Runtime { diagnostic } => {
                 host.report_diagnostic(diagnostic)
-                default_value_for_type(mut host, func.return_type.clone())
+                ExecOutcome.Value {
+                    value: default_value_for_type(mut host, func.return_type.clone()),
+                }
             },
         },
     }
@@ -3088,6 +3435,20 @@ priv fn emit_signal_object<H: ScriptHost>(
         }
         if !view.is_valid {
             continue
+        }
+        if view.script_kind == 3u8 {
+            let emitted: Result<(), bloodot.core.Fault> = try {
+                host.coroutine_signal_emit(view.script_id, signal_args)?
+                .Ok(())
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match emitted {
+                .Ok { .. } => continue,
+                .Err { error } => fail host_fault_abort(path, function, span, error),
+            }
         }
         if (conn.flags & 1i64) != 0i64 {
             host.callable_queue_deferred(conn.callable, signal_args)
@@ -3749,20 +4110,35 @@ priv fn invoke_callable_applied<H: ScriptHost>(
         let receiver_in_instance: bool = view.script_receiver == 0u64
             || script_object_class(instance, receiver.clone()).is_some()
         if view.script_module_path == module.path && receiver_in_instance {
-            return call_script_function_captures(
+            match call_script_function_captures_outcome(
                 mut host,
                 module,
                 mut instance,
-                receiver,
+                receiver.clone(),
                 view.script_class,
                 view.script_function,
                 applied_args,
                 view.captures.clone(),
                 depth + 1u64,
-                path,
-                function,
+                path.clone(),
+                function.clone(),
                 span,
-            )?
+            )? {
+                .Value { value } => return value,
+                .Suspend { frames, wait } => {
+                    spawn_coroutine_frames(
+                        mut host,
+                        instance.clone(),
+                        receiver,
+                        frames,
+                        wait,
+                        path,
+                        function,
+                        span,
+                    )?
+                    return bloodot.core.Variant.nil()
+                },
+            }
         }
         let external: bloodot.core.Variant = try {
             host.invoke_external_callable(callable_id, applied_args.clone())?
@@ -3820,19 +4196,34 @@ priv fn invoke_callable_applied<H: ScriptHost>(
         let target_class: u64 = class_of_object(instance, target.clone(), class_index)
         match find_function_in_class(module, target_class, method_text.clone()) {
             .Some(fn_index) => {
-                return call_script_function(
+                match call_script_function_outcome(
                     mut host,
                     module,
                     mut instance,
-                    target,
+                    target.clone(),
                     target_class,
                     fn_index,
                     applied_args,
                     depth + 1u64,
-                    path,
-                    function,
+                    path.clone(),
+                    function.clone(),
                     span,
-                )?
+                )? {
+                    .Value { value } => return value,
+                    .Suspend { frames, wait } => {
+                        spawn_coroutine_frames(
+                            mut host,
+                            instance.clone(),
+                            target,
+                            frames,
+                            wait,
+                            path,
+                            function,
+                            span,
+                        )?
+                        return bloodot.core.Variant.nil()
+                    },
+                }
             },
             .None => {
                 let result: bloodot.core.Variant = try {
@@ -3929,9 +4320,53 @@ priv fn exec_code<H: ScriptHost>(
     mut locals: Vec<bloodot.core.Variant>,
     depth: u64,
 ) -> bloodot.core.Variant fails { VmAbort } {
-    let stack: Vec<bloodot.core.Variant> = Vec.new()
+    let initial_stack: Vec<bloodot.core.Variant> = Vec.new()
+    let initial_ip: u64 = 0u64
+    match exec_code_frames(
+        mut host,
+        module,
+        mut instance,
+        self_object,
+        class_index,
+        0u64,
+        current_owner_depth,
+        function.clone(),
+        return_type,
+        instructions,
+        mut locals,
+        mut initial_stack,
+        mut initial_ip,
+        depth,
+        false,
+    )? {
+        .Value { value } => value,
+        .Suspend { .. } => fail runtime_abort(
+            module.path.clone(),
+            function,
+            Span.point(1u64, 1u64),
+            "Trying to call an async function without \"await\".",
+        ),
+    }
+}
+
+priv fn exec_code_frames<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    mut instance: ScriptInstance,
+    self_object: bloodot.core.Variant,
+    class_index: u64,
+    function_index: u64,
+    current_owner_depth: u64,
+    function: str,
+    return_type: str,
+    instructions: [Instr],
+    mut locals: Vec<bloodot.core.Variant>,
+    mut stack: Vec<bloodot.core.Variant>,
+    mut ip: u64,
+    depth: u64,
+    allow_suspend: bool,
+) -> ExecOutcome fails { VmAbort } {
     let path: str = module.path.clone()
-    let ip: u64 = 0u64
     let steps: u64 = 0u64
     while ip < instructions.len() {
         steps += 1u64
@@ -4446,7 +4881,7 @@ priv fn exec_code<H: ScriptHost>(
             let start: u64 = stack.len() - argc
             let args: Vec<bloodot.core.Variant> = stack.slice(start, stack.len())
             stack.truncate(start)
-            let result: bloodot.core.Variant = call_name(
+            let outcome: ExecOutcome = call_name(
                 mut host,
                 module,
                 mut instance,
@@ -4459,7 +4894,32 @@ priv fn exec_code<H: ScriptHost>(
                 span,
                 depth,
             )?
-            stack.push(result)
+            match absorb_call_outcome(
+                mut host,
+                outcome,
+                module,
+                instance,
+                self_object,
+                class_index,
+                function_index,
+                current_owner_depth,
+                function,
+                return_type,
+                ip,
+                stack,
+                locals,
+                depth,
+                instr.flag,
+                allow_suspend,
+                path,
+                span,
+            )? {
+                .Value { value } => stack.push(value),
+                .Suspend { frames, wait } => return ExecOutcome.Suspend {
+                    frames,
+                    wait,
+                },
+            }
         } else if instr.op == OP_MAKE_LAMBDA {
             let capture_count: u64 = if instr.int_arg < 0i64 {
                 0u64
@@ -4546,7 +5006,7 @@ priv fn exec_code<H: ScriptHost>(
                     "Invalid call. Nonexistent static function '${instr.text}'.",
                 )
             }
-            let result: bloodot.core.Variant = call_script_function(
+            let outcome: ExecOutcome = call_script_function_outcome(
                 mut host,
                 module,
                 mut instance,
@@ -4559,7 +5019,32 @@ priv fn exec_code<H: ScriptHost>(
                 function,
                 span,
             )?
-            stack.push(result)
+            match absorb_call_outcome(
+                mut host,
+                outcome,
+                module,
+                instance,
+                self_object,
+                class_index,
+                function_index,
+                current_owner_depth,
+                function,
+                return_type,
+                ip,
+                stack,
+                locals,
+                depth,
+                instr.flag,
+                allow_suspend,
+                path,
+                span,
+            )? {
+                .Value { value } => stack.push(value),
+                .Suspend { frames, wait } => return ExecOutcome.Suspend {
+                    frames,
+                    wait,
+                },
+            }
         } else if instr.op == OP_NEW_OBJECT {
             let argc: u64 = if instr.int_arg2 < 0i64 { 0u64 } else { instr.int_arg2.to_u64() }
             if argc > stack.len() {
@@ -4618,7 +5103,7 @@ priv fn exec_code<H: ScriptHost>(
                     "Invalid call. Nonexistent super function '${method_name}'.",
                 )
             }
-            let result: bloodot.core.Variant = call_script_function(
+            let outcome: ExecOutcome = call_script_function_outcome(
                 mut host,
                 module,
                 mut instance,
@@ -4631,7 +5116,32 @@ priv fn exec_code<H: ScriptHost>(
                 function,
                 span,
             )?
-            stack.push(result)
+            match absorb_call_outcome(
+                mut host,
+                outcome,
+                module,
+                instance,
+                self_object,
+                class_index,
+                function_index,
+                current_owner_depth,
+                function,
+                return_type,
+                ip,
+                stack,
+                locals,
+                depth,
+                instr.flag,
+                allow_suspend,
+                path,
+                span,
+            )? {
+                .Value { value } => stack.push(value),
+                .Suspend { frames, wait } => return ExecOutcome.Suspend {
+                    frames,
+                    wait,
+                },
+            }
         } else if instr.op == OP_CALL_MEMBER {
             let argc: u64 = if instr.int_arg < 0i64 { 0u64 } else { instr.int_arg.to_u64() }
             if argc + 1u64 > stack.len() {
@@ -4683,7 +5193,7 @@ priv fn exec_code<H: ScriptHost>(
                 let target_class: u64 = class_of_object(instance, target.clone(), class_index)
                 match find_function_in_class(module, target_class, instr.text.clone()) {
                     .Some(fn_index) => {
-                        let result: bloodot.core.Variant = call_script_function(
+                        let outcome: ExecOutcome = call_script_function_outcome(
                             mut host,
                             module,
                             mut instance,
@@ -4696,7 +5206,32 @@ priv fn exec_code<H: ScriptHost>(
                             function,
                             span,
                         )?
-                        stack.push(result)
+                        match absorb_call_outcome(
+                            mut host,
+                            outcome,
+                            module,
+                            instance,
+                            self_object,
+                            class_index,
+                            function_index,
+                            current_owner_depth,
+                            function,
+                            return_type,
+                            ip,
+                            stack,
+                            locals,
+                            depth,
+                            instr.flag,
+                            allow_suspend,
+                            path,
+                            span,
+                        )? {
+                            .Value { value } => stack.push(value),
+                            .Suspend { frames, wait } => return ExecOutcome.Suspend {
+                                frames,
+                                wait,
+                            },
+                        }
                     },
                     .None => if target is .Object {
                         let object_id: u64 = match target.clone() {
@@ -5082,6 +5617,61 @@ priv fn exec_code<H: ScriptHost>(
                 fail runtime_abort(path, function, span, "script stack underflow")
             }
             stack.push(stack[stack.len() - 1u64].clone())
+        } else if instr.op == OP_AWAIT {
+            let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
+            if value is .Signal {
+                let .Signal { id } = value else {
+                    fail runtime_abort(path, function, span, "invalid signal value")
+                }
+                if !allow_suspend {
+                    fail runtime_abort(
+                        path,
+                        function,
+                        span,
+                        "Trying to call an async function without \"await\".",
+                    )
+                }
+                let .Some(signal_view) = host.signal_view(id) else {
+                    fail runtime_abort(
+                        path,
+                        function,
+                        span,
+                        "Error connecting to signal:  during await.",
+                    )
+                }
+                let signal_text: str = host.string_name_text(signal_view.name.clone())
+                if signal_view.is_null || !signal_view.is_valid || signal_view.object == 0u64 {
+                    fail runtime_abort(
+                        path,
+                        function,
+                        span,
+                        "Error connecting to signal: ${signal_text} during await.",
+                    )
+                }
+                let own: CoroutineFrame = suspend_frame(
+                    module,
+                    self_object,
+                    class_index,
+                    function_index,
+                    current_owner_depth,
+                    function,
+                    return_type,
+                    ip,
+                    stack,
+                    locals,
+                    depth,
+                )
+                let frames: Vec<CoroutineFrame> = Vec.new()
+                frames.push(own)
+                return ExecOutcome.Suspend {
+                    frames,
+                    wait: .Some(SignalWait {
+                        object: signal_view.object,
+                        signal: signal_text,
+                    }),
+                }
+            }
+            stack.push(value)
         } else if instr.op == OP_LOAD_SELF {
             stack.push(self_object.clone())
         } else if instr.op == OP_JUMP {
@@ -5102,10 +5692,10 @@ priv fn exec_code<H: ScriptHost>(
         } else if instr.op == OP_RETURN {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
             if return_type.len() == 0u64 || return_type == "Variant" {
-                return value
+                return ExecOutcome.Value { value }
             }
             if return_type == "void" {
-                return bloodot.core.Variant.nil()
+                return ExecOutcome.Value { value: bloodot.core.Variant.nil() }
             }
             match convert_to_type(
                 mut host,
@@ -5115,7 +5705,7 @@ priv fn exec_code<H: ScriptHost>(
                 value.clone(),
                 return_type.clone(),
             ) {
-                .Some(converted) => return converted,
+                .Some(converted) => return ExecOutcome.Value { value: converted },
                 .None => fail VmAbort.Runtime {
                     diagnostic: ScriptDiagnostic.error(
                         .Runtime,
@@ -5132,7 +5722,7 @@ priv fn exec_code<H: ScriptHost>(
             fail runtime_abort(path, function, span, "unknown bytecode instruction")
         }
     }
-    bloodot.core.Variant.nil()
+    ExecOutcome.Value { value: bloodot.core.Variant.nil() }
 }
 
 priv fn host_format_name<H: ScriptHost>(
@@ -5605,7 +6195,7 @@ priv fn call_name<H: ScriptHost>(
     function: str,
     span: Span,
     depth: u64,
-) -> bloodot.core.Variant fails { VmAbort } {
+) -> ExecOutcome fails { VmAbort } {
     match call_global(
         mut host,
         module,
@@ -5619,12 +6209,12 @@ priv fn call_name<H: ScriptHost>(
         function,
         span,
     )? {
-        .Some(value) => return value,
+        .Some(value) => return ExecOutcome.Value { value },
         .None => (),
     }
     match find_function_in_class(module, class_index, name.clone()) {
         .Some(index) => {
-            return call_script_function(
+            return call_script_function_outcome(
                 mut host,
                 module,
                 mut instance,
@@ -5665,11 +6255,11 @@ priv fn call_name<H: ScriptHost>(
             function,
             span,
         )? {
-            .Some(value) => return value,
+            .Some(value) => return ExecOutcome.Value { value },
             .None => (),
         }
     }
-    try {
+    let called: bloodot.core.Variant = try {
         host.call_method(self_object, name, args)?
     } catch {
         bloodot.core.Fault { code, message, line, class } => {
@@ -5681,6 +6271,7 @@ priv fn call_name<H: ScriptHost>(
             )
         },
     }
+    ExecOutcome.Value { value: called }
 }
 
 /// Runs static field initializers and `_static_init` once per class chain.
@@ -5762,14 +6353,13 @@ pub fn call_function<H: ScriptHost>(
     let .Some(index) = find_function_in_class(module, 0u64, name.clone()) else {
         return bloodot.core.Variant.nil()
     }
-    let return_type: str = module.classes[0u64].functions[index].return_type.clone()
     let func_span: Span = module.classes[0u64].functions[index].span
-    try {
-        call_script_function(
+    let outcome: ExecOutcome = try {
+        call_script_function_outcome(
             mut host,
             module,
             mut instance,
-            self_object,
+            self_object.clone(),
             0u64,
             index,
             args,
@@ -5782,7 +6372,151 @@ pub fn call_function<H: ScriptHost>(
         VmAbort.Fault { fault } => fail fault,
         VmAbort.Runtime { diagnostic } => {
             host.report_diagnostic(diagnostic)
-            default_value_for_type(mut host, return_type)
+            ExecOutcome.Value { value: bloodot.core.Variant.nil() }
         },
     }
+    match outcome {
+        .Value { value } => value,
+        .Suspend { frames, wait } => {
+            let spawned: Result<(), VmAbort> = try {
+                spawn_coroutine_frames(
+                    mut host,
+                    instance,
+                    self_object,
+                    frames,
+                    wait,
+                    module.path.clone(),
+                    name,
+                    func_span,
+                )?
+                .Ok(())
+            } catch {
+                VmAbort.Fault { fault } => .Err(VmAbort.Fault { fault }),
+                VmAbort.Runtime { diagnostic } => .Err(VmAbort.Runtime { diagnostic }),
+            }
+            match spawned {
+                .Ok { .. } => (),
+                .Err { error } => match error {
+                    VmAbort.Fault { fault } => fail fault,
+                    VmAbort.Runtime { diagnostic } => host.report_diagnostic(diagnostic),
+                },
+            }
+            bloodot.core.Variant.nil()
+        },
+    }
+}
+
+/// Resumes one suspended coroutine frame chain with the resolved awaited value.
+///
+/// Awaited signal arguments resolve as: none -> `null`, one -> that value, many -> an `Array`.
+/// Runtime errors abort only the active frame after reporting, and the awaiting parent resumes
+/// with the frame's default return value.
+pub fn resume_coroutine<H: ScriptHost>(
+    mut host: H,
+    module: view ScriptModule,
+    mut state: CoroutineState,
+    signal_args: Vec<bloodot.core.Variant>,
+) -> CoroutineResumeOutcome fails { bloodot.core.Fault } {
+    if state.frames.len() == 0u64 {
+        return CoroutineResumeOutcome.Completed { value: bloodot.core.Variant.nil() }
+    }
+    let resolved: bloodot.core.Variant = if signal_args.len() == 0u64 {
+        bloodot.core.Variant.nil()
+    } else if signal_args.len() == 1u64 {
+        signal_args[0u64].clone()
+    } else {
+        host.make_array(signal_args.clone())
+    }
+    let last_index: u64 = state.frames.len() - 1u64
+    state.frames[last_index].stack.push(resolved)
+    state.wait = .None
+    while state.frames.len() > 0u64 {
+        let top_index: u64 = state.frames.len() - 1u64
+        let frame: CoroutineFrame = state.frames[top_index].clone()
+        state.frames.truncate(top_index)
+        if frame.class_index >= module.classes.len() {
+            fail bloodot.core.Fault.new(
+                "script.runtime_error",
+                "script class index out of range",
+                .Project,
+            )
+        }
+        let cls: CompiledClass = module.classes[frame.class_index].clone()
+        if frame.function_index >= cls.functions.len() {
+            fail bloodot.core.Fault.new(
+                "script.runtime_error",
+                "script function index out of range",
+                .Project,
+            )
+        }
+        let func: CompiledFunction = cls.functions[frame.function_index].clone()
+        let frame_instance: ScriptInstance = state.instance.clone()
+        let frame_locals: Vec<bloodot.core.Variant> = frame.locals.clone()
+        let frame_stack: Vec<bloodot.core.Variant> = frame.stack.clone()
+        let frame_ip: u64 = frame.ip
+        let outcome: Result<ExecOutcome, VmAbort> = try {
+            .Ok(exec_code_frames(
+                mut host,
+                module,
+                mut frame_instance,
+                frame.self_object.clone(),
+                frame.class_index,
+                frame.function_index,
+                frame.owner_depth,
+                frame.function.clone(),
+                frame.return_type.clone(),
+                func.code.view_of(),
+                mut frame_locals,
+                mut frame_stack,
+                mut frame_ip,
+                frame.depth,
+                true,
+            )?)
+        } catch {
+            VmAbort.Fault { fault } => .Err(VmAbort.Fault { fault }),
+            VmAbort.Runtime { diagnostic } => .Err(VmAbort.Runtime { diagnostic }),
+        }
+        match outcome {
+            .Ok { value } => match value {
+                ExecOutcome.Value { value } => {
+                    if state.frames.len() == 0u64 {
+                        return CoroutineResumeOutcome.Completed { value: value.clone() }
+                    }
+                    let parent_index: u64 = state.frames.len() - 1u64
+                    state.frames[parent_index].stack.push(value.clone())
+                },
+                ExecOutcome.Suspend { frames, wait } => {
+                    for item in frames {
+                        state.frames.push(item.clone())
+                    }
+                    if state.frames.len() > MAX_COROUTINE_FRAMES {
+                        fail bloodot.core.Fault.at(
+                            "script.limit_exceeded",
+                            "coroutine frame depth exceeds ${MAX_COROUTINE_FRAMES}",
+                            0u64,
+                            .Project,
+                        )
+                    }
+                    state.wait = wait.clone()
+                    return CoroutineResumeOutcome.Suspended { state: state.clone() }
+                },
+            },
+            .Err { error } => match error {
+                VmAbort.Fault { fault } => fail fault,
+                VmAbort.Runtime { diagnostic } => {
+                    host.report_diagnostic(diagnostic)
+                    let fallback: bloodot.core.Variant = default_value_for_type(
+                        mut host,
+                        frame.return_type.clone(),
+                    )
+                    if state.frames.len() == 0u64 {
+                        return CoroutineResumeOutcome.Completed { value: fallback }
+                    }
+                    let parent_index: u64 = state.frames.len() - 1u64
+                    state.frames[parent_index].stack.push(fallback)
+                },
+            },
+        }
+    }
+    CoroutineResumeOutcome.Completed { value: bloodot.core.Variant.nil() }
 }

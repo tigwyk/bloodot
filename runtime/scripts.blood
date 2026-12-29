@@ -15,6 +15,14 @@ pub struct ScriptInstanceEntry {
     pub instance: bloodot.scripting.ScriptInstance,
 }
 
+/// One live suspended coroutine owned by a script object.
+pub struct CoroutineEntry {
+    pub id: u64,
+    pub owner: bloodot.core.Variant,
+    pub state: bloodot.scripting.CoroutineState,
+    pub waiter: Option<u64>,
+}
+
 /// Per-run script compilation and attachment state owned by the runtime adapter.
 pub struct ScriptRuntime {
     pub modules: Vec<ScriptModuleEntry>,
@@ -23,6 +31,8 @@ pub struct ScriptRuntime {
     pub static_ready: Map<str, bool>,
     pub compiling: Vec<str>,
     pub module_objects: Map<str, u64>,
+    pub coroutines: Vec<CoroutineEntry>,
+    pub next_coroutine_id: u64,
 }
 
 pub fn ScriptRuntime.new() -> ScriptRuntime {
@@ -33,6 +43,8 @@ pub fn ScriptRuntime.new() -> ScriptRuntime {
         static_ready: Map.new(),
         compiling: Vec.new(),
         module_objects: Map.new(),
+        coroutines: Vec.new(),
+        next_coroutine_id: 1u64,
     }
 }
 
@@ -108,6 +120,9 @@ impl bloodot.scripting.ScriptHost for Execution {
                 "native method call requires an object target",
                 .Project,
             )
+        }
+        if method == "emit_signal" {
+            return dispatch_runtime_emit_signal(mut host, id, args)?
         }
         bloodot.binding.NativeBinding.call_method(
             mut host.native,
@@ -591,7 +606,7 @@ impl bloodot.scripting.ScriptHost for Execution {
             unbound,
             custom_kind: if host.native.store.callable_is_custom(id) { 1u8 } else { 0u8 },
             script_kind: host.native.store.callable_script_kind(id),
-            script_id: 0u64,
+            script_id: host.native.store.callable_script_id(id),
             script_module: host.native.store.callable_script_module(id),
             script_module_path: host.native.store.callable_script_module_path(id),
             script_class: host.native.store.callable_script_class(id),
@@ -922,6 +937,245 @@ impl bloodot.scripting.ScriptHost for Execution {
     fn object_class_name(mut host: Self, object: u64) -> Option<str> {
         host.native.store.object_class_name(object)
     }
+
+    fn coroutine_spawn(
+        mut host: Self,
+        state: bloodot.scripting.CoroutineState,
+    ) -> u64 fails { bloodot.core.Fault } {
+        spawn_runtime_coroutine(mut host, state)?
+    }
+
+    fn coroutine_signal_emit(
+        mut host: Self,
+        coroutine_id: u64,
+        args: Vec<bloodot.core.Variant>,
+    ) -> () fails { bloodot.core.Fault } {
+        resume_runtime_coroutine(mut host, coroutine_id, args)?
+    }
+}
+
+priv fn coroutine_owner_handle(state: view Execution, owner: view bloodot.core.Variant) -> u64 {
+    match owner.clone() {
+        .Object { id } => if state.native.store.object_is_valid(id) {
+            id
+        } else {
+            0u64
+        },
+        _ => state.native.tree_handle,
+    }
+}
+
+priv fn connect_runtime_waiter(
+    mut state: Execution,
+    coroutine_id: u64,
+    owner: bloodot.core.Variant,
+    wait: bloodot.scripting.SignalWait,
+) -> Option<u64> fails { bloodot.core.Fault } {
+    let owner_handle: u64 = coroutine_owner_handle(state, owner)
+    if owner_handle == 0u64 {
+        return .None
+    }
+    if !state.native.store.object_is_valid(wait.object) {
+        fail bloodot.core.Fault.new(
+            "script.runtime_error",
+            "Error connecting to signal: ${wait.signal} during await.",
+            .Project,
+        )
+    }
+    let callable_id: u64 = state.native.store.callable_new_script_waiter(
+        owner_handle,
+        coroutine_id,
+    )
+    let code: i64 = state.native.store.object_connect(
+        wait.object,
+        wait.signal,
+        callable_id,
+        4i64,
+    )
+    if code != 0i64 {
+        fail bloodot.core.Fault.new(
+            "script.runtime_error",
+            "Error connecting to signal: ${wait.signal} during await.",
+            .Project,
+        )
+    }
+    .Some(callable_id)
+}
+
+/// Registers one suspended coroutine and connects its pending signal waiter.
+pub fn spawn_runtime_coroutine(
+    mut state: Execution,
+    coroutine_state: bloodot.scripting.CoroutineState,
+) -> u64 fails { bloodot.core.Fault } {
+    if coroutine_state.frames.len() == 0u64
+        || coroutine_state.frames.len() > bloodot.scripting.MAX_COROUTINE_FRAMES
+    {
+        fail bloodot.core.Fault.new(
+            "script.limit_exceeded",
+            "coroutine frame depth exceeds ${bloodot.scripting.MAX_COROUTINE_FRAMES}",
+            .Project,
+        )
+    }
+    let owner_handle: u64 = coroutine_owner_handle(state, coroutine_state.owner)
+    if owner_handle == 0u64 {
+        return 0u64
+    }
+    let mut_owner_count: u64 = 0u64
+    for entry in state.scripts.coroutines {
+        let entry_handle: u64 = coroutine_owner_handle(state, entry.owner)
+        if entry_handle == owner_handle {
+            mut_owner_count += 1u64
+        }
+    }
+    if mut_owner_count >= bloodot.scripting.MAX_COROUTINES_PER_OWNER {
+        fail bloodot.core.Fault.new(
+            "script.limit_exceeded",
+            "coroutine count per object exceeds ${bloodot.scripting.MAX_COROUTINES_PER_OWNER}",
+            .Project,
+        )
+    }
+    let id: u64 = state.scripts.next_coroutine_id
+    state.scripts.next_coroutine_id += 1u64
+    let mut_waiter: Option<u64> = .None
+    match coroutine_state.wait.clone() {
+        .Some(wait) => {
+            mut_waiter = connect_runtime_waiter(
+                mut state,
+                id,
+                coroutine_state.owner,
+                wait,
+            )?
+        },
+        .None => (),
+    }
+    state.scripts.coroutines.push(CoroutineEntry {
+        id,
+        owner: coroutine_state.owner.clone(),
+        state: coroutine_state.clone(),
+        waiter: mut_waiter,
+    })
+    id
+}
+
+/// Resumes one suspended coroutine and reconnects any next awaited signal.
+pub fn resume_runtime_coroutine(
+    mut state: Execution,
+    coroutine_id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> () fails { bloodot.core.Fault } {
+    let mut_index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < state.scripts.coroutines.len() {
+        if state.scripts.coroutines[i].id == coroutine_id {
+            mut_index = i.to_i64()
+            break
+        }
+        i += 1u64
+    }
+    if mut_index < 0i64 {
+        return
+    }
+    let index: u64 = mut_index.to_u64()
+    let entry: CoroutineEntry = state.scripts.coroutines[index].clone()
+    let taken: Option<CoroutineEntry> = try {
+        .Some(state.scripts.coroutines.remove(index)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if taken is .None {
+        return
+    }
+    if coroutine_owner_handle(state, entry.owner) == 0u64 {
+        return
+    }
+    let module_path: str = entry.state.module_path.clone()
+    let .Some(module_index) = script_module_index(state, module_path) else {
+        return
+    }
+    let module: bloodot.scripting.ScriptModule = state.scripts.modules[module_index].module.clone()
+    let entry_state: bloodot.scripting.CoroutineState = entry.state.clone()
+    let resumed: bloodot.scripting.CoroutineResumeOutcome = bloodot.scripting.resume_coroutine(
+        mut state,
+        module,
+        mut entry_state,
+        args,
+    )?
+    match resumed {
+        .Completed { .. } => (),
+        .Suspended { state: suspended } => {
+            let mut_waiter: Option<u64> = .None
+            match suspended.wait.clone() {
+                .Some(wait) => {
+                    mut_waiter = connect_runtime_waiter(
+                        mut state,
+                        entry.id,
+                        entry.owner,
+                        wait,
+                    )?
+                },
+                .None => (),
+            }
+            state.scripts.coroutines.push(CoroutineEntry {
+                id: entry.id,
+                owner: entry.owner.clone(),
+                state: suspended,
+                waiter: mut_waiter,
+            })
+        },
+    }
+}
+
+/// Drops suspended coroutines whose owning object was freed while suspended.
+pub fn prune_stale_coroutines(mut state: Execution) {
+    let kept: Vec<CoroutineEntry> = Vec.new()
+    for entry in state.scripts.coroutines {
+        let owner_alive: bool = match entry.owner.clone() {
+            .Object { id } => state.native.store.object_is_valid(id),
+            _ => true,
+        }
+        let still_waiting: bool = match entry.state.wait.clone() {
+            .Some(wait) => if !state.native.store.object_is_valid(wait.object) {
+                false
+            } else {
+                match entry.waiter {
+                    .Some(waiter_id) => state.native.store.object_is_connected(
+                        wait.object,
+                        wait.signal,
+                        waiter_id,
+                    ),
+                    .None => false,
+                }
+            },
+            .None => true,
+        }
+        if owner_alive && still_waiting {
+            kept.push(entry.clone())
+        }
+    }
+    state.scripts.coroutines = kept
+}
+
+/// Cancels all suspended coroutines and disconnects their pending signal waiters.
+pub fn clear_runtime_coroutines(mut state: Execution) {
+    let entries: Vec<CoroutineEntry> = state.scripts.coroutines.clone()
+    for entry in entries {
+        if entry.waiter is .Some {
+            let .Some(waiter_id) = entry.waiter else {
+                continue
+            }
+            match entry.state.wait.clone() {
+                .Some(wait) => {
+                    let _ = state.native.store.object_disconnect(
+                        wait.object,
+                        wait.signal,
+                        waiter_id,
+                    )
+                },
+                .None => (),
+            }
+        }
+    }
+    state.scripts.coroutines.clear()
 }
 
 priv fn module_object_handle(mut state: Execution, path: str) -> u64 {
@@ -1415,6 +1669,7 @@ pub fn compile_scene_scripts(
 
 /// Instantiates script state for every node in the active tree that carries a compiled script.
 pub fn create_scene_script_instances(mut state: Execution) fails { bloodot.core.Fault } {
+    clear_runtime_coroutines(mut state)
     state.scripts.instances.clear()
     let ids: Vec<u64> = state.native.tree.node_ids_preorder()
     for node_id in ids {

@@ -12,6 +12,8 @@ priv struct FakeHost {
     next_object_id: u64,
     deferred_callables: Vec<u64>,
     deferred_arguments: Vec<Vec<bloodot.core.Variant>>,
+    coroutines: Vec<CoroutineState>,
+    coroutine_emits: Vec<u64>,
 }
 
 priv fn fake_host() -> FakeHost {
@@ -27,6 +29,8 @@ priv fn fake_host() -> FakeHost {
         next_object_id: 1000u64,
         deferred_callables: Vec.new(),
         deferred_arguments: Vec.new(),
+        coroutines: Vec.new(),
+        coroutine_emits: Vec.new(),
     }
 }
 
@@ -584,7 +588,7 @@ impl ScriptHost for FakeHost {
             unbound,
             custom_kind: if h.store.callable_is_custom(id) { 1u8 } else { 0u8 },
             script_kind: h.store.callable_script_kind(id),
-            script_id: 0u64,
+            script_id: h.store.callable_script_id(id),
             script_module: h.store.callable_script_module(id),
             script_module_path: h.store.callable_script_module_path(id),
             script_class: h.store.callable_script_class(id),
@@ -910,6 +914,24 @@ impl ScriptHost for FakeHost {
     fn static_set(mut h: Self, key: str, value: bloodot.core.Variant) {
         let _ = h.statics.insert(key.clone(), value.clone())
     }
+
+    fn coroutine_spawn(
+        mut h: Self,
+        state: CoroutineState,
+    ) -> u64 fails { bloodot.core.Fault } {
+        let id: u64 = h.coroutines.len() + 1u64
+        h.coroutines.push(state.clone())
+        id
+    }
+
+    fn coroutine_signal_emit(
+        mut h: Self,
+        coroutine_id: u64,
+        args: Vec<bloodot.core.Variant>,
+    ) -> () fails { bloodot.core.Fault } {
+        let _ = args
+        h.coroutine_emits.push(coroutine_id)
+    }
 }
 
 priv fn supported_bases() -> Vec<str> {
@@ -994,7 +1016,7 @@ test "scripting reports stable parse, analyze, and unsupported diagnostics with 
 
     let unsupported_stmt: ScriptDiagnostic = compile_diagnostic(
         "res://bad.gd",
-        "extends Node\nfunc _ready():\n\tawait get_tree().process_frame\n",
+        "extends Node\nfunc _ready():\n\tpreload(\"res://other.gd\")\n",
     )
     assert unsupported_stmt.phase is .Parse
     assert unsupported_stmt.code == "script.unsupported_feature"
@@ -1913,4 +1935,204 @@ test "scripting rejects invalid signal declarations and lambda return paths" {
     )
     assert duplicate_diag.phase is .Analyze
     assert duplicate_diag.code == "script.analyze_error"
+}
+
+test "scripting await suspends on signals, resumes with argument arity, and chains awaits" {
+    let source: str = "extends Node\n\nsignal ping(a, b)\n\nfunc run():\n\tprint(\"before\")\n\tvar none = await ping\n\tprint(\"zero \", none)\n\tvar one = await ping\n\tprint(\"one \", one)\n\tvar pair = await ping\n\tprint(\"pair \", pair[0], \",\", pair[1])\n"
+    let module: ScriptModule = compile_or_fail("res://await_signal.gd", source)
+    let host: FakeHost = fake_host()
+    let handle: u64 = host.store.object_new("Node", false)
+    let self_ref: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    let _ = host.store.object_add_user_signal(handle, "ping")
+    let instance: ScriptInstance = instantiate(mut host, module, self_ref.clone())?
+    let result: bloodot.core.Variant = call_function(
+        mut host,
+        module,
+        mut instance,
+        self_ref,
+        "run",
+        Vec.new(),
+    )?
+    assert result is .Null
+    assert host.coroutines.len() == 1u64
+    assert host.outputs.len() == 1u64
+    assert host.outputs[0u64] == "before"
+    let first: CoroutineState = host.coroutines[0u64].clone()
+    assert first.frames.len() == 1u64
+    assert first.wait is .Some
+    let zero_state: CoroutineState = first.clone()
+    let r1: CoroutineResumeOutcome = resume_coroutine(
+        mut host,
+        module,
+        mut zero_state,
+        Vec.new(),
+    )?
+    assert host.outputs.len() == 2u64
+    assert host.outputs[1u64] == "zero <null>"
+    let second: CoroutineState = match r1 {
+        .Suspended { state } => state.clone(),
+        .Completed { .. } => {
+            assert false
+            first.clone()
+        },
+    }
+    let one_state: CoroutineState = second.clone()
+    let r2: CoroutineResumeOutcome = resume_coroutine(
+        mut host,
+        module,
+        mut one_state,
+        [bloodot.core.Variant.from_int(7i64)],
+    )?
+    assert host.outputs.len() == 3u64
+    assert host.outputs[2u64] == "one 7"
+    let third: CoroutineState = match r2 {
+        .Suspended { state } => state.clone(),
+        .Completed { .. } => {
+            assert false
+            second.clone()
+        },
+    }
+    let pair_state: CoroutineState = third.clone()
+    let r3: CoroutineResumeOutcome = resume_coroutine(
+        mut host,
+        module,
+        mut pair_state,
+        [
+            bloodot.core.Variant.from_int(7i64),
+            bloodot.core.Variant.from_int(9i64),
+        ],
+    )?
+    assert r3 is .Completed
+    assert host.outputs.len() == 4u64
+    assert host.outputs[3u64] == "pair 7,9"
+    assert host.diagnostics.len() == 0u64
+}
+
+test "scripting awaits coroutine return values and synchronous completion" {
+    let source: str = "extends Node\n\nsignal ping(a)\n\nfunc helper(x):\n\tawait ping\n\treturn x * 2\n\nfunc fast() -> int:\n\tif false:\n\t\tawait ping\n\treturn 7\n\nfunc run():\n\tprint(\"fast \", await fast())\n\tvar v = await helper(21)\n\tprint(\"slow \", v)\n"
+    let module: ScriptModule = compile_or_fail("res://await_coroutine.gd", source)
+    let host: FakeHost = fake_host()
+    let handle: u64 = host.store.object_new("Node", false)
+    let self_ref: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    let _ = host.store.object_add_user_signal(handle, "ping")
+    let instance: ScriptInstance = instantiate(mut host, module, self_ref.clone())?
+    let result: bloodot.core.Variant = call_function(
+        mut host,
+        module,
+        mut instance,
+        self_ref,
+        "run",
+        Vec.new(),
+    )?
+    assert result is .Null
+    assert host.coroutines.len() == 1u64
+    assert host.coroutines[0u64].frames.len() == 2u64
+    assert host.outputs.len() == 1u64
+    assert host.outputs[0u64] == "fast 7"
+    let suspended: CoroutineState = host.coroutines[0u64].clone()
+    let resumed: CoroutineResumeOutcome = resume_coroutine(
+        mut host,
+        module,
+        mut suspended,
+        [bloodot.core.Variant.from_int(1i64)],
+    )?
+    assert resumed is .Completed
+    assert host.outputs.len() == 2u64
+    assert host.outputs[1u64] == "slow 42"
+    assert host.diagnostics.len() == 0u64
+}
+
+test "scripting detached coroutine statement runs independently and requires await for values" {
+    let source: str = "extends Node\n\nsignal ping(a)\n\nfunc worker():\n\tawait ping\n\tprint(\"worker done\")\n\nfunc run():\n\tworker()\n\tprint(\"after call\")\n"
+    let module: ScriptModule = compile_or_fail("res://await_detached.gd", source)
+    let host: FakeHost = fake_host()
+    let handle: u64 = host.store.object_new("Node", false)
+    let self_ref: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    let _ = host.store.object_add_user_signal(handle, "ping")
+    let instance: ScriptInstance = instantiate(mut host, module, self_ref.clone())?
+    let result: bloodot.core.Variant = call_function(
+        mut host,
+        module,
+        mut instance,
+        self_ref,
+        "run",
+        Vec.new(),
+    )?
+    assert result is .Null
+    assert host.coroutines.len() == 1u64
+    assert host.outputs.len() == 1u64
+    assert host.outputs[0u64] == "after call"
+    let suspended: CoroutineState = host.coroutines[0u64].clone()
+    let resumed: CoroutineResumeOutcome = resume_coroutine(
+        mut host,
+        module,
+        mut suspended,
+        Vec.new(),
+    )?
+    assert resumed is .Completed
+    assert host.outputs.len() == 2u64
+    assert host.outputs[1u64] == "worker done"
+
+    let bad_diag: ScriptDiagnostic = compile_diagnostic(
+        "res://bad_await.gd",
+        "extends Node\nsignal ping(a)\nfunc worker():\n\tawait ping\nfunc run():\n\tvar v = worker()\n",
+    )
+    assert bad_diag.phase is .Analyze
+    assert bad_diag.code == "script.analyze_error"
+    assert bad_diag.message == "Function \"worker()\" is a coroutine, so it must be called with \"await\"."
+}
+
+test "scripting invalid await and resumed runtime errors report stable diagnostics" {
+    let invalid_source: str = "extends Node\nfunc run():\n\tprint(\"before\")\n\tawait Signal()\n\tprint(\"after\")\n"
+    let invalid_module: ScriptModule = compile_or_fail("res://await_invalid.gd", invalid_source)
+    let host: FakeHost = fake_host()
+    let handle: u64 = host.store.object_new("Node", false)
+    let self_ref: bloodot.core.Variant = bloodot.core.Variant.from_object(handle)
+    let instance: ScriptInstance = instantiate(mut host, invalid_module, self_ref.clone())?
+    let _ = call_function(
+        mut host,
+        invalid_module,
+        mut instance,
+        self_ref.clone(),
+        "run",
+        Vec.new(),
+    )?
+    assert host.outputs.len() == 1u64
+    assert host.outputs[0u64] == "before"
+    assert host.diagnostics.len() == 1u64
+    assert host.diagnostics[0u64].phase is .Runtime
+    assert host.diagnostics[0u64].message == "Error connecting to signal:  during await."
+    assert host.diagnostics[0u64].function == "run"
+
+    let error_source: str = "extends Node\n\nsignal ping(a)\n\nfunc inner():\n\tawait ping\n\tvar missing = null\n\tprint(missing.name)\n\treturn 5\n\nfunc outer():\n\tprint(\"a\")\n\tvar v = await inner()\n\tprint(\"b \", v)\n"
+    let error_module: ScriptModule = compile_or_fail("res://await_error.gd", error_source)
+    let error_host: FakeHost = fake_host()
+    let handle2: u64 = error_host.store.object_new("Node", false)
+    let self_ref2: bloodot.core.Variant = bloodot.core.Variant.from_object(handle2)
+    let _ = error_host.store.object_add_user_signal(handle2, "ping")
+    let instance2: ScriptInstance = instantiate(mut error_host, error_module, self_ref2.clone())?
+    let _ = call_function(
+        mut error_host,
+        error_module,
+        mut instance2,
+        self_ref2,
+        "outer",
+        Vec.new(),
+    )?
+    assert error_host.coroutines.len() == 1u64
+    assert error_host.coroutines[0u64].frames.len() == 2u64
+    let suspended2: CoroutineState = error_host.coroutines[0u64].clone()
+    let resumed2: CoroutineResumeOutcome = resume_coroutine(
+        mut error_host,
+        error_module,
+        mut suspended2,
+        Vec.new(),
+    )?
+    assert resumed2 is .Completed
+    assert error_host.outputs.len() == 2u64
+    assert error_host.outputs[0u64] == "a"
+    assert error_host.outputs[1u64] == "b <null>"
+    assert error_host.diagnostics.len() == 1u64
+    assert error_host.diagnostics[0u64].phase is .Runtime
+    assert error_host.diagnostics[0u64].function == "inner"
 }

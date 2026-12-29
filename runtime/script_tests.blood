@@ -203,3 +203,76 @@ test "script cache is content-addressed, isolated, rebuilds corrupt entries, and
         assert project_entries.len() == 3u64
     }
 }
+
+priv fn trace_index(text: str, needle: str) -> u64 {
+    try {
+        text.find_from(needle, 0u64)?
+    } catch {
+        std.NotFound { .. } => 999999u64,
+    }
+}
+
+test "script frame awaits resume in process and physics signal order" {
+    let await_script: str = "extends Node\nfunc _ready():\n\tprint(\"ready\")\n\tawait get_tree().process_frame\n\tprint(\"after process\")\n\tawait get_tree().physics_frame\n\tprint(\"after physics\")\n"
+    let scenario: str = script_scenario_with_steps("{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"advance_frames\",\"count\":1}")
+    let result = run_script_scenario(SCRIPT_SCENE, await_script, scenario, "/cache-await-frame")?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("{\"v\":1,\"event\":\"script_output\",\"text\":\"ready\"}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"script_output\",\"text\":\"after process\"}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"script_output\",\"text\":\"after physics\"}\n")
+    let started: u64 = trace_index(result.1, "\"event\":\"frame_started\"")
+    let process_at: u64 = trace_index(result.1, "\"text\":\"after process\"")
+    let physics_at: u64 = trace_index(result.1, "\"text\":\"after physics\"")
+    let finished: u64 = trace_index(result.1, "\"event\":\"frame_finished\"")
+    assert started < process_at
+    assert process_at < physics_at
+    assert physics_at < finished
+    assert !result.1.contains("script_diagnostic")
+}
+
+test "script coroutine awaiting frame is cancelled when its owner is freed" {
+    let await_script: str = "extends Node\nfunc _ready():\n\tqueue_free()\n\tawait get_tree().physics_frame\n\tprint(\"resumed\")\n"
+    let scenario: str = script_scenario_with_steps("{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"advance_frames\",\"count\":2}")
+    let result = run_script_scenario(SCRIPT_SCENE, await_script, scenario, "/cache-await-free")?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert !result.1.contains("\"text\":\"resumed\"")
+    assert !result.1.contains("script_diagnostic")
+}
+
+test "script await resumes from scenario emit_signal and deferred emit_signal" {
+    let await_script: str = "extends Node\nsignal ping(a)\nfunc _ready():\n\tprint(\"waiting\")\n\tvar first = await ping\n\tprint(\"first \", first)\n\tvar second = await ping\n\tprint(\"second \", second)\n"
+    let steps: str = "{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"call\",\"target\":\"/root/Main\",\"method\":\"emit_signal\",\"args\":[\"ping\",4]},{\"action\":\"call\",\"target\":\"/root/Main\",\"method\":\"call_deferred\",\"args\":[\"emit_signal\",\"ping\",7]},{\"action\":\"advance_frames\",\"count\":1}"
+    let result = run_script_scenario(SCRIPT_SCENE, await_script, script_scenario_with_steps(steps), "/cache-await-emit")?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("{\"v\":1,\"event\":\"script_output\",\"text\":\"waiting\"}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"script_output\",\"text\":\"first 4\"}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"script_output\",\"text\":\"second 7\"}\n")
+    assert !result.1.contains("script_diagnostic")
+}
+
+test "script coroutine limits reject excess per-owner and frame depth chains" {
+    let spawn_script: str = "extends Node\nsignal ping(a)\nfunc worker():\n\tawait ping\nfunc _ready():\n\tvar i = 0\n\twhile i < 17:\n\t\tworker()\n\t\ti += 1\n\tprint(\"unreachable\")\n"
+    let spawn_scenario: str = script_scenario_with_steps("{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"expect_diagnostic\",\"code\":\"script.limit_exceeded\"}")
+    let spawn_result = run_script_scenario(SCRIPT_SCENE, spawn_script, spawn_scenario, "/cache-await-limit-count")?
+    assert spawn_result.0 == 0u8
+    assert spawn_result.2 == ""
+    assert spawn_result.1.contains("\"event\":\"diagnostic\",\"code\":\"script.limit_exceeded\"")
+    assert !spawn_result.1.contains("unreachable")
+
+    let chain_script: str = "extends Node\nsignal ping(a)\nfunc f0():\n\tawait ping\n\treturn 0\n"
+    let i: u64 = 1u64
+    while i <= 65u64 {
+        chain_script.push("func f${i}():\n\treturn await f${i - 1u64}()\n")
+        i += 1u64
+    }
+    chain_script.push("func _ready():\n\tvar v = await f65()\n\tprint(\"value \", v)\n")
+    let chain_scenario: str = script_scenario_with_steps("{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"expect_diagnostic\",\"code\":\"script.limit_exceeded\"}")
+    let chain_result = run_script_scenario(SCRIPT_SCENE, chain_script, chain_scenario, "/cache-await-limit-depth")?
+    assert chain_result.0 == 0u8
+    assert chain_result.2 == ""
+    assert chain_result.1.contains("\"event\":\"diagnostic\",\"code\":\"script.limit_exceeded\"")
+    assert !chain_result.1.contains("\"text\":\"value \"")
+}

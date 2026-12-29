@@ -69,6 +69,7 @@ priv struct FunctionSig {
     variadic: bool,
     is_static: bool,
     is_abstract: bool,
+    is_coroutine: bool,
     owner_depth: u64,
     span: Span,
 }
@@ -103,6 +104,7 @@ priv struct AnalyzeCtx {
     base_functions: Vec<FunctionSig>,
     consts: Vec<NamedConst>,
     known_classes: Vec<KnownClass>,
+    in_await: bool,
 }
 
 priv struct MatchBinding {
@@ -417,7 +419,7 @@ priv fn eval_const_expr(expr: view Expr, consts: view Vec<NamedConst>) -> Option
         },
         .Call { .. } | .SelfRef { .. } | .SuperRef { .. } | .StringNameLit { .. }
             | .NodePathLit { .. } | .Index { .. } | .ArrayLit { .. }
-            | .DictLit { .. } | .Lambda { .. } => .None,
+            | .DictLit { .. } | .Lambda { .. } | .Await { .. } => .None,
     }
 }
 
@@ -1362,6 +1364,16 @@ priv fn check_script_call(
         arg_types.push(check_expr(ctx, locals, arg)?)
     }
     let argc: u64 = args.len()
+    if sig.is_coroutine && !ctx.in_await && !allow_void_result {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Function \"${sig.name}()\" is a coroutine, so it must be called with \"await\".",
+            .Project,
+        )
+    }
     if argc < sig.required_count {
         fail analyze_error(
             ctx.path.clone(),
@@ -1770,6 +1782,18 @@ priv fn check_expr(
                 "Identifier \"$ident_name\" not declared in the current scope.",
                 .Project,
             )
+        },
+        .Await { operand, .. } => {
+            let awaited_ctx: AnalyzeCtx = await_variant(ctx)
+            let operand_type: Option<str> = check_expr(awaited_ctx, locals, operand.view())?
+            match operand_type {
+                .Some(t) => if t == "Signal" || t == "void" {
+                    .None
+                } else {
+                    .Some(t)
+                },
+                .None => .None,
+            }
         },
         .Unary { op, operand, .. } => {
             let operand_type: Option<str> = check_expr(ctx, locals, operand.view())?
@@ -2657,6 +2681,7 @@ priv fn evaluate_enums_and_constants(
                             base_functions: ctx.base_functions.clone(),
                             consts: ctx.consts.clone(),
                             known_classes: ctx.known_classes.clone(),
+                            in_await: false,
                         }
                         check_expr(enum_ctx, no_locals_enum, expr)?
                         match eval_const_expr(expr, enum_eval_consts) {
@@ -3156,6 +3181,131 @@ priv fn const_value_from_meta(meta: view ConstantMeta) -> Option<ConstValue> {
     .None
 }
 
+priv fn expr_contains_await(expr: view Expr) -> bool {
+    match expr {
+        .Await { .. } => true,
+        .Unary { operand, .. } => expr_contains_await(operand.view()),
+        .Binary { left, right, .. } => {
+            expr_contains_await(left.view()) || expr_contains_await(right.view())
+        },
+        .TypeTest { value, .. } => expr_contains_await(value.view()),
+        .Ternary { cond, true_expr, false_expr, .. } => {
+            expr_contains_await(cond.view())
+                || expr_contains_await(true_expr.view())
+                || expr_contains_await(false_expr.view())
+        },
+        .Call { callee, args, .. } => {
+            if expr_contains_await(callee.view()) {
+                return true
+            }
+            for arg in args {
+                if expr_contains_await(arg) {
+                    return true
+                }
+            }
+            false
+        },
+        .Member { object, .. } => expr_contains_await(object.view()),
+        .Index { object, index, .. } => {
+            expr_contains_await(object.view()) || expr_contains_await(index.view())
+        },
+        .ArrayLit { items, .. } => {
+            for item in items {
+                if expr_contains_await(item) {
+                    return true
+                }
+            }
+            false
+        },
+        .DictLit { keys, values, .. } => {
+            for key in keys {
+                if expr_contains_await(key) {
+                    return true
+                }
+            }
+            for value in values {
+                if expr_contains_await(value) {
+                    return true
+                }
+            }
+            false
+        },
+        .IntLit { .. } | .FloatLit { .. } | .StrLit { .. } | .BoolLit { .. }
+            | .NullLit { .. } | .StringNameLit { .. } | .NodePathLit { .. }
+            | .Ident { .. } | .SelfRef { .. } | .Lambda { .. } | .SuperRef { .. } => false,
+    }
+}
+
+priv fn stmt_contains_await(stmt: view Stmt) -> bool {
+    match stmt {
+        .VarDecl { init, .. } => match init {
+            .Some(expr) => expr_contains_await(expr),
+            .None => false,
+        },
+        .Assign { target, value, .. } => {
+            expr_contains_await(target) || expr_contains_await(value)
+        },
+        .ExprStmt { expr, .. } => expr_contains_await(expr),
+        .If { branches, else_body, .. } => {
+            for branch in branches {
+                if expr_contains_await(branch.cond) || stmts_contain_await(branch.body) {
+                    return true
+                }
+            }
+            match else_body {
+                .Some(body) => stmts_contain_await(body.view_of()),
+                .None => false,
+            }
+        },
+        .While { cond, body, .. } => {
+            expr_contains_await(cond) || stmts_contain_await(body)
+        },
+        .For { iterable, body, .. } => {
+            expr_contains_await(iterable) || stmts_contain_await(body)
+        },
+        .Match { subject, branches, .. } => {
+            if expr_contains_await(subject) {
+                return true
+            }
+            for branch in branches {
+                match branch.guard {
+                    .Some(guard) => if expr_contains_await(guard) {
+                        return true
+                    },
+                    .None => (),
+                }
+                if stmts_contain_await(branch.body) {
+                    return true
+                }
+            }
+            false
+        },
+        .Return { value, .. } => match value {
+            .Some(expr) => expr_contains_await(expr),
+            .None => false,
+        },
+        .Break { .. } | .Continue { .. } | .Pass { .. } => false,
+    }
+}
+
+priv fn stmts_contain_await(stmts: [Stmt]) -> bool {
+    for stmt in stmts {
+        if stmt_contains_await(stmt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compiled_function_is_coroutine(func: view CompiledFunction) -> bool {
+    for instr in func.code {
+        if instr.op == OP_AWAIT {
+            return true
+        }
+    }
+    false
+}
+
 priv fn function_sig_from_compiled(func: view CompiledFunction) -> FunctionSig {
     let params: Vec<ParamInfo> = Vec.new()
     let pi: u64 = 0u64
@@ -3192,6 +3342,7 @@ priv fn function_sig_from_compiled(func: view CompiledFunction) -> FunctionSig {
         variadic: func.variadic,
         is_static: func.is_static,
         is_abstract: func.is_abstract,
+        is_coroutine: compiled_function_is_coroutine(func),
         owner_depth: func.owner_depth,
         span: func.span,
     }
@@ -3399,6 +3550,32 @@ priv fn static_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
         base_functions: ctx.base_functions.clone(),
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
+        in_await: false,
+    }
+}
+
+priv fn await_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
+    AnalyzeCtx {
+        path: ctx.path.clone(),
+        function: ctx.function.clone(),
+        base_class: ctx.base_class.clone(),
+        class_name: ctx.class_name.clone(),
+        is_static_func: ctx.is_static_func,
+        is_abstract_class: ctx.is_abstract_class,
+        is_root_class: ctx.is_root_class,
+        field_names: ctx.field_names.clone(),
+        field_types: ctx.field_types.clone(),
+        static_names: ctx.static_names.clone(),
+        static_types: ctx.static_types.clone(),
+        const_names: ctx.const_names.clone(),
+        enum_names: ctx.enum_names.clone(),
+        signal_names: ctx.signal_names.clone(),
+        function_names: ctx.function_names.clone(),
+        functions: ctx.functions.clone(),
+        base_functions: ctx.base_functions.clone(),
+        consts: ctx.consts.clone(),
+        known_classes: ctx.known_classes.clone(),
+        in_await: true,
     }
 }
 
@@ -3427,6 +3604,7 @@ priv fn function_variant(
         base_functions: ctx.base_functions.clone(),
         consts: ctx.consts.clone(),
         known_classes: ctx.known_classes.clone(),
+        in_await: false,
     }
 }
 
@@ -3593,6 +3771,7 @@ priv fn analyze_class(
             variadic,
             is_static: func.is_static,
             is_abstract: func.is_abstract,
+            is_coroutine: stmts_contain_await(func.body.view_of()),
             owner_depth: own_depth,
             span: func.span,
         })
@@ -3706,6 +3885,7 @@ priv fn analyze_class(
         base_functions: base_functions.clone(),
         consts: base_consts.clone(),
         known_classes: known,
+        in_await: false,
     }
     let signals_meta: Vec<SignalMeta> = Vec.new()
     for sig_decl in ast.signals {

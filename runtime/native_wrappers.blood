@@ -85,14 +85,99 @@ priv fn emit_enter_subtree(
     bloodot.binding.emit_enter_subtree(mut state.native, node, parent_id)?
 }
 
-/// Runtime adapter forwarding to the shared native binding layer.
+/// Dispatches one signal to native and script callables plus suspended coroutine waiters.
+priv fn dispatch_runtime_signal(
+    mut state: Execution,
+    handle: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+) -> i64 fails { bloodot.core.Fault } {
+    if !state.native.store.object_is_valid(handle) {
+        fail bloodot.core.Fault.new(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        )
+    }
+    if !state.native.store.object_has_signal_slot(handle, signal) {
+        return 2i64
+    }
+    let snapshot: Vec<bloodot.core.ObjectConnection> = state.native.store.object_signal_connections(
+        handle,
+        signal,
+    )
+    let one_shot_scan: Vec<bloodot.core.ObjectConnection> = snapshot.clone()
+    for conn in one_shot_scan {
+        if (conn.flags & 4i64) != 0i64 {
+            let _ = state.native.store.object_disconnect(handle, signal, conn.callable)
+        }
+    }
+    for conn in snapshot {
+        if !state.native.store.callable_is_valid(conn.callable) {
+            continue
+        }
+        if (conn.flags & 1i64) != 0i64 {
+            queue_deferred_callable(mut state, conn.callable, args)
+        } else if state.native.store.callable_script_kind(conn.callable) == 3u8 {
+            let coroutine_id: u64 = state.native.store.callable_script_id(conn.callable)
+            resume_runtime_coroutine(mut state, coroutine_id, args)?
+        } else {
+            let _ok: bool = try {
+                let _ = invoke_callable_now(mut state, conn.callable, args)?
+                true
+            } catch {
+                bloodot.core.Fault { .. } => true,
+            }
+        }
+    }
+    0i64
+}
+
+/// Emits one signal on a native or scripted object through the runtime dispatcher.
+pub fn dispatch_runtime_emit_signal(
+    mut state: Execution,
+    target_id: u64,
+    method_args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method_args.len() < 1u64 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "Object.emit_signal requires a signal name",
+            .Cli,
+        )
+    }
+    let signal_name: str = match method_args[0u64].clone() {
+        .String { value } => bloodot.core.GodotString.to_str_lossy(value),
+        .StringName { value } => bloodot.core.GodotString.to_str_lossy(
+            state.native.store.string_name_text(value),
+        ),
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "Object.emit_signal signal name must be a String or StringName",
+            .Cli,
+        ),
+    }
+    let signal_args: Vec<bloodot.core.Variant> = Vec.new()
+    let i: u64 = 1u64
+    while i < method_args.len() {
+        signal_args.push(method_args[i].clone())
+        i += 1u64
+    }
+    let code: i64 = dispatch_runtime_signal(mut state, target_id, signal_name, signal_args)?
+    bloodot.core.Variant.from_int(code)
+}
+
+/// Runtime adapter that ensures a node signal handle and dispatches through the runtime host.
 priv fn emit_node_signal_ensured(
     mut state: Execution,
     node_id: u64,
     signal: str,
     args: Vec<bloodot.core.Variant>,
 ) fails { bloodot.core.Fault } {
-    bloodot.binding.emit_node_signal_ensured(mut state.native, node_id, signal, args)?
+    let .Some(handle) = bloodot.binding.ensure_node_signal_handle(mut state.native, node_id) else {
+        return
+    }
+    let _ = dispatch_runtime_signal(mut state, handle, signal, args)?
 }
 
 /// Runtime adapter forwarding to the shared native binding layer.
@@ -108,23 +193,23 @@ priv fn emit_ready_subtree(
     bloodot.binding.emit_ready_subtree(mut state.native, node)?
 }
 
-/// Runtime adapter forwarding to the shared native binding layer.
+/// Runtime adapter routing through the runtime signal dispatcher.
 priv fn emit_signal_on(
     mut state: Execution,
     handle: u64,
     signal: str,
     args: Vec<bloodot.core.Variant>,
 ) -> i64 fails { bloodot.core.Fault } {
-    bloodot.binding.emit_signal_on(mut state.native, handle, signal, args)?
+    dispatch_runtime_signal(mut state, handle, signal, args)?
 }
 
-/// Runtime adapter forwarding to the shared native binding layer.
+/// Runtime adapter routing through the runtime signal dispatcher.
 priv fn emit_tree_signal(
     mut state: Execution,
     signal: str,
     args: Vec<bloodot.core.Variant>,
 ) fails { bloodot.core.Fault } {
-    bloodot.binding.emit_tree_signal(mut state.native, signal, args)?
+    let _ = dispatch_runtime_signal(mut state, state.native.tree_handle, signal, args)?
 }
 
 /// Runtime adapter forwarding to the shared native binding layer.
@@ -218,6 +303,27 @@ priv fn invoke_callable_now(
     if script_kind != 0u8 || mut_target_scripted {
         return invoke_callable_runtime(mut state, callable_id, raw_args)?
     }
+    match state.native.store.callable_object(callable_id) {
+        .Some(target_id) => match state.native.store.callable_method(callable_id) {
+            .Some(method_name) => {
+                let method_text: str = bloodot.core.GodotString.to_str_lossy(
+                    state.native.store.string_name_text(method_name),
+                )
+                if method_text == "emit_signal" {
+                    match state.native.store.callable_apply_args(callable_id, raw_args.clone()) {
+                        .Some(final_args) => return dispatch_runtime_emit_signal(
+                            mut state,
+                            target_id,
+                            final_args,
+                        )?,
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
     bloodot.binding.invoke_callable_now(mut state.native, callable_id, raw_args)?
 }
 
@@ -228,6 +334,9 @@ priv fn invoke_object_method(
     method: str,
     args: Vec<bloodot.core.Variant>,
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "emit_signal" {
+        return dispatch_runtime_emit_signal(mut state, target_id, args)?
+    }
     bloodot.binding.invoke_object_method(mut state.native, target_id, method, args)?
 }
 
@@ -259,6 +368,16 @@ priv fn node_method(
     args: Vec<bloodot.core.Variant>,
     mut state: Execution,
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "emit_signal" {
+        let handle: u64 = match path {
+            .Some(tree_path) => bloodot.binding.ensure_node_handle(mut state.native, tree_path)?,
+            .None => match bloodot.binding.ensure_node_signal_handle(mut state.native, node.id) {
+                .Some(found) => found,
+                .None => return bloodot.core.Variant.nil(),
+            },
+        }
+        return dispatch_runtime_emit_signal(mut state, handle, args)?
+    }
     bloodot.binding.node_method(path, node, method, args, mut state.native)?
 }
 
