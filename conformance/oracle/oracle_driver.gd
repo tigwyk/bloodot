@@ -221,13 +221,18 @@ func _capture_log_error(
 	if diag_path.begins_with("gdscript://"):
 		diag_path = "res://" + diag_path.substr(11)
 	var fn_name := ""
-	if phase != "parse" and function.begins_with("GDScript::"):
-		var stripped := function.substr(10)
-		if stripped != "" and stripped != "reload" and stripped != "compile":
-			fn_name = stripped
+	if phase != "parse":
+		if function.begins_with("GDScript::"):
+			var stripped := function.substr(10)
+			if stripped != "" and stripped != "reload" and stripped != "compile":
+				fn_name = stripped
+		elif function != "":
+			fn_name = function
 	var message := rationale
 	if message == "":
 		message = code
+	if message.begins_with("Parse Error: "):
+		message = message.substr(13)
 	_trace_lines.append(
 		'{"v":1,"event":"script_diagnostic","phase":' + _js(phase)
 		+ ',"severity":"error","code":' + _js(diag_code)

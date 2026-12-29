@@ -31,6 +31,7 @@ priv fn tok(
     text: str,
     line: u64,
     column: u64,
+    end_line: u64,
     end_column: u64,
 ) -> Token {
     Token {
@@ -38,7 +39,7 @@ priv fn tok(
         text: text.clone(),
         int_value: 0i64,
         float_value: 0.0,
-        span: Span.new(line, column, line, end_column),
+        span: Span.new(line, column, end_line, end_column),
     }
 }
 
@@ -55,7 +56,7 @@ priv fn lex_error(
 }
 
 priv fn is_ident_start(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
 }
 
 priv fn is_ident_continue(b: u8) -> bool {
@@ -66,24 +67,462 @@ priv fn is_digit(b: u8) -> bool {
     b >= 48u8 && b <= 57u8
 }
 
-priv fn is_space_byte(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 13u8
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
 }
 
-priv fn is_punct_char(b: u8) -> bool {
-    b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
-        || b == 44u8 || b == 58u8 || b == 46u8 || b == 61u8 || b == 43u8 || b == 45u8
-        || b == 42u8 || b == 47u8 || b == 37u8 || b == 60u8 || b == 62u8 || b == 33u8
-        || b == 38u8 || b == 124u8 || b == 36u8 || b == 64u8 || b == 94u8
+priv fn is_bin_digit(b: u8) -> bool {
+    b == 48u8 || b == 49u8
 }
 
-priv fn multi_punct(text: str, pos: u64) -> Option<str> {
-    if pos + 2u64 <= text.len() {
-        let pair: str = text[pos..pos + 2u64].clone()
+priv struct Lexer {
+    path: str,
+    src: str,
+    pos: u64,
+    line: u64,
+    column: u64,
+    tokens: Vec<Token>,
+    indents: Vec<str>,
+}
+
+priv fn push_token(mut l: Lexer, token: Token) fails { ScriptError } {
+    l.tokens.push(token.clone())
+    if l.tokens.len() > MAX_TOKENS {
+        fail lex_error(
+            l.path,
+            "script.limit_exceeded",
+            Span.point(l.line, 1u64),
+            "script token count exceeds ${MAX_TOKENS}",
+            .Project,
+        )
+    }
+}
+
+priv fn at_eof(l: view Lexer) -> bool {
+    l.pos >= l.src.len()
+}
+
+priv fn peek_byte(l: view Lexer, ahead: u64) -> Option<u8> {
+    let index: u64 = l.pos + ahead
+    if index >= l.src.len() {
+        return .None
+    }
+    .Some(l.src.byte(index))
+}
+
+priv fn advance_byte(mut l: Lexer) -> u8 {
+    let b: u8 = l.src.byte(l.pos)
+    l.pos += 1u64
+    if b == 10u8 {
+        l.line += 1u64
+        l.column = 1u64
+    } else {
+        l.column += 1u64
+    }
+    b
+}
+
+priv fn advance_newline(mut l: Lexer) {
+    l.pos += 1u64
+    l.line += 1u64
+    l.column = 1u64
+}
+
+priv fn utf8_push(mut out: str, code: u32) {
+    out.push_scalar(code)
+}
+
+priv fn lex_hex_value(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some((b - 48u8).to_u32())
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some((b - 65u8 + 10u8).to_u32())
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some((b - 97u8 + 10u8).to_u32())
+    }
+    .None
+}
+
+priv fn scan_escape(
+    mut l: Lexer,
+    mut out: str,
+    start_line: u64,
+    start_column: u64,
+) fails { ScriptError } {
+    let esc: u8 = advance_byte(mut l)
+    if esc == 110u8 {
+        out.push_byte(10u8)
+    } else if esc == 116u8 {
+        out.push_byte(9u8)
+    } else if esc == 114u8 {
+        out.push_byte(13u8)
+    } else if esc == 97u8 {
+        out.push_byte(7u8)
+    } else if esc == 98u8 {
+        out.push_byte(8u8)
+    } else if esc == 102u8 {
+        out.push_byte(12u8)
+    } else if esc == 118u8 {
+        out.push_byte(11u8)
+    } else if esc == 48u8 {
+        out.push_byte(0u8)
+    } else if esc == 92u8 {
+        out.push_byte(92u8)
+    } else if esc == 34u8 {
+        out.push_byte(34u8)
+    } else if esc == 39u8 {
+        out.push_byte(39u8)
+    } else if esc == 117u8 || esc == 85u8 {
+        let digits: u64 = if esc == 117u8 { 4u64 } else { 6u64 }
+        let code: u32 = 0u32
+        let i: u64 = 0u64
+        while i < digits {
+            let b: u8 = if at_eof(l) {
+                fail lex_error(
+                    l.path,
+                    "script.parse_error",
+                    Span.point(start_line, start_column),
+                    "Invalid escape in string.",
+                    .Project,
+                )
+            } else {
+                advance_byte(mut l)
+            }
+            let .Some(digit) = lex_hex_value(b) else {
+                fail lex_error(
+                    l.path,
+                    "script.parse_error",
+                    Span.point(start_line, start_column),
+                    "Invalid escape in string.",
+                    .Project,
+                )
+            }
+            code = code * 16u32 + digit
+            i += 1u64
+        }
+        if code > 0x10FFFFu32 {
+            fail lex_error(
+                l.path,
+                "script.parse_error",
+                Span.point(start_line, start_column),
+                "Invalid escape in string.",
+                .Project,
+            )
+        }
+        utf8_push(mut out, code)
+    } else if esc == 10u8 {
+        // Escaped newline inside a string continues the string on the next line.
+        l.column = 1u64
+    } else if esc == 13u8 {
+        if peek_byte(l, 0u64) == .Some(10u8) {
+            advance_newline(mut l)
+        } else {
+            l.line += 1u64
+            l.column = 1u64
+        }
+    } else {
+        fail lex_error(
+            l.path,
+            "script.parse_error",
+            Span.point(start_line, start_column),
+            "Invalid escape in string.",
+            .Project,
+        )
+    }
+}
+
+priv fn scan_string(mut l: Lexer, raw: bool) -> Token fails { ScriptError } {
+    let source_path: str = l.path.clone()
+    let start_line: u64 = l.line
+    let start_column: u64 = l.column
+    let quote: u8 = advance_byte(mut l)
+    let triple: bool = peek_byte(l, 0u64) == .Some(quote)
+        && peek_byte(l, 1u64) == .Some(quote)
+    if triple {
+        let _ = advance_byte(mut l)
+        let _ = advance_byte(mut l)
+    }
+    let out: str = ""
+    let closed: bool = false
+    while !at_eof(l) {
+        let b: u8 = l.src.byte(l.pos)
+        if b == quote {
+            if triple {
+                if peek_byte(l, 1u64) == .Some(quote) && peek_byte(l, 2u64) == .Some(quote) {
+                    let _ = advance_byte(mut l)
+                    let _ = advance_byte(mut l)
+                    let _ = advance_byte(mut l)
+                    closed = true
+                    break
+                }
+                let _ = advance_byte(mut l)
+                out.push_scalar(b.to_u32())
+                continue
+            }
+            let _ = advance_byte(mut l)
+            closed = true
+            break
+        }
+        if b == 10u8 {
+            if !triple {
+                fail lex_error(
+                    source_path,
+                    "script.parse_error",
+                    Span.point(start_line, start_column),
+                    "Unterminated string.",
+                    .Project,
+                )
+            }
+            let _ = advance_byte(mut l)
+            out.push("\n")
+            continue
+        }
+        if b == 13u8 && triple {
+            let _ = advance_byte(mut l)
+            if peek_byte(l, 0u64) == .Some(10u8) {
+                let _ = advance_byte(mut l)
+            }
+            out.push("\n")
+            continue
+        }
+        if b == 92u8 && !raw {
+            let _ = advance_byte(mut l)
+            if at_eof(l) {
+                fail lex_error(
+                    source_path,
+                    "script.parse_error",
+                    Span.point(start_line, start_column),
+                    "Unterminated string.",
+                    .Project,
+                )
+            }
+            scan_escape(mut l, mut out, start_line, start_column)?
+            continue
+        }
+        let run_start: u64 = l.pos
+        while !at_eof(l) {
+            let rb: u8 = l.src.byte(l.pos)
+            if rb == quote || rb == 10u8 || (triple && rb == 13u8) || (!raw && rb == 92u8) {
+                break
+            }
+            let _ = advance_byte(mut l)
+        }
+        out.push(l.src[run_start..l.pos])
+    }
+    if !closed {
+        fail lex_error(
+            source_path,
+            "script.parse_error",
+            Span.point(start_line, start_column),
+            "Unterminated string.",
+            .Project,
+        )
+    }
+    tok(.StringLit, out, start_line, start_column, l.line, l.column)
+}
+
+priv fn strip_underscores(text: str) -> str {
+    if !text.contains("_") {
+        return text.clone()
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b != 95u8 {
+            out.push_scalar(b.to_u32())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn scan_number(mut l: Lexer) -> Token fails { ScriptError } {
+    let start_line: u64 = l.line
+    let start_column: u64 = l.column
+    let start: u64 = l.pos
+    if l.src.byte(start) == 48u8 {
+        let base_char: Option<u8> = peek_byte(l, 1u64)
+        if base_char == .Some(120u8) || base_char == .Some(88u8)
+            || base_char == .Some(98u8) || base_char == .Some(66u8)
+        {
+            let is_hex: bool = base_char == .Some(120u8) || base_char == .Some(88u8)
+            let _ = advance_byte(mut l)
+            let _ = advance_byte(mut l)
+            let digit_start: u64 = l.pos
+            let acc: i64 = 0i64
+            let base: i64 = if is_hex { 16i64 } else { 2i64 }
+            let any_digit: bool = false
+            let prev_underscore: bool = false
+            while !at_eof(l) {
+                let b: u8 = l.src.byte(l.pos)
+                if b == 95u8 {
+                    let _ = advance_byte(mut l)
+                    prev_underscore = true
+                    continue
+                }
+                let digit_opt: Option<i64> = if is_hex {
+                    match lex_hex_value(b) {
+                        .Some(v) => .Some(v.to_i64()),
+                        .None => .None,
+                    }
+                } else if is_bin_digit(b) {
+                    .Some((b - 48u8).to_i64())
+                } else {
+                    .None
+                }
+                let .Some(digit) = digit_opt else {
+                    break
+                }
+                if acc > (9223372036854775807i64 - digit) / base {
+                    fail lex_error(
+                        l.path,
+                        "script.parse_error",
+                        Span.point(start_line, start_column),
+                        "invalid integer literal",
+                        .Project,
+                    )
+                }
+                acc = acc * base + digit
+                any_digit = true
+                prev_underscore = false
+                let _ = advance_byte(mut l)
+            }
+            if !any_digit || prev_underscore || l.pos == digit_start {
+                fail lex_error(
+                    l.path,
+                    "script.parse_error",
+                    Span.point(start_line, start_column),
+                    "invalid integer literal",
+                    .Project,
+                )
+            }
+            let token: Token = tok(
+                .Int,
+                l.src[start..l.pos].clone(),
+                start_line,
+                start_column,
+                l.line,
+                l.column,
+            )
+            token.int_value = acc
+            return token
+        }
+    }
+    let seen_dot: bool = false
+    let seen_exp: bool = false
+    // Scan decimal digits with optional separators.
+    while !at_eof(l) {
+        let b: u8 = l.src.byte(l.pos)
+        if is_digit(b) {
+            let _ = advance_byte(mut l)
+            continue
+        }
+        if b == 95u8 {
+            let _ = advance_byte(mut l)
+            continue
+        }
+        break
+    }
+    if !at_eof(l) && l.src.byte(l.pos) == 46u8 {
+        let after: Option<u8> = peek_byte(l, 1u64)
+        if after != .Some(46u8) {
+            // In GDScript `5.` is a float literal as well as `5.0`.
+            let _ = advance_byte(mut l)
+            seen_dot = true
+            while !at_eof(l) {
+                let b: u8 = l.src.byte(l.pos)
+                if is_digit(b) {
+                    let _ = advance_byte(mut l)
+                            continue
+                }
+                if b == 95u8 {
+                    let _ = advance_byte(mut l)
+                            continue
+                }
+                break
+            }
+        }
+    }
+    if !at_eof(l) && (l.src.byte(l.pos) == 101u8 || l.src.byte(l.pos) == 69u8) {
+        let sign_ok: bool = peek_byte(l, 1u64) == .Some(43u8)
+            || peek_byte(l, 1u64) == .Some(45u8)
+        let digit_ok: bool = match peek_byte(l, if sign_ok { 2u64 } else { 1u64 }) {
+            .Some(b) => is_digit(b),
+            .None => false,
+        }
+        if digit_ok {
+            let _ = advance_byte(mut l)
+            if sign_ok {
+                let _ = advance_byte(mut l)
+            }
+            let _ = advance_byte(mut l)
+            seen_exp = true
+            while !at_eof(l) {
+                let b: u8 = l.src.byte(l.pos)
+                if is_digit(b) {
+                    let _ = advance_byte(mut l)
+                    continue
+                }
+                if b == 95u8 {
+                    let _ = advance_byte(mut l)
+                    continue
+                }
+                break
+            }
+        }
+    }
+    let raw_text: str = l.src[start..l.pos].clone()
+    let text: str = strip_underscores(raw_text)
+    if seen_dot || seen_exp {
+        let parsed: f64 = try {
+            std.num.parse_f64(text)?
+        } catch {
+            _ => fail lex_error(
+                l.path,
+                "script.parse_error",
+                Span.point(start_line, start_column),
+                "invalid numeric literal",
+                .Project,
+            ),
+        }
+        let token: Token = tok(.Float, text, start_line, start_column, l.line, l.column)
+        token.float_value = parsed
+        return token
+    }
+    let parsed: i64 = try {
+        std.num.parse_i64(text)?
+    } catch {
+        _ => fail lex_error(
+            l.path,
+            "script.parse_error",
+            Span.point(start_line, start_column),
+            "invalid integer literal",
+            .Project,
+        ),
+    }
+    let token: Token = tok(.Int, text, start_line, start_column, l.line, l.column)
+    token.int_value = parsed
+    token
+}
+
+priv fn multi_punct(l: view Lexer) -> Option<str> {
+    let remaining: u64 = l.src.len() - l.pos
+    if remaining >= 3u64 {
+        let triple: str = l.src[l.pos..l.pos + 3u64].clone()
+        if triple == "**=" || triple == "<<=" || triple == ">>=" || triple == "..." {
+            return .Some(triple)
+        }
+    }
+    if remaining >= 2u64 {
+        let pair: str = l.src[l.pos..l.pos + 2u64].clone()
         if pair == "==" || pair == "!=" || pair == "<=" || pair == ">="
             || pair == "+=" || pair == "-=" || pair == "*=" || pair == "/="
+            || pair == "%=" || pair == "&=" || pair == "|=" || pair == "^="
             || pair == "&&" || pair == "||" || pair == ":=" || pair == "->"
-            || pair == "**"
+            || pair == "**" || pair == "<<" || pair == ">>"
         {
             return .Some(pair)
         }
@@ -91,145 +530,122 @@ priv fn multi_punct(text: str, pos: u64) -> Option<str> {
     .None
 }
 
-priv fn scan_string(
-    path: str,
-    line_text: str,
-    start: u64,
-    line_no: u64,
-) -> (Token, u64) fails { ScriptError } {
-    let quote: u8 = line_text.byte(start)
-    let out: str = ""
-    let i: u64 = start + 1u64
-    let segment: u64 = i
-    let closed: bool = false
-    while i < line_text.len() {
-        let b: u8 = line_text.byte(i)
-        if b == quote {
-            if segment < i {
-                out.push(line_text[segment..i])
-            }
-            i += 1u64
-            closed = true
+priv fn is_punct_char(b: u8) -> bool {
+    b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8
+        || b == 44u8 || b == 58u8 || b == 46u8 || b == 61u8 || b == 43u8 || b == 45u8
+        || b == 42u8 || b == 47u8 || b == 37u8 || b == 60u8 || b == 62u8 || b == 33u8
+        || b == 38u8 || b == 124u8 || b == 36u8 || b == 64u8 || b == 94u8 || b == 126u8
+        || b == 63u8 || b == 59u8
+}
+
+priv fn scan_indentation(mut l: Lexer) fails { ScriptError } {
+    let start: u64 = l.pos
+    let has_tab: bool = false
+    let has_space: bool = false
+    while !at_eof(l) {
+        let b: u8 = l.src.byte(l.pos)
+        if b == 9u8 {
+            has_tab = true
+            let _ = advance_byte(mut l)
+        } else if b == 32u8 {
+            has_space = true
+            let _ = advance_byte(mut l)
+        } else if b == 13u8 {
+            let _ = advance_byte(mut l)
+        } else {
             break
         }
-        if b == 92u8 {
-            if i + 1u64 >= line_text.len() {
-                fail lex_error(
-                    path,
-                    "script.parse_error",
-                    Span.point(line_no, i + 1u64),
-                    "unterminated string literal",
-                    .Project,
-                )
-            }
-            if segment < i {
-                out.push(line_text[segment..i])
-            }
-            let esc: u8 = line_text.byte(i + 1u64)
-            let decoded: u8 = if esc == 110u8 {
-                10u8
-            } else if esc == 116u8 {
-                9u8
-            } else if esc == 114u8 {
-                13u8
-            } else if esc == 48u8 {
-                0u8
-            } else if esc == 92u8 {
-                92u8
-            } else if esc == 34u8 {
-                34u8
-            } else if esc == 39u8 {
-                39u8
-            } else {
-                fail lex_error(
-                    path,
-                    "script.parse_error",
-                    Span.point(line_no, i + 1u64),
-                    "invalid escape sequence",
-                    .Project,
-                )
-            }
-            out.push_byte(decoded & 127u8)
-            i += 2u64
-            segment = i
-            continue
-        }
-        i += 1u64
     }
-    if !closed {
+    if has_tab && has_space {
         fail lex_error(
-            path,
+            l.path,
             "script.parse_error",
-            Span.point(line_no, start + 1u64),
-            "unterminated string literal",
+            Span.point(l.line, 1u64),
+            "mixed tabs and spaces in indentation",
             .Project,
         )
     }
-    let token: Token = tok(.StringLit, out, line_no, start + 1u64, i + 1u64)
-    (token, i)
+    // Blank line or comment-only line: skip it without changing indentation.
+    if at_eof(l) {
+        return
+    }
+    let b: u8 = l.src.byte(l.pos)
+    if b == 10u8 {
+        advance_newline(mut l)
+        return
+    }
+    if b == 35u8 {
+        while !at_eof(l) && l.src.byte(l.pos) != 10u8 {
+            let _ = advance_byte(mut l)
+        }
+        if !at_eof(l) {
+            advance_newline(mut l)
+        }
+        return
+    }
+    let indent: str = l.src[start..l.pos].clone()
+    let top: str = l.indents[l.indents.len() - 1u64].clone()
+    if indent == top {
+        return
+    }
+    if indent.len() > top.len() && indent.starts_with(top) {
+        l.indents.push(indent.clone())
+        push_token(mut l, tok(.Indent, "", l.line, 1u64, l.line, l.column))?
+        return
+    }
+    if top.len() > indent.len() && top.starts_with(indent) {
+        while l.indents.len() > 1u64 && l.indents[l.indents.len() - 1u64] != indent {
+            l.indents.truncate(l.indents.len() - 1u64)
+            push_token(mut l, tok(.Dedent, "", l.line, 1u64, l.line, l.column))?
+        }
+        if l.indents[l.indents.len() - 1u64] != indent {
+            fail lex_error(
+                l.path,
+                "script.parse_error",
+                Span.point(l.line, 1u64),
+                "inconsistent indentation",
+                .Project,
+            )
+        }
+        return
+    }
+    fail lex_error(
+        l.path,
+        "script.parse_error",
+        Span.point(l.line, 1u64),
+        "inconsistent indentation",
+        .Project,
+    )
 }
 
-priv fn scan_number(
-    path: str,
-    line_text: str,
-    start: u64,
-    line_no: u64,
-) -> (Token, u64) fails { ScriptError } {
-    let i: u64 = start
-    while i < line_text.len() && is_digit(line_text.byte(i)) {
-        i += 1u64
+priv fn is_line_continuation(l: view Lexer) -> bool {
+    if l.pos >= l.src.len() || l.src.byte(l.pos) != 92u8 {
+        return false
     }
-    let is_float: bool = i < line_text.len() && line_text.byte(i) == 46u8
-        && i + 1u64 < line_text.len() && is_digit(line_text.byte(i + 1u64))
-    if is_float {
-        i += 1u64
-        while i < line_text.len() && is_digit(line_text.byte(i)) {
-            i += 1u64
-        }
+    let check: u64 = l.pos + 1u64
+    if check >= l.src.len() {
+        return false
     }
-    if i < line_text.len() && (line_text.byte(i) == 101u8 || line_text.byte(i) == 69u8) {
-        let exp_start: u64 = i + 1u64
-        if exp_start < line_text.len() && (line_text.byte(exp_start) == 43u8 || line_text.byte(exp_start) == 45u8) {
-            exp_start += 1u64
-        }
-        if exp_start < line_text.len() && is_digit(line_text.byte(exp_start)) {
-            i = exp_start
-            while i < line_text.len() && is_digit(line_text.byte(i)) {
-                i += 1u64
-            }
-        }
+    let b: u8 = l.src.byte(check)
+    b == 10u8 || b == 13u8
+}
+
+priv fn consume_line_continuation(mut l: Lexer) {
+    let _ = advance_byte(mut l)
+    if !at_eof(l) && l.src.byte(l.pos) == 13u8 {
+        let _ = advance_byte(mut l)
     }
-    let text: str = line_text[start..i].clone()
-    if is_float {
-        let parsed: f64 = try {
-            std.num.parse_f64(text)?
-        } catch {
-            _ => fail lex_error(
-                path,
-                "script.parse_error",
-                Span.point(line_no, start + 1u64),
-                "invalid numeric literal",
-                .Project,
-            ),
+    if !at_eof(l) && l.src.byte(l.pos) == 10u8 {
+        advance_newline(mut l)
+    }
+    // Continuation lines ignore leading indentation.
+    while !at_eof(l) {
+        let b: u8 = l.src.byte(l.pos)
+        if b == 32u8 || b == 9u8 {
+            let _ = advance_byte(mut l)
+        } else {
+            break
         }
-        let token: Token = tok(.Float, text, line_no, start + 1u64, i + 1u64)
-        token.float_value = parsed
-        (token, i)
-    } else {
-        let parsed: i64 = try {
-            std.num.parse_i64(text)?
-        } catch {
-            _ => fail lex_error(
-                path,
-                "script.parse_error",
-                Span.point(line_no, start + 1u64),
-                "invalid integer literal",
-                .Project,
-            ),
-        }
-        let token: Token = tok(.Int, text, line_no, start + 1u64, i + 1u64)
-        token.int_value = parsed
-        (token, i)
     }
 }
 
@@ -244,139 +660,147 @@ pub fn tokenize(path: str, source: str) -> Vec<Token> fails { ScriptError } {
             .Project,
         )
     }
-    let tokens: Vec<Token> = Vec.new()
-    let stack: Vec<str> = Vec.new()
-    stack.push("")
-    let lines: Vec<str> = source.lines()
-    let li: u64 = 0u64
-    while li < lines.len() {
-        let line_no: u64 = li + 1u64
-        let raw: str = lines[li].clone()
-        let indent_end: u64 = 0u64
-        let has_tab: bool = false
-        let has_space: bool = false
-        while indent_end < raw.len() && is_space_byte(raw.byte(indent_end)) {
-            if raw.byte(indent_end) == 9u8 {
-                has_tab = true
-            } else if raw.byte(indent_end) == 32u8 {
-                has_space = true
-            }
-            indent_end += 1u64
-        }
-        if indent_end >= raw.len() || raw.byte(indent_end) == 35u8 {
-            li += 1u64
-            continue
-        }
-        if has_tab && has_space {
-            fail lex_error(
-                path,
-                "script.parse_error",
-                Span.point(line_no, 1u64),
-                "mixed tabs and spaces in indentation",
-                .Project,
-            )
-        }
-        let indent: str = raw[0u64..indent_end].clone()
-        let top: str = stack[stack.len() - 1u64].clone()
-        if indent != top {
-            if indent.len() > top.len() && indent.starts_with(top) {
-                stack.push(indent.clone())
-                tokens.push(tok(.Indent, "", line_no, 1u64, indent_end + 1u64))
-            } else if top.len() > indent.len() && top.starts_with(indent) {
-                while stack.len() > 1u64 && stack[stack.len() - 1u64] != indent {
-                    stack.truncate(stack.len() - 1u64)
-                    tokens.push(tok(.Dedent, "", line_no, 1u64, indent_end + 1u64))
-                }
-                if stack[stack.len() - 1u64] != indent {
-                    fail lex_error(
-                        path,
-                        "script.parse_error",
-                        Span.point(line_no, 1u64),
-                        "inconsistent indentation",
-                        .Project,
-                    )
-                }
-            } else {
-                fail lex_error(
-                    path,
-                    "script.parse_error",
-                    Span.point(line_no, 1u64),
-                    "inconsistent indentation",
-                    .Project,
-                )
-            }
-        }
-        let pos: u64 = indent_end
-        while pos < raw.len() {
-            let b: u8 = raw.byte(pos)
-            if is_space_byte(b) {
-                pos += 1u64
-                continue
-            }
-            if b == 35u8 {
+    let indents: Vec<str> = Vec.new()
+    indents.push("")
+    let l: Lexer = Lexer {
+        path: path.clone(),
+        src: source.clone(),
+        pos: 0u64,
+        line: 1u64,
+        column: 1u64,
+        tokens: Vec.new(),
+        indents,
+    }
+    let at_line_start: bool = true
+    let bracket_depth: u64 = 0u64
+    while !at_eof(l) {
+        if at_line_start && bracket_depth == 0u64 {
+            let line_before: u64 = l.line
+            scan_indentation(mut l)?
+            if at_eof(l) {
                 break
             }
-            if b == 34u8 || b == 39u8 {
-                let (token, next_pos) = scan_string(path, raw, pos, line_no)?
-                tokens.push(token)
-                pos = next_pos
+            // Blank/comment lines advance the line and stay at line start.
+            if l.line != line_before {
                 continue
             }
-            if is_digit(b) {
-                let (token, next_pos) = scan_number(path, raw, pos, line_no)?
-                tokens.push(token)
-                pos = next_pos
+            at_line_start = false
+        }
+        if at_eof(l) {
+            break
+        }
+        let b: u8 = l.src.byte(l.pos)
+        if b == 32u8 || b == 9u8 || b == 13u8 {
+            let _ = advance_byte(mut l)
+            continue
+        }
+        if b == 35u8 {
+            while !at_eof(l) && l.src.byte(l.pos) != 10u8 {
+                let _ = advance_byte(mut l)
+            }
+            continue
+        }
+        if b == 10u8 {
+            if bracket_depth == 0u64 {
+                let line: u64 = l.line
+                let column: u64 = l.column
+                advance_newline(mut l)
+                push_token(mut l, tok(.Newline, "", line, column, line, column))?
+                at_line_start = true
+            } else {
+                advance_newline(mut l)
+            }
+            continue
+        }
+        if b == 92u8 && is_line_continuation(l) {
+            consume_line_continuation(mut l)
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            let token: Token = scan_string(mut l, false)?
+            push_token(mut l, token)?
+            continue
+        }
+        if b == 114u8 {
+            let next: Option<u8> = peek_byte(l, 1u64)
+            if next == .Some(34u8) || next == .Some(39u8) {
+                let _ = advance_byte(mut l)
+                let token: Token = scan_string(mut l, true)?
+                push_token(mut l, token)?
                 continue
             }
-            if is_ident_start(b) {
-                let start: u64 = pos
-                pos += 1u64
-                while pos < raw.len() && is_ident_continue(raw.byte(pos)) {
-                    pos += 1u64
+        }
+        if is_digit(b) || (b == 46u8 && match peek_byte(l, 1u64) {
+            .Some(next) => is_digit(next),
+            .None => false,
+        }) {
+            let token: Token = scan_number(mut l)?
+            push_token(mut l, token)?
+            continue
+        }
+        if is_ident_start(b) {
+            let start_line: u64 = l.line
+            let start_column: u64 = l.column
+            let start: u64 = l.pos
+            let _ = advance_byte(mut l)
+            while !at_eof(l) && is_ident_continue(l.src.byte(l.pos)) {
+                let _ = advance_byte(mut l)
+            }
+            let word: str = l.src[start..l.pos].clone()
+            push_token(
+                mut l,
+                tok(.Ident, word, start_line, start_column, l.line, l.column),
+            )?
+            continue
+        }
+        match multi_punct(l) {
+            .Some(text) => {
+                let start_line: u64 = l.line
+                let start_column: u64 = l.column
+                let _ = advance_byte(mut l)
+                let _ = advance_byte(mut l)
+                if text.len() == 3u64 {
+                    let _ = advance_byte(mut l)
                 }
-                let word: str = raw[start..pos].clone()
-                tokens.push(tok(.Ident, word, line_no, start + 1u64, pos + 1u64))
+                push_token(
+                    mut l,
+                    tok(.Punct, text, start_line, start_column, l.line, l.column),
+                )?
                 continue
-            }
-            match multi_punct(raw, pos) {
-                .Some(pair) => {
-                    tokens.push(tok(.Punct, pair, line_no, pos + 1u64, pos + 3u64))
-                    pos += 2u64
-                    continue
-                },
-                .None => (),
-            }
-            if is_punct_char(b) {
-                let single: str = raw[pos..pos + 1u64].clone()
-                tokens.push(tok(.Punct, single, line_no, pos + 1u64, pos + 2u64))
-                pos += 1u64
-                continue
-            }
-            fail lex_error(
-                path,
-                "script.parse_error",
-                Span.point(line_no, pos + 1u64),
-                "unexpected character",
-                .Project,
-            )
+            },
+            .None => (),
         }
-        tokens.push(tok(.Newline, "", line_no, raw.len() + 1u64, raw.len() + 1u64))
-        if tokens.len() > MAX_TOKENS {
-            fail lex_error(
-                path,
-                "script.limit_exceeded",
-                Span.point(line_no, 1u64),
-                "script token count exceeds ${MAX_TOKENS}",
-                .Project,
-            )
+        if is_punct_char(b) {
+            let start_line: u64 = l.line
+            let start_column: u64 = l.column
+            let _ = advance_byte(mut l)
+            let single: str = l.src[l.pos - 1u64..l.pos].clone()
+            if single == "(" || single == "[" || single == "{" {
+                bracket_depth += 1u64
+            } else if single == ")" || single == "]" || single == "}" {
+                if bracket_depth > 0u64 {
+                    bracket_depth -= 1u64
+                }
+            }
+            push_token(
+                mut l,
+                tok(.Punct, single, start_line, start_column, l.line, l.column),
+            )?
+            continue
         }
-        li += 1u64
+        fail lex_error(
+            path,
+            "script.parse_error",
+            Span.point(l.line, l.column),
+            "Unexpected character.",
+            .Project,
+        )
     }
-    let last_line: u64 = if lines.len() == 0u64 { 1u64 } else { lines.len() }
-    while stack.len() > 1u64 {
-        stack.truncate(stack.len() - 1u64)
-        tokens.push(tok(.Dedent, "", last_line, 1u64, 1u64))
+    let last_line: u64 = l.line
+    while l.indents.len() > 1u64 {
+        l.indents.truncate(l.indents.len() - 1u64)
+        push_token(mut l, tok(.Dedent, "", last_line, 1u64, last_line, 1u64))?
     }
-    tokens.push(tok(.Eof, "", last_line, 1u64, 1u64))
-    tokens
+    push_token(mut l, tok(.Eof, "", last_line, 1u64, last_line, 1u64))?
+    l.tokens
 }
