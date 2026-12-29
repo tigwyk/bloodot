@@ -59,6 +59,7 @@ priv enum Step {
     },
     WatchSignal { target: Target, signal: str, name: str },
     CaptureFrame { name: str, target: str },
+    CaptureAudio { name: str },
 }
 
 priv struct Scenario {
@@ -100,7 +101,8 @@ priv struct DetachedNode {
 
 priv struct PendingCapture {
     name: str,
-    png: Vec<u8>,
+    bytes: Vec<u8>,
+    extension: str,
 }
 
 priv struct Execution {
@@ -129,6 +131,7 @@ priv struct Execution {
     capture_dir: Option<str>,
     captures: Vec<PendingCapture>,
     capture_names: Map<str, u64>,
+    audio_capture: bloodot.presentation.AudioBuffer,
     window_objects: Vec<WindowObject>,
     display_server: bloodot.presentation.DisplayServerState,
 }
@@ -548,6 +551,10 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
             .None => "/root",
         }
         .CaptureFrame { name, target }
+    } else if action == "capture_audio" {
+        let name: str = required_str(step, "name", action)?
+        validate_capture_name(name)?
+        .CaptureAudio { name }
     } else {
         fail bloodot.core.Fault.new(
             "scenario.action_unknown",
@@ -864,6 +871,58 @@ priv fn node_property_variant(
             .Unsupported,
         )
     }
+    if bloodot.core.surface_class_inherits(node.class, "AudioStreamPlayer") {
+        if property == "stream" {
+            match node.audio_stream {
+                .Some(stream_id) => {
+                    if state.store.object_is_valid(stream_id) {
+                        return bloodot.core.Variant.from_object(stream_id)
+                    }
+                    return bloodot.core.Variant.nil()
+                },
+                .None => return bloodot.core.Variant.nil(),
+            }
+        }
+        if property == "volume_db" {
+            return bloodot.core.Variant.from_float(node.audio_volume_db)
+        }
+        if property == "volume_linear" {
+            return bloodot.core.Variant.from_float(
+                bloodot.presentation.audio_db_to_linear(node.audio_volume_db),
+            )
+        }
+        if property == "pitch_scale" {
+            return bloodot.core.Variant.from_float(node.audio_pitch_scale)
+        }
+        if property == "playing" {
+            return bloodot.core.Variant.from_bool(
+                node.audio_playing && !node.audio_stream_paused,
+            )
+        }
+        if property == "autoplay" {
+            return bloodot.core.Variant.from_bool(node.audio_autoplay)
+        }
+        if property == "stream_paused" {
+            return bloodot.core.Variant.from_bool(
+                node.audio_playing && node.audio_stream_paused,
+            )
+        }
+        if property == "bus" {
+            let bus_name: bloodot.core.StringName = state.store.intern_name(
+                bloodot.core.GodotString.from_str("Master"),
+            )
+            return bloodot.core.Variant.from_string_name(bus_name)
+        }
+        if property == "max_polyphony" {
+            return bloodot.core.Variant.from_int(node.audio_max_polyphony)
+        }
+        if property == "mix_target" {
+            return bloodot.core.Variant.from_int(node.audio_mix_target)
+        }
+        if property == "playback_type" {
+            return bloodot.core.Variant.from_int(node.audio_playback_type)
+        }
+    }
     if bloodot.core.surface_class_inherits(node.class, "Node2D") {
         if property == "visible" {
             return bloodot.core.Variant.from_bool(node.visible)
@@ -1033,6 +1092,96 @@ priv fn node_apply_class_property(
             "property '$property' has an invalid value type",
             .Cli,
         ),
+    }
+    if bloodot.core.surface_class_inherits(class_name, "AudioStreamPlayer") {
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        if property == "stream" {
+            let old_stream: Option<u64> = node.audio_stream
+            match value {
+                .Object { .. } => {
+                    state.store.retain_value_objects(value)
+                },
+                .Null => (),
+                _ => (),
+            }
+            updated.apply_property("stream", value.clone())
+            audio_player_stop_into(mut updated)
+            let _ = install_node_update(mut state, updated)
+            match old_stream {
+                .Some(old_id) => {
+                    match value {
+                        .Object { id } => {
+                            if id != old_id && state.store.object_is_valid(old_id) {
+                                state.store.release_value_objects(
+                                    bloodot.core.Variant.from_object(old_id),
+                                )
+                            }
+                        },
+                        .Null => {
+                            if state.store.object_is_valid(old_id) {
+                                state.store.release_value_objects(
+                                    bloodot.core.Variant.from_object(old_id),
+                                )
+                            }
+                        },
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+            return read_fresh_node_property(mut state, node.id, property)?
+        }
+        if property == "bus" {
+            let bus_text: str = match value {
+                .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+                .StringName { value: name_id } => bloodot.core.GodotString.to_str_lossy(
+                    state.store.string_name_text(name_id),
+                ),
+                _ => "Master",
+            }
+            updated.apply_property(
+                "bus",
+                bloodot.core.Variant.from_string(
+                    bloodot.core.GodotString.from_str(bus_text),
+                ),
+            )
+            let _ = install_node_update(mut state, updated)
+            return read_fresh_node_property(mut state, node.id, property)?
+        }
+        if property == "playing" {
+            let want_playing: bool = match value {
+                .Bool { value: flag } => flag,
+                _ => false,
+            }
+            let inside: bool = state.loaded
+                && state.tree.find_node_by_id(node.id) is .Some(_)
+            if want_playing {
+                if inside {
+                    let _ = audio_player_play_into(state, mut updated, 0.0f64)
+                }
+            } else {
+                audio_player_stop_into(mut updated)
+            }
+            let _ = install_node_update(mut state, updated)
+            return read_fresh_node_property(mut state, node.id, property)?
+        }
+        if property == "pitch_scale" {
+            let pitch: f64 = match value {
+                .Int { value: number } => number.to_f64(),
+                .Float { value: number } => number,
+                _ => 0.0f64,
+            }
+            if pitch <= 0.0f64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "property 'pitch_scale' must be positive",
+                    .Cli,
+                )
+            }
+        }
+        updated.apply_property(property, value)
+        let _ = install_node_update(mut state, updated)
+        return read_fresh_node_property(mut state, node.id, property)?
     }
     if bloodot.core.surface_class_inherits(class_name, "Timer") {
         let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
@@ -1785,9 +1934,449 @@ priv fn exec_capture_frame(
                     .Project,
                 ),
             }
-            state.captures.push(PendingCapture { name: name.clone(), png })
+            state.captures.push(PendingCapture {
+                name: name.clone(),
+                bytes: png,
+                extension: "png",
+            })
         },
         .None => (),
+    }
+}
+
+pub fn audio_stream_frames(state: view Execution, stream_id: u64) -> u64 {
+    let data_len: u64 = match state.store.object_get_property(stream_id, "data") {
+        .Some(.PackedByteArray { id }) => state.store.packed_byte_len(id),
+        _ => 0u64,
+    }
+    let stream_format: i64 = audio_stream_property_int(state, stream_id, "format", 1i64)
+    let stereo: bool = audio_stream_property_bool(state, stream_id, "stereo", false)
+    let channels: u64 = if stereo { 2u64 } else { 1u64 }
+    let bytes_per_sample: u64 = if stream_format == 0i64 {
+        1u64
+    } else if stream_format == 1i64 {
+        2u64
+    } else {
+        return 0u64
+    }
+    data_len / (channels * bytes_per_sample)
+}
+
+priv fn audio_player_play_into(
+    state: view Execution,
+    mut node: bloodot.scene.Node,
+    from_position: f64,
+) -> bool {
+    let stream_id: u64 = match node.audio_stream {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if !state.store.object_is_valid(stream_id) {
+        return false
+    }
+    let frames: u64 = audio_stream_frames(state, stream_id)
+    if frames == 0u64 {
+        return false
+    }
+    let rate: u32 = audio_stream_property_int(
+        state,
+        stream_id,
+        "mix_rate",
+        44_100i64,
+    ).to_u32()
+    if rate == 0u32 {
+        return false
+    }
+    let max_seconds: f64 = frames.to_f64() / rate.to_f64()
+    let clamped: f64 = if from_position < 0.0f64 {
+        0.0f64
+    } else if from_position >= max_seconds {
+        max_seconds - 0.001f64
+    } else {
+        from_position
+    }
+    let offset: f64 = (clamped * rate.to_f64()).to_i64().to_f64()
+    node.audio_playing = true
+    node.audio_finished_pending = false
+    node.audio_stream_paused = false
+    node.audio_position = offset
+    node.audio_direction = 1i64
+    node.audio_delay = 66u64
+    true
+}
+
+priv fn audio_player_stop_into(mut node: bloodot.scene.Node) {
+    node.audio_playing = false
+    node.audio_finished_pending = false
+    node.audio_stream_paused = false
+    node.audio_position = 0.0f64
+    node.audio_direction = 1i64
+    node.audio_delay = 0u64
+}
+
+priv fn audio_player_enter_tree(mut state: Execution, node_id: u64) fails { bloodot.core.Fault } {
+    let .Some(node) = find_node_anywhere(state, node_id) else {
+        return
+    }
+    if !bloodot.core.surface_class_inherits(node.class, "AudioStreamPlayer") {
+        return
+    }
+    if !node.audio_autoplay {
+        return
+    }
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    if audio_player_play_into(state, mut updated, 0.0f64) {
+        let _ = install_node_update(mut state, updated)
+    }
+}
+
+priv fn exec_capture_audio(name: str, mut state: Execution) fails { bloodot.core.Fault } {
+    if state.capture_names.contains(name) {
+        fail bloodot.core.Fault.new(
+            "capture.name_duplicate",
+            "capture name '$name' is already used in this scenario",
+            .Cli,
+        )
+    }
+    let _ = state.capture_names.insert(name.clone(), 1u64)
+    let mix_rate: u32 = state.settings.audio_mix_rate.to_u32()
+    let sample_count: u64 = bloodot.presentation.AudioBuffer.frames(state.audio_capture)
+    state.trace.push(bloodot.runtime.audio_captured_event(
+        name,
+        state.frames,
+        mix_rate,
+        2u32,
+        sample_count,
+        bloodot.presentation.AUDIO_CAPTURE_FORMAT,
+    ))
+    state.trace.push("\n")
+    match state.capture_dir {
+        .Some(_) => {
+            let wav: Vec<u8> = bloodot.presentation.encode_capture_wav(state.audio_capture)
+            state.captures.push(PendingCapture {
+                name: name.clone(),
+                bytes: wav,
+                extension: "wav",
+            })
+        },
+        .None => (),
+    }
+}
+
+priv fn audio_stream_property_int(
+    state: view Execution,
+    stream_id: u64,
+    property: str,
+    fallback: i64,
+) -> i64 {
+    match state.store.object_get_property(stream_id, property) {
+        .Some(.Int { value }) => value,
+        _ => fallback,
+    }
+}
+
+priv fn audio_stream_property_bool(
+    state: view Execution,
+    stream_id: u64,
+    property: str,
+    fallback: bool,
+) -> bool {
+    match state.store.object_get_property(stream_id, property) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+priv fn audio_mix_sample(
+    data: [u8],
+    frame_index: u64,
+    channel: u64,
+    channels: u64,
+    stream_format: i64,
+) -> f32 {
+    if stream_format == 0i64 {
+        let at: u64 = frame_index * channels + channel
+        let raw: i32 = data[at].to_i8().to_i32()
+        (raw << 8i32).to_f32() / 32767.0f32
+    } else {
+        let at: u64 = (frame_index * channels + channel) * 2u64
+        std.bytes.load_i16_le(data, at).to_f32() / 32767.0f32
+    }
+}
+
+priv fn audio_mix_frame_samples(
+    data: [u8],
+    frame_index: u64,
+    channels: u64,
+    stream_format: i64,
+) -> (f32, f32) {
+    let l: f32 = audio_mix_sample(data, frame_index, 0u64, channels, stream_format)
+    let r: f32 = if channels == 2u64 {
+        audio_mix_sample(data, frame_index, 1u64, channels, stream_format)
+    } else {
+        l
+    }
+    (l, r)
+}
+
+priv fn audio_mix_interpolated(
+    data: [u8],
+    position: f64,
+    frames: u64,
+    channels: u64,
+    stream_format: i64,
+) -> (f32, f32) {
+    let base: i64 = std.f64.floor(position).to_i64()
+    let next: i64 = base + 1i64
+    let frac: f32 = (position - base.to_f64()).to_f32()
+    let b: u64 = if base < 0i64 {
+        0u64
+    } else if base.to_u64() >= frames {
+        frames - 1u64
+    } else {
+        base.to_u64()
+    }
+    let n: u64 = if next < 0i64 {
+        0u64
+    } else if next.to_u64() >= frames {
+        frames - 1u64
+    } else {
+        next.to_u64()
+    }
+    let a: (f32, f32) = audio_mix_frame_samples(data, b, channels, stream_format)
+    if b == n {
+        return a
+    }
+    let c: (f32, f32) = audio_mix_frame_samples(data, n, channels, stream_format)
+    (
+        a.0 + (c.0 - a.0) * frac,
+        a.1 + (c.1 - a.1) * frac,
+    )
+}
+
+priv fn mix_audio_player(
+    mut state: Execution,
+    node: bloodot.scene.Node,
+    budget: u64,
+    output_rate: u32,
+    mut out: Vec<f32>,
+) fails { bloodot.core.Fault } {
+    if node.audio_stream_paused {
+        return
+    }
+    let stream_id: u64 = match node.audio_stream {
+        .Some(id) => id,
+        .None => {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.audio_playing = false
+            updated.audio_finished_pending = false
+            let _ = install_node_update(mut state, updated)
+            return
+        },
+    }
+    if !state.store.object_is_valid(stream_id) {
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.audio_playing = false
+        updated.audio_finished_pending = false
+        let _ = install_node_update(mut state, updated)
+        return
+    }
+    let data: Vec<u8> = match state.store.object_get_property(stream_id, "data") {
+        .Some(.PackedByteArray { id }) => state.store.packed_byte_items(id),
+        _ => Vec.new(),
+    }
+    let stream_format: i64 = audio_stream_property_int(state, stream_id, "format", 1i64)
+    if stream_format != 0i64 && stream_format != 1i64 {
+        fail bloodot.core.Fault.new(
+            "audio.unsupported_format",
+            "audio stream playback format ${stream_format} is not supported (only uncompressed 8-bit and 16-bit PCM)",
+            .Unsupported,
+        )
+    }
+    let stereo: bool = audio_stream_property_bool(state, stream_id, "stereo", false)
+    let channels: u64 = if stereo { 2u64 } else { 1u64 }
+    let bytes_per_sample: u64 = if stream_format == 0i64 { 1u64 } else { 2u64 }
+    let frames: u64 = data.len() / (channels * bytes_per_sample)
+    if frames == 0u64 {
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.audio_playing = false
+        updated.audio_finished_pending = true
+        let _ = install_node_update(mut state, updated)
+        return
+    }
+    let stream_rate: u32 = audio_stream_property_int(
+        state,
+        stream_id,
+        "mix_rate",
+        output_rate.to_i64(),
+    ).to_u32()
+    if stream_rate == 0u32 {
+        fail bloodot.core.Fault.new(
+            "audio.malformed",
+            "audio stream mix_rate must be positive",
+            .Project,
+        )
+    }
+    let loop_mode: i64 = audio_stream_property_int(state, stream_id, "loop_mode", 0i64)
+    let loop_begin_raw: i64 = audio_stream_property_int(state, stream_id, "loop_begin", 0i64)
+    let loop_end_raw: i64 = audio_stream_property_int(state, stream_id, "loop_end", 0i64)
+    let max_frame: i64 = frames.to_i64() - 1i64
+    let loop_begin: i64 = if loop_begin_raw < 0i64 {
+        0i64
+    } else if loop_begin_raw > max_frame {
+        max_frame
+    } else {
+        loop_begin_raw
+    }
+    let loop_end: i64 = if loop_end_raw < 0i64 {
+        0i64
+    } else if loop_end_raw > max_frame {
+        max_frame
+    } else {
+        loop_end_raw
+    }
+    let begin_limit: f64 = if loop_mode != 0i64 { loop_begin.to_f64() } else { 0.0f64 }
+    let end_limit: f64 = if loop_mode != 0i64 {
+        loop_end.to_f64()
+    } else {
+        (frames - 1u64).to_f64()
+    }
+    let len_f: f64 = frames.to_f64()
+    let pitch: f64 = if node.audio_pitch_scale > 0.0f64 { node.audio_pitch_scale } else { 1.0f64 }
+    let step: f64 = pitch * stream_rate.to_f64() / output_rate.to_f64()
+    let _ = begin_limit
+    let _ = end_limit
+    let volume: f32 = bloodot.presentation.audio_db_to_linear(node.audio_volume_db).to_f32()
+    let block: Vec<f32> = Vec.with_capacity(budget * 2u64)
+    let z: u64 = 0u64
+    while z < budget * 2u64 {
+        block.push(0.0f32)
+        z += 1u64
+    }
+    let position: f64 = node.audio_position
+    let direction: i64 = if loop_mode == 3i64 {
+        -1i64
+    } else if node.audio_direction == 0i64 {
+        1i64
+    } else {
+        node.audio_direction
+    }
+    let mut_direction: i64 = direction
+    let delay: u64 = node.audio_delay
+    let ended: bool = false
+    let i: u64 = 0u64
+    while i < budget {
+        if delay > 0u64 {
+            delay = delay - 1u64
+            i += 1u64
+            continue
+        }
+        let loop_begin_f: f64 = loop_begin.to_f64()
+        let loop_end_f: f64 = loop_end.to_f64()
+        if mut_direction < 0i64 {
+            if loop_mode != 0i64 && position < loop_begin_f {
+                if loop_mode == 2i64 {
+                    position = loop_begin_f + (loop_begin_f - position)
+                    mut_direction = -mut_direction
+                } else {
+                    position = loop_end_f - (loop_begin_f - position)
+                }
+            } else if position < 0.0f64 {
+                ended = true
+                break
+            }
+        } else {
+            if loop_mode != 0i64 && position >= loop_end_f {
+                if loop_mode == 2i64 {
+                    position = loop_end_f - (position - loop_end_f)
+                    mut_direction = -mut_direction
+                } else {
+                    position = loop_begin_f + (position - loop_end_f)
+                }
+            } else if position >= len_f {
+                ended = true
+                break
+            }
+        }
+        if mut_direction < 0i64 && position < 0.0f64 {
+            ended = true
+            break
+        }
+        if position < 0.0f64 || position >= len_f {
+            ended = true
+            break
+        }
+        let sample: (f32, f32) = if step == 1.0f64 {
+            let idx: u64 = position.to_i64().to_u64()
+            let pair: (f32, f32) = audio_mix_frame_samples(data, idx, channels, stream_format)
+            position = position + mut_direction.to_f64()
+            pair
+        } else {
+            let pair: (f32, f32) = audio_mix_interpolated(
+                data,
+                position,
+                frames,
+                channels,
+                stream_format,
+            )
+            position = position + step * mut_direction.to_f64()
+            pair
+        }
+        block[i * 2u64] = sample.0 * volume
+        block[i * 2u64 + 1u64] = sample.1 * volume
+        i += 1u64
+    }
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    updated.audio_delay = if ended { 0u64 } else { delay }
+    updated.audio_direction = mut_direction
+    updated.audio_position = if ended { 0.0f64 } else { position }
+    if ended {
+        updated.audio_playing = false
+        updated.audio_finished_pending = true
+    }
+    let _ = install_node_update(mut state, updated)
+    let j: u64 = 0u64
+    while j < budget * 2u64 {
+        out[j] = out[j] + block[j]
+        j += 1u64
+    }
+}
+
+priv fn mix_audio_frame(mut state: Execution) fails { bloodot.core.Fault } {
+    let budget: u64 = bloodot.presentation.audio_frame_budget(
+        state.settings.audio_mix_rate,
+        state.services.fixed_fps_value(),
+    )
+    if budget == 0u64 {
+        return
+    }
+    let output_rate: u32 = state.settings.audio_mix_rate.to_u32()
+    let out: Vec<f32> = Vec.with_capacity(budget * 2u64)
+    let z: u64 = 0u64
+    while z < budget * 2u64 {
+        out.push(0.0f32)
+        z += 1u64
+    }
+    let ids: Vec<u64> = state.tree.node_ids_preorder()
+    for id in ids {
+        let .Some(node) = state.tree.find_node_by_id(id) else {
+            continue
+        }
+        if !bloodot.core.surface_class_inherits(node.class, "AudioStreamPlayer") {
+            continue
+        }
+        if !node.audio_playing {
+            continue
+        }
+        if !node_can_process(state, id) {
+            continue
+        }
+        mix_audio_player(mut state, node, budget, output_rate, mut out)?
+    }
+    let s: u64 = 0u64
+    while s < budget * 2u64 {
+        state.audio_capture.samples.push(out[s])
+        s += 1u64
     }
 }
 
@@ -1821,7 +2410,7 @@ priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sy
     }
     let written: Vec<str> = Vec.new()
     for capture in state.captures {
-        let path: str = join_path(capture_dir, "${capture.name}.png")
+        let path: str = join_path(capture_dir, "${capture.name}.${capture.extension}")
         if project_path_write_forbidden(state.project_path, path) {
             rollback_captures(written.view_of())
             fail bloodot.core.Fault.new(
@@ -1831,7 +2420,7 @@ priv fn write_capture_sidecars(state: view Execution) needs { std.sys.Fs, std.sy
             )
         }
         let write_failed: bool = try {
-            std.sys.Fs.write_atomic(path, capture.png.view_of())?
+            std.sys.Fs.write_atomic(path, capture.bytes.view_of())?
             false
         } catch {
             std.sys.IoError { .. } => true,
@@ -1922,6 +2511,7 @@ priv fn advance_one_frame(mut state: Execution) fails { bloodot.core.Fault } {
         ),
     }
     state.viewport_frame = next_frame
+    mix_audio_frame(mut state)?
     state.frames += 1u64
     state.trace.push(frame_finished(frame))
     state.trace.push("\n")
@@ -2327,6 +2917,319 @@ priv fn color_arg_value(
             .Cli,
         ),
     }
+}
+
+priv fn audio_player_method(
+    mut state: Execution,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let inside: bool = state.loaded && state.tree.find_node_by_id(node.id) is .Some(_)
+    if method == "play" {
+        if args.len() > 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStreamPlayer.play accepts at most one argument",
+                .Cli,
+            )
+        }
+        let from_pos: f64 = if args.len() == 1u64 {
+            numeric_f64_arg(args, 0u64, "AudioStreamPlayer.play")?
+        } else {
+            0.0f64
+        }
+        if inside {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            if audio_player_play_into(state, mut updated, from_pos) {
+                let _ = install_node_update(mut state, updated)
+            }
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "stop" {
+        ensure_no_args(args, "AudioStreamPlayer.stop")?
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        audio_player_stop_into(mut updated)
+        let _ = install_node_update(mut state, updated)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "seek" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStreamPlayer.seek requires one argument",
+                .Cli,
+            )
+        }
+        let to_pos: f64 = numeric_f64_arg(args, 0u64, "AudioStreamPlayer.seek")?
+        if inside && node.audio_playing && !node.audio_stream_paused {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            if audio_player_play_into(state, mut updated, to_pos) {
+                let _ = install_node_update(mut state, updated)
+            }
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "is_playing" {
+        ensure_no_args(args, "AudioStreamPlayer.is_playing")?
+        return .Some(bloodot.core.Variant.from_bool(
+            node.audio_playing && !node.audio_stream_paused,
+        ))
+    }
+    if method == "get_playback_position" {
+        ensure_no_args(args, "AudioStreamPlayer.get_playback_position")?
+        if !node.audio_playing {
+            return .Some(bloodot.core.Variant.from_float(0.0f64))
+        }
+        let rate: i64 = match node.audio_stream {
+            .Some(stream_id) => if state.store.object_is_valid(stream_id) {
+                audio_stream_property_int(state, stream_id, "mix_rate", 44_100i64)
+            } else {
+                44_100i64
+            },
+            .None => 44_100i64,
+        }
+        if rate <= 0i64 {
+            return .Some(bloodot.core.Variant.from_float(0.0f64))
+        }
+        return .Some(bloodot.core.Variant.from_float(
+            node.audio_position / rate.to_f64(),
+        ))
+    }
+    if method == "has_stream_playback" {
+        ensure_no_args(args, "AudioStreamPlayer.has_stream_playback")?
+        return .Some(bloodot.core.Variant.from_bool(node.audio_playing))
+    }
+    if method == "get_stream" {
+        ensure_no_args(args, "AudioStreamPlayer.get_stream")?
+        return .Some(node_property_variant(mut state, "", node, "stream")?)
+    }
+    if method == "set_stream" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStreamPlayer.set_stream requires one argument",
+                .Cli,
+            )
+        }
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, "AudioStreamPlayer.set_stream")?
+        let _ = node_set_property_for_node(mut state, path, node, "stream", value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_playing" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStreamPlayer.set_playing requires one argument",
+                .Cli,
+            )
+        }
+        let enable: bool = bool_arg(args, 0u64, "AudioStreamPlayer.set_playing")?
+        if enable {
+            if inside {
+                let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+                if audio_player_play_into(state, mut updated, 0.0f64) {
+                    let _ = install_node_update(mut state, updated)
+                }
+            }
+        } else {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            audio_player_stop_into(mut updated)
+            let _ = install_node_update(mut state, updated)
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_stream_paused" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStreamPlayer.set_stream_paused requires one argument",
+                .Cli,
+            )
+        }
+        let pause: bool = bool_arg(args, 0u64, "AudioStreamPlayer.set_stream_paused")?
+        if node.audio_playing {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.audio_stream_paused = pause
+            let _ = install_node_update(mut state, updated)
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_stream_paused" {
+        ensure_no_args(args, "AudioStreamPlayer.get_stream_paused")?
+        return .Some(bloodot.core.Variant.from_bool(
+            node.audio_playing && node.audio_stream_paused,
+        ))
+    }
+    if method == "get_bus" {
+        ensure_no_args(args, "AudioStreamPlayer.get_bus")?
+        return .Some(node_property_variant(mut state, "", node, "bus")?)
+    }
+    if method == "set_bus" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStreamPlayer.set_bus requires one argument",
+                .Cli,
+            )
+        }
+        let bus: str = node_string_arg(mut state, args, 0u64, "AudioStreamPlayer.set_bus")?
+        let value: bloodot.core.Variant = bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(bus),
+        )
+        let _ = node_set_property_for_node(mut state, path, node, "bus", value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_volume_db" || method == "get_volume_linear"
+        || method == "get_pitch_scale" || method == "is_autoplay_enabled"
+        || method == "get_max_polyphony" || method == "get_mix_target"
+        || method == "get_playback_type"
+    {
+        ensure_no_args(args, "AudioStreamPlayer.${method}")?
+        let property: str = if method == "get_volume_db" {
+            "volume_db"
+        } else if method == "get_volume_linear" {
+            "volume_linear"
+        } else if method == "get_pitch_scale" {
+            "pitch_scale"
+        } else if method == "is_autoplay_enabled" {
+            "autoplay"
+        } else if method == "get_max_polyphony" {
+            "max_polyphony"
+        } else if method == "get_mix_target" {
+            "mix_target"
+        } else {
+            "playback_type"
+        }
+        return .Some(node_property_variant(mut state, "", node, property)?)
+    }
+    if method == "set_volume_db" || method == "set_volume_linear"
+        || method == "set_pitch_scale" || method == "set_autoplay"
+        || method == "set_max_polyphony" || method == "set_mix_target"
+        || method == "set_playback_type"
+    {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStreamPlayer.${method} requires one argument",
+                .Cli,
+            )
+        }
+        let property: str = if method == "set_volume_db" {
+            "volume_db"
+        } else if method == "set_volume_linear" {
+            "volume_linear"
+        } else if method == "set_pitch_scale" {
+            "pitch_scale"
+        } else if method == "set_autoplay" {
+            "autoplay"
+        } else if method == "set_max_polyphony" {
+            "max_polyphony"
+        } else if method == "set_mix_target" {
+            "mix_target"
+        } else {
+            "playback_type"
+        }
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, "AudioStreamPlayer.${method}")?
+        let _ = node_set_property_for_node(mut state, path, node, property, value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+priv fn audio_stream_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_length" {
+        ensure_no_args(args, "AudioStream.get_length")?
+        let frames: u64 = audio_stream_frames(state, id)
+        let rate: i64 = audio_stream_property_int(state, id, "mix_rate", 44_100i64)
+        if rate <= 0i64 {
+            return bloodot.core.Variant.from_float(0.0f64)
+        }
+        return bloodot.core.Variant.from_float(frames.to_f64() / rate.to_f64())
+    }
+    if method == "get_data" {
+        ensure_no_args(args, "AudioStreamWAV.get_data")?
+        return reflection_get_property(mut state, id, "data")?
+    }
+    if method == "set_data" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "set_data requires one argument", .Cli)
+        }
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, "set_data")?
+        let _ = reflection_set_property(mut state, id, "data", value)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_format" || method == "get_loop_begin" || method == "get_loop_end"
+        || method == "get_loop_mode" || method == "get_mix_rate" || method == "is_stereo"
+    {
+        ensure_no_args(args, "AudioStream.${method}")?
+        let property: str = if method == "get_format" {
+            "format"
+        } else if method == "get_loop_begin" {
+            "loop_begin"
+        } else if method == "get_loop_end" {
+            "loop_end"
+        } else if method == "get_loop_mode" {
+            "loop_mode"
+        } else if method == "get_mix_rate" {
+            "mix_rate"
+        } else {
+            "stereo"
+        }
+        return reflection_get_property(mut state, id, property)?
+    }
+    if method == "set_format" || method == "set_loop_begin" || method == "set_loop_end"
+        || method == "set_loop_mode" || method == "set_mix_rate" || method == "set_stereo"
+    {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AudioStream.${method} requires one argument",
+                .Cli,
+            )
+        }
+        let property: str = if method == "set_format" {
+            "format"
+        } else if method == "set_loop_begin" {
+            "loop_begin"
+        } else if method == "set_loop_end" {
+            "loop_end"
+        } else if method == "set_loop_mode" {
+            "loop_mode"
+        } else if method == "set_mix_rate" {
+            "mix_rate"
+        } else {
+            "stereo"
+        }
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, "AudioStream.${method}")?
+        if method == "set_mix_rate" {
+            let rate: i64 = match value {
+                .Int { value: number } => number,
+                _ => 0i64,
+            }
+            if rate <= 0i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "AudioStream.set_mix_rate requires a positive integer",
+                    .Cli,
+                )
+            }
+        }
+        let _ = reflection_set_property(mut state, id, property, value)?
+        return bloodot.core.Variant.nil()
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on AudioStream",
+        .Unsupported,
+    )
 }
 
 priv fn timer_method(
@@ -3748,6 +4651,12 @@ priv fn node_method(
             .None => (),
         }
         return bloodot.core.Variant.nil()
+    }
+    if bloodot.core.surface_class_inherits(node.class, "AudioStreamPlayer") {
+        match audio_player_method(mut state, path, node, method, args)? {
+            .Some(value) => return value,
+            .None => (),
+        }
     }
     if bloodot.core.surface_class_inherits(node.class, "Timer") {
         match timer_method(mut state, node, method, args)? {
@@ -5904,6 +6813,8 @@ priv fn object_method(
             let value: bloodot.core.Variant = variant_arg(args, 0u64, "Resource.set_local_to_scene")?
             let _ = reflection_set_property(mut state, id, "resource_local_to_scene", value)?
             return bloodot.core.Variant.nil()
+        } else if bloodot.core.surface_class_inherits(class_name, "AudioStream") {
+            return audio_stream_method(mut state, id, method, args)?
         } else if class_name == "Gradient" && method == "get_offsets" {
             ensure_no_args(args, "Gradient.get_offsets")?
             return reflection_get_property(mut state, id, "offsets")?
@@ -7255,6 +8166,7 @@ priv fn execute_step(
         )?,
         .WatchSignal { target, signal, name } => exec_watch_signal(target, signal, name, mut state)?,
         .CaptureFrame { name, target } => exec_capture_frame(name, target, mut state)?,
+        .CaptureAudio { name } => exec_capture_audio(name, mut state)?,
     }
 }
 
@@ -7287,7 +8199,7 @@ priv fn execute_steps(
                                 | .IsInstanceValid { .. } | .ClassExists { .. }
                                 | .ClassParent { .. } | .ClassPropertyDefault { .. }
                                 | .Callable { .. } | .Probe { .. } | .WatchSignal { .. }
-                                | .CaptureFrame { .. } => .None,
+                                | .CaptureFrame { .. } | .CaptureAudio { .. } => .None,
                         },
                         .None => .None,
                     }
@@ -7414,6 +8326,7 @@ priv fn run_scenario(
             .Project,
         ),
     }
+    let audio_mix_rate_u32: u32 = settings.audio_mix_rate.to_u32()
     let state = Execution {
         trace,
         vars: Map.new(),
@@ -7440,6 +8353,7 @@ priv fn run_scenario(
         capture_dir,
         captures: Vec.new(),
         capture_names: Map.new(),
+        audio_capture: bloodot.presentation.AudioBuffer.new(audio_mix_rate_u32),
         window_objects: Vec.new(),
         display_server: bloodot.presentation.DisplayServerState.headless(),
     }
@@ -7507,6 +8421,7 @@ pub fn run_project_scene_trace(
         settings.default_clear_color,
         settings.transparent_background,
     )
+    let audio_mix_rate_u32: u32 = settings.audio_mix_rate.to_u32()
     let state = Execution {
         trace,
         vars: Map.new(),
@@ -7533,6 +8448,7 @@ pub fn run_project_scene_trace(
         capture_dir: .None,
         captures: Vec.new(),
         capture_names: Map.new(),
+        audio_capture: bloodot.presentation.AudioBuffer.new(audio_mix_rate_u32),
         window_objects: Vec.new(),
         display_server: bloodot.presentation.DisplayServerState.headless(),
     }

@@ -2120,6 +2120,120 @@ priv fn load_image_document(
     LoadedDocument { handle }
 }
 
+priv fn load_audio_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let extension: str = match bloodot.formats.audio_source_extension(res_path) {
+        .Some(ext) => ext,
+        .None => fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource '$res_path' does not name a supported audio source",
+            .Unsupported,
+        ),
+    }
+    let class_name: str = if extension == "wav" { "AudioStreamWAV" } else { "AudioStreamFLAC" }
+    if expected_type is .Some(expected) {
+        if !bloodot.scene.resource_class_inherits(class_name, expected) {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class '$class_name', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(cache_dir) = loader.cache_dir else {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "no import cache directory is available for '$res_path'",
+            .Project,
+        )
+    }
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
+            .Project,
+        ),
+    }
+    let sidecar_path: str = "${full}.import"
+    let sidecar_exists: bool = try {
+        std.sys.Fs.exists(sidecar_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let options: bloodot.formats.AudioImportOptions = if sidecar_exists {
+        let sidecar_text: str = try {
+            std.sys.Fs.read_text(sidecar_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' could not be read",
+                .Project,
+            ),
+            std.Malformed { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' is not valid UTF-8",
+                .Project,
+            ),
+        }
+        bloodot.formats.parse_audio_import_sidecar(sidecar_text, extension)?
+    } else {
+        bloodot.formats.AudioImportOptions.default()
+    }
+    let imported: ImportedAudio = bloodot.runtime.import_audio_source(
+        cache_dir,
+        res_path,
+        bytes.view_of(),
+        extension,
+        options,
+    )?
+    let handle_opt: Option<u64> = bloodot.scene.resource_create(mut store, class_name)
+    let .Some(handle) = handle_opt else {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type '$class_name' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let data_value: bloodot.core.Variant = store.packed_byte_new(move imported.data)
+    let _ = store.object_set_property(handle, "data", data_value)
+    let _ = store.object_set_property(handle, "format", bloodot.core.Variant.from_int(imported.stream_format))
+    let _ = store.object_set_property(handle, "loop_begin", bloodot.core.Variant.from_int(imported.loop_begin))
+    let _ = store.object_set_property(handle, "loop_end", bloodot.core.Variant.from_int(imported.loop_end))
+    let _ = store.object_set_property(handle, "loop_mode", bloodot.core.Variant.from_int(imported.loop_mode))
+    let _ = store.object_set_property(handle, "mix_rate", bloodot.core.Variant.from_int(imported.sample_rate.to_i64()))
+    let _ = store.object_set_property(handle, "stereo", bloodot.core.Variant.from_bool(imported.channels == 2u8))
+    tx.entries.push(StagedEntry {
+        handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+    LoadedDocument { handle }
+}
+
 priv fn load_document(
     mut loader: ResourceLoaderState,
     mut store: bloodot.core.ValueStore,
@@ -2155,6 +2269,16 @@ priv fn load_document(
     }
     if bloodot.formats.is_image_source_path(res_path) {
         return load_image_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            mut tx,
+        )?
+    }
+    if bloodot.formats.is_audio_source_path(res_path) {
+        return load_audio_document(
             mut loader,
             mut store,
             project_path,

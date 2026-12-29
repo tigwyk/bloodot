@@ -1,0 +1,332 @@
+namespace bloodot.presentation
+
+/// Canonical capture audio format name reported in trace metadata.
+pub const AUDIO_CAPTURE_FORMAT: str = "wav_pcm_s32le"
+/// Default project audio mix rate used when `audio/driver/mix_rate` is not configured.
+pub const AUDIO_DEFAULT_MIX_RATE: u64 = 44_100
+
+/// Maximum decoded sample frames accepted when comparing capture WAV files.
+pub const AUDIO_COMPARE_MAX_FRAMES: u64 = 10_000_000
+
+/// Interleaved stereo audio samples plus their sample rate.
+pub struct AudioBuffer {
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub samples: Vec<f32>,
+}
+
+pub fn AudioBuffer.new(sample_rate: u32) -> AudioBuffer {
+    AudioBuffer { sample_rate, channels: 2u32, samples: Vec.new() }
+}
+
+pub fn AudioBuffer.frames(buf: view AudioBuffer) -> u64 {
+    buf.samples.len() / 2u64
+}
+
+/// Number of stereo sample frames mixed in one fixed-rate frame block.
+pub fn audio_frame_budget(mix_rate: u64, fixed_fps: u64) -> u64 {
+    if fixed_fps == 0u64 { 0u64 } else { mix_rate / fixed_fps }
+}
+
+/// Godot `Math::db_to_linear`: `exp(db * ln(10) / 20)`.
+pub fn audio_db_to_linear(db: f64) -> f64 {
+    std.f64.exp(db * 0.11512925464970228)
+}
+
+/// Godot `Math::linear_to_db`: `log(linear) * 20 / ln(10)`.
+pub fn audio_linear_to_db(linear: f64) -> f64 {
+    std.f64.ln(linear) * 8.6858896380650365
+}
+
+/// Quantizes a normalized stereo sample to Godot's 32-bit master-bus representation.
+pub fn quantize_audio_s32(sample: f32) -> i32 {
+    let clamped: f32 = if sample.is_nan() {
+        0.0f32
+    } else if sample > 1.0f32 {
+        1.0f32
+    } else if sample < -1.0f32 {
+        -1.0f32
+    } else {
+        sample
+    }
+    let scaled: f32 = clamped * 1_048_575.0f32
+    let truncated: i32 = scaled.to_i32()
+    let small: i32 = if truncated < 0i32 { -truncated } else { truncated }
+    let shifted: i32 = small << 11i32
+    if truncated < 0i32 { -shifted } else { shifted }
+}
+
+priv fn pres_audio_push_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 255u16).to_u8())
+    out.push(((value >> 8u16) & 255u16).to_u8())
+}
+
+priv fn pres_audio_push_u32(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+priv fn pres_audio_push_tag(mut out: Vec<u8>, a: u8, b: u8, c: u8, d: u8) {
+    out.push(a)
+    out.push(b)
+    out.push(c)
+    out.push(d)
+}
+
+priv fn pres_audio_wav_header(data_bytes: u32, sample_rate: u32, channels: u16, bits: u16) -> Vec<u8> {
+    let block_align: u16 = channels * (bits / 8u16)
+    let byte_rate: u32 = sample_rate * block_align.to_u32()
+    let out: Vec<u8> = Vec.new()
+    pres_audio_push_tag(mut out, 82u8, 73u8, 70u8, 70u8)
+    pres_audio_push_u32(mut out, 36u32 + data_bytes)
+    pres_audio_push_tag(mut out, 87u8, 65u8, 86u8, 69u8)
+    pres_audio_push_tag(mut out, 102u8, 109u8, 116u8, 32u8)
+    pres_audio_push_u32(mut out, 16u32)
+    pres_audio_push_u16(mut out, 1u16)
+    pres_audio_push_u16(mut out, channels)
+    pres_audio_push_u32(mut out, sample_rate)
+    pres_audio_push_u32(mut out, byte_rate)
+    pres_audio_push_u16(mut out, block_align)
+    pres_audio_push_u16(mut out, bits)
+    pres_audio_push_tag(mut out, 100u8, 97u8, 116u8, 97u8)
+    pres_audio_push_u32(mut out, data_bytes)
+    out
+}
+
+/// Encodes stereo samples as canonical little-endian 32-bit PCM WAV bytes (44-byte header,
+/// 2 channels, 32 bits per sample). Used for `capture_audio` sidecars.
+pub fn encode_capture_wav(buf: view AudioBuffer) -> Vec<u8> {
+    let frames: u64 = AudioBuffer.frames(buf)
+    let data_bytes: u32 = (frames * 8u64).to_u32()
+    let out: Vec<u8> = pres_audio_wav_header(data_bytes, buf.sample_rate, 2u16, 32u16)
+    let i: u64 = 0u64
+    while i < frames * 2u64 {
+        let v: i32 = quantize_audio_s32(buf.samples[i])
+        let uv: u32 = v.to_u32()
+        out.push((uv & 255u32).to_u8())
+        out.push(((uv >> 8u32) & 255u32).to_u8())
+        out.push(((uv >> 16u32) & 255u32).to_u8())
+        out.push(((uv >> 24u32) & 255u32).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+pub enum AudioError {
+    Malformed,
+    Unsupported,
+    LimitExceeded,
+}
+
+priv fn pres_audio_read_u16(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn pres_audio_read_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn pres_audio_fourcc(bytes: [u8], at: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if at + 4u64 > bytes.len() {
+        return false
+    }
+    bytes[at] == a && bytes[at + 1u64] == b && bytes[at + 2u64] == c && bytes[at + 3u64] == d
+}
+
+/// Decodes a PCM/float WAV into interleaved stereo f32 samples (mono is duplicated). Supports
+/// 8/16/24/32-bit PCM and 32-bit float. Channels above stereo and unsupported formats fail.
+pub fn decode_wav_audio(bytes: [u8]) -> AudioBuffer fails { AudioError } {
+    if bytes.len() < 12u64
+        || !pres_audio_fourcc(bytes, 0u64, 82u8, 73u8, 70u8, 70u8)
+        || !pres_audio_fourcc(bytes, 8u64, 87u8, 65u8, 86u8, 69u8)
+    {
+        fail .Malformed
+    }
+    let riff_end: u64 = 8u64 + pres_audio_read_u32(bytes, 4u64).to_u64()
+    if riff_end < 44u64 || riff_end > bytes.len() {
+        fail .Malformed
+    }
+    let has_fmt: bool = false
+    let has_data: bool = false
+    let format_tag: u16 = 0u16
+    let channels: u16 = 0u16
+    let sample_rate: u32 = 0u32
+    let bits: u16 = 0u16
+    let block_align: u16 = 0u16
+    let data_offset: u64 = 0u64
+    let data_len: u64 = 0u64
+    let pos: u64 = 12u64
+    while pos < riff_end {
+        if riff_end - pos < 8u64 {
+            fail .Malformed
+        }
+        let chunk_size: u64 = pres_audio_read_u32(bytes, pos + 4u64).to_u64()
+        let body: u64 = pos + 8u64
+        if body + chunk_size > riff_end {
+            fail .Malformed
+        }
+        if pres_audio_fourcc(bytes, pos, 102u8, 109u8, 116u8, 32u8) {
+            if chunk_size < 16u64 {
+                fail .Malformed
+            }
+            let raw_tag: u16 = pres_audio_read_u16(bytes, body)
+            format_tag = if raw_tag == 65534u16 {
+                if chunk_size < 40u64 {
+                    fail .Malformed
+                }
+                pres_audio_read_u16(bytes, body + 24u64)
+            } else {
+                raw_tag
+            }
+            channels = pres_audio_read_u16(bytes, body + 2u64)
+            sample_rate = pres_audio_read_u32(bytes, body + 4u64)
+            block_align = pres_audio_read_u16(bytes, body + 12u64)
+            bits = pres_audio_read_u16(bytes, body + 14u64)
+            has_fmt = true
+        } else if pres_audio_fourcc(bytes, pos, 100u8, 97u8, 116u8, 97u8) {
+            data_offset = body
+            data_len = chunk_size
+            has_data = true
+        }
+        pos = body + chunk_size + (chunk_size & 1u64)
+    }
+    if !has_fmt || !has_data {
+        fail .Malformed
+    }
+    if format_tag == 2u16 || format_tag == 17u16 {
+        fail .Unsupported
+    }
+    if format_tag != 1u16 && format_tag != 3u16 {
+        fail .Unsupported
+    }
+    if channels != 1u16 && channels != 2u16 {
+        fail .Unsupported
+    }
+    if sample_rate == 0u32 || sample_rate > 192_000u32 {
+        fail .Unsupported
+    }
+    let bytes_per_sample: u16 = if format_tag == 3u16 {
+        if bits != 32u16 {
+            fail .Unsupported
+        }
+        4u16
+    } else if bits == 8u16 || bits == 16u16 || bits == 24u16 || bits == 32u16 {
+        bits / 8u16
+    } else {
+        fail .Unsupported
+    }
+    if block_align != channels * bytes_per_sample {
+        fail .Malformed
+    }
+    if data_len % block_align.to_u64() != 0u64 {
+        fail .Malformed
+    }
+    let frames: u64 = data_len / block_align.to_u64()
+    if frames > AUDIO_COMPARE_MAX_FRAMES {
+        fail .LimitExceeded
+    }
+    let samples: Vec<f32> = Vec.with_capacity(frames * 2u64)
+    let stereo: bool = channels == 2u16
+    let frame: u64 = 0u64
+    while frame < frames {
+        let base: u64 = data_offset + frame * block_align.to_u64()
+        let l: f32 = pres_audio_sample(bytes, base, format_tag, bits)
+        let r: f32 = if stereo {
+            pres_audio_sample(bytes, base + bytes_per_sample.to_u64(), format_tag, bits)
+        } else {
+            l
+        }
+        samples.push(l)
+        samples.push(r)
+        frame += 1u64
+    }
+    AudioBuffer { sample_rate, channels: channels.to_u32(), samples }
+}
+
+priv fn pres_audio_sample(bytes: [u8], at: u64, format_tag: u16, bits: u16) -> f32 {
+    if format_tag == 3u16 {
+        let raw: u32 = pres_audio_read_u32(bytes, at)
+        let value: f32 = std.f32.from_bits(raw)
+        if value.is_finite() { value } else { 0.0f32 }
+    } else if bits == 8u16 {
+        (bytes[at].to_i32() - 128i32).to_f32() / 128.0f32
+    } else if bits == 16u16 {
+        std.bytes.load_i16_le(bytes, at).to_f32() / 32768.0f32
+    } else if bits == 24u16 {
+        std.bytes.load_i24_le(bytes, at).to_f32() / 8_388_608.0f32
+    } else {
+        (std.bytes.load_i32_le(bytes, at).to_f64() / 2_147_483_648.0f64).to_f32()
+    }
+}
+
+/// Comparison metrics between an expected and actual capture WAV.
+pub struct AudioDiff {
+    pub expected_sample_rate: u32,
+    pub actual_sample_rate: u32,
+    pub expected_channels: u32,
+    pub actual_channels: u32,
+    pub expected_frames: u64,
+    pub actual_frames: u64,
+    pub max_delta: f64,
+    pub tolerance: f64,
+    pub over_tolerance_count: u64,
+    pub over_tolerance_ratio: f64,
+}
+
+pub fn AudioDiff.rate_mismatch(d: view AudioDiff) -> bool {
+    d.expected_sample_rate != d.actual_sample_rate
+}
+
+pub fn AudioDiff.channel_mismatch(d: view AudioDiff) -> bool {
+    d.expected_channels != d.actual_channels
+}
+
+pub fn AudioDiff.sample_count_mismatch(d: view AudioDiff) -> bool {
+    d.expected_frames != d.actual_frames
+}
+
+/// Compares two stereo WAV buffers sample by sample, reporting format mismatches and
+/// per-sample absolute deltas against `tolerance` (linear normalized amplitude).
+pub fn compare_audio_buffers(
+    expected: view AudioBuffer,
+    actual: view AudioBuffer,
+    tolerance: f64,
+) -> AudioDiff {
+    let expected_frames: u64 = AudioBuffer.frames(expected)
+    let actual_frames: u64 = AudioBuffer.frames(actual)
+    let frames: u64 = if expected_frames < actual_frames { expected_frames } else { actual_frames }
+    let total: u64 = frames * 2u64
+    let max_delta: f64 = 0.0f64
+    let over: u64 = 0u64
+    let i: u64 = 0u64
+    while i < total {
+        let delta: f64 = std.f64.abs(
+            expected.samples[i].to_f64() - actual.samples[i].to_f64(),
+        )
+        if delta > max_delta {
+            max_delta = delta
+        }
+        if delta > tolerance {
+            over += 1u64
+        }
+        i += 1u64
+    }
+    let ratio: f64 = if total == 0u64 { 0.0f64 } else { over.to_f64() / total.to_f64() }
+    AudioDiff {
+        expected_sample_rate: expected.sample_rate,
+        actual_sample_rate: actual.sample_rate,
+        expected_channels: expected.channels,
+        actual_channels: actual.channels,
+        expected_frames,
+        actual_frames,
+        max_delta,
+        tolerance,
+        over_tolerance_count: over,
+        over_tolerance_ratio: ratio,
+    }
+}
