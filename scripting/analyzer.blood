@@ -76,6 +76,8 @@ priv struct FunctionSig {
 priv struct KnownClass {
     name: str,
     key: str,
+    parent_key: str,
+    base_text: str,
     is_abstract: bool,
     base_native: str,
     is_inner: bool,
@@ -578,7 +580,78 @@ priv fn is_object_type_name(name: str) -> bool {
     bloodot.core.classdb_exists(name)
 }
 
-priv fn types_compatible(src: str, target: str) -> bool {
+priv fn script_class_matches_name(
+    ctx: view AnalyzeCtx,
+    start_name: str,
+    target_name: str,
+) -> bool {
+    let current: str = start_name.clone()
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        let Some(kc) = known_class_of(ctx, current) else {
+            return false
+        }
+        if kc.name == target_name || (kc.key.len() > 0u64 && kc.key == target_name) {
+            return true
+        }
+        if kc.base_text.len() > 0u64 {
+            if kc.base_text == target_name {
+                return true
+            }
+            if is_object_type_name(target_name)
+                && bloodot.core.classdb_is_a(kc.base_text, target_name)
+            {
+                return true
+            }
+            if !kc.base_text.contains(".") && kc.parent_key.len() > 0u64 {
+                let candidate: str = "${kc.parent_key}.${kc.base_text}"
+                if candidate == target_name {
+                    return true
+                }
+            }
+        }
+        if kc.base_native.len() > 0u64 {
+            if kc.base_native == target_name {
+                return true
+            }
+            if is_object_type_name(target_name)
+                && bloodot.core.classdb_is_a(kc.base_native, target_name)
+            {
+                return true
+            }
+        }
+        let base_text: str = kc.base_text.clone()
+        if base_text.len() == 0u64 || base_text == "RefCounted"
+            || base_text == "Object" || bloodot.core.classdb_exists(base_text)
+        {
+            return false
+        }
+        let next_opt: Option<KnownClass> = if !base_text.contains(".")
+            && kc.parent_key.len() > 0u64
+        {
+            match known_class_of(ctx, "${kc.parent_key}.${base_text}") {
+                .Some(found) => .Some(found),
+                .None => known_class_of(ctx, base_text),
+            }
+        } else {
+            known_class_of(ctx, base_text)
+        }
+        match next_opt {
+            .Some(next) => {
+                if next.key.len() > 0u64 && next.key != "@base" {
+                    current = next.key.clone()
+                } else {
+                    current = next.name.clone()
+                }
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+priv fn types_compatible(ctx: view AnalyzeCtx, src: str, target: str) -> bool {
     if target.len() == 0u64 || target == "Variant" {
         return true
     }
@@ -623,7 +696,7 @@ priv fn types_compatible(src: str, target: str) -> bool {
         if sargs.len() == 0u64 {
             return true
         }
-        return types_compatible(sargs[0u64], targs[0u64])
+        return types_compatible(ctx, sargs[0u64], targs[0u64])
     }
     if tb == "Dictionary" {
         if sb != "Dictionary" {
@@ -642,23 +715,37 @@ priv fn types_compatible(src: str, target: str) -> bool {
         }
         let i: u64 = 0u64
         while i < targs.len() {
-            if !types_compatible(sargs[i], targs[i]) {
+            if !types_compatible(ctx, sargs[i], targs[i]) {
                 return false
             }
             i += 1u64
         }
         return true
     }
+    let target_script_class: bool = known_class_of(ctx, tb).is_some()
+    let source_script_class: bool = known_class_of(ctx, sb).is_some()
     if src == "null" {
-        return is_object_type_name(tb)
+        return is_object_type_name(tb) || target_script_class
     }
     if is_builtin_type_name(tb) {
         return sb == tb
     }
     if tb == "Object" {
+        if source_script_class {
+            return script_class_matches_name(ctx, sb, tb)
+        }
         return is_object_type_name(sb)
     }
+    if target_script_class {
+        if source_script_class {
+            return script_class_matches_name(ctx, sb, tb)
+        }
+        return false
+    }
     if is_object_type_name(tb) {
+        if source_script_class {
+            return script_class_matches_name(ctx, sb, tb)
+        }
         if !is_object_type_name(sb) {
             return false
         }
@@ -719,7 +806,10 @@ priv fn validate_type_name(
     {
         return
     }
-    if bloodot.core.surface_class_is_supported(base) {
+    if bloodot.core.surface_class_is_supported(base)
+        || base == "Object"
+        || base == "RefCounted"
+    {
         return
     }
     fail analyze_error(
@@ -1120,7 +1210,7 @@ priv fn check_typed_literal(
                 for item in items {
                     let item_type: Option<str> = check_expr(ctx, locals, item)?
                     match item_type {
-                        .Some(it) => if !types_compatible(it, elem_type) {
+                        .Some(it) => if !types_compatible(ctx, it, elem_type) {
                             fail analyze_error(
                                 ctx.path.clone(),
                                 expr_span(item),
@@ -1194,7 +1284,7 @@ priv fn check_script_call(
         match sig.params[i].type_name {
             .Some(pt) => {
                 match arg_types[i] {
-                    .Some(at) => if !types_compatible(at, pt) {
+                    . Some(at) => if !types_compatible(ctx, at, pt) {
                         fail analyze_error(
                             ctx.path.clone(),
                             span,
@@ -1565,6 +1655,8 @@ priv fn check_expr(
             let _ = check_expr(ctx, locals, value.view())?
             if !is_builtin_type_name(type_name)
                 && !bloodot.core.surface_class_is_supported(type_name)
+                && type_name != "Object"
+                && type_name != "RefCounted"
                 && !in_names(ctx.enum_names, type_name)
                 && !class_name_known(ctx, type_name)
             {
@@ -1867,7 +1959,7 @@ priv fn check_stmt_list(
                         match type_name {
                             .Some(type_text) => {
                                 match init_type {
-                                    .Some(it) => if !types_compatible(it, type_text) {
+                                    .Some(it) => if !types_compatible(ctx, it, type_text) {
                                         fail analyze_error(
                                             stmt_path,
                                             span,
@@ -1929,7 +2021,7 @@ priv fn check_stmt_list(
                     match target_type {
                         .Some(tt) => {
                             match value_type {
-                                .Some(vt) => if !types_compatible(vt, tt) {
+                                . Some(vt) => if !types_compatible(ctx, vt, tt) {
                                     fail analyze_error(
                                         stmt_path,
                                         target_span,
@@ -1954,7 +2046,7 @@ priv fn check_stmt_list(
                     )
                     match target_type {
                         .Some(tt) => match result_type {
-                            .Some(rt) => if !types_compatible(rt, tt) {
+                            . Some(rt) => if !types_compatible(ctx, rt, tt) {
                                 fail analyze_error(
                                     stmt_path,
                                     target_span,
@@ -2126,7 +2218,7 @@ priv fn check_stmt_list(
                                 let vt: Option<str> = check_expr(ctx, locals_snapshot, expr)?
                                 check_typed_literal(ctx, locals_snapshot, expr, rt)?
                                 match vt {
-                                    .Some(actual) => if !types_compatible(actual, rt) {
+                                    . Some(actual) => if !types_compatible(ctx, actual, rt) {
                                         fail analyze_error(
                                             stmt_path,
                                             span,
@@ -2139,7 +2231,7 @@ priv fn check_stmt_list(
                                     .None => (),
                                 }
                             },
-                            .None => if !types_compatible("null", rt) {
+                            . None => if !types_compatible(ctx, "null", rt) {
                                 fail analyze_error(
                                     stmt_path,
                                     span,
@@ -2232,7 +2324,7 @@ priv fn evaluate_enums_and_constants(
                 .Some(type_text) => {
                     validate_type_name(ctx, type_text, constant.span, false)?
                     match init_type {
-                        .Some(it) => if !types_compatible(it, type_text) {
+                        .Some(it) => if !types_compatible(ctx, it, type_text) {
                             fail analyze_error(
                                 path,
                                 constant.span,
@@ -3181,6 +3273,8 @@ priv fn analyze_class(
                 let base_alias: KnownClass = KnownClass {
                     name: base_class.meta.name.clone(),
                     key: "@base",
+                    parent_key: "",
+                    base_text: base_class.base_class.clone(),
                     is_abstract: base_class.is_abstract,
                     base_native: base_class.base_class.clone(),
                     is_inner: false,
@@ -3396,7 +3490,7 @@ priv fn analyze_class(
                     match field.type_name {
                         .Some(type_text) => {
                             match init_type {
-                                .Some(it) => if !types_compatible(it, type_text) {
+                                .Some(it) => if !types_compatible(ctx, it, type_text) {
                                     fail analyze_error(
                                         path,
                                         field.span,
@@ -3453,7 +3547,7 @@ priv fn analyze_class(
                     match field.type_name {
                         .Some(type_text) => {
                             match init_type {
-                                .Some(it) => if !types_compatible(it, type_text) {
+                                .Some(it) => if !types_compatible(ctx, it, type_text) {
                                     fail analyze_error(
                                         path,
                                         field.span,
@@ -3583,7 +3677,7 @@ priv fn analyze_class(
                     match resolved_type {
                         .Some(pt) => {
                             match default_type {
-                                .Some(it) => if !types_compatible(it, pt) {
+                                .Some(it) => if !types_compatible(ctx, it, pt) {
                                     fail analyze_error(
                                         path,
                                         param.span,

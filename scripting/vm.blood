@@ -1520,6 +1520,9 @@ priv fn same_object(a: bloodot.core.Variant, b: bloodot.core.Variant) -> bool {
 
 priv fn convert_to_type<H: ScriptHost>(
     mut host: H,
+    module: view ScriptModule,
+    instance: view ScriptInstance,
+    class_index: u64,
     value: bloodot.core.Variant,
     type_name: str,
 ) -> Option<bloodot.core.Variant> {
@@ -1596,7 +1599,14 @@ priv fn convert_to_type<H: ScriptHost>(
             let elem_type: str = targs[0u64].clone()
             let items: Vec<bloodot.core.Variant> = host.collection_items(value.clone()) ?? Vec.new()
             for item in items {
-                if convert_to_type(mut host, item, elem_type).is_none() {
+                if convert_to_type(
+                    mut host,
+                    module,
+                    instance,
+                    class_index,
+                    item,
+                    elem_type,
+                ).is_none() {
                     return .None
                 }
             }
@@ -1615,16 +1625,58 @@ priv fn convert_to_type<H: ScriptHost>(
             let values: Vec<bloodot.core.Variant> = host.dict_values(value.clone()) ?? Vec.new()
             let i: u64 = 0u64
             while i < keys.len() && i < values.len() {
-                if convert_to_type(mut host, keys[i].clone(), key_type).is_none() {
+                if convert_to_type(
+                    mut host,
+                    module,
+                    instance,
+                    class_index,
+                    keys[i].clone(),
+                    key_type,
+                ).is_none() {
                     return .None
                 }
-                if convert_to_type(mut host, values[i].clone(), value_type).is_none() {
+                if convert_to_type(
+                    mut host,
+                    module,
+                    instance,
+                    class_index,
+                    values[i].clone(),
+                    value_type,
+                ).is_none() {
                     return .None
                 }
                 i += 1u64
             }
         }
         return .Some(value.clone())
+    }
+    let script_target: bool = find_script_class_by_type_name(
+        module,
+        class_index,
+        base,
+    ).is_some() || script_type_known_external(module, base)
+    if script_target || script_object_class(instance, value).is_some() {
+        if value is .Null {
+            if script_target || vm_is_object_type(base) {
+                return .Some(value.clone())
+            }
+            return .None
+        }
+        match script_value_is_type(
+            module,
+            instance,
+            class_index,
+            value,
+            base,
+        ) {
+            .Some(valid) => {
+                if valid {
+                    return .Some(value.clone())
+                }
+                return .None
+            },
+            .None => return .None,
+        }
     }
     if vm_is_object_type(base) {
         if value is .Null {
@@ -2053,7 +2105,14 @@ priv fn call_script_function<H: ScriptHost>(
         if pi < argc {
             let value: bloodot.core.Variant = args[pi].clone()
             if declared_type.len() > 0u64 {
-                match convert_to_type(mut host, value.clone(), declared_type.clone()) {
+                match convert_to_type(
+                    mut host,
+                    module,
+                    instance,
+                    class_index,
+                    value.clone(),
+                    declared_type.clone(),
+                ) {
                     .Some(converted) => locals[pi] = converted,
                     .None => fail VmAbort.Runtime {
                         diagnostic: ScriptDiagnostic.error(
@@ -2340,6 +2399,207 @@ priv fn construct_object<H: ScriptHost>(
     self_object.clone()
 }
 
+priv fn parent_class_key(key: str) -> str {
+    if !key.contains(".") {
+        return ""
+    }
+    let cut: u64 = key.len()
+    let i: u64 = 0u64
+    while i < key.len() {
+        if key.byte(i) == 46u8 {
+            cut = i
+        }
+        i += 1u64
+    }
+    key[0u64..cut].clone()
+}
+
+priv fn resolve_script_base_index(
+    module: view ScriptModule,
+    class_index: u64,
+) -> Option<u64> {
+    if class_index >= module.classes.len() {
+        return .None
+    }
+    let cls: CompiledClass = module.classes[class_index].clone()
+    let base_text: str = cls.direct_base.clone()
+    if base_text.len() == 0u64 || base_text == "RefCounted"
+        || base_text.starts_with("res://")
+    {
+        return .None
+    }
+    let parent: str = parent_class_key(cls.key)
+    if !base_text.contains(".") && parent.len() > 0u64 {
+        let candidate: str = "${parent}.${base_text}"
+        let i: u64 = 0u64
+        while i < module.classes.len() {
+            if module.classes[i].key == candidate {
+                return .Some(i)
+            }
+            i += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < module.classes.len() {
+        if module.classes[j].key == base_text {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    let found: Option<u64> = .None
+    let count: u64 = 0u64
+    let k: u64 = 0u64
+    while k < module.classes.len() {
+        if module.classes[k].name == base_text {
+            found = .Some(k)
+            count += 1u64
+        }
+        k += 1u64
+    }
+    if count == 1u64 {
+        return found
+    }
+    .None
+}
+
+priv fn find_script_class_by_type_name(
+    module: view ScriptModule,
+    current_class_index: u64,
+    type_name: str,
+) -> Option<u64> {
+    if type_name.len() == 0u64 {
+        return .None
+    }
+    let current_key: str = if current_class_index < module.classes.len() {
+        module.classes[current_class_index].key.clone()
+    } else {
+        ""
+    }
+    if !type_name.contains(".") {
+        let parent: str = parent_class_key(current_key)
+        if parent.len() > 0u64 {
+            let candidate: str = "${parent}.${type_name}"
+            let i: u64 = 0u64
+            while i < module.classes.len() {
+                if module.classes[i].key == candidate {
+                    return .Some(i)
+                }
+                i += 1u64
+            }
+        }
+    }
+    let j: u64 = 0u64
+    while j < module.classes.len() {
+        if module.classes[j].key == type_name {
+            return .Some(j)
+        }
+        j += 1u64
+    }
+    let found: Option<u64> = .None
+    let count: u64 = 0u64
+    let k: u64 = 0u64
+    while k < module.classes.len() {
+        if module.classes[k].name == type_name {
+            found = .Some(k)
+            count += 1u64
+        }
+        k += 1u64
+    }
+    if count == 1u64 {
+        return found
+    }
+    .None
+}
+
+priv fn script_type_known_external(module: view ScriptModule, type_name: str) -> bool {
+    if type_name.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < module.classes.len() {
+        if module.classes[i].meta.base_script_class.len() > 0u64
+            && module.classes[i].meta.base_script_class == type_name
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn script_class_matches_type(
+    module: view ScriptModule,
+    object_class_index: u64,
+    type_name: str,
+    target_index: i64,
+) -> bool {
+    let current: u64 = object_class_index
+    let depth: u64 = 0u64
+    while depth < 64u64 && current < module.classes.len() {
+        if target_index >= 0i64 && current == target_index.to_u64() {
+            return true
+        }
+        let cls: CompiledClass = module.classes[current].clone()
+        if cls.name == type_name || cls.key == type_name
+            || (cls.meta.base_script_class.len() > 0u64
+                && cls.meta.base_script_class == type_name)
+        {
+            return true
+        }
+        match resolve_script_base_index(module, current) {
+            .Some(parent) => current = parent,
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+priv fn script_value_is_type(
+    module: view ScriptModule,
+    instance: view ScriptInstance,
+    current_class_index: u64,
+    value: bloodot.core.Variant,
+    type_name: str,
+) -> Option<bool> {
+    let target_index: Option<u64> = find_script_class_by_type_name(
+        module,
+        current_class_index,
+        type_name,
+    )
+    let script_target: bool = target_index.is_some()
+        || script_type_known_external(module, type_name)
+    match script_object_class(instance, value) {
+        .Some(object_class) => {
+            if script_target {
+                let target_num: i64 = match target_index {
+                    .Some(index) => index.to_i64(),
+                    .None => -1i64,
+                }
+                return .Some(script_class_matches_type(
+                    module,
+                    object_class,
+                    type_name,
+                    target_num,
+                ))
+            }
+            let native_base: str = module.classes[object_class].base_class.clone()
+            if type_name == "Object" || type_name == "Variant" {
+                return .Some(true)
+            }
+            return .Some(
+                native_base == type_name
+                    || bloodot.core.classdb_is_a(native_base, type_name),
+            )
+        },
+        .None => (),
+    }
+    if script_target {
+        return .Some(false)
+    }
+    .None
+}
+
 priv fn exec_code<H: ScriptHost>(
     mut host: H,
     module: view ScriptModule,
@@ -2389,7 +2649,14 @@ priv fn exec_code<H: ScriptHost>(
         } else if instr.op == OP_CONVERT_ASSIGN {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
             let source_type: str = script_runtime_type_name(value)
-            match convert_to_type(mut host, value, instr.text.clone()) {
+            match convert_to_type(
+                mut host,
+                module,
+                instance,
+                class_index,
+                value,
+                instr.text.clone(),
+            ) {
                 .Some(converted) => stack.push(converted),
                 .None => fail runtime_abort(
                     path,
@@ -3052,21 +3319,101 @@ priv fn exec_code<H: ScriptHost>(
             stack.push(bloodot.core.Variant.from_bool(found))
         } else if instr.op == OP_IS {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            let matched: bool = host.value_is_type(value, instr.text.clone())
+            let matched: bool = match script_value_is_type(
+                module,
+                instance,
+                class_index,
+                value,
+                instr.text,
+            ) {
+                .Some(result) => result,
+                .None => host.value_is_type(value, instr.text),
+            }
             stack.push(bloodot.core.Variant.from_bool(matched))
         } else if instr.op == OP_AS {
             let value: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
-            let source_null: bool = value is .Null
-            let casted: bloodot.core.Variant = host.cast_value(value, instr.text.clone())
-            if casted is .Null && !source_null && is_primitive_cast_target(instr.text) {
-                fail runtime_abort(
-                    path,
-                    function,
-                    span,
-                    "Invalid cast: could not convert value to '${instr.text}'.",
-                )
+            let target_index: Option<u64> = find_script_class_by_type_name(
+                module,
+                class_index,
+                instr.text,
+            )
+            let script_target: bool = target_index.is_some()
+                || script_type_known_external(module, instr.text)
+            if script_target {
+                if value is .Null {
+                    stack.push(bloodot.core.Variant.nil())
+                } else if value is .Object {
+                    let target_num: i64 = match target_index {
+                        .Some(index) => index.to_i64(),
+                        .None => -1i64,
+                    }
+                    let matched: bool = match script_object_class(instance, value) {
+                        .Some(object_class) => script_class_matches_type(
+                            module,
+                            object_class,
+                            instr.text,
+                            target_num,
+                        ),
+                        .None => false,
+                    }
+                    if matched {
+                        stack.push(value)
+                    } else {
+                        stack.push(bloodot.core.Variant.nil())
+                    }
+                } else {
+                    fail runtime_abort(
+                        path,
+                        function,
+                        span,
+                        "Trying to assign a non-object value to a variable of type ''.",
+                    )
+                }
+            } else {
+                let source_null: bool = value is .Null
+                let target_base: str = type_annotation_base(instr.text)
+                if value is .Object
+                    && script_object_class(instance, value).is_some()
+                    && vm_is_object_type(target_base)
+                {
+                    let matched: bool = match script_value_is_type(
+                        module,
+                        instance,
+                        class_index,
+                        value,
+                        target_base,
+                    ) {
+                        .Some(result) => result,
+                        .None => false,
+                    }
+                    if matched {
+                        stack.push(value)
+                    } else {
+                        stack.push(bloodot.core.Variant.nil())
+                    }
+                } else {
+                    let casted: bloodot.core.Variant = host.cast_value(value, instr.text)
+                    if casted is .Null && !source_null {
+                        if is_primitive_cast_target(target_base) {
+                            fail runtime_abort(
+                                path,
+                                function,
+                                span,
+                                "Invalid cast: could not convert value to '${target_base}'.",
+                            )
+                        }
+                        if !(value is .Object) && vm_is_object_type(target_base) {
+                            fail runtime_abort(
+                                path,
+                                function,
+                                span,
+                                "Invalid cast: can't convert a non-object value to an object type.",
+                            )
+                        }
+                    }
+                    stack.push(casted)
+                }
             }
-            stack.push(casted)
         } else if instr.op == OP_NEG {
             let a: bloodot.core.Variant = pop_value(mut stack, path, function, span)?
             let result: bloodot.core.Variant = match a {
@@ -3131,7 +3478,14 @@ priv fn exec_code<H: ScriptHost>(
             if return_type == "void" {
                 return bloodot.core.Variant.nil()
             }
-            match convert_to_type(mut host, value.clone(), return_type.clone()) {
+            match convert_to_type(
+                mut host,
+                module,
+                instance,
+                class_index,
+                value.clone(),
+                return_type.clone(),
+            ) {
                 .Some(converted) => return converted,
                 .None => fail VmAbort.Runtime {
                     diagnostic: ScriptDiagnostic.error(
