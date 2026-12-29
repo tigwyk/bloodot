@@ -88,6 +88,8 @@ pub struct ProjectSettings {
     pub input_actions: Vec<ProjectInputAction>,
     /// Autoload entries in Godot startup order: reversed `[autoload_prepend]`, then `[autoload]`.
     pub autoloads: Vec<ProjectAutoload>,
+    /// `debug/gdscript/warnings/*` configuration with pinned per-warning defaults.
+    pub gdscript_warnings: bloodot.core.GdscriptWarningSettings,
     priv config: ConfigFile,
 }
 
@@ -987,6 +989,130 @@ priv fn parse_project_input_actions(
     actions
 }
 
+priv fn warning_level_value(
+    value: bloodot.core.Variant,
+    key: str,
+) -> u8 fails { bloodot.core.Fault } {
+    match value {
+        .Int { value: number } => {
+            if number < 0i64 || number > 2i64 {
+                fail bloodot.core.Fault.new(
+                    "project.setting_invalid",
+                    "project setting '$key' must be a GDScript warning level between 0 and 2",
+                    .Project,
+                )
+            }
+            number.to_u8()
+        },
+        .Null | .Bool { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+            | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+            | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                "project.setting_invalid",
+                "project setting '$key' must be a GDScript warning level between 0 and 2",
+                .Project,
+            ),
+    }
+}
+
+priv fn parse_gdscript_warnings(
+    store: view bloodot.core.ValueStore,
+    config: view ConfigFile,
+) -> bloodot.core.GdscriptWarningSettings fails { bloodot.core.Fault } {
+    let settings: bloodot.core.GdscriptWarningSettings = bloodot.core.GdscriptWarningSettings.default()
+    let prefix: str = "debug/gdscript/warnings/"
+    let s: u64 = 0u64
+    while s < config.sections.len() {
+        let section: bloodot.core.GodotString = config.sections[s].name
+        let entries: Vec<CfgEntry> = config.sections[s].entries.clone()
+        let e: u64 = 0u64
+        while e < entries.len() {
+            let full: bloodot.core.GodotString = full_setting_key(section, entries[e].key)
+            let key: str = bloodot.core.GodotString.to_str_lossy(full)
+            if key.starts_with(prefix) {
+                settings.configured = true
+                let suffix: str = key[prefix.len()..].clone()
+                if suffix == "enable" {
+                    match entries[e].value {
+                        .Bool { value: flag } => settings.enable = flag,
+                        _ => fail bloodot.core.Fault.new(
+                            "project.setting_invalid",
+                            "project setting '$key' must be a bool",
+                            .Project,
+                        ),
+                    }
+                } else if suffix == "treat_warnings_as_errors" {
+                    match entries[e].value {
+                        .Bool { value: flag } => settings.treat_warnings_as_errors = flag,
+                        _ => fail bloodot.core.Fault.new(
+                            "project.setting_invalid",
+                            "project setting '$key' must be a bool",
+                            .Project,
+                        ),
+                    }
+                } else if suffix == "exclude_addons" || suffix == "renamed_in_godot_4_hint" {
+                    match entries[e].value {
+                        .Bool { .. } => (),
+                        _ => fail bloodot.core.Fault.new(
+                            "project.setting_invalid",
+                            "project setting '$key' must be a bool",
+                            .Project,
+                        ),
+                    }
+                } else if suffix == "directory_rules" {
+                    settings.directory_rules.clear()
+                    let value: bloodot.core.Variant = entries[e].value.clone()
+                    let .Dictionary { id: dict_id } = value else {
+                        fail bloodot.core.Fault.new(
+                            "project.setting_invalid",
+                            "project setting '$key' must be a dictionary",
+                            .Project,
+                        )
+                    }
+                    for pair in store.dict_entries(dict_id) {
+                        let rule_path: str = match pair.key {
+                            .String { value } => bloodot.core.GodotString.to_str_lossy(value),
+                            _ => fail bloodot.core.Fault.new(
+                                "project.setting_invalid",
+                                "project setting '$key' keys must be res:// path strings",
+                                .Project,
+                            ),
+                        }
+                        if !rule_path.starts_with("res://") {
+                            fail bloodot.core.Fault.new(
+                                "project.setting_invalid",
+                                "project setting '$key' paths must start with 'res://'",
+                                .Project,
+                            )
+                        }
+                        let level: u8 = warning_level_value(pair.value, key.clone())?
+                        settings.directory_rules.push((rule_path, level))
+                    }
+                } else {
+                    let .Some(setting_name) = bloodot.core.gdscript_warning_setting_for_name(suffix) else {
+                        fail bloodot.core.Fault.new(
+                            "project.setting_invalid",
+                            "unknown GDScript warning setting '$key'",
+                            .Project,
+                        )
+                    }
+                    let level: u8 = warning_level_value(entries[e].value.clone(), key.clone())?
+                    settings.levels.push((setting_name, level))
+                }
+            }
+            e += 1u64
+        }
+        s += 1u64
+    }
+    settings
+}
+
 /// Parses a Godot `project.godot` ConfigFile and validates its application settings.
 pub fn parse_project(
     mut store: bloodot.core.ValueStore,
@@ -1280,6 +1406,10 @@ pub fn parse_project(
     validate_autoload_duplicates(text)?
     let input_actions: Vec<ProjectInputAction> = parse_project_input_actions(store, config)?
     let autoloads: Vec<ProjectAutoload> = parse_project_autoloads(config)?
+    let gdscript_warnings: bloodot.core.GdscriptWarningSettings = parse_gdscript_warnings(
+        store,
+        config,
+    )?
     ProjectSettings {
         project_name,
         main_scene,
@@ -1307,6 +1437,7 @@ pub fn parse_project(
         audio_default_bus_layout,
         input_actions,
         autoloads,
+        gdscript_warnings,
         config,
     }
 }
