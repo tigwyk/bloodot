@@ -1295,7 +1295,12 @@ func _binary_preflight(path: String, stack: Array = []) -> String:
 		if sub_error != "":
 			return sub_error
 	for i in range(ext_count):
-		var ext_class_error := _binary_class_error(str(ext_types[i]))
+		var ext_type_name := str(ext_types[i])
+		if ext_type_name == "GDScript" or ext_type_name == "Script":
+			if not str(ext_paths[i]).ends_with(".gd"):
+				return "resource.script_unsupported"
+			continue
+		var ext_class_error := _binary_class_error(ext_type_name)
 		if ext_class_error != "":
 			return ext_class_error
 	var next_stack := stack.duplicate()
@@ -1304,6 +1309,12 @@ func _binary_preflight(path: String, stack: Array = []) -> String:
 		var resolved_ext := _binary_resolve_path(path, str(ext_paths[i]))
 		if not FileAccess.file_exists(resolved_ext):
 			return "resource.dependency_missing"
+		var ext_type_script := str(ext_types[i])
+		if ext_type_script == "GDScript" or ext_type_script == "Script":
+			var loaded_script = load(resolved_ext)
+			if loaded_script == null:
+				return "resource.dependency_missing"
+			continue
 		if resolved_ext.ends_with(".res") or resolved_ext.ends_with(".scn"):
 			var dep_error := _binary_preflight(resolved_ext, next_stack)
 			if dep_error != "":
@@ -1329,11 +1340,24 @@ func _binary_preflight(path: String, stack: Array = []) -> String:
 			var tag: int = pr.u32()
 			if pr.failed:
 				return "resource.binary_malformed"
+			if prop_name == "script":
+				if tag == 1:
+					continue
+				if tag == 24:
+					var object_kind: int = pr.u32()
+					if pr.failed:
+						return "resource.binary_malformed"
+					if object_kind == 3:
+						var ext_idx: int = pr.u32()
+						if not pr.failed and ext_idx >= 0 and ext_idx < ext_count:
+							var ext_script_type := str(ext_types[ext_idx])
+							if (ext_script_type == "GDScript" or ext_script_type == "Script") \
+									and str(ext_paths[ext_idx]).ends_with(".gd"):
+								continue
+				return "resource.binary_script_unsupported"
 			var code: String = _binary_scan_variant_tag(tag, pr, strings, ext_count, internal_count, 0)
 			if code != "":
 				return code
-			if prop_name == "script" and tag != 1:
-				return "resource.binary_script_unsupported"
 	return ""
 
 
@@ -1966,7 +1990,10 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 	if prop.begins_with("metadata/"):
 		return prop.length() > 9
 	if prop == "resource_local_to_scene" or prop == "resource_path" \
-			or prop == "resource_name" or prop == "resource_scene_unique_id":
+			or prop == "resource_name" or prop == "resource_scene_unique_id" \
+			or prop == "script":
+		return true
+	if (cls_name == "GDScript" or cls_name == "Script") and prop == "source_code":
 		return true
 	if cls_name == "Gradient":
 		return prop == "interpolation_mode" or prop == "interpolation_color_space" \
@@ -2000,7 +2027,8 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC" \
 		or cls_name == "AudioBusLayout" or cls_name == "ViewportTexture" \
 		or cls_name == "Image" or cls_name == "Texture" or cls_name == "Texture2D" \
-		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D"
+		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D" \
+		or cls_name == "GDScript" or cls_name == "Script"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -3466,6 +3494,15 @@ func _step_load_resource(path: String, into):
 			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
 		if into != null:
 			_vars[str(into)] = stream
+		return null
+	if path.ends_with(".gd"):
+		if not FileAccess.file_exists(path):
+			return _err("script.file_missing", "script '" + path + "' was not found or could not be read")
+		var script_resource = load(path)
+		if script_resource == null or not (script_resource is Script):
+			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
+		if into != null:
+			_vars[str(into)] = script_resource
 		return null
 	if not path.ends_with(".tres") and not path.ends_with(".tscn") and not path.ends_with(".res") and not path.ends_with(".scn"):
 		return _err("resource.type_unsupported", "resource '" + path + "' does not name a supported resource file")

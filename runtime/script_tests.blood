@@ -111,7 +111,7 @@ test "script parse errors emit normalized diagnostics and install no scene nodes
 }
 
 test "unsupported native base class fails with stable unsupported diagnostic and exit 3" {
-    let bad_script: str = "extends Resource\nfunc _ready():\n\tpass\n"
+    let bad_script: str = "extends Node3D\nfunc _ready():\n\tpass\n"
     let scenario: str = script_scenario_with_steps("{\"action\":\"check_script\",\"path\":\"res://main.gd\"}")
     let result = run_script_scenario(SCRIPT_SCENE, bad_script, scenario, "/cache")?
     assert result.0 == 3u8
@@ -275,4 +275,169 @@ test "script coroutine limits reject excess per-owner and frame depth chains" {
     assert chain_result.2 == ""
     assert chain_result.1.contains("\"event\":\"diagnostic\",\"code\":\"script.limit_exceeded\"")
     assert !chain_result.1.contains("\"text\":\"value \"")
+}
+
+priv fn run_project_files_scenario(
+    files: Vec<(str, str)>,
+    scenario: str,
+    cache_dir: str,
+) -> (u8, str, str) fails { std.sys.IoError, std.Malformed } {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        for entry in files {
+            let rel: str = entry.0.clone()
+            let slash: Option<u64> = try {
+                .Some(rel.find_from("/", 0u64)?)
+            } catch {
+                std.NotFound { .. } => .None
+            }
+            match slash {
+                .Some(pos) => std.sys.Fs.make_dir_all("/project/${rel[0u64..pos]}")?,
+                .None => (),
+            }
+            std.sys.Fs.write("/project/${rel}", std.bytes.of_str(entry.1))? 
+        }
+        std.sys.Fs.write("/scenario.json", std.bytes.of_str(scenario))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--cache-dir",
+            cache_dir.clone(),
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+        ])
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        (code, out, err)
+    }
+}
+
+test "script resource reflection reports metadata and preload/load share identity" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("project.godot", SCRIPT_PROJECT))
+    files.push(("main.tscn", SCRIPT_SCENE))
+    files.push(("dep.gd", "extends RefCounted\nfunc value() -> int:\n\treturn 42\n"))
+    files.push((
+        "main.gd",
+        "extends Node\nsignal ping(amount: int, label)\nenum Color2 { RED = 1, BLUE = 4 }\nconst GREETING = \"hello\"\nconst COUNT: int = 3\n@export var amount: int = 7\nvar untyped\n\n@rpc(\"any_peer\", \"call_local\", \"reliable\")\nfunc rpc_fn(a: int, b: String = \"x\") -> int:\n\treturn a\n\nfunc hello() -> String:\n\treturn \"hi\"\n\nfunc _ready():\n\tvar s = get_script()\n\tprint(\"identity \", s == get_script(), \" instance \", s.instance_has(self))\n\tprint(\"methods \", s.has_script_method(\"hello\"), \" \", s.has_script_method(\"nope\"), \" signals \", s.has_script_signal(\"ping\"))\n\tprint(\"flags \", s.is_abstract(), \" \", s.is_tool(), \" \", s.can_instantiate(), \" source \", s.has_source_code())\n\tprint(\"base \", s.get_instance_base_type(), \" gname \", s.get_global_name(), \" base_script \", s.get_base_script() == null)\n\tvar dep = preload(\"res://dep.gd\")\n\tvar inst = dep.new()\n\tprint(\"dep \", dep.get_class(), \" \", dep.get_instance_base_type(), \" \", inst.value(), \" \", dep.instance_has(inst))\n\tvar loaded = load(\"res://main.gd\")\n\tprint(\"load_eq \", loaded == s)\n\tvar p = s.get_script_property_list()\n\tprint(\"props \", p[0][\"name\"], \" \", p[0][\"usage\"], \" \", p[1][\"name\"], \" \", p[1][\"usage\"])\n\tvar sig = s.get_script_signal_list()\n\tprint(\"signal \", sig[0][\"name\"], \" \", sig[0][\"args\"][0][\"name\"], \" \", sig[0][\"args\"][0][\"type\"])\n\tvar cm = s.get_script_constant_map()\n\tvar enum_map = cm[\"Color2\"]\n\tprint(\"consts \", cm[\"GREETING\"], \" \", cm[\"COUNT\"], \" enum \", enum_map[\"BLUE\"])\n\tvar rc = s.get_rpc_config()\n\tprint(\"rpc \", rc[\"rpc_fn\"][\"rpc_mode\"], \" \", rc[\"rpc_fn\"][\"call_local\"], \" \", rc[\"rpc_fn\"][\"transfer_mode\"])\n",
+    ))
+    let scenario: str = script_scenario_with_steps("{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"}")
+    let result = run_project_files_scenario(files, scenario, "/cache-reflection")?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("\"text\":\"identity true instance true\"")
+    assert result.1.contains("\"text\":\"methods true false signals true\"")
+    assert result.1.contains("\"text\":\"flags false false true source true\"")
+    assert result.1.contains("\"text\":\"base Node gname  base_script true\"")
+    assert result.1.contains("\"text\":\"dep GDScript RefCounted 42 true\"")
+    assert result.1.contains("\"text\":\"load_eq true\"")
+    assert result.1.contains("\"text\":\"props amount 4102 untyped 135168\"")
+    assert result.1.contains("\"text\":\"signal ping amount 2\"")
+    assert result.1.contains("\"text\":\"consts hello 3 enum 4\"")
+    assert result.1.contains("\"text\":\"rpc 1 true 2\"")
+}
+
+test "script resource loader shares identity, releases weak references, and rolls back failures" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("project.godot", SCRIPT_PROJECT))
+    files.push(("main.tscn", "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n"))
+    files.push(("dep.gd", "extends RefCounted\nfunc value() -> int:\n\treturn 42\n"))
+    files.push(("dep.gd.uid", "uid://bdep\n"))
+    let scenario: str = script_scenario_with_steps(
+        "{\"action\":\"load_resource\",\"path\":\"res://dep.gd\",\"into\":\"a\"},{\"action\":\"call\",\"target_var\":\"a\",\"method\":\"get_reference_count\",\"into\":\"rc1\"},{\"action\":\"load_resource\",\"path\":\"res://dep.gd\",\"into\":\"b\"},{\"action\":\"call\",\"target_var\":\"b\",\"method\":\"get_reference_count\",\"into\":\"rc2\"},{\"action\":\"call\",\"target_var\":\"a\",\"method\":\"get_class\",\"into\":\"cls\"},{\"action\":\"weakref\",\"from_var\":\"a\",\"into\":\"w\"},{\"action\":\"set_var\",\"name\":\"b\",\"value\":null},{\"action\":\"call\",\"target_var\":\"a\",\"method\":\"get_reference_count\",\"into\":\"rc3\"},{\"action\":\"set_var\",\"name\":\"a\",\"value\":null},{\"action\":\"call\",\"target_var\":\"w\",\"method\":\"get_ref\",\"into\":\"gone\"},{\"action\":\"snapshot\",\"name\":\"rc1\",\"from_var\":\"rc1\"},{\"action\":\"snapshot\",\"name\":\"rc2\",\"from_var\":\"rc2\"},{\"action\":\"snapshot\",\"name\":\"rc3\",\"from_var\":\"rc3\"},{\"action\":\"snapshot\",\"name\":\"cls\",\"from_var\":\"cls\"},{\"action\":\"snapshot\",\"name\":\"gone\",\"from_var\":\"gone\"}",
+    )
+    let result = run_project_files_scenario(files, scenario, "/cache-life")?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"rc1\",\"value\":1}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"rc2\",\"value\":2}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"rc3\",\"value\":1}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"cls\",\"value\":\"GDScript\"}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"gone\",\"value\":null}\n")
+}
+
+test "script resource load failure rolls back cache and project tree" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(SCRIPT_PROJECT))? 
+        std.sys.Fs.write(
+            "/project/main.tscn",
+            std.bytes.of_str("[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://bad.gd\" id=\"1_main\"]\n\n[node name=\"Main\" type=\"Node\"]\nscript = ExtResource(\"1_main\")\n"),
+        )?
+        let bad_source: str = "extends Node\nconst Missing = preload(\"res://missing.gd\")\nfunc run():\n\tpass\n"
+        std.sys.Fs.write("/project/bad.gd", std.bytes.of_str(bad_source))?
+        std.sys.Fs.write(
+            "/scenario.json",
+            std.bytes.of_str(script_scenario_with_steps(
+                "{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"expect_diagnostic\",\"code\":\"script.parse_error\"}",
+            )),
+        )?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+            "--cache-dir",
+            "/cache-tx",
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+        ])
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert code == 0u8
+        assert err == ""
+        assert out.contains("\"event\":\"script_diagnostic\",\"phase\":\"parse\",\"severity\":\"error\",\"code\":\"script.parse_error\",\"path\":\"res://bad.gd\",\"line\":2,")
+        assert out.contains("Preload file \\\"res://missing.gd\\\" does not exist.")
+        assert out.contains("{\"v\":1,\"event\":\"diagnostic\",\"code\":\"script.parse_error\"}\n")
+        assert !out.contains("node_added")
+        assert !out.contains("script_loaded")
+        if std.sys.Fs.exists("/cache-tx/v1/0.1.0")? {
+            for entry in std.sys.Fs.list("/cache-tx/v1/0.1.0")? {
+                assert !entry.name.starts_with("script-")
+            }
+        }
+        assert std.sys.Fs.list("/project")?.len() == 3u64
+        assert std.sys.Fs.read_text("/project/bad.gd")? == bad_source
+    }
+}
+
+test "script reload updates source and preserves old module after failure" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("project.godot", SCRIPT_PROJECT))
+    files.push(("main.tscn", "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n"))
+    files.push(("mode.gd", "extends Node\n\nfunc hello() -> String:\n\treturn \"hi\"\n"))
+    let scenario: str = script_scenario_with_steps(
+        "{\"action\":\"load_resource\",\"path\":\"res://mode.gd\",\"into\":\"s\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"has_script_method\",\"args\":[\"hello\"],\"into\":\"has0\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"reload\",\"into\":\"reload0\"},{\"action\":\"set_property\",\"target_var\":\"s\",\"property\":\"source_code\",\"value\":\"extends Node\\n\\nfunc changed() -> int:\\n\\treturn 7\\n\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"reload\",\"into\":\"reload1\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"has_script_method\",\"args\":[\"changed\"],\"into\":\"has1\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"has_script_method\",\"args\":[\"hello\"],\"into\":\"has_old\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"new\",\"into\":\"obj\"},{\"action\":\"call\",\"target_var\":\"obj\",\"method\":\"changed\",\"into\":\"changed\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"can_instantiate\",\"into\":\"can0\"},{\"action\":\"set_property\",\"target_var\":\"s\",\"property\":\"source_code\",\"value\":\"extends Node\\n\\nfunc broken(:\\n\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"reload\",\"into\":\"reload2\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"can_instantiate\",\"into\":\"can1\"},{\"action\":\"call\",\"target_var\":\"s\",\"method\":\"has_script_method\",\"args\":[\"changed\"],\"into\":\"has2\"},{\"action\":\"snapshot\",\"name\":\"has0\",\"from_var\":\"has0\"},{\"action\":\"snapshot\",\"name\":\"reload0\",\"from_var\":\"reload0\"},{\"action\":\"snapshot\",\"name\":\"reload1\",\"from_var\":\"reload1\"},{\"action\":\"snapshot\",\"name\":\"has1\",\"from_var\":\"has1\"},{\"action\":\"snapshot\",\"name\":\"has_old\",\"from_var\":\"has_old\"},{\"action\":\"snapshot\",\"name\":\"changed\",\"from_var\":\"changed\"},{\"action\":\"snapshot\",\"name\":\"can0\",\"from_var\":\"can0\"},{\"action\":\"snapshot\",\"name\":\"reload2\",\"from_var\":\"reload2\"},{\"action\":\"snapshot\",\"name\":\"can1\",\"from_var\":\"can1\"},{\"action\":\"snapshot\",\"name\":\"has2\",\"from_var\":\"has2\"}",
+    )
+    let result = run_project_files_scenario(files, scenario, "/cache-reload")?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"has0\",\"value\":true}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"reload0\",\"value\":0}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"reload1\",\"value\":0}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"has1\",\"value\":true}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"has_old\",\"value\":false}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"changed\",\"value\":7}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"can0\",\"value\":true}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"reload2\",\"value\":43}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"can1\",\"value\":false}\n")
+    assert result.1.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"has2\",\"value\":true}\n")
+    assert result.1.contains("\"event\":\"script_diagnostic\"")
+    assert result.1.contains("\"code\":\"script.parse_error\"")
 }
