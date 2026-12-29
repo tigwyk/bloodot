@@ -1713,7 +1713,25 @@ func _audio_player_property_kind(prop: String) -> String:
 	return ""
 
 
+func _node_script_property_names(node) -> Array:
+	var names := []
+	var script = node.get_script()
+	if script == null:
+		return names
+	for entry in script.get_script_property_list():
+		var prop_name := str(entry.get("name", ""))
+		if prop_name != "":
+			names.append(prop_name)
+	return names
+
+
+func _script_property_allowed(target, prop: String) -> bool:
+	return prop in _node_script_property_names(target)
+
+
 func _node_property_read(node, prop: String):
+	if prop == "script" or prop in _node_script_property_names(node):
+		return {"value": node.get(prop)}
 	if prop == "name" or prop == "unique_name_in_owner" or prop == "scene_file_path":
 		return {"value": node.get(prop)}
 	if prop == "owner":
@@ -1743,6 +1761,9 @@ func _node_property_read(node, prop: String):
 
 
 func _node_property_write(node, prop: String, raw):
+	if prop in _node_script_property_names(node):
+		node.set(prop, raw)
+		return {"value": node.get(prop)}
 	if prop == "name":
 		if typeof(raw) != TYPE_STRING:
 			return {"error": _err("scenario.argument_invalid", "property 'name' requires a string value")}
@@ -1969,7 +1990,7 @@ func _step_get_property(target: Dictionary, prop: String, into):
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
-	if not _resource_property_allowed(cls_name, prop):
+	if not _resource_property_allowed(cls_name, prop) and not _script_property_allowed(target_value, prop):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
 	var raw = target_value.get(prop)
 	if into != null:
@@ -2181,7 +2202,7 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
-	if not _resource_property_allowed(cls_name, prop):
+	if not _resource_property_allowed(cls_name, prop) and not _script_property_allowed(target_value, prop):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
 	var evaluated = _eval_expr(expr)
 	if evaluated == null:
@@ -3191,12 +3212,14 @@ func _reflection_property_allowed(target, prop: String) -> bool:
 		return prop == "bus_count"
 	if str(target.get_class()) == "Input":
 		return prop == "mouse_mode"
+	if target is Node:
+		return prop == "script" or _script_property_allowed(target, prop)
 	if not (target is Resource):
 		return false
 	var cls_name := str(target.get_class())
 	if not _resource_class_supported(cls_name):
 		return false
-	return _resource_property_allowed(cls_name, prop)
+	return _resource_property_allowed(cls_name, prop) or _script_property_allowed(target, prop)
 
 
 func _gradient_only_method(method: String) -> bool:

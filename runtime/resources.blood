@@ -29,6 +29,7 @@ priv fn script_decl_supported(name: str) -> bool {
 priv struct StagedProperty {
     name: str,
     value: bloodot.core.Variant,
+    is_script_override: bool,
 }
 
 priv struct ParsedNodeProperty {
@@ -800,6 +801,112 @@ priv fn node_scene_property_value(
     }
 }
 
+priv fn resource_script_meta_for_handle(
+    store: view bloodot.core.ValueStore,
+    handle: u64,
+    class_name: str,
+    line: Option<u64>,
+) -> Option<bloodot.scripting.ClassMeta> fails { bloodot.core.Fault } {
+    let compiled: bool = match store.object_get_property(handle, "_script_compile_ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if !compiled {
+        fail fault_at_opt(
+            "script.compile_error",
+            "script resource failed to compile",
+            line,
+            .Project,
+        )
+    }
+    let module_text: str = match store.object_get_property(handle, "_script_module") {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        _ => fail fault_at_opt(
+            "script.compile_error",
+            "script resource did not provide compiled metadata",
+            line,
+            .Project,
+        ),
+    }
+    let module_opt: Option<bloodot.scripting.ScriptModule> =
+        bloodot.scripting.decode_module(module_text)
+    let .Some(module) = module_opt else {
+        fail fault_at_opt(
+            "script.compile_error",
+            "script resource has invalid compiled metadata",
+            line,
+            .Project,
+        )
+    }
+    let meta: bloodot.scripting.ClassMeta = module.class_meta()
+    if meta.is_abstract {
+        fail fault_at_opt(
+            "script.abstract_instantiation",
+            "script '${meta.path}' is abstract and cannot be instantiated",
+            line,
+            .Project,
+        )
+    }
+    let base_class: str = meta.base_class.clone()
+    let compatible: bool = bloodot.core.classdb_is_a(class_name.clone(), base_class.clone())
+        || bloodot.core.surface_class_inherits(class_name, base_class.clone())
+    if !compatible {
+        fail fault_at_opt(
+            "script.base_unsupported",
+            "native base class '${base_class}' cannot be attached to a '$class_name'",
+            line,
+            .Unsupported,
+        )
+    }
+    .Some(meta)
+}
+
+priv fn stage_resource_script_property(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    parsed: bloodot.core.Variant,
+    line: Option<u64>,
+    script_meta: Option<bloodot.scripting.ClassMeta>,
+) -> StagedProperty fails { bloodot.core.Fault } {
+    let .Some(meta) = script_meta else {
+        return stage_resource_property_value(
+            mut store,
+            class_name,
+            name,
+            parsed,
+            line,
+        )?
+    }
+    let .Some(script_prop) = script_meta_property(meta, name.clone()) else {
+        return stage_resource_property_value(
+            mut store,
+            class_name,
+            name,
+            parsed,
+            line,
+        )?
+    }
+    let converted: Option<bloodot.core.Variant> = script_convert_property_value(
+        mut store,
+        script_prop.type_name.clone(),
+        parsed,
+    )
+    let .Some(value) = converted else {
+        fail fault_at_opt(
+            "resource.property_invalid",
+            "property '$name' has an invalid value for type '${script_prop.type_name}'",
+            line,
+            .Project,
+        )
+    }
+    StagedProperty {
+        name: name.clone(),
+        value,
+        is_script_override: true,
+    }
+}
+
 priv fn stage_resource_property_value(
     mut store: bloodot.core.ValueStore,
     class_name: str,
@@ -810,10 +917,18 @@ priv fn stage_resource_property_value(
     reject_audio_effect_property(class_name, name, line)?
     if name == "script" {
         match parsed {
-            .Null => return StagedProperty { name: name.clone(), value: bloodot.core.Variant.nil() },
+            .Null => return StagedProperty {
+                name: name.clone(),
+                value: bloodot.core.Variant.nil(),
+                is_script_override: false,
+            },
             .Object { id } => {
                 if store.object_class_name(id) == .Some("GDScript") {
-                    return StagedProperty { name: name.clone(), value: parsed.clone() }
+                    return StagedProperty {
+                        name: name.clone(),
+                        value: parsed.clone(),
+                        is_script_override: false,
+                    }
                 }
                 fail fault_at_opt(
                     "resource.script_unsupported",
@@ -840,7 +955,11 @@ priv fn stage_resource_property_value(
         }
     }
     match bloodot.scene.resource_check_value(mut store, class_name, name, parsed) {
-        .Ok { value } => StagedProperty { name: name.clone(), value },
+        .Ok { value } => StagedProperty {
+            name: name.clone(),
+            value,
+            is_script_override: false,
+        },
         .Unknown => fail fault_at_opt(
             "resource.property_unsupported",
             "property '$name' is not supported on resource class '$class_name'",
@@ -864,14 +983,36 @@ priv fn stage_resource_properties(
     variant_code: str,
 ) -> Vec<StagedProperty> fails { bloodot.core.Fault } {
     let staged: Vec<StagedProperty> = Vec.new()
+    let script_meta: Option<bloodot.scripting.ClassMeta> = .None
     for prop in properties {
         let parsed: bloodot.core.Variant = parse_property_value(mut store, prop, refs, variant_code)?
-        staged.push(stage_resource_property_value(
+        if prop.name == "script" {
+            let staged_script: StagedProperty = stage_resource_property_value(
+                mut store,
+                class_name.clone(),
+                prop.name.clone(),
+                parsed,
+                .Some(prop.line),
+            )?
+            script_meta = match staged_script.value.clone() {
+                .Object { id } => resource_script_meta_for_handle(
+                    store,
+                    id,
+                    class_name.clone(),
+                    .Some(prop.line),
+                )?,
+                _ => .None,
+            }
+            staged.push(staged_script)
+            continue
+        }
+        staged.push(stage_resource_script_property(
             mut store,
-            class_name,
-            prop.name,
+            class_name.clone(),
+            prop.name.clone(),
             parsed,
             .Some(prop.line),
+            script_meta.clone(),
         )?)
     }
     staged
@@ -883,10 +1024,12 @@ priv fn stage_binary_resource_properties(
     properties: Vec<bloodot.formats.BinaryProperty>,
 ) -> Vec<StagedProperty> fails { bloodot.core.Fault } {
     let staged: Vec<StagedProperty> = Vec.new()
+    let script_meta: Option<bloodot.scripting.ClassMeta> = .None
     for prop in properties {
         if prop.name == "script" {
-            match prop.value {
+            match prop.value.clone() {
                 .Null => {
+                    script_meta = .None
                     continue
                 },
                 .Object { id } => {
@@ -898,6 +1041,21 @@ priv fn stage_binary_resource_properties(
                             .Unsupported,
                         )
                     }
+                    let staged_script: StagedProperty = stage_resource_property_value(
+                        mut store,
+                        class_name.clone(),
+                        prop.name.clone(),
+                        prop.value.clone(),
+                        .None,
+                    )?
+                    script_meta = resource_script_meta_for_handle(
+                        store,
+                        id,
+                        class_name.clone(),
+                        .None,
+                    )?
+                    staged.push(staged_script)
+                    continue
                 },
                 .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
                     | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
@@ -916,12 +1074,13 @@ priv fn stage_binary_resource_properties(
                     ),
             }
         }
-        staged.push(stage_resource_property_value(
+        staged.push(stage_resource_script_property(
             mut store,
-            class_name,
-            prop.name,
-            prop.value,
+            class_name.clone(),
+            prop.name.clone(),
+            prop.value.clone(),
             .None,
+            script_meta.clone(),
         )?)
     }
     staged
@@ -2304,6 +2463,7 @@ priv fn load_binary_resource_document(
                             main_script_props.push(StagedProperty {
                                 name: prop.name.clone(),
                                 value: prop.value,
+                                is_script_override: false,
                             })
                         } else {
                             fail bloodot.core.Fault.new(
@@ -3363,12 +3523,28 @@ priv fn apply_entry_properties(
 ) {
     let handle: u64 = entry.handle
     let count: u64 = entry.properties.len()
+    let overrides: Vec<bloodot.core.Variant> = Vec.new()
     let j: u64 = 0u64
     while j < count {
         let name: str = entry.properties[j].name.clone()
         let value: bloodot.core.Variant = entry.properties[j].value.clone()
+        if entry.properties[j].is_script_override {
+            let pair_items: Vec<bloodot.core.Variant> = Vec.new()
+            pair_items.push(bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.from_str(name.clone()),
+            ))
+            pair_items.push(value.clone())
+            overrides.push(store.array_new(move pair_items))
+        }
         let _ = bloodot.scene.resource_apply_value(mut store, handle, name, value)
         j += 1u64
+    }
+    if overrides.len() > 0u64 {
+        let _ = store.object_set_property(
+            handle,
+            "_script_overrides",
+            store.array_new(move overrides),
+        )
     }
 }
 
