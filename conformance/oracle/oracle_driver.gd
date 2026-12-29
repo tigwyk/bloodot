@@ -2706,6 +2706,21 @@ func _node_call(node, method: String, args: Array):
 		if args.size() != 0:
 			return {"error": _err("scenario.argument_invalid", "Node.get_tree takes no arguments")}
 		return {"value": node.get_tree()}
+	if method == "get_viewport":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_viewport takes no arguments")}
+		return {"value": node.get_viewport()}
+	if method in ["is_processing_input", "is_processing_shortcut_input",
+			"is_processing_unhandled_input", "is_processing_unhandled_key_input"]:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node." + method + " takes no arguments")}
+		return {"value": node.call(method)}
+	if method in ["set_process_input", "set_process_shortcut_input",
+			"set_process_unhandled_input", "set_process_unhandled_key_input"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "Node." + method + " requires one bool argument")}
+		node.call(method, bool(args[0]))
+		return {"value": null}
 	if method == "is_inside_tree":
 		if args.size() != 0:
 			return {"error": _err("scenario.argument_invalid", "Node.is_inside_tree takes no arguments")}
