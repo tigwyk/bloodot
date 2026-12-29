@@ -1,0 +1,13 @@
+# 17: Upstream GDScript corpus triage and script fixture conformance
+
+**What to build:** The pinned upstream GDScript parser, analyzer, warning, and runtime test corpus is triaged and adapted into runnable scenario fixtures, with a checked-in manifest recording included cases and every intentional exclusion with its reason and owning later stage. Fixtures use the public script APIs through the existing scenario/trace/golden seam, with in-process oracle capture, oracle-derived offline goldens, MIT attribution, and provenance. A broad project-integration fixture suite also covers attachment, overrides, `@onready`/`%`, stored connections, lifecycle/process/input, signals/await, autoloads, global classes, script-created nodes, preload/load, script-driven captures/audio, and nonfatal runtime errors.
+
+**Blocked by:** 12 (Script input callbacks and input integration), 13 (Script-facing native surface and scene APIs), 15 (Autoload singletons), 16 (Diagnostics, warnings, runtime errors, and deterministic limits)
+
+**Status:** ready-for-agent
+
+- [ ] A checked-in triage manifest lists every considered upstream GDScript test case as included, adapted, or excluded with reason/owning stage; excluded cases are never silently dropped, and fixtures remain standard Godot projects runnable in upstream Godot without Godot C++ test hooks or a tests-enabled oracle build.
+- [ ] Parser, analyzer, warning, and runtime-error fixtures run through scenario actions on both Bloodot and the pinned Godot oracle, with oracle Logger/OS.add_logger capturing script output/errors in-process and oracle-derived goldens checked in and compared offline without Godot or a display server.
+- [ ] Project-integration scenarios cover script attachment/replacement/clear, scene property overrides, `@onready`/`%UniqueName`, stored connections, lifecycle/process/input callbacks, signals/await, autoloads, global classes, script-created nodes, preload/load, script-driven presentation/audio captures, and nonfatal runtime errors with oracle parity.
+- [ ] The provenance manifest records origin (`original`/`derived`), upstream commit/version, generator, license (MIT attribution for Godot-derived material), and digest for every derived fixture, class cache, golden, and script resource; checks fail on stale digests, missing fields, or unlabeled runtime-only goldens.
+- [ ] Normal `blood test` stays offline and display-free; explicit oracle regeneration/verification reports clear unavailable-oracle diagnostics; existing Stage 1/2 goldens and all earlier Stage 3 scenarios remain valid, deterministic, and leave project trees unchanged.
