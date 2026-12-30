@@ -1165,9 +1165,9 @@ Value conventions:
   motion, and accumulates until at least `0.1` seconds have elapsed (capped at `3` seconds);
   oracle-compared goldens therefore avoid wall-clock velocity assertions and deterministic
   velocity behavior is covered by offline tests. `inject_input` payloads use `kind` `"key"`
-  (`pressed`, optional `keycode`/`physical_keycode`/`key_label`/`location`/`device`/`echo` and
-  modifier booleans `shift`/`ctrl`/`alt`/`meta`; at least one non-zero key identifier is
-  required), `"mouse_button"` (`pressed`, `button` `1..9`, `x`, `y`, optional
+  (`pressed`, optional `keycode`/`physical_keycode`/`key_label`/`location`/`device`/`echo`/
+  `unicode` and modifier booleans `shift`/`ctrl`/`alt`/`meta`; at least one non-zero key
+  identifier is required), `"mouse_button"` (`pressed`, `button` `1..9`, `x`, `y`, optional
   `double_click`/`device`/modifiers), `"mouse_motion"` (`x`, `y`, optional
   `relative_x`/`relative_y`/`device`/modifiers), or `"focus"` (`focused`). Missing or
   wrong-typed fields report `scenario.malformed`; unknown kinds or out-of-range/invalid values
@@ -1179,6 +1179,30 @@ Value conventions:
   (`0` VISIBLE, `1` HIDDEN, `2` CAPTURED, `3` CONFINED, `4` CONFINED_HIDDEN; `5` MAX is rejected
   as a value); the pinned `ui` package exposes only cursor shapes and no hide/confine API, so a
   live windowed run records the requested mode in `InputState` without changing the OS cursor.
+- Stage 4 UI input, focus, and hover: injected mouse and keyboard events run through Godot's
+  `_input` → GUI → shortcut/unhandled order without duplicate delivery; mouse motion updates
+  hover hierarchies and emits `mouse_entered`/`mouse_exited` plus enter/exit notifications,
+  left click focuses the first hovered focusable Control and bubbles `gui_input` through
+  Control ancestors with local event positions, and `accept_event()` stops further bubbling,
+  `_input`, and unhandled phases. Control exposes `focus_mode`, `mouse_filter`,
+  `focus_neighbor_left/top/right/bottom`, `focus_next/previous`, and
+  `accept_event`/`has_focus`/`grab_focus`/`release_focus`/`find_next_valid_focus`/
+  `find_prev_valid_focus`/focus-mode/mouse-filter/focus-path methods; Tab/Shift+Tab traversal
+  and directional arrows follow visible focusable controls, explicit paths, wrap-around, and
+  release focus when a focused Control is hidden or disabled. `BaseButton` supports hover,
+  press/release, keyboard `ui_accept`, `action_mode` press/release, toggle mode, disabled
+  buttons, `_pressed`/`_toggled` callbacks, and `pressed`/`toggled`/`button_down`/`button_up`
+  signals; `LineEdit` supports focus editing, click caret placement, unicode insertion
+  (respecting `max_length` and `text_change_rejected`), backspace/delete, caret movement,
+  submit/cancel, `text_changed`/`text_submitted`/`editing_toggled` signals, and
+  `edit`/`unedit`/`is_editing`. Viewport exposes `gui_get_focus_owner`,
+  `gui_get_hovered_control`, and `gui_release_focus`; scenarios can snapshot focus and hover
+  through the additive `ui_state` trace event. The oracle-derived `ui-input` golden covers
+  hover, focus, press/release, toggles, disabled/hidden controls, `accept_event`, text editing,
+  focus traversal, and hidden-control cleanup; the Bloodot-only `ui-input-diagnostics` golden
+  covers invalid property/method values and unsupported Control/BaseButton/LineEdit features.
+  Drag-and-drop, context menus, IME/virtual keyboards, selection/clipboard operations, button
+  groups, and joystick/touch focus navigation remain unsupported and report stable diagnostics.
 - Supported node properties: `name` (read returns `StringName`; writes require a non-empty
   `String` and rename the node and update paths), `unique_name_in_owner`, `scene_file_path`,
   `owner` (read returns the owner node or null), `process_mode` (0 inherit, 1 pausable, 2 when
@@ -1999,25 +2023,42 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
 - Stage 4 3D rendering slice: supports `Node3D`, `VisualInstance3D`,
   `GeometryInstance3D`, `MeshInstance3D`, `Camera3D`, `Mesh`, `PrimitiveMesh`, `BoxMesh`,
   `SphereMesh`, `PlaneMesh`, `QuadMesh`, `CapsuleMesh`, `CylinderMesh`, `ArrayMesh`,
-  `BaseMaterial3D`, and `StandardMaterial3D` with transform composition/quaternion/basis
-  decomposition, Camera3D perspective/orthogonal projection and ray queries, primitive mesh
-  generation, `ArrayMesh.add_surface_from_arrays` (triangles only), material property
-  reflection, binary `.res`/`.scn` loading of these classes, and deterministic scenario property,
-  method, and resource lifecycles. `fixtures/stage4-scene3d` covers the slice; the
-  oracle-derived structural scenario `stage4-scene3d` matches the pinned oracle trace, while
+  `BaseMaterial3D`, `StandardMaterial3D`, `Light3D`, `DirectionalLight3D`, `OmniLight3D`,
+  `SpotLight3D`, `WorldEnvironment`, `Environment`, `Sky`, and `ProceduralSkyMaterial` with
+  transform composition/quaternion/basis decomposition, Camera3D perspective/orthogonal
+  projection and ray queries, primitive mesh generation, `ArrayMesh.add_surface_from_arrays`
+  (triangles only), material/light/environment property and method reflection, binary
+  `.res`/`.scn` loading of these classes, and deterministic scenario property, method, and
+  resource lifecycles. `fixtures/stage4-scene3d` covers the unlit slice; the oracle-derived
+  structural scenario `stage4-scene3d` matches the pinned oracle trace, while
   `stage4-scene3d-runtime`, `stage4-scene3d-binary`, and `stage4-scene3d-diagnostics` are
   explicitly Bloodot-only (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel
-  parity claim. The reference renderer is an unlit deterministic model: albedo multiplied by a
-  bilinear, repeating RGBA8 texture; clockwise front-face culling and `cull_mode`; depth buffer
-  with `no_depth_test`; transparent (`transparency` 1 alpha blend, 2 alpha scissor) far-to-near
-  ordering and `render_priority`; no gamma conversion, tone mapping, lighting, shadows, or
-  environment. Deterministic limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16
-  subdivisions, 128 radial segments, 64 rings, 4,096 instances, and 250,000 triangles; violations
-  report `render3d.mesh_limit_exceeded`, `render3d.property_invalid`,
-  `render3d.resource_invalid`, `render3d.mesh_invalid`, `render3d.mesh_unsupported`,
-  `render3d.material_unsupported`, or `render3d.unsupported`. Frustum projection,
-  `ShaderMaterial`, ArrayMesh text `.tres` authoring, lighting, shadows, and environments remain
-  explicit unsupported diagnostics or later-stage work.
+  parity claim. `fixtures/stage4-lighting3d` and its oracle-derived structural scenario
+  `stage4-lighting3d` match the pinned oracle trace; `stage4-lighting3d-runtime`,
+  `stage4-lighting3d-diagnostics`, and `stage4-lighting3d-limits` are explicitly Bloodot-only
+  (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel parity claim. The
+  reference renderer preserves the exact unlit path for legacy materials, and adds a
+  deterministic approximation for lit materials: `shading_mode = 1` Lambert diffuse plus
+  Blinn-Phong specular from metallic/roughness, ambient from Environment sources, additive
+  emission with optional textures, and roughness/metallic/emission texture red-channel
+  modulation. Directional, omni, and spot lights use color, energy, cull masks, range
+  attenuation, spot cones, and optional 64×64 deterministic shadow maps (directional
+  orthographic auto-bounds, omni 6-face cube, spot perspective; bias `0.003`; shadow opacity
+  multiplier). Environment supports background clear/color/procedural sky gradients, ambient
+  sources, exponential/depth fog, and linear/Reinhard/filmic/ACES tone mapping with exposure and
+  white point; unsupported material features (`normal_enabled`, rim, clearcoat, anisotropy, AO,
+  heightmap, backlight, refraction, detail, billboard, BlendMode/DiffuseMode/SpecularMode
+  overrides, emission operators, transparency 3/4, shading_mode 2) and advanced environment
+  modes (background 3/4/5, AgX tonemap, glow/SSR/SSAO/SSIL/SDFGI/volumetric fog/adjustments)
+  report stable `render3d.material_unsupported`/`render3d.unsupported` diagnostics. Deterministic
+  limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16 subdivisions, 128 radial segments,
+  64 rings, 4,096 instances, 250,000 triangles, 8 visible lights, 4 shadowed lights, and 4,096
+  shadow-casting triangles; violations report `render3d.mesh_limit_exceeded`,
+  `render3d.limit_exceeded`, `render3d.property_invalid`, `render3d.resource_invalid`,
+  `render3d.mesh_invalid`, `render3d.mesh_unsupported`, `render3d.material_unsupported`, or
+  `render3d.unsupported`. Frustum projection, `ShaderMaterial`, ArrayMesh text `.tres`
+  authoring, sky shaders, and advanced renderer features remain explicit unsupported
+  diagnostics or later-stage work.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
   `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
   `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
