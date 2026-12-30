@@ -261,16 +261,18 @@ repair of corrupted metadata and Stage 4 import cache entries; isolated cache co
 Stage 4 unsupported/invalid/limit diagnostics and exit status probes; and a
 fixture/conformance tree immutability check. It requires no Godot binary, display server,
 audio device, or network access.
-Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 at tested commit `28150becd9`:
+Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 at tested commit `51e7dd87f4`:
 `./scripts/tier-one.sh` exited 0 with `tier-one: ok (Darwin arm64)`, covering `blood check`,
 `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`, release builds,
 generated ClassDB/extension-API/surface/provenance freshness, pure-package capability/FFI
 boundaries, `--verify-release` against all 250 registered cases, repeated Stage 4
 trace/capture determinism and fixture immutability, shared-cache/import-cache concurrency and
-corruption recovery, isolated caches, and CLI/diagnostic exit-status probes. Explicit pinned
-oracle checks on macOS arm64 also passed for `walking-skeleton` and `physics-queries`
-(`--oracle ... --verify`), and regeneration of the runtime-only
-`stage4-physics-query-surface` golden was deterministic. Linux x64 was **not executed** in
+corruption recovery, isolated caches, and CLI/diagnostic exit-status probes. Full pinned
+oracle verification (`--oracle /tmp/godot-pinned/bin/godot.macos.template_debug.arm64 --verify`
+with no case filter) passed on macOS arm64 across all 250 registered cases: 155 oracle-derived
+cases matched oracle `4.9.dev.custom_build.b729a56c8` and 95 Bloodot-only cases matched their
+runtime goldens. Regeneration of the runtime-only `stage4-physics-query-surface` golden was
+deterministic. Linux x64 was **not executed** in
 this environment and remains **unverified**; the same offline script is documented for Linux
 x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not bundled in the
 macOS development environment). Release binaries link only the platform C runtime (macOS
