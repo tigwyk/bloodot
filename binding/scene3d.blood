@@ -1,0 +1,1822 @@
+namespace bloodot.binding
+
+priv fn scene3d_fault(code: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, .Project)
+}
+
+priv fn scene3d_argument_fault(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("scenario.argument_invalid", message, .Cli)
+}
+
+fn scene3d_vec3_variant(value: bloodot.core.Vector3) -> bloodot.core.Variant {
+    bloodot.core.Variant.Vector3 { value: value }
+}
+
+fn scene3d_vec2_variant(value: bloodot.core.Vector2) -> bloodot.core.Variant {
+    bloodot.core.Variant.Vector2 { value: value }
+}
+
+fn scene3d_rotation_degrees(rotation: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(
+        bloodot.core.rad_to_deg(rotation.x).to_f32().to_f64(),
+        bloodot.core.rad_to_deg(rotation.y).to_f32().to_f64(),
+        bloodot.core.rad_to_deg(rotation.z).to_f32().to_f64(),
+    )
+}
+
+fn scene3d_object_or_nil(
+    store: view bloodot.core.ValueStore,
+    id_opt: Option<u64>,
+) -> bloodot.core.Variant {
+    match id_opt {
+        .Some(id) => if store.object_is_valid(id) {
+            bloodot.core.Variant.from_object(id)
+        } else {
+            bloodot.core.Variant.nil()
+        },
+        .None => bloodot.core.Variant.nil(),
+    }
+}
+
+fn scene3d_mask_pow2(bit_index: i64) -> i64 {
+    let out: i64 = 1i64
+    let i: i64 = 0i64
+    while i < bit_index {
+        out = out * 2i64
+        i += 1i64
+    }
+    out
+}
+
+fn scene3d_mask_has_bit(mask: i64, bit_index: i64) -> bool {
+    if bit_index < 0i64 || bit_index > 30i64 {
+        return false
+    }
+    let bit: i64 = scene3d_mask_pow2(bit_index)
+    ((mask / bit) % 2i64) != 0i64
+}
+
+fn scene3d_mask_set_bit(mask: i64, bit_index: i64, enabled: bool) -> i64 {
+    if bit_index < 0i64 || bit_index > 30i64 {
+        return mask
+    }
+    let bit: i64 = scene3d_mask_pow2(bit_index)
+    let period: i64 = bit * 2i64
+    let high: i64 = (mask / period) * period
+    let low: i64 = mask % bit
+    if enabled {
+        high + bit + low
+    } else {
+        high + low
+    }
+}
+
+fn scene3d_masks_overlap(a: i64, b: i64) -> bool {
+    let rem_a: i64 = if a < 0i64 { 0i64 } else { a }
+    let rem_b: i64 = if b < 0i64 { 0i64 } else { b }
+    let depth: i64 = 0i64
+    while depth < 40i64 {
+        if (rem_a % 2i64) != 0i64 && (rem_b % 2i64) != 0i64 {
+            return true
+        }
+        if rem_a == 0i64 || rem_b == 0i64 {
+            return false
+        }
+        rem_a = rem_a / 2i64
+        rem_b = rem_b / 2i64
+        depth += 1i64
+    }
+    false
+}
+
+// --- Scene tree traversal and transforms (view state) ---
+
+pub fn scene3d_global_transform(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> bloodot.core.Transform3D {
+    let result: bloodot.core.Transform3D = bloodot.scene.node3d_local_transform(node)
+    let mut_result: bloodot.core.Transform3D = result
+    if node.top_level {
+        return mut_result
+    }
+    let mut_parent: Option<u64> = node_parent_id_anywhere(state, node.id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match mut_parent {
+            .Some(pid) => {
+                let next_parent: Option<u64> = node_parent_id_anywhere(state, pid)
+                match find_node_anywhere(state, pid) {
+                    .Some(ancestor) => if bloodot.core.surface_class_inherits(
+                        ancestor.class,
+                        "Node3D",
+                    ) {
+                        mut_result = bloodot.core.Transform3D.multiply(
+                            bloodot.scene.node3d_local_transform(ancestor),
+                            mut_result,
+                        )
+                        if ancestor.top_level {
+                            return mut_result
+                        }
+                    } else {
+                        return mut_result
+                    },
+                    .None => return mut_result,
+                }
+                mut_parent = next_parent
+            },
+            .None => return mut_result,
+        }
+        depth += 1u64
+    }
+    mut_result
+}
+
+pub fn scene3d_parent_global(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> Option<bloodot.core.Transform3D> {
+    if node.top_level {
+        return .None
+    }
+    let mut_parent: Option<u64> = node_parent_id_anywhere(state, node.id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match mut_parent {
+            .Some(pid) => {
+                let next_parent: Option<u64> = node_parent_id_anywhere(state, pid)
+                match find_node_anywhere(state, pid) {
+                    .Some(ancestor) => if bloodot.core.surface_class_inherits(
+                        ancestor.class,
+                        "Node3D",
+                    ) {
+                        return .Some(scene3d_global_transform(state, ancestor))
+                    },
+                    .None => (),
+                }
+                mut_parent = next_parent
+            },
+            .None => return .None,
+        }
+        depth += 1u64
+    }
+    .None
+}
+
+fn scene3d_excluded_by_nested_viewport(
+    state: view NativeState,
+    node_id: u64,
+    stop_id: u64,
+) -> bool {
+    let mut_parent: Option<u64> = state.tree.parent_id_by_id(node_id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match mut_parent {
+            .Some(pid) => {
+                if pid == stop_id {
+                    return false
+                }
+                match state.tree.find_node_by_id(pid) {
+                    .Some(parent) => if bloodot.core.surface_class_inherits(
+                        parent.class,
+                        "SubViewport",
+                    ) {
+                        return true
+                    },
+                    .None => return false,
+                }
+                mut_parent = state.tree.parent_id_by_id(pid)
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+pub fn scene3d_viewport_node_ids(
+    state: view NativeState,
+    viewport_id: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if !state.loaded {
+        return out
+    }
+    if viewport_id == 0u64 {
+        let ids: Vec<u64> = state.tree.node_ids_preorder()
+        let root_id: u64 = state.tree.root_id()
+        let i: u64 = 0u64
+        while i < ids.len() {
+            let id: u64 = ids[i]
+            if !scene3d_excluded_by_nested_viewport(state, id, root_id) {
+                out.push(id)
+            }
+            i += 1u64
+        }
+    } else {
+        let ids: Vec<u64> = state.tree.subtree_node_ids_preorder(viewport_id)
+        let i: u64 = 0u64
+        while i < ids.len() {
+            let id: u64 = ids[i]
+            if !scene3d_excluded_by_nested_viewport(state, id, viewport_id) {
+                out.push(id)
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn scene3d_node_in_tree(state: view NativeState, node_id: u64) -> bool {
+    state.loaded && state.tree.find_node_by_id(node_id) is .Some(_)
+}
+
+pub fn scene3d_node_viewport_id(state: view NativeState, node_id: u64) -> u64 {
+    if !state.loaded || state.tree.find_node_by_id(node_id) is .None {
+        return 0u64
+    }
+    let mut_parent: Option<u64> = state.tree.parent_id_by_id(node_id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match mut_parent {
+            .Some(pid) => {
+                match state.tree.find_node_by_id(pid) {
+                    .Some(parent) => if bloodot.core.surface_class_inherits(
+                        parent.class,
+                        "SubViewport",
+                    ) {
+                        return pid
+                    },
+                    .None => return 0u64,
+                }
+                mut_parent = state.tree.parent_id_by_id(pid)
+            },
+            .None => return 0u64,
+        }
+        depth += 1u64
+    }
+    0u64
+}
+
+fn scene3d_viewport_dims(
+    state: view NativeState,
+    viewport_id: u64,
+) -> (u32, u32) {
+    if viewport_id != 0u64 {
+        match state.tree.find_node_by_id(viewport_id) {
+            .Some(node) => return viewport_dimensions(node),
+            .None => (),
+        }
+    }
+    (state.viewport.width, state.viewport.height)
+}
+
+pub fn scene3d_current_camera_for_viewport(
+    state: view NativeState,
+    viewport_id: u64,
+) -> Option<u64> {
+    let ids: Vec<u64> = scene3d_viewport_node_ids(state, viewport_id)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: u64 = ids[i]
+        match state.tree.find_node_by_id(id) {
+            .Some(node) => if bloodot.core.surface_class_inherits(node.class, "Camera3D")
+                && node.camera3d_current
+            {
+                return .Some(id)
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn scene3d_camera_is_current(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> bool {
+    let _ = state
+    node.camera3d_current
+}
+
+fn scene3d_visible_in_tree(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> bool {
+    if !node.visible {
+        return false
+    }
+    let mut_parent: Option<u64> = node_parent_id_anywhere(state, node.id)
+    let depth: u64 = 0u64
+    while depth < 256u64 {
+        match mut_parent {
+            .Some(pid) => {
+                match find_node_anywhere(state, pid) {
+                    .Some(parent) => if bloodot.core.surface_class_inherits(
+                        parent.class,
+                        "Node3D",
+                    ) && !parent.visible {
+                        return false
+                    },
+                    .None => (),
+                }
+                mut_parent = node_parent_id_anywhere(state, pid)
+            },
+            .None => return true,
+        }
+        depth += 1u64
+    }
+    true
+}
+
+// --- Node3D / Camera3D / MeshInstance3D property reflection ---
+
+pub fn scene3d_node_property(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+) -> Option<bloodot.core.Variant> {
+    if !bloodot.core.surface_class_inherits(node.class, "Node3D") {
+        return .None
+    }
+    if property == "transform" {
+        return .Some(bloodot.core.Variant.from_transform3d(
+            bloodot.scene.node3d_local_transform(node),
+        ))
+    }
+    if property == "position" {
+        return .Some(scene3d_vec3_variant(node.n3d_position))
+    }
+    if property == "rotation" {
+        return .Some(scene3d_vec3_variant(node.n3d_rotation))
+    }
+    if property == "rotation_degrees" {
+        return .Some(scene3d_vec3_variant(scene3d_rotation_degrees(node.n3d_rotation)))
+    }
+    if property == "quaternion" {
+        return .Some(bloodot.core.Variant.from_quaternion(
+            bloodot.scene.node3d_quaternion(node),
+        ))
+    }
+    if property == "basis" {
+        return .Some(bloodot.core.Variant.from_basis(
+            bloodot.scene.node3d_local_transform(node).basis,
+        ))
+    }
+    if property == "scale" {
+        return .Some(scene3d_vec3_variant(node.n3d_scale))
+    }
+    if property == "rotation_order" {
+        return .Some(bloodot.core.Variant.from_int(node.n3d_rotation_order))
+    }
+    if property == "top_level" {
+        return .Some(bloodot.core.Variant.from_bool(node.top_level))
+    }
+    if property == "visible" {
+        return .Some(bloodot.core.Variant.from_bool(node.visible))
+    }
+    if property == "global_transform" {
+        return .Some(bloodot.core.Variant.from_transform3d(
+            scene3d_global_transform(state, node),
+        ))
+    }
+    if property == "global_position" {
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        return .Some(scene3d_vec3_variant(global.origin))
+    }
+    if property == "global_basis" {
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        return .Some(bloodot.core.Variant.from_basis(global.basis))
+    }
+    if property == "global_rotation" {
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        let rotation: bloodot.core.Vector3 = bloodot.core.Basis.get_euler(
+            bloodot.core.Basis.orthonormalized(global.basis),
+            node.n3d_rotation_order,
+        )
+        return .Some(scene3d_vec3_variant(bloodot.scene.scene3d_quantize_vector3(rotation)))
+    }
+    if property == "global_rotation_degrees" {
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        let rotation: bloodot.core.Vector3 = bloodot.core.Basis.get_euler(
+            bloodot.core.Basis.orthonormalized(global.basis),
+            node.n3d_rotation_order,
+        )
+        return .Some(scene3d_vec3_variant(scene3d_rotation_degrees(rotation)))
+    }
+    if bloodot.core.surface_class_inherits(node.class, "Camera3D") {
+        if property == "fov" {
+            return .Some(bloodot.core.Variant.from_float(node.camera3d_fov))
+        }
+        if property == "near" {
+            return .Some(bloodot.core.Variant.from_float(node.camera3d_near))
+        }
+        if property == "far" {
+            return .Some(bloodot.core.Variant.from_float(node.camera3d_far))
+        }
+        if property == "size" {
+            return .Some(bloodot.core.Variant.from_float(node.camera3d_size))
+        }
+        if property == "projection" {
+            return .Some(bloodot.core.Variant.from_int(node.camera3d_projection))
+        }
+        if property == "keep_aspect" {
+            return .Some(bloodot.core.Variant.from_int(node.camera3d_keep_aspect))
+        }
+        if property == "current" {
+            return .Some(bloodot.core.Variant.from_bool(
+                scene3d_camera_is_current(state, node),
+            ))
+        }
+        if property == "cull_mask" {
+            return .Some(bloodot.core.Variant.from_int(node.camera3d_cull_mask))
+        }
+        if property == "h_offset" {
+            return .Some(bloodot.core.Variant.from_float(node.camera3d_h_offset))
+        }
+        if property == "v_offset" {
+            return .Some(bloodot.core.Variant.from_float(node.camera3d_v_offset))
+        }
+        if property == "frustum_offset" {
+            return .Some(scene3d_vec2_variant(node.camera3d_frustum_offset))
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "VisualInstance3D")
+        && property == "layers"
+    {
+        return .Some(bloodot.core.Variant.from_int(node.mesh_layers))
+    }
+    if bloodot.core.surface_class_inherits(node.class, "GeometryInstance3D")
+        && property == "material_override"
+    {
+        return .Some(scene3d_object_or_nil(state.store, node.material_override))
+    }
+    if bloodot.core.surface_class_inherits(node.class, "MeshInstance3D")
+        && property == "mesh"
+    {
+        return .Some(scene3d_object_or_nil(state.store, node.mesh_instance_mesh))
+    }
+    .None
+}
+
+pub fn scene3d_apply_node_property(
+    mut state: NativeState,
+    node: bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if !bloodot.core.surface_class_inherits(node.class, "Node3D") {
+        return .None
+    }
+    let checked: Option<bloodot.core.Variant> = bloodot.scene.scene3d_validate_node_property(
+        state.store,
+        node.class,
+        property,
+        value,
+    )?
+    let .Some(normalized) = checked else {
+        return .None
+    }
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    let old_mesh: Option<u64> = node.mesh_instance_mesh
+    let old_material: Option<u64> = node.material_override
+    if bloodot.core.surface_class_inherits(node.class, "Camera3D")
+        && property == "current"
+    {
+        let want: bool = match normalized {
+            .Bool { value: flag } => flag,
+            _ => false,
+        }
+        updated.camera3d_current = want
+    } else if property == "global_transform"
+        || property == "global_position"
+        || property == "global_basis"
+        || property == "global_rotation"
+        || property == "global_rotation_degrees"
+    {
+        let parent_global: Option<bloodot.core.Transform3D> = scene3d_parent_global(
+            state,
+            node,
+        )
+        if property == "global_transform" {
+            let .Transform3D { value: transform } = normalized else {
+                return .None
+            }
+            bloodot.scene.node3d_set_global_transform(mut updated, parent_global, transform)
+        } else if property == "global_position" {
+            let .Vector3 { value: vec } = normalized else {
+                return .None
+            }
+            bloodot.scene.node3d_set_global_position(mut updated, parent_global, vec)
+        } else if property == "global_basis" {
+            let .Basis { value: basis } = normalized else {
+                return .None
+            }
+            bloodot.scene.node3d_set_global_basis(mut updated, parent_global, basis)
+        } else if property == "global_rotation" {
+            let .Vector3 { value: vec } = normalized else {
+                return .None
+            }
+            bloodot.scene.node3d_set_global_rotation(mut updated, parent_global, vec)
+        } else {
+            let .Vector3 { value: degrees } = normalized else {
+                return .None
+            }
+            let radians: bloodot.core.Vector3 = bloodot.scene.scene3d_quantize_vector3(
+                bloodot.core.Vector3.new(
+                    bloodot.core.deg_to_rad(degrees.x),
+                    bloodot.core.deg_to_rad(degrees.y),
+                    bloodot.core.deg_to_rad(degrees.z),
+                ),
+            )
+            bloodot.scene.node3d_set_global_rotation(mut updated, parent_global, radians)
+        }
+    } else {
+        updated.apply_property(property, normalized)
+    }
+    if bloodot.core.surface_class_inherits(node.class, "Camera3D") {
+        if property == "near" || property == "far" {
+            if updated.camera3d_far <= updated.camera3d_near {
+                fail scene3d_fault(
+                    "render3d.property_invalid",
+                    "Camera3D.far must be greater than near",
+                )
+            }
+        }
+    }
+    if property == "mesh" || property == "material_override" {
+        match normalized {
+            .Object { .. } => state.store.retain_value_objects(normalized),
+            _ => (),
+        }
+    }
+    let _ = install_node_update(mut state, updated)
+    if property == "mesh" {
+        let new_id: Option<u64> = match normalized {
+            .Object { id } => .Some(id),
+            _ => .None,
+        }
+        match old_mesh {
+            .Some(old_id) => if new_id != .Some(old_id) && state.store.object_is_valid(old_id) {
+                state.store.release_value_objects(bloodot.core.Variant.from_object(old_id))
+            },
+            .None => (),
+        }
+    } else if property == "material_override" {
+        let new_id: Option<u64> = match normalized {
+            .Object { id } => .Some(id),
+            _ => .None,
+        }
+        match old_material {
+            .Some(old_id) => if new_id != .Some(old_id) && state.store.object_is_valid(old_id) {
+                state.store.release_value_objects(bloodot.core.Variant.from_object(old_id))
+            },
+            .None => (),
+        }
+    } else if bloodot.core.surface_class_inherits(node.class, "Camera3D")
+        && property == "current"
+    {
+        let want: bool = match normalized {
+            .Bool { value: flag } => flag,
+            _ => false,
+        }
+        if want && scene3d_node_in_tree(state, node.id) {
+            let viewport_id: u64 = scene3d_node_viewport_id(state, node.id)
+            let ids: Vec<u64> = scene3d_viewport_node_ids(state, viewport_id)
+            let i: u64 = 0u64
+            while i < ids.len() {
+                let other_id: u64 = ids[i]
+                if other_id != node.id {
+                    match state.tree.find_node_by_id(other_id) {
+                        .Some(other) => if bloodot.core.surface_class_inherits(
+                            other.class,
+                            "Camera3D",
+                        ) && other.camera3d_current {
+                            let cleared: bloodot.scene.Node = bloodot.scene.Node.duplicate(other)
+                            cleared.camera3d_current = false
+                            let _ = install_node_update(mut state, cleared)
+                        },
+                        .None => (),
+                    }
+                }
+                i += 1u64
+            }
+        }
+    }
+    let fresh: bloodot.core.Variant = read_fresh_node_property(mut state, node.id, property)?
+    return .Some(fresh)
+}
+
+// --- Node3D / Camera3D / MeshInstance3D methods ---
+
+fn scene3d_require_arg_count(
+    args: Vec<bloodot.core.Variant>,
+    count: u64,
+    what: str,
+) fails { bloodot.core.Fault } {
+    if args.len() != count {
+        fail scene3d_argument_fault("$what requires $count argument(s)")
+    }
+}
+
+fn scene3d_vector2_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Vector2 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .Vector2 { value: vec } => vec,
+        _ => fail scene3d_argument_fault("$what argument ${index} must be a Vector2"),
+    }
+}
+
+fn scene3d_vector3_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Vector3 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .Vector3 { value: vec } => vec,
+        _ => fail scene3d_argument_fault("$what argument ${index} must be a Vector3"),
+    }
+}
+
+fn scene3d_bool_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bool fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .Bool { value: flag } => flag,
+        _ => fail scene3d_argument_fault("$what argument ${index} must be a bool"),
+    }
+}
+
+fn scene3d_node_property_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let get_property: str = if method == "get_transform" {
+        "transform"
+    } else if method == "get_position" {
+        "position"
+    } else if method == "get_rotation" {
+        "rotation"
+    } else if method == "get_rotation_degrees" {
+        "rotation_degrees"
+    } else if method == "get_rotation_order" {
+        "rotation_order"
+    } else if method == "get_quaternion" {
+        "quaternion"
+    } else if method == "get_basis" {
+        "basis"
+    } else if method == "get_scale" {
+        "scale"
+    } else if method == "get_global_transform" {
+        "global_transform"
+    } else if method == "get_global_position" {
+        "global_position"
+    } else if method == "get_global_basis" {
+        "global_basis"
+    } else if method == "get_global_rotation" {
+        "global_rotation"
+    } else if method == "get_global_rotation_degrees" {
+        "global_rotation_degrees"
+    } else if method == "is_set_as_top_level" {
+        "top_level"
+    } else {
+        ""
+    }
+    if get_property.len() > 0u64 {
+        ensure_no_args(args, "${node.class}.${method}")?
+        return .Some(read_fresh_node_property(mut state, node.id, get_property)?)
+    }
+    let set_property: str = if method == "set_transform" {
+        "transform"
+    } else if method == "set_position" {
+        "position"
+    } else if method == "set_rotation" {
+        "rotation"
+    } else if method == "set_rotation_degrees" {
+        "rotation_degrees"
+    } else if method == "set_rotation_order" {
+        "rotation_order"
+    } else if method == "set_quaternion" {
+        "quaternion"
+    } else if method == "set_basis" {
+        "basis"
+    } else if method == "set_scale" {
+        "scale"
+    } else if method == "set_global_transform" {
+        "global_transform"
+    } else if method == "set_global_position" {
+        "global_position"
+    } else if method == "set_global_basis" {
+        "global_basis"
+    } else if method == "set_global_rotation" {
+        "global_rotation"
+    } else if method == "set_global_rotation_degrees" {
+        "global_rotation_degrees"
+    } else if method == "set_as_top_level" {
+        "top_level"
+    } else {
+        ""
+    }
+    if set_property.len() > 0u64 {
+        let what: str = "${node.class}.${method}"
+        scene3d_require_arg_count(args, 1u64, what)?
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, what)?
+        let _ = node_set_property_for_node(mut state, path, node, set_property, value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "translate" {
+        let what: str = "${node.class}.translate"
+        scene3d_require_arg_count(args, 1u64, what)?
+        let offset: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let next: bloodot.core.Vector3 = bloodot.scene.scene3d_quantize_vector3(
+            bloodot.core.Vector3.new(
+                node.n3d_position.x + offset.x,
+                node.n3d_position.y + offset.y,
+                node.n3d_position.z + offset.z,
+            ),
+        )
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "position",
+            scene3d_vec3_variant(next),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "global_translate" {
+        let what: str = "${node.class}.global_translate"
+        scene3d_require_arg_count(args, 1u64, what)?
+        let offset: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        let next: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+            global.basis,
+            bloodot.scene.scene3d_quantize_vector3(
+                bloodot.core.Vector3.new(
+                    global.origin.x + offset.x,
+                    global.origin.y + offset.y,
+                    global.origin.z + offset.z,
+                ),
+            ),
+        )
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "global_transform",
+            bloodot.core.Variant.from_transform3d(next),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "rotate" {
+        let what: str = "${node.class}.rotate"
+        scene3d_require_arg_count(args, 2u64, what)?
+        let axis: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let angle: f64 = numeric_f64_arg(args, 1u64, what)?
+        let local: bloodot.core.Transform3D = bloodot.scene.node3d_local_transform(node)
+        let rotated_basis: bloodot.core.Basis = bloodot.core.Basis.rotated(
+            local.basis,
+            axis,
+            angle,
+        )
+        let next: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+            rotated_basis,
+            local.origin,
+        )
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "transform",
+            bloodot.core.Variant.from_transform3d(next),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "rotate_object_local" {
+        let what: str = "${node.class}.rotate_object_local"
+        scene3d_require_arg_count(args, 2u64, what)?
+        let axis: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let angle: f64 = numeric_f64_arg(args, 1u64, what)?
+        let local: bloodot.core.Transform3D = bloodot.scene.node3d_local_transform(node)
+        let rotated_basis: bloodot.core.Basis = bloodot.core.Basis.multiply(
+            local.basis,
+            bloodot.core.Basis.from_axis_angle(axis, angle),
+        )
+        let next: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+            rotated_basis,
+            local.origin,
+        )
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "transform",
+            bloodot.core.Variant.from_transform3d(next),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "to_local" {
+        let what: str = "${node.class}.to_local"
+        scene3d_require_arg_count(args, 1u64, what)?
+        let point: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        let local: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(
+            bloodot.core.Transform3D.affine_inverse(global),
+            point,
+        )
+        return .Some(scene3d_vec3_variant(
+            bloodot.scene.scene3d_quantize_vector3(local),
+        ))
+    }
+    if method == "to_global" {
+        let what: str = "${node.class}.to_global"
+        scene3d_require_arg_count(args, 1u64, what)?
+        let point: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        let world: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(global, point)
+        return .Some(scene3d_vec3_variant(
+            bloodot.scene.scene3d_quantize_vector3(world),
+        ))
+    }
+    .None
+}
+
+fn scene3d_camera_query_context(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> (bloodot.core.Projection, bloodot.core.Transform3D, f64, f64, bool) {
+    let in_tree: bool = scene3d_node_in_tree(state, node.id)
+    let viewport_id: u64 = if in_tree {
+        scene3d_node_viewport_id(state, node.id)
+    } else {
+        0u64
+    }
+    let (width, height) = scene3d_viewport_dims(state, viewport_id)
+    let w: f64 = width.to_f64()
+    let h: f64 = height.to_f64()
+    let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+    let camera_transform: bloodot.core.Transform3D =
+        bloodot.scene.camera3d_camera_transform(node, global)
+    let projection: bloodot.core.Projection = if in_tree {
+        let aspect: f64 = if h > 0.0f64 { w / h } else { 1.0f64 }
+        bloodot.scene.camera3d_projection_matrix(node, aspect)
+    } else {
+        bloodot.core.Projection.identity()
+    }
+    (projection, camera_transform, w, h, in_tree)
+}
+
+fn scene3d_camera_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let what: str = "${node.class}.${method}"
+    if method == "make_current" {
+        ensure_no_args(args, what)?
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "current",
+            bloodot.core.Variant.from_bool(true),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "clear_current" {
+        ensure_no_args(args, what)?
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "current",
+            bloodot.core.Variant.from_bool(false),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_current" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let flag: bool = scene3d_bool_arg(args, 0u64, what)?
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "current",
+            bloodot.core.Variant.from_bool(flag),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "is_current" {
+        ensure_no_args(args, what)?
+        return .Some(bloodot.core.Variant.from_bool(
+            scene3d_camera_is_current(state, node),
+        ))
+    }
+    if method == "get_camera_transform" {
+        ensure_no_args(args, what)?
+        let global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        return .Some(bloodot.core.Variant.from_transform3d(
+            bloodot.scene.camera3d_camera_transform(node, global),
+        ))
+    }
+    if method == "get_camera_projection" {
+        ensure_no_args(args, what)?
+        let (projection, _, _, _, _) = scene3d_camera_query_context(state, node)
+        return .Some(bloodot.core.Variant.from_projection(projection))
+    }
+    if method == "project_ray_normal" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let screen: bloodot.core.Vector2 = scene3d_vector2_arg(args, 0u64, what)?
+        let (projection, camera_transform, w, h, _) = scene3d_camera_query_context(state, node)
+        let normal: bloodot.core.Vector3 = bloodot.scene.camera3d_project_ray_normal(
+            projection,
+            camera_transform,
+            w,
+            h,
+            screen,
+        )
+        return .Some(scene3d_vec3_variant(normal))
+    }
+    if method == "project_ray_origin" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let screen: bloodot.core.Vector2 = scene3d_vector2_arg(args, 0u64, what)?
+        let (projection, camera_transform, w, h, _) = scene3d_camera_query_context(state, node)
+        let origin: bloodot.core.Vector3 = bloodot.scene.camera3d_project_ray_origin(
+            projection,
+            camera_transform,
+            w,
+            h,
+            screen,
+            node.camera3d_near,
+        )
+        return .Some(scene3d_vec3_variant(origin))
+    }
+    if method == "project_position" {
+        scene3d_require_arg_count(args, 2u64, what)?
+        let screen: bloodot.core.Vector2 = scene3d_vector2_arg(args, 0u64, what)?
+        let z_depth: f64 = numeric_f64_arg(args, 1u64, what)?
+        let (projection, camera_transform, w, h, _) = scene3d_camera_query_context(state, node)
+        let point: bloodot.core.Vector3 = bloodot.scene.camera3d_project_position(
+            projection,
+            camera_transform,
+            w,
+            h,
+            screen,
+            z_depth,
+            node.camera3d_near,
+        )
+        return .Some(scene3d_vec3_variant(
+            bloodot.scene.scene3d_quantize_vector3(point),
+        ))
+    }
+    if method == "unproject_position" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let point: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let (projection, camera_transform, w, h, _) = scene3d_camera_query_context(state, node)
+        let screen: bloodot.core.Vector2 = bloodot.scene.camera3d_unproject_position(
+            projection,
+            camera_transform,
+            w,
+            h,
+            point,
+        )
+        return .Some(scene3d_vec2_variant(screen))
+    }
+    if method == "is_position_behind" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let point: bloodot.core.Vector3 = scene3d_vector3_arg(args, 0u64, what)?
+        let (projection, camera_transform, _, _, _) = scene3d_camera_query_context(state, node)
+        return .Some(bloodot.core.Variant.from_bool(
+            bloodot.scene.camera3d_is_position_behind(projection, camera_transform, point),
+        ))
+    }
+    if method == "set_perspective" || method == "set_orthogonal" {
+        scene3d_require_arg_count(args, 3u64, what)?
+        let first: f64 = numeric_f64_arg(args, 0u64, what)?
+        let near_value: f64 = numeric_f64_arg(args, 1u64, what)?
+        let far_value: f64 = numeric_f64_arg(args, 2u64, what)?
+        if method == "set_perspective" {
+            if first <= 0.0f64 || first >= 180.0f64 {
+                fail scene3d_fault(
+                    "render3d.property_invalid",
+                    "Camera3D.set_perspective fov must be greater than 0 and less than 180",
+                )
+            }
+        } else if first <= 0.0f64 {
+            fail scene3d_fault(
+                "render3d.property_invalid",
+                "Camera3D.set_orthogonal size must be positive",
+            )
+        }
+        if near_value <= 0.0f64 || far_value <= near_value {
+            fail scene3d_fault(
+                "render3d.property_invalid",
+                "Camera3D far must be greater than near and near must be positive",
+            )
+        }
+        if method == "set_perspective" {
+            let _ = node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                "projection",
+                bloodot.core.Variant.from_int(0i64),
+            )?
+            let _ = node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                "fov",
+                bloodot.core.Variant.from_float(first),
+            )?
+        } else {
+            let _ = node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                "projection",
+                bloodot.core.Variant.from_int(1i64),
+            )?
+            let _ = node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                "size",
+                bloodot.core.Variant.from_float(first),
+            )?
+        }
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "near",
+            bloodot.core.Variant.from_float(near_value),
+        )?
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "far",
+            bloodot.core.Variant.from_float(far_value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    let get_property: str = if method == "get_fov" {
+        "fov"
+    } else if method == "get_near" {
+        "near"
+    } else if method == "get_far" {
+        "far"
+    } else if method == "get_size" {
+        "size"
+    } else if method == "get_projection" {
+        "projection"
+    } else if method == "get_keep_aspect_mode" {
+        "keep_aspect"
+    } else if method == "get_cull_mask" {
+        "cull_mask"
+    } else if method == "get_h_offset" {
+        "h_offset"
+    } else if method == "get_v_offset" {
+        "v_offset"
+    } else if method == "get_frustum_offset" {
+        "frustum_offset"
+    } else {
+        ""
+    }
+    if get_property.len() > 0u64 {
+        ensure_no_args(args, what)?
+        return .Some(read_fresh_node_property(mut state, node.id, get_property)?)
+    }
+    let set_property: str = if method == "set_fov" {
+        "fov"
+    } else if method == "set_near" {
+        "near"
+    } else if method == "set_far" {
+        "far"
+    } else if method == "set_size" {
+        "size"
+    } else if method == "set_projection" {
+        "projection"
+    } else if method == "set_keep_aspect_mode" {
+        "keep_aspect"
+    } else if method == "set_cull_mask" {
+        "cull_mask"
+    } else if method == "set_h_offset" {
+        "h_offset"
+    } else if method == "set_v_offset" {
+        "v_offset"
+    } else if method == "set_frustum_offset" {
+        "frustum_offset"
+    } else {
+        ""
+    }
+    if set_property.len() > 0u64 {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, what)?
+        let _ = node_set_property_for_node(mut state, path, node, set_property, value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+fn scene3d_visual_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let what: str = "${node.class}.${method}"
+    if method == "set_layer_mask" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let mask: i64 = int_arg(args, 0u64, what)?
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "layers",
+            bloodot.core.Variant.from_int(mask),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_layer_mask" {
+        ensure_no_args(args, what)?
+        return .Some(bloodot.core.Variant.from_int(node.mesh_layers))
+    }
+    if method == "set_layer_mask_value" {
+        scene3d_require_arg_count(args, 2u64, what)?
+        let layer_number: i64 = int_arg(args, 0u64, what)?
+        let enabled: bool = scene3d_bool_arg(args, 1u64, what)?
+        if layer_number < 1i64 || layer_number > 20i64 {
+            fail scene3d_argument_fault("${what} layer number must be between 1 and 20")
+        }
+        let next: i64 = scene3d_mask_set_bit(node.mesh_layers, layer_number - 1i64, enabled)
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "layers",
+            bloodot.core.Variant.from_int(next),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_layer_mask_value" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let layer_number: i64 = int_arg(args, 0u64, what)?
+        if layer_number < 1i64 || layer_number > 20i64 {
+            fail scene3d_argument_fault("${what} layer number must be between 1 and 20")
+        }
+        return .Some(bloodot.core.Variant.from_bool(
+            scene3d_mask_has_bit(node.mesh_layers, layer_number - 1i64),
+        ))
+    }
+    if method == "set_material_override" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, what)?
+        let _ = node_set_property_for_node(
+            mut state,
+            path,
+            node,
+            "material_override",
+            value,
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_material_override" {
+        ensure_no_args(args, what)?
+        return .Some(scene3d_object_or_nil(state.store, node.material_override))
+    }
+    if method == "set_mesh" {
+        scene3d_require_arg_count(args, 1u64, what)?
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, what)?
+        let _ = node_set_property_for_node(mut state, path, node, "mesh", value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_mesh" {
+        ensure_no_args(args, what)?
+        return .Some(scene3d_object_or_nil(state.store, node.mesh_instance_mesh))
+    }
+    if method == "get_aabb" {
+        ensure_no_args(args, what)?
+        if bloodot.core.surface_class_inherits(node.class, "MeshInstance3D") {
+            let .Some(mesh_id) = node.mesh_instance_mesh else {
+                return .None
+            }
+            if !state.store.object_is_valid(mesh_id) {
+                return .None
+            }
+            let local_aabb: bloodot.core.Aabb = bloodot.scene.mesh3d_get_aabb(
+                state.store,
+                mesh_id,
+            )?
+            return .Some(bloodot.core.Variant.Aabb { value: local_aabb })
+        }
+    }
+    .None
+}
+
+pub fn scene3d_node_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if !bloodot.core.surface_class_inherits(node.class, "Node3D") {
+        return .None
+    }
+    match scene3d_node_property_method(
+        mut state,
+        path,
+        node,
+        method,
+        args,
+    )? {
+        .Some(value) => return .Some(value),
+        .None => (),
+    }
+    if bloodot.core.surface_class_inherits(node.class, "Camera3D") {
+        match scene3d_camera_method(
+            mut state,
+            path,
+            node,
+            method,
+            args,
+        )? {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "VisualInstance3D") {
+        match scene3d_visual_method(
+            mut state,
+            path,
+            node,
+            method,
+            args,
+        )? {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    .None
+}
+
+// --- Resource validation and methods ---
+
+pub fn scene3d_validate_resource_set(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if !bloodot.scene.scene3d_resource_class(class_name) {
+        return .None
+    }
+    let checked: Option<bloodot.core.Variant> = bloodot.scene.scene3d_validate_resource_property(
+        state.store,
+        class_name,
+        property,
+        value,
+    )?
+    let .Some(normalized) = checked else {
+        return .None
+    }
+    let _ = bloodot.scene.resource_apply_value(
+        mut state.store,
+        id,
+        property,
+        normalized,
+    )
+    match bloodot.scene.resource_get_property(mut state.store, id, property) {
+        .Some(current) => .Some(current),
+        .None => .Some(normalized),
+    }
+}
+
+fn scene3d_resource_get_property(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+    what: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match bloodot.scene.resource_get_property(mut state.store, id, property) {
+        .Some(value) => value,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "$what property '$property' is not supported on '$class_name'",
+            .Unsupported,
+        ),
+    }
+}
+
+fn scene3d_resource_set_property(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+    value: bloodot.core.Variant,
+    what: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match scene3d_validate_resource_set(
+        mut state,
+        id,
+        class_name,
+        property,
+        value,
+    )? {
+        .Some(fresh) => fresh,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "$what property '$property' is not supported on '$class_name'",
+            .Unsupported,
+        ),
+    }
+}
+
+fn scene3d_resource_getter_setter(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let property: str = if method == "get_size" && class_name == "BoxMesh" {
+        "size"
+    } else if method == "get_subdivide_width" {
+        "subdivide_width"
+    } else if method == "get_subdivide_height" {
+        "subdivide_height"
+    } else if method == "get_subdivide_depth" {
+        "subdivide_depth"
+    } else if method == "get_radius" {
+        "radius"
+    } else if method == "get_height" {
+        "height"
+    } else if method == "get_radial_segments" {
+        "radial_segments"
+    } else if method == "get_rings" {
+        "rings"
+    } else if method == "get_is_hemisphere" {
+        "is_hemisphere"
+    } else if method == "get_size" {
+        "size"
+    } else if method == "get_center_offset" {
+        "center_offset"
+    } else if method == "get_orientation" {
+        "orientation"
+    } else if method == "get_top_radius" {
+        "top_radius"
+    } else if method == "get_bottom_radius" {
+        "bottom_radius"
+    } else if method == "is_cap_top" {
+        "cap_top"
+    } else if method == "is_cap_bottom" {
+        "cap_bottom"
+    } else if method == "get_flip_faces" {
+        "flip_faces"
+    } else if method == "get_custom_aabb" {
+        "custom_aabb"
+    } else {
+        ""
+    }
+    if property.len() > 0u64 {
+        ensure_no_args(args, "${class_name}.${method}")?
+        return .Some(scene3d_resource_get_property(
+            mut state,
+            id,
+            class_name,
+            property,
+            "${class_name}.${method}",
+        )?)
+    }
+    let set_property: str = if method == "set_size" {
+        "size"
+    } else if method == "set_subdivide_width" {
+        "subdivide_width"
+    } else if method == "set_subdivide_height" {
+        "subdivide_height"
+    } else if method == "set_subdivide_depth" {
+        "subdivide_depth"
+    } else if method == "set_radius" {
+        "radius"
+    } else if method == "set_height" {
+        "height"
+    } else if method == "set_radial_segments" {
+        "radial_segments"
+    } else if method == "set_rings" {
+        "rings"
+    } else if method == "set_is_hemisphere" {
+        "is_hemisphere"
+    } else if method == "set_center_offset" {
+        "center_offset"
+    } else if method == "set_orientation" {
+        "orientation"
+    } else if method == "set_top_radius" {
+        "top_radius"
+    } else if method == "set_bottom_radius" {
+        "bottom_radius"
+    } else if method == "set_cap_top" {
+        "cap_top"
+    } else if method == "set_cap_bottom" {
+        "cap_bottom"
+    } else if method == "set_flip_faces" {
+        "flip_faces"
+    } else if method == "set_custom_aabb" {
+        "custom_aabb"
+    } else {
+        ""
+    }
+    if set_property.len() > 0u64 {
+        let what: str = "${class_name}.${method}"
+        scene3d_require_arg_count(args, 1u64, what)?
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, what)?
+        let _ = scene3d_resource_set_property(
+            mut state,
+            id,
+            class_name,
+            set_property,
+            value,
+            what,
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+/// Dispatches 3D mesh and material resource methods for scenario and script calls.
+pub fn scene3d_resource_method(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let what: str = "${class_name}.${method}"
+    if bloodot.core.surface_class_inherits(class_name, "Mesh")
+        || class_name == "Mesh"
+    {
+        if method == "get_surface_count" {
+            ensure_no_args(args, what)?
+            return bloodot.core.Variant.from_int(
+                bloodot.scene.mesh3d_surface_count(state.store, id),
+            )
+        }
+        if method == "get_aabb" {
+            ensure_no_args(args, what)?
+            let aabb: bloodot.core.Aabb = bloodot.scene.mesh3d_get_aabb(
+                state.store,
+                id,
+            )?
+            return bloodot.core.Variant.Aabb { value: aabb }
+        }
+        if method == "surface_get_material" {
+            scene3d_require_arg_count(args, 1u64, what)?
+            let surface: i64 = int_arg(args, 0u64, what)?
+            return bloodot.scene.mesh3d_surface_material(state.store, id, surface)?
+        }
+        if method == "surface_set_material" {
+            scene3d_require_arg_count(args, 2u64, what)?
+            let surface: i64 = int_arg(args, 0u64, what)?
+            let material: bloodot.core.Variant = variant_arg(args, 1u64, what)?
+            bloodot.scene.mesh3d_surface_set_material(
+                mut state.store,
+                id,
+                surface,
+                material,
+            )?
+            return bloodot.core.Variant.nil()
+        }
+        if method == "surface_get_arrays" {
+            scene3d_require_arg_count(args, 1u64, what)?
+            let surface: i64 = int_arg(args, 0u64, what)?
+            return bloodot.scene.mesh3d_surface_arrays(mut state.store, id, surface)?
+        }
+        if method == "surface_get_array_len" {
+            scene3d_require_arg_count(args, 1u64, what)?
+            let surface: i64 = int_arg(args, 0u64, what)?
+            return bloodot.core.Variant.from_int(
+                bloodot.scene.mesh3d_surface_array_len(state.store, id, surface)?,
+            )
+        }
+        if method == "surface_get_array_index_len" {
+            scene3d_require_arg_count(args, 1u64, what)?
+            let surface: i64 = int_arg(args, 0u64, what)?
+            return bloodot.core.Variant.from_int(
+                bloodot.scene.mesh3d_surface_index_len(state.store, id, surface)?,
+            )
+        }
+        if method == "surface_get_primitive_type" {
+            scene3d_require_arg_count(args, 1u64, what)?
+            let surface: i64 = int_arg(args, 0u64, what)?
+            return bloodot.core.Variant.from_int(
+                bloodot.scene.mesh3d_surface_primitive_type(state.store, id, surface)?,
+            )
+        }
+        if bloodot.core.surface_class_inherits(class_name, "PrimitiveMesh") {
+            if method == "get_mesh_arrays" {
+                ensure_no_args(args, what)?
+                bloodot.scene.mesh3d_surfaces(state.store, id)?
+                return bloodot.scene.mesh3d_surface_arrays(mut state.store, id, 0i64)?
+            }
+            if method == "set_material" {
+                scene3d_require_arg_count(args, 1u64, what)?
+                let value: bloodot.core.Variant = variant_arg(args, 0u64, what)?
+                let _ = scene3d_resource_set_property(
+                    mut state,
+                    id,
+                    class_name,
+                    "material",
+                    value,
+                    what,
+                )?
+                return bloodot.core.Variant.nil()
+            }
+            if method == "get_material" {
+                ensure_no_args(args, what)?
+                return scene3d_resource_get_property(
+                    mut state,
+                    id,
+                    class_name,
+                    "material",
+                    what,
+                )?
+            }
+        }
+        match scene3d_resource_getter_setter(
+            mut state,
+            id,
+            class_name,
+            method,
+            args,
+        )? {
+            .Some(value) => return value,
+            .None => (),
+        }
+        if class_name == "ArrayMesh" {
+            if method == "add_surface_from_arrays" {
+                if args.len() < 2u64 || args.len() > 2u64 {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "ArrayMesh.add_surface_from_arrays requires primitive and arrays arguments",
+                        .Cli,
+                    )
+                }
+                let primitive: i64 = int_arg(args, 0u64, what)?
+                let arrays: bloodot.core.Variant = variant_arg(args, 1u64, what)?
+                let _index: i64 = bloodot.scene.array_mesh_add_surface_arrays(
+                    mut state.store,
+                    id,
+                    primitive,
+                    arrays,
+                )?
+                return bloodot.core.Variant.nil()
+            }
+            if method == "clear_surfaces" {
+                ensure_no_args(args, what)?
+                bloodot.scene.array_mesh_clear_surfaces(mut state.store, id)
+                return bloodot.core.Variant.nil()
+            }
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "Material") {
+        if method == "get_render_priority" {
+            ensure_no_args(args, what)?
+            return scene3d_resource_get_property(
+                mut state,
+                id,
+                class_name,
+                "render_priority",
+                what,
+            )?
+        }
+        if method == "set_render_priority" {
+            scene3d_require_arg_count(args, 1u64, what)?
+            let value: bloodot.core.Variant = variant_arg(args, 0u64, what)?
+            let _ = scene3d_resource_set_property(
+                mut state,
+                id,
+                class_name,
+                "render_priority",
+                value,
+                what,
+            )?
+            return bloodot.core.Variant.nil()
+        }
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on resource '$class_name'",
+        .Unsupported,
+    )
+}
+
+// --- Scene extraction for the deterministic 3D reference renderer ---
+
+fn scene3d_material_for_render(
+    state: view NativeState,
+    material_opt: Option<u64>,
+) -> bloodot.scene.Material3DConfig fails { bloodot.core.Fault } {
+    match material_opt {
+        .Some(material_id) => if state.store.object_is_valid(material_id) {
+            bloodot.scene.material3d_config(state.store, material_id)?
+        } else {
+            bloodot.scene.material3d_default()
+        },
+        .None => bloodot.scene.material3d_default(),
+    }
+}
+
+fn scene3d_texture_for_render(
+    state: view NativeState,
+    texture_opt: Option<u64>,
+) -> Option<bloodot.presentation.RenderTexture> {
+    let .Some(texture_id) = texture_opt else {
+        return .None
+    }
+    if !state.store.object_is_valid(texture_id) {
+        return .None
+    }
+    match state.store.object_class_name(texture_id) {
+        .Some(class_name) => if !bloodot.scene.resource_class_inherits(
+            class_name,
+            "Texture2D",
+        ) {
+            return .None
+        },
+        .None => return .None,
+    }
+    let width: i64 = bloodot.scene.texture_width(state.store, texture_id)
+    let height: i64 = bloodot.scene.texture_height(state.store, texture_id)
+    if width <= 0i64 || height <= 0i64 {
+        return .None
+    }
+    let pixels: Vec<u8> = bloodot.scene.texture_rgba_bytes(state.store, texture_id)
+    if pixels.len() < (width.to_u64() * height.to_u64() * 4u64) {
+        return .None
+    }
+    .Some(bloodot.presentation.RenderTexture {
+        width: width.to_u32(),
+        height: height.to_u32(),
+        pixels,
+    })
+}
+
+fn scene3d_material_for_surface(
+    state: view NativeState,
+    override_material: Option<u64>,
+    surface_material: Option<u64>,
+) -> bloodot.presentation.RenderMaterial fails { bloodot.core.Fault } {
+    let chosen: Option<u64> = match override_material {
+        .Some(id) => if state.store.object_is_valid(id) {
+            override_material
+        } else {
+            surface_material
+        },
+        .None => surface_material,
+    }
+    let config: bloodot.scene.Material3DConfig = scene3d_material_for_render(
+        state,
+        chosen,
+    )?
+    let texture: Option<bloodot.presentation.RenderTexture> = scene3d_texture_for_render(
+        state,
+        config.albedo_texture,
+    )
+    bloodot.presentation.RenderMaterial {
+        albedo: config.albedo,
+        texture,
+        transparency: config.transparency,
+        cull_mode: config.cull_mode,
+        no_depth_test: config.no_depth_test,
+        render_priority: config.render_priority,
+    }
+}
+
+/// Extracts the visible 3D scene for one viewport (0 for the root viewport).
+/// Returns None when the viewport has no current Camera3D.
+pub fn scene_render_scene3d_for(
+    state: view NativeState,
+    viewport_id: u64,
+    width: u32,
+    height: u32,
+) -> Option<bloodot.presentation.Scene3D> fails { bloodot.core.Fault } {
+    if !state.loaded {
+        return .None
+    }
+    let ids: Vec<u64> = scene3d_viewport_node_ids(state, viewport_id)
+    let .Some(camera_id) = scene3d_current_camera_for_viewport(state, viewport_id) else {
+        return .None
+    }
+    let .Some(camera_node) = state.tree.find_node_by_id(camera_id) else {
+        return .None
+    }
+    let camera_global: bloodot.core.Transform3D = scene3d_global_transform(
+        state,
+        camera_node,
+    )
+    let camera_transform: bloodot.core.Transform3D =
+        bloodot.scene.camera3d_camera_transform(camera_node, camera_global)
+    let aspect: f64 = if height > 0u32 {
+        width.to_f64() / height.to_f64()
+    } else {
+        1.0f64
+    }
+    let projection: bloodot.core.Projection = bloodot.scene.camera3d_projection_matrix(
+        camera_node,
+        aspect,
+    )
+    let camera: bloodot.presentation.RenderCamera = bloodot.presentation.RenderCamera {
+        transform: camera_transform,
+        projection,
+        near: camera_node.camera3d_near,
+        far: camera_node.camera3d_far,
+        cull_mask: camera_node.camera3d_cull_mask,
+    }
+    let instances: Vec<bloodot.presentation.RenderMeshInstance> = Vec.new()
+    let total_triangles: u64 = 0u64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let id: u64 = ids[i]
+        let node_opt: Option<bloodot.scene.Node> = state.tree.find_node_by_id(id)
+        i += 1u64
+        let .Some(node) = node_opt else {
+            continue
+        }
+        if !bloodot.core.surface_class_inherits(node.class, "MeshInstance3D") {
+            continue
+        }
+        if !scene3d_visible_in_tree(state, node) {
+            continue
+        }
+        let .Some(mesh_id) = node.mesh_instance_mesh else {
+            continue
+        }
+        if !state.store.object_is_valid(mesh_id) {
+            continue
+        }
+        let scene_surfaces: Vec<bloodot.scene.Mesh3DSurface> =
+            bloodot.scene.mesh3d_surfaces(state.store, mesh_id)?
+        if scene_surfaces.len() == 0u64 {
+            continue
+        }
+        let instance_global: bloodot.core.Transform3D = scene3d_global_transform(state, node)
+        let render_surfaces: Vec<bloodot.presentation.RenderSurface> = Vec.new()
+        let si: u64 = 0u64
+        while si < scene_surfaces.len() {
+            let surface: bloodot.scene.Mesh3DSurface = scene_surfaces[si].clone()
+            si += 1u64
+            total_triangles = total_triangles + surface.indices.len() / 3u64
+            if total_triangles > bloodot.scene.SCENE3D_MAX_TRIANGLES {
+                fail scene3d_fault(
+                    "render3d.limit_exceeded",
+                    "3D scene triangle count exceeds the deterministic limit ${bloodot.scene.SCENE3D_MAX_TRIANGLES}",
+                )
+            }
+            let material: bloodot.presentation.RenderMaterial = scene3d_material_for_surface(
+                state,
+                node.material_override,
+                surface.material,
+            )?
+            render_surfaces.push(bloodot.presentation.RenderSurface {
+                vertices: surface.vertices,
+                normals: surface.normals,
+                uvs: surface.uvs,
+                indices: surface.indices,
+                material,
+            })
+        }
+        if instances.len() >= bloodot.scene.SCENE3D_MAX_INSTANCES {
+            fail scene3d_fault(
+                "render3d.limit_exceeded",
+                "3D scene instance count exceeds the deterministic limit ${bloodot.scene.SCENE3D_MAX_INSTANCES}",
+            )
+        }
+        instances.push(bloodot.presentation.RenderMeshInstance {
+            transform: instance_global,
+            surfaces: render_surfaces,
+            layers: node.mesh_layers,
+        })
+    }
+    .Some(bloodot.presentation.Scene3D {
+        camera: .Some(camera),
+        instances,
+    })
+}

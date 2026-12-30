@@ -1889,6 +1889,28 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   flags); `bloodot-conformance --generate-surface` regenerates it from the manifest and baseline
   dumps, failing if the manifest baseline hashes/digests are stale.
   `bloodot capabilities` prints that report without reading host metadata files.
+- Stage 4 3D rendering slice: supports `Node3D`, `VisualInstance3D`,
+  `GeometryInstance3D`, `MeshInstance3D`, `Camera3D`, `Mesh`, `PrimitiveMesh`, `BoxMesh`,
+  `SphereMesh`, `PlaneMesh`, `QuadMesh`, `CapsuleMesh`, `CylinderMesh`, `ArrayMesh`,
+  `BaseMaterial3D`, and `StandardMaterial3D` with transform composition/quaternion/basis
+  decomposition, Camera3D perspective/orthogonal projection and ray queries, primitive mesh
+  generation, `ArrayMesh.add_surface_from_arrays` (triangles only), material property
+  reflection, binary `.res`/`.scn` loading of these classes, and deterministic scenario property,
+  method, and resource lifecycles. `fixtures/stage4-scene3d` covers the slice; the
+  oracle-derived structural scenario `stage4-scene3d` matches the pinned oracle trace, while
+  `stage4-scene3d-runtime`, `stage4-scene3d-binary`, and `stage4-scene3d-diagnostics` are
+  explicitly Bloodot-only (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel
+  parity claim. The reference renderer is an unlit deterministic model: albedo multiplied by a
+  bilinear, repeating RGBA8 texture; clockwise front-face culling and `cull_mode`; depth buffer
+  with `no_depth_test`; transparent (`transparency` 1 alpha blend, 2 alpha scissor) far-to-near
+  ordering and `render_priority`; no gamma conversion, tone mapping, lighting, shadows, or
+  environment. Deterministic limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16
+  subdivisions, 128 radial segments, 64 rings, 4,096 instances, and 250,000 triangles; violations
+  report `render3d.mesh_limit_exceeded`, `render3d.property_invalid`,
+  `render3d.resource_invalid`, `render3d.mesh_invalid`, `render3d.mesh_unsupported`,
+  `render3d.material_unsupported`, or `render3d.unsupported`. Frustum projection,
+  `ShaderMaterial`, ArrayMesh text `.tres` authoring, lighting, shadows, and environments remain
+  explicit unsupported diagnostics or later-stage work.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
   `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
   `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
@@ -2018,8 +2040,9 @@ rejected with explicit diagnostics rather than silently succeeding.
   parsed/validated and reflected only), threads/workers, audio effects, and networking.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
-- Native classes/members outside the supported surface and gameplay/3D/UI/physics/animation/
-  tilemap/navigation/particle/shader/font/glTF subsystems belonging to later stages; script
+- Native classes/members outside the supported surface and gameplay/UI/animation/tilemap/
+  particle/glTF, 3D lighting/shadows/environments, and other subsystems belonging to later
+  stages; script
   access to these fails explicitly.
 - Custom main-loop script execution replacing the engine main loop, script-defined export
   templates, real-display smoke runs in the gating tier-one lane (documented above as optional

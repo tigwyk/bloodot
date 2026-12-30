@@ -556,6 +556,10 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = WeakRef.new()
 			return null
+		if cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "BoxMesh", "SphereMesh", "PlaneMesh", "QuadMesh", "CapsuleMesh", "CylinderMesh", "ArrayMesh", "StandardMaterial3D"]:
+			if into != null:
+				_vars[str(into)] = ClassDB.instantiate(cls_name)
+			return null
 		if cls_name == "Node":
 			if into != null:
 				_vars[str(into)] = Node.new()
@@ -1132,7 +1136,15 @@ func _binary_scan_variant_tag(tag: int, r: BloodotBinaryReader, strings: Array, 
 		_binary_scan_reals(r, 2)
 	elif tag == 11:
 		_binary_scan_reals(r, 4)
-	elif tag == 13 or tag == 14 or tag == 15 or tag == 16 or tag == 17 or tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
+	elif tag == 13 or tag == 14:
+		_binary_scan_reals(r, 4)
+	elif tag == 15:
+		_binary_scan_reals(r, 6)
+	elif tag == 16:
+		_binary_scan_reals(r, 9)
+	elif tag == 17:
+		_binary_scan_reals(r, 12)
+	elif tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
 		return "resource.binary_variant_unsupported"
 	elif tag == 12:
 		_binary_scan_reals(r, 3)
@@ -2033,6 +2045,40 @@ func _is_node2d_cls(cls_name: String) -> bool:
 		or cls_name == "CollisionShape2D"
 
 
+func _is_node3d_cls(cls_name: String) -> bool:
+	return cls_name == "Node3D" or cls_name == "Camera3D" or cls_name == "MeshInstance3D"
+
+
+func _node3d_property_kind(cls_name: String, prop: String) -> String:
+	if prop == "transform" or prop == "global_transform":
+		return "transform3d"
+	if prop == "quaternion":
+		return "quaternion"
+	if prop == "basis" or prop == "global_basis":
+		return "basis"
+	if prop in ["position", "rotation", "rotation_degrees", "scale", "global_position", "global_rotation", "global_rotation_degrees"]:
+		return "vector3"
+	if prop == "rotation_order":
+		return "int"
+	if prop == "top_level" or prop == "visible":
+		return "bool"
+	if cls_name == "Camera3D":
+		if prop in ["fov", "near", "far", "size", "h_offset", "v_offset"]:
+			return "float"
+		if prop in ["projection", "keep_aspect", "cull_mask"]:
+			return "int"
+		if prop == "current":
+			return "bool"
+		if prop == "frustum_offset":
+			return "vector2"
+	if cls_name == "MeshInstance3D":
+		if prop == "layers":
+			return "int"
+		if prop == "material_override" or prop == "mesh":
+			return "object"
+	return ""
+
+
 func _physics_property_kind(cls_name: String, prop: String) -> String:
 	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D"]:
 		if prop == "collision_layer" or prop == "collision_mask":
@@ -2198,6 +2244,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if _nav_node_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
+	if _is_node3d_cls(cls_name) and _node3d_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
 	if _physics_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
 	if node is AnimationMixer and _animation_property_kind(cls_name, prop) != "":
@@ -2257,6 +2305,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _viewport_property_kind(cls_name, prop)
 	elif kind == "" and _nav_node_property_kind(cls_name, prop) != "":
 		kind = _nav_node_property_kind(cls_name, prop)
+	elif kind == "" and _is_node3d_cls(cls_name):
+		kind = _node3d_property_kind(cls_name, prop)
 	if kind == "":
 		kind = _physics_property_kind(cls_name, prop)
 	if kind == "" and node is AnimationMixer:
@@ -2308,6 +2358,22 @@ func _node_property_write(node, prop: String, raw):
 			if typeof(raw) != TYPE_TRANSFORM2D:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
+		elif kind == "vector3":
+			if typeof(raw) != TYPE_VECTOR3:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "transform3d":
+			if typeof(raw) != TYPE_TRANSFORM3D:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "basis":
+			if typeof(raw) != TYPE_BASIS:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "quaternion":
+			if typeof(raw) != TYPE_QUATERNION:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
 		elif kind == "object":
 			var object_ok := raw == null
 			if raw is Texture2D and cls_name == "Sprite2D" and prop == "texture":
@@ -2315,6 +2381,10 @@ func _node_property_write(node, prop: String, raw):
 			if raw is AudioStream and cls_name == "AudioStreamPlayer" and prop == "stream":
 				object_ok = true
 			if raw is Material and prop == "material":
+				object_ok = true
+			if cls_name == "MeshInstance3D" and prop == "material_override" and raw is Material:
+				object_ok = true
+			if cls_name == "MeshInstance3D" and prop == "mesh" and raw is Mesh:
 				object_ok = true
 			if raw is Shape2D and cls_name == "CollisionShape2D":
 				object_ok = true
@@ -2495,6 +2565,20 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "width" or prop == "curve_x" or prop == "curve_y" or prop == "curve_z"
 	if cls_name == "Material":
 		return prop == "render_priority"
+	if cls_name == "StandardMaterial3D" or cls_name == "BaseMaterial3D":
+		return prop in ["render_priority", "albedo_color", "albedo_texture", "transparency", "cull_mode", "shading_mode", "no_depth_test"]
+	if cls_name == "BoxMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "size", "subdivide_width", "subdivide_height", "subdivide_depth"]
+	if cls_name == "SphereMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "radius", "height", "radial_segments", "rings", "is_hemisphere"]
+	if cls_name == "PlaneMesh" or cls_name == "QuadMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "size", "subdivide_width", "subdivide_depth", "center_offset", "orientation"]
+	if cls_name == "CapsuleMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "radius", "height", "radial_segments", "rings"]
+	if cls_name == "CylinderMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "top_radius", "bottom_radius", "height", "radial_segments", "rings", "cap_top", "cap_bottom"]
+	if cls_name == "ArrayMesh":
+		return false
 	if cls_name == "Shader":
 		return prop == "code"
 	if cls_name == "ShaderMaterial":
@@ -2558,7 +2642,11 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "CircleShape2D" or cls_name == "RectangleShape2D" \
 		or cls_name == "CapsuleShape2D" or cls_name == "SegmentShape2D" \
 		or cls_name == "WorldBoundaryShape2D" \
-		or cls_name == "Material" or cls_name == "Shader" or cls_name == "ShaderMaterial"
+		or cls_name == "Material" or cls_name == "Shader" or cls_name == "ShaderMaterial" \
+		or cls_name == "Mesh" or cls_name == "PrimitiveMesh" or cls_name == "BaseMaterial3D" \
+		or cls_name == "StandardMaterial3D" or cls_name == "BoxMesh" \
+		or cls_name == "SphereMesh" or cls_name == "PlaneMesh" or cls_name == "QuadMesh" \
+		or cls_name == "CapsuleMesh" or cls_name == "CylinderMesh" or cls_name == "ArrayMesh"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -2882,6 +2970,8 @@ func _animation_node_call(node, method: String, args: Array):
 func _node_class_method_error(cls_name: String, method: String, args: Array):
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return null
+	if _is_node3d_cls(cls_name):
+		return _node3d_method_error(cls_name, method, args)
 	var no_args := [
 		"show", "hide", "is_visible", "is_visible_in_tree",
 		"get_modulate", "get_self_modulate", "is_draw_behind_parent_enabled",
@@ -3271,9 +3361,130 @@ func _physics_node_method_supported(cls_name: String, method: String) -> bool:
 	return false
 
 
+func _node3d_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Node3D":
+		return method in [
+			"set_transform", "get_transform", "set_position", "get_position",
+			"set_rotation", "get_rotation", "set_rotation_degrees",
+			"get_rotation_degrees", "set_rotation_order", "get_rotation_order",
+			"set_scale", "get_scale", "set_quaternion", "get_quaternion",
+			"set_basis", "get_basis", "set_global_transform",
+			"get_global_transform", "set_global_position", "get_global_position",
+			"set_global_basis", "get_global_basis", "set_global_rotation",
+			"get_global_rotation", "set_global_rotation_degrees",
+			"get_global_rotation_degrees", "set_as_top_level", "is_set_as_top_level",
+			"translate", "global_translate", "rotate", "rotate_object_local",
+			"to_local", "to_global",
+		]
+	if cls_name == "Camera3D":
+		return _node3d_method_supported("Node3D", method) or method in [
+			"project_ray_normal", "project_ray_origin", "unproject_position",
+			"is_position_behind", "project_position", "set_perspective",
+			"set_orthogonal", "make_current", "clear_current", "set_current",
+			"is_current", "get_camera_transform", "get_camera_projection",
+			"get_fov", "get_frustum_offset", "get_size", "get_far", "get_near",
+			"set_fov", "set_frustum_offset", "set_size", "set_far", "set_near",
+			"get_projection", "set_projection", "set_h_offset", "get_h_offset",
+			"set_v_offset", "get_v_offset", "set_cull_mask", "get_cull_mask",
+			"set_keep_aspect_mode", "get_keep_aspect_mode",
+		]
+	if cls_name == "MeshInstance3D":
+		return _node3d_method_supported("Node3D", method) or method in [
+			"set_layer_mask", "get_layer_mask", "set_layer_mask_value",
+			"get_layer_mask_value", "set_material_override",
+			"get_material_override", "set_mesh", "get_mesh",
+		]
+	return false
+
+
+func _node3d_method_error(cls_name: String, method: String, args: Array):
+	var zero_args := [
+		"get_transform", "get_position", "get_rotation", "get_rotation_degrees",
+		"get_rotation_order", "get_quaternion", "get_basis", "get_scale",
+		"get_global_transform", "get_global_position", "get_global_basis",
+		"get_global_rotation", "get_global_rotation_degrees",
+		"is_set_as_top_level",
+		"make_current", "clear_current", "is_current", "get_camera_transform",
+		"get_camera_projection", "get_fov", "get_frustum_offset", "get_size",
+		"get_far", "get_near", "get_projection", "get_h_offset", "get_v_offset",
+		"get_cull_mask", "get_keep_aspect_mode",
+		"get_layer_mask", "get_material_override", "get_mesh",
+	]
+	if method in zero_args:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "set_as_top_level" or method == "set_current":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method in ["set_rotation_order", "set_projection", "set_cull_mask", "set_keep_aspect_mode", "set_layer_mask", "get_layer_mask_value"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_fov", "set_far", "set_near", "set_size", "set_h_offset", "set_v_offset"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_transform", "set_global_transform"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_TRANSFORM3D:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Transform3D argument")
+		return null
+	if method in ["set_basis", "set_global_basis"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BASIS:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Basis argument")
+		return null
+	if method == "set_quaternion":
+		if args.size() != 1 or typeof(args[0]) != TYPE_QUATERNION:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Quaternion argument")
+		return null
+	if method in [
+		"set_position", "set_rotation", "set_rotation_degrees", "set_scale",
+		"set_global_position", "set_global_rotation", "set_global_rotation_degrees",
+		"translate", "global_translate", "to_local", "to_global",
+		"unproject_position", "is_position_behind",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector3 argument")
+		return null
+	if method in ["set_frustum_offset", "project_ray_normal", "project_ray_origin"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector2 argument")
+		return null
+	if method == "rotate" or method == "rotate_object_local":
+		if args.size() != 2 or typeof(args[0]) != TYPE_VECTOR3 or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires a Vector3 axis and a number angle")
+		return null
+	if method == "project_position":
+		if args.size() != 2 or typeof(args[0]) != TYPE_VECTOR2 or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "Camera3D.project_position requires a Vector2 and a number")
+		return null
+	if method == "set_perspective" or method == "set_orthogonal":
+		if args.size() != 3 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT) \
+				or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT) \
+				or (typeof(args[2]) != TYPE_INT and typeof(args[2]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires three number arguments")
+		return null
+	if method == "set_layer_mask_value":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_layer_mask_value requires an integer layer and a bool value")
+		return null
+	if method == "set_mesh":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Mesh)):
+			return _err("scenario.argument_invalid", "MeshInstance3D.set_mesh requires a Mesh or null")
+		return null
+	if method == "set_material_override":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Material)):
+			return _err("scenario.argument_invalid", "set_material_override requires a Material or null")
+		return null
+	return null
+
+
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return _animation_method_supported(method)
+	if _is_node3d_cls(cls_name):
+		return _node3d_method_supported(cls_name, method)
 	if _nav_class_method_supported(cls_name, method):
 		return true
 	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D", "CollisionShape2D"]:
@@ -3356,6 +3567,16 @@ func _node_class_call(node, method: String, args: Array):
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return _animation_node_call(node, method, args)
 	var call_args := args.duplicate()
+	if _is_node3d_cls(cls_name):
+		if cls_name == "Camera3D" and method in ["set_fov", "set_far", "set_near", "set_size", "set_h_offset", "set_v_offset"]:
+			call_args[0] = float(args[0])
+		elif cls_name == "Camera3D" and (method == "set_perspective" or method == "set_orthogonal"):
+			call_args[0] = float(args[0])
+			call_args[1] = float(args[1])
+			call_args[2] = float(args[2])
+		elif method == "project_position" or method == "rotate" or method == "rotate_object_local":
+			call_args[1] = float(args[1])
+		return {"value": node.callv(method, call_args)}
 	if method in [
 		"set_rotation", "set_rotation_degrees", "set_skew", "set_global_rotation",
 		"set_global_rotation_degrees", "set_global_skew", "rotate", "set_wait_time",
@@ -4182,6 +4403,80 @@ func _nav_object_method_supported(target, method: String) -> bool:
 	return false
 
 
+func _mesh3d_method_supported(cls_name: String, method: String) -> bool:
+	if method in ["get_surface_count", "get_aabb", "surface_get_arrays", "surface_set_material", "surface_get_material"]:
+		return true
+	if cls_name == "ArrayMesh":
+		return method in ["add_surface_from_arrays", "clear_surfaces", "surface_get_array_len", "surface_get_array_index_len", "surface_get_primitive_type"]
+	if cls_name == "BoxMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_size", "get_size", "set_subdivide_width", "get_subdivide_width", "set_subdivide_height", "get_subdivide_height", "set_subdivide_depth", "get_subdivide_depth"]
+	if cls_name == "SphereMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_radius", "get_radius", "set_height", "get_height", "set_radial_segments", "get_radial_segments", "set_rings", "get_rings", "set_is_hemisphere", "get_is_hemisphere"]
+	if cls_name == "PlaneMesh" or cls_name == "QuadMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_size", "get_size", "set_subdivide_width", "get_subdivide_width", "set_subdivide_depth", "get_subdivide_depth", "set_center_offset", "get_center_offset", "set_orientation", "get_orientation"]
+	if cls_name == "CapsuleMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_radius", "get_radius", "set_height", "get_height", "set_radial_segments", "get_radial_segments", "set_rings", "get_rings"]
+	if cls_name == "CylinderMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_top_radius", "get_top_radius", "set_bottom_radius", "get_bottom_radius", "set_height", "get_height", "set_radial_segments", "get_radial_segments", "set_rings", "get_rings", "set_cap_top", "is_cap_top", "set_cap_bottom", "is_cap_bottom"]
+	return false
+
+
+func _mesh3d_method_args_error(cls_name: String, method: String, args: Array):
+	if method in ["get_surface_count", "get_aabb", "clear_surfaces", "get_material", "get_mesh_arrays", "get_custom_aabb", "get_flip_faces", "get_size", "get_subdivide_width", "get_subdivide_height", "get_subdivide_depth", "get_radius", "get_height", "get_radial_segments", "get_rings", "get_is_hemisphere", "get_center_offset", "get_orientation", "get_top_radius", "get_bottom_radius", "is_cap_top", "is_cap_bottom"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "set_size":
+		if cls_name == "BoxMesh":
+			if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+				return _err("scenario.argument_invalid", "BoxMesh.set_size requires one Vector3 argument")
+			return null
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "PlaneMesh.set_size requires one Vector2 argument")
+		return null
+	if method in ["set_subdivide_width", "set_subdivide_height", "set_subdivide_depth", "set_radial_segments", "set_rings", "set_orientation"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_radius", "set_height", "set_top_radius", "set_bottom_radius"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_is_hemisphere", "set_cap_top", "set_cap_bottom"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method == "set_center_offset":
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+			return _err("scenario.argument_invalid", "set_center_offset requires one Vector3 argument")
+		return null
+	if method in ["surface_get_arrays", "surface_get_material", "surface_get_array_len", "surface_get_array_index_len", "surface_get_primitive_type"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer surface argument")
+		return null
+	if method == "surface_set_material":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (args[1] != null and not (args[1] is Material)):
+			return _err("scenario.argument_invalid", "surface_set_material requires an integer surface and a Material or null")
+		return null
+	if method == "set_material":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Material)):
+			return _err("scenario.argument_invalid", "set_material requires a Material or null")
+		return null
+	if method == "set_flip_faces":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_flip_faces requires one bool argument")
+		return null
+	if method == "set_custom_aabb":
+		if args.size() != 1 or typeof(args[0]) != TYPE_AABB:
+			return _err("scenario.argument_invalid", "set_custom_aabb requires one AABB argument")
+		return null
+	if method == "add_surface_from_arrays":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_ARRAY:
+			return _err("scenario.argument_invalid", "add_surface_from_arrays requires a primitive integer and an arrays Array")
+		return null
+	return null
+
+
 func _object_method_args_ok(target, method: String, args: Array):
 	var generic := _object_generic_method(method)
 	var resource_only := method == "get_path" or method == "get_name" \
@@ -4277,6 +4572,10 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is Material and method == "set_render_priority":
 		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
 			return {"error": _err("scenario.argument_invalid", "Material.set_render_priority requires one integer argument")}
+	elif target is Mesh and _mesh3d_method_supported(str(target.get_class()), method):
+		var mesh_error = _mesh3d_method_args_error(str(target.get_class()), method, args)
+		if mesh_error != null:
+			return {"error": mesh_error}
 	elif target is AudioStream and _audio_stream_method_supported(method):
 		pass
 	elif _nav_object_method_supported(target, method):
