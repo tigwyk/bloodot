@@ -1,0 +1,1271 @@
+namespace bloodot.gdextension
+
+/// Maximum `.gdextension` manifest size in UTF-8 bytes.
+pub const MAX_MANIFEST_BYTES: u64 = 262_144u64
+/// Maximum number of `[libraries]` entries in one manifest.
+pub const MAX_LIBRARIES: u64 = 256u64
+/// Maximum number of `[dependencies]` tag groups in one manifest.
+pub const MAX_DEPENDENCY_GROUPS: u64 = 128u64
+/// Maximum number of dependency path entries across all dependency groups.
+pub const MAX_DEPENDENCIES: u64 = 256u64
+/// Maximum number of `[icons]` entries in one manifest.
+pub const MAX_ICONS: u64 = 512u64
+/// Maximum number of include or exclude tag expressions in one manifest.
+pub const MAX_TAG_EXPRESSIONS: u64 = 64u64
+/// Maximum nesting depth serialized for preserved unknown ConfigFile values.
+pub const MAX_VALUE_DEPTH: u64 = 32u64
+
+/// One `[libraries]` entry: dot-composed feature tags and a library path.
+pub struct ExtensionLibraryEntry {
+    pub tags: Vec<str>,
+    pub path: str,
+}
+
+/// One dependency mapping stored inside a `[dependencies]` tag group.
+pub struct ExtensionDependencyReference {
+    pub path: str,
+    pub target: str,
+}
+
+/// One `[dependencies]` tag group with its raw dependency mappings.
+pub struct ExtensionDependencyGroup {
+    pub tags: Vec<str>,
+    pub entries: Vec<ExtensionDependencyReference>,
+}
+
+/// One `[icons]` entry: Godot class name and icon path.
+pub struct ExtensionIconEntry {
+    pub class_name: str,
+    pub path: str,
+}
+
+/// One resolved shared-object dependency selected for the active feature profile.
+pub struct ExtensionDependency {
+    pub path: str,
+    pub target: str,
+}
+
+/// One resolved class icon path selected for the active feature profile.
+pub struct ExtensionIcon {
+    pub class_name: str,
+    pub path: str,
+}
+
+/// One preserved ConfigFile entry whose value is already canonical Variant text.
+pub struct ConfigTextEntry {
+    pub key: str,
+    pub value: str,
+}
+
+/// One preserved unknown ConfigFile section with canonical entry values.
+pub struct ConfigTextSection {
+    pub name: str,
+    pub entries: Vec<ConfigTextEntry>,
+}
+
+/// Parsed Godot 4.9 `.gdextension` manifest with known fields and preserved unknown ConfigFile
+/// content. Required-field and compatibility validation happen in `validate_manifest`.
+pub struct ExtensionManifest {
+    pub path: str,
+    pub entry_symbol: Option<str>,
+    pub compatibility_minimum: Option<str>,
+    pub compatibility_maximum: Option<str>,
+    pub reloadable: bool,
+    pub reloadable_present: bool,
+    pub autodetect_library_prefix: Option<str>,
+    pub include_tags: Vec<str>,
+    pub include_tags_present: bool,
+    pub exclude_tags: Vec<str>,
+    pub exclude_tags_present: bool,
+    pub libraries: Vec<ExtensionLibraryEntry>,
+    pub dependencies: Vec<ExtensionDependencyGroup>,
+    pub icons: Vec<ExtensionIconEntry>,
+    priv configuration_extras: Vec<ConfigTextEntry>,
+    priv extra_sections: Vec<ConfigTextSection>,
+}
+
+/// Resolved library, dependency, and icon selection for one manifest under a feature profile.
+pub struct ExtensionSelection {
+    pub library_path: str,
+    pub library_tags: Vec<str>,
+    pub dependencies: Vec<ExtensionDependency>,
+    pub icons: Vec<ExtensionIcon>,
+}
+
+/// Directory listing prepared by the host adapter for `autodetect_library_prefix` selection.
+pub struct AutodetectListing {
+    pub prefix_is_dir: bool,
+    pub folder_exists: bool,
+    pub files: Vec<str>,
+}
+
+/// Empty listing used when a manifest has no `[configuration] autodetect_library_prefix`.
+pub fn AutodetectListing.empty() -> AutodetectListing {
+    AutodetectListing {
+        prefix_is_dir: false,
+        folder_exists: false,
+        files: Vec.new(),
+    }
+}
+
+/// One preloaded `.gdextension` manifest source with its host-prepared autodetect directory listing.
+pub struct ExtensionSource {
+    pub path: str,
+    pub text: str,
+    pub autodetect: AutodetectListing,
+}
+
+/// Outcome of parsing, validating, and selecting one manifest without executing native code.
+pub struct PreparedExtension {
+    pub manifest: ExtensionManifest,
+    pub skipped: bool,
+    pub selection: Option<ExtensionSelection>,
+}
+
+priv fn gd_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn gd_manifest_malformed(path: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "gdextension.manifest_malformed",
+        "GDExtension manifest '$path' is malformed: $message",
+        .Project,
+    )
+}
+
+priv fn gd_manifest_invalid(path: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "gdextension.manifest_invalid",
+        "GDExtension manifest '$path' is invalid: $message",
+        .Project,
+    )
+}
+
+priv fn gd_value_unsupported(path: str, what: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "gdextension.value_unsupported",
+        "GDExtension manifest '$path' contains an unsupported $what value",
+        .Unsupported,
+    )
+}
+
+priv fn gd_limit_exceeded(path: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "gdextension.limit_exceeded",
+        "GDExtension manifest '$path' exceeds a deterministic limit: $message",
+        .Unsupported,
+    )
+}
+
+priv fn gd_library_path_invalid(path: str, reference: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "gdextension.library_path_invalid",
+        "GDExtension manifest '$path' references invalid path '$reference'",
+        .Project,
+    )
+}
+
+priv fn gd_hex_digit(value: u64) -> str {
+    let digits: str = "0123456789abcdef"
+    digits[value..value + 1u64].clone()
+}
+
+/// Quotes a Godot string literal with canonical escapes compatible with ConfigFile parsing.
+pub fn quote_godot_string(text: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            let hi: u64 = (b / 16u8).to_u64()
+            let lo: u64 = (b % 16u8).to_u64()
+            out.push("\\u00")
+            out.push(gd_hex_digit(hi))
+            out.push(gd_hex_digit(lo))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push("\"")
+    out
+}
+
+priv fn gd_format_float(number: f64) -> str {
+    if number.is_nan() {
+        return "nan"
+    }
+    if number == std.f64.INFINITY {
+        return "inf"
+    }
+    if number == std.f64.NEG_INFINITY {
+        return "-inf"
+    }
+    let fixed: str = std.text.fmt_f64_fixed_ties_even(number, 17u64)
+    let has_dot: bool = fixed.contains(".")
+    let end: u64 = fixed.len()
+    while end > 0u64 && fixed.byte(end - 1u64) == 48u8 {
+        end -= 1u64
+    }
+    if end > 0u64 && fixed.byte(end - 1u64) == 46u8 {
+        end += 1u64
+    }
+    let out: str = if end < fixed.len() {
+        fixed[0u64..end].clone()
+    } else {
+        fixed.clone()
+    }
+    if !has_dot {
+        out.push(".0")
+    }
+    out
+}
+
+priv fn gd_format_variant(mut store: bloodot.core.ValueStore, value: bloodot.core.Variant, path: str, depth: u64) -> str fails { bloodot.core.Fault } {
+    if depth > MAX_VALUE_DEPTH {
+        fail gd_limit_exceeded(path, "nested ConfigFile value depth exceeds ${MAX_VALUE_DEPTH}")
+    }
+    match value {
+        .Null => "null",
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Int { value: number } => "${number}",
+        .Float { value: number } => gd_format_float(number),
+        .String { value: text } => quote_godot_string(bloodot.core.GodotString.to_str_lossy(text)),
+        .StringName { value: name } => "&\"${quote_godot_string(bloodot.core.GodotString.to_str_lossy(store.string_name_text(name)))[1u64..].clone()}",
+        .NodePath { value: node_path } => "NodePath(${quote_godot_string(bloodot.core.GodotString.to_str_lossy(bloodot.core.NodePath.to_string(node_path)))})",
+        .Array { id } => {
+            if store.array_is_typed(id) {
+                fail gd_value_unsupported(path, "typed Array")
+            }
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            let out: str = "["
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                out.push(gd_format_variant(mut store, items[i].clone(), path, depth + 1u64)?)
+                i += 1u64
+            }
+            out.push("]")
+            out
+        },
+        .Dictionary { id } => {
+            let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+            let out: str = "{"
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                let key_text: str = match entries[i].key.clone() {
+                    .String { value: text } => quote_godot_string(
+                        bloodot.core.GodotString.to_str_lossy(text),
+                    ),
+                    .StringName { value: name } => "&\"${quote_godot_string(bloodot.core.GodotString.to_str_lossy(store.string_name_text(name)))[1u64..].clone()}\"",
+                    .Int { value: number } => "${number}",
+                    _ => fail gd_value_unsupported(path, "Dictionary key"),
+                }
+                out.push(key_text)
+                out.push(": ")
+                out.push(gd_format_variant(mut store, entries[i].value.clone(), path, depth + 1u64)?)
+                i += 1u64
+            }
+            out.push("}")
+            out
+        },
+        .PackedStringArray { id } => {
+            let items: Vec<bloodot.core.GodotString> = store.packed_string_items(id)
+            let out: str = "PackedStringArray("
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                out.push(quote_godot_string(bloodot.core.GodotString.to_str_lossy(items[i])))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        },
+        .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+            | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Signal { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .PackedColorArray { .. } => fail gd_value_unsupported(path, "ConfigFile"),
+    }
+}
+
+priv fn gd_read_string(value: bloodot.core.Variant, path: str, key: str) -> str fails { bloodot.core.Fault } {
+    match value {
+        .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+            | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .PackedColorArray { .. } => fail gd_manifest_malformed(
+                path,
+                "key '$key' must be a string",
+            ),
+    }
+}
+
+priv fn gd_read_bool(value: bloodot.core.Variant, path: str, key: str) -> bool fails { bloodot.core.Fault } {
+    match value {
+        .Bool { value: flag } => flag,
+        _ => fail gd_manifest_malformed(path, "key '$key' must be a bool"),
+    }
+}
+
+priv fn gd_read_string_list(
+    mut store: bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    path: str,
+    key: str,
+) -> Vec<str> fails { bloodot.core.Fault } {
+    let out: Vec<str> = Vec.new()
+    match value {
+        .PackedStringArray { id } => {
+            let items: Vec<bloodot.core.GodotString> = store.packed_string_items(id)
+            let i: u64 = 0u64
+            while i < items.len() {
+                out.push(bloodot.core.GodotString.to_str_lossy(items[i]))
+                i += 1u64
+            }
+        },
+        .Array { id } => {
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i].clone() {
+                    .String { value: text } => out.push(
+                        bloodot.core.GodotString.to_str_lossy(text),
+                    ),
+                    _ => fail gd_manifest_malformed(
+                        path,
+                        "key '$key' list entries must be strings",
+                    ),
+                }
+                i += 1u64
+            }
+        },
+        _ => fail gd_manifest_malformed(
+            path,
+            "key '$key' must be a PackedStringArray",
+        ),
+    }
+    if out.len() > MAX_TAG_EXPRESSIONS {
+        fail gd_limit_exceeded(path, "key '$key' has more than ${MAX_TAG_EXPRESSIONS} tag expressions")
+    }
+    out
+}
+
+priv fn gd_normalize_tag_list(raw: Vec<str>, path: str, key: str) -> Vec<str> fails { bloodot.core.Fault } {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(normalize_tag_expression(raw[i])?)
+        i += 1u64
+    }
+    let _ = path
+    let _ = key
+    out
+}
+
+/// Splits a path into its `res://`, `/`, or relative scheme prefix and remaining body.
+priv fn gd_split_scheme(path: str) -> (str, str) {
+    if path.starts_with("res://") {
+        return ("res://", path[6u64..].clone())
+    }
+    if path.starts_with("/") {
+        return ("/", path[1u64..].clone())
+    }
+    ("", path.clone())
+}
+
+priv fn gd_join_parts(parts: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(parts[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Lexically normalizes a path while preserving a `res://` or absolute root; fails on escape.
+priv fn gd_normalize_path(path: str) -> Option<str> {
+    let scheme: str = if path.starts_with("res://") {
+        "res://"
+    } else if path.starts_with("/") {
+        "/"
+    } else {
+        ""
+    }
+    let rest: str = if scheme == "res://" {
+        path[6u64..].clone()
+    } else if scheme == "/" {
+        path[1u64..].clone()
+    } else {
+        path.clone()
+    }
+    let parts: Vec<str> = Vec.new()
+    let raw_parts: Vec<str> = rest.split("/")
+    let i: u64 = 0u64
+    while i < raw_parts.len() {
+        let segment: str = raw_parts[i]
+        if segment.len() == 0u64 || segment == "." {
+            i += 1u64
+            continue
+        }
+        if segment == ".." {
+            if parts.len() > 0u64 && parts[parts.len() - 1u64] != ".." {
+                let _ = parts.try_pop()
+            } else if scheme.len() == 0u64 {
+                parts.push(segment.clone())
+            } else {
+                return .None
+            }
+        } else {
+            parts.push(segment.clone())
+        }
+        i += 1u64
+    }
+    .Some("${scheme}${gd_join_parts(parts)}")
+}
+
+priv fn gd_parent_reference(path: str) -> str {
+    let schema: str = if path.starts_with("res://") {
+        "res://"
+    } else if path.starts_with("/") {
+        "/"
+    } else {
+        ""
+    }
+    let start: u64 = schema.len()
+    let i: u64 = path.len()
+    while i > start {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            if i == start {
+                return schema.clone()
+            }
+            return path[0u64..i].clone()
+        }
+    }
+    if schema.len() > 0u64 {
+        return schema.clone()
+    }
+    ".".clone()
+}
+
+
+priv fn gd_leaf_reference(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            return path[i + 1u64..].clone()
+        }
+    }
+    path.clone()
+}
+
+/// Resolves a manifest-relative reference against the manifest's base directory while preserving
+/// `res://` references. Absolute filesystem paths and paths escaping a rooted tree are rejected.
+pub fn resolved_manifest_reference(manifest_path: str, reference: str) -> str fails { bloodot.core.Fault } {
+    if reference.len() == 0u64 {
+        fail gd_library_path_invalid(manifest_path, reference)
+    }
+    let i: u64 = 0u64
+    while i < reference.len() {
+        let b: u8 = reference.byte(i)
+        if b == 92u8 || b < 32u8 {
+            fail gd_library_path_invalid(manifest_path, reference)
+        }
+        i += 1u64
+    }
+    if reference.starts_with("/") {
+        fail bloodot.core.Fault.new(
+            "gdextension.library_path_invalid",
+            "GDExtension manifest '$manifest_path' uses unsupported absolute path '$reference'",
+            .Project,
+        )
+    }
+    let joined: str = if reference.starts_with("res://") {
+        reference.clone()
+    } else {
+        let base: str = gd_parent_reference(manifest_path)
+        if base == "." {
+            reference.clone()
+        } else if base == "/" || base == "res://" {
+            "${base}${reference}"
+        } else {
+            "${base}/${reference}"
+        }
+    }
+    let normalized: Option<str> = gd_normalize_path(joined)
+    let .Some(result) = normalized else {
+        fail gd_library_path_invalid(manifest_path, reference)
+    }
+    if result == "res://" || result == "/" || result == "" || result == "." {
+        fail gd_library_path_invalid(manifest_path, reference)
+    }
+    if result.starts_with("../") || result == ".." {
+        fail gd_library_path_invalid(manifest_path, reference)
+    }
+    result
+}
+
+
+/// Validates required manifest fields and Godot 4.9 compatibility bounds.
+pub fn validate_manifest(manifest: ExtensionManifest) -> () fails { bloodot.core.Fault } {
+    let path: str = manifest.path.clone()
+    let entry_symbol: str = match manifest.entry_symbol {
+        .Some(value) => value.clone(),
+        .None => fail gd_manifest_invalid(
+            path,
+            "configuration/entry_symbol is required",
+        ),
+    }
+    if entry_symbol.len() == 0u64 {
+        fail gd_manifest_invalid(path, "configuration/entry_symbol must not be empty")
+    }
+    let minimum_text: str = match manifest.compatibility_minimum {
+        .Some(value) => value.clone(),
+        .None => fail gd_manifest_invalid(
+            path,
+            "configuration/compatibility_minimum is required",
+        ),
+    }
+    let minimum_opt: Option<EngineVersion> = parse_version_with_defaults(minimum_text, 0u64)
+    let .Some(minimum) = minimum_opt else {
+        fail gd_manifest_invalid(
+            path,
+            "configuration/compatibility_minimum '$minimum_text' is not a valid version",
+        )
+    }
+    let floor: EngineVersion = EngineVersion {
+        major: MINIMUM_COMPATIBLE_MAJOR,
+        minor: MINIMUM_COMPATIBLE_MINOR,
+        patch: MINIMUM_COMPATIBLE_PATCH,
+    }
+    if minimum.compare(floor) < 0i64 {
+        fail gd_manifest_invalid(
+            path,
+            "configuration/compatibility_minimum '${minimum_text}' must be at least 4.1.0",
+        )
+    }
+    let host: EngineVersion = EngineVersion.host()
+    if host.compare(minimum) < 0i64 {
+        fail bloodot.core.Fault.new(
+            "gdextension.compatibility_mismatch",
+            "GDExtension manifest '$path' requires Godot ${minimum.text()} or later but Bloodot models ${host.text()}",
+            .Project,
+        )
+    }
+    match manifest.compatibility_maximum {
+        .None => (),
+        .Some(maximum_text) => {
+            let maximum_opt: Option<EngineVersion> = parse_version_with_defaults(maximum_text, 9999u64)
+            let .Some(maximum) = maximum_opt else {
+                fail gd_manifest_invalid(
+                    path,
+                    "configuration/compatibility_maximum '$maximum_text' is not a valid version",
+                )
+            }
+            if host.compare(maximum) > 0i64 {
+                fail bloodot.core.Fault.new(
+                    "gdextension.compatibility_mismatch",
+                    "GDExtension manifest '$path' supports Godot $maximum_text or earlier but Bloodot models ${host.text()}",
+                    .Project,
+                )
+            }
+        },
+    }
+}
+
+priv fn gd_tags_match_all(tags: Vec<str>, profile: FeatureProfile) -> bool {
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if !profile.has(tags[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gd_select_dependencies(
+    manifest: ExtensionManifest,
+    profile: FeatureProfile,
+) -> Vec<ExtensionDependency> fails { bloodot.core.Fault } {
+    let out: Vec<ExtensionDependency> = Vec.new()
+    let i: u64 = 0u64
+    while i < manifest.dependencies.len() {
+        let tags: Vec<str> = manifest.dependencies[i].tags.clone()
+        if gd_tags_match_all(tags, profile) {
+            let entries: Vec<ExtensionDependencyReference> = manifest.dependencies[i].entries.clone()
+            let j: u64 = 0u64
+            while j < entries.len() {
+                let resolved: str = resolved_manifest_reference(
+                    manifest.path,
+                    entries[j].path.clone(),
+                )?
+                out.push(ExtensionDependency {
+                    path: resolved,
+                    target: entries[j].target.clone(),
+                })
+                j += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn gd_select_icons(
+    manifest: ExtensionManifest,
+) -> Vec<ExtensionIcon> fails { bloodot.core.Fault } {
+    let out: Vec<ExtensionIcon> = Vec.new()
+    let i: u64 = 0u64
+    while i < manifest.icons.len() {
+        let resolved: str = resolved_manifest_reference(
+            manifest.path,
+            manifest.icons[i].path.clone(),
+        )?
+        out.push(ExtensionIcon {
+            class_name: manifest.icons[i].class_name.clone(),
+            path: resolved,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn gd_autodetect_file_tags(file_name: str, file_prefix: str) -> Vec<str> {
+    let tags_text: str = file_name[file_prefix.len()..].clone()
+    let keep: str = tags_text.clone()
+    let i: u64 = tags_text.len()
+    let dot: Option<u64> = .None
+    while i > 0u64 {
+        i -= 1u64
+        if tags_text.byte(i) == 46u8 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let prefix_text: str = match dot {
+        .Some(index) => tags_text[0u64..index + 1u64].clone(),
+        .None => keep,
+    }
+    let out: Vec<str> = Vec.new()
+    let parts: Vec<str> = prefix_text.split(".")
+    let j: u64 = 0u64
+    while j < parts.len() {
+        let tag: str = parts[j].trim()
+        if tag.len() > 0u64 {
+            out.push(tag)
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// Selects the best matching explicit or autodetected native library, dependencies, and icons for
+/// the active feature profile.
+pub fn select_extension(
+    manifest: ExtensionManifest,
+    autodetect: AutodetectListing,
+    profile: FeatureProfile,
+) -> ExtensionSelection fails { bloodot.core.Fault } {
+    let best_path: str = ""
+    let best_tags: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < manifest.libraries.len() {
+        let tags: Vec<str> = manifest.libraries[i].tags.clone()
+        if gd_tags_match_all(tags.clone(), profile) && tags.len() > best_tags.len() {
+            best_path = manifest.libraries[i].path.clone()
+            best_tags = tags
+        }
+        i += 1u64
+    }
+    if best_path.len() > 0u64 {
+        let resolved: str = resolved_manifest_reference(manifest.path, best_path)?
+        return ExtensionSelection {
+            library_path: resolved,
+            library_tags: best_tags,
+            dependencies: gd_select_dependencies(manifest, profile)?,
+            icons: gd_select_icons(manifest)?,
+        }
+    }
+    let prefix_opt: Option<str> = match manifest.autodetect_library_prefix {
+        .Some(value) => .Some(value.clone()),
+        .None => .None,
+    }
+    match prefix_opt {
+        .Some(prefix) => {
+            if prefix.len() > 0u64 {
+                let resolved_prefix: str = resolved_manifest_reference(manifest.path, prefix)?
+                let folder: str = if autodetect.prefix_is_dir {
+                    resolved_prefix.clone()
+                } else {
+                    gd_parent_reference(resolved_prefix)
+                }
+                let file_prefix: str = if autodetect.prefix_is_dir {
+                    ""
+                } else {
+                    gd_leaf_reference(resolved_prefix)
+                }
+                if !autodetect.folder_exists {
+                    fail bloodot.core.Fault.new(
+                        "gdextension.library_missing",
+                        "GDExtension manifest '${manifest.path}' could not find autodetect_library_prefix folder '$folder'",
+                        .Project,
+                    )
+                }
+                let files: Vec<str> = autodetect.files.clone()
+                files.sort()
+                let best_file: str = ""
+                let best_file_tags: Vec<str> = Vec.new()
+                let f: u64 = 0u64
+                while f < files.len() {
+                    let file_name: str = files[f].clone()
+                    if file_name.starts_with(file_prefix) {
+                        let tags: Vec<str> = gd_autodetect_file_tags(file_name.clone(), file_prefix)
+                        if gd_tags_match_all(tags.clone(), profile) && tags.len() > best_file_tags.len() {
+                            best_file = file_name
+                            best_file_tags = tags
+                        }
+                    }
+                    f += 1u64
+                }
+                if best_file.len() > 0u64 {
+                    let library_path: str = if folder == "res://" || folder == "/" {
+                        "${folder}${best_file}"
+                    } else if folder == "." {
+                        best_file
+                    } else {
+                        "${folder}/${best_file}"
+                    }
+                    return ExtensionSelection {
+                        library_path,
+                        library_tags: best_file_tags,
+                        dependencies: gd_select_dependencies(manifest, profile)?,
+                        icons: gd_select_icons(manifest)?,
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    fail bloodot.core.Fault.new(
+        "gdextension.library_missing",
+        "no GDExtension library matches feature profile '${profile.name}' in manifest '${manifest.path}'",
+        .Project,
+    )
+}
+
+/// Parses, tag-gates, validates, and selects one manifest for `profile`. This never loads or
+/// executes a shared library; a selected library remains a native ABI request.
+pub fn prepare_extension(source: ExtensionSource, profile: FeatureProfile) -> PreparedExtension fails { bloodot.core.Fault } {
+    let manifest: ExtensionManifest = parse_manifest(source.text, source.path)?
+    if !manifest_tags_allow(manifest.include_tags.clone(), manifest.exclude_tags.clone(), profile) {
+        return PreparedExtension { manifest, skipped: true, selection: .None }
+    }
+    validate_manifest(manifest)?
+    let selection: ExtensionSelection = select_extension(manifest, source.autodetect, profile)?
+    PreparedExtension {
+        manifest,
+        skipped: false,
+        selection: .Some(selection),
+    }
+}
+
+priv fn gd_validate_class_name(name: str, path: str) -> () fails { bloodot.core.Fault } {
+    if name.len() == 0u64 {
+        fail gd_manifest_invalid(path, "icon class name must not be empty")
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let allowed: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+            || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !allowed {
+            fail gd_manifest_invalid(path, "icon class name '$name' is not a valid Godot class name")
+        }
+        i += 1u64
+    }
+}
+
+priv fn gd_read_dependencies(
+    mut store: bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    path: str,
+    key: str,
+) -> Vec<ExtensionDependencyReference> fails { bloodot.core.Fault } {
+    let out: Vec<ExtensionDependencyReference> = Vec.new()
+    match value {
+        .Dictionary { id } => {
+            let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let dep_path: str = match entries[i].key.clone() {
+                    .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+                    .StringName { value: name } => bloodot.core.GodotString.to_str_lossy(
+                        store.string_name_text(name),
+                    ),
+                    _ => fail gd_manifest_malformed(
+                        path,
+                        "dependencies '$key' keys must be strings",
+                    ),
+                }
+                if dep_path.len() == 0u64 {
+                    fail gd_manifest_malformed(path, "dependencies '$key' contains an empty path")
+                }
+                let target: str = match entries[i].value.clone() {
+                    .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+                    _ => fail gd_manifest_malformed(
+                        path,
+                        "dependencies '$key' values must be strings",
+                    ),
+                }
+                out.push(ExtensionDependencyReference {
+                    path: dep_path,
+                    target,
+                })
+                if out.len() > MAX_DEPENDENCIES {
+                    fail gd_limit_exceeded(path, "more than ${MAX_DEPENDENCIES} dependency entries")
+                }
+                i += 1u64
+            }
+        },
+        _ => fail gd_manifest_malformed(path, "dependencies '$key' must be a Dictionary"),
+    }
+    out
+}
+
+/// Parses one `.gdextension` file as Godot ConfigFile text and extracts known GDExtension fields
+/// while preserving ordered unknown configuration and unknown sections. Structural failures map
+/// to stable `gdextension.*` diagnostics; compatibility and required-field validation are separate.
+pub fn parse_manifest(text: str, path: str) -> ExtensionManifest fails { bloodot.core.Fault } {
+    if text.len() > MAX_MANIFEST_BYTES {
+        fail gd_limit_exceeded(path, "manifest size ${text.len()} bytes exceeds ${MAX_MANIFEST_BYTES} bytes")
+    }
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let cf: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    let parsed: bool = try {
+        cf.parse(mut store, bloodot.core.GodotString.from_str(text))?
+        true
+    } catch {
+        bloodot.core.Fault { message, line, .. } => {
+            let detail: str = "GDExtension manifest '$path' is malformed: ${message}"
+            match line {
+                .Some(line_number) => fail bloodot.core.Fault.at(
+                    "gdextension.manifest_malformed",
+                    detail,
+                    line_number,
+                    .Project,
+                ),
+                .None => fail bloodot.core.Fault.new(
+                    "gdextension.manifest_malformed",
+                    detail,
+                    .Project,
+                ),
+            }
+        },
+    }
+    let _: bool = parsed
+
+    let entry_symbol: Option<str> = .None
+    let compatibility_minimum: Option<str> = .None
+    let compatibility_maximum: Option<str> = .None
+    let reloadable: bool = false
+    let reloadable_present: bool = false
+    let autodetect_library_prefix: Option<str> = .None
+    let include_tags: Vec<str> = Vec.new()
+    let include_tags_present: bool = false
+    let exclude_tags: Vec<str> = Vec.new()
+    let exclude_tags_present: bool = false
+    let libraries: Vec<ExtensionLibraryEntry> = Vec.new()
+    let dependencies: Vec<ExtensionDependencyGroup> = Vec.new()
+    let icons: Vec<ExtensionIconEntry> = Vec.new()
+    let configuration_extras: Vec<ConfigTextEntry> = Vec.new()
+    let extra_sections: Vec<ConfigTextSection> = Vec.new()
+
+    let sections_variant: bloodot.core.Variant = cf.get_sections(mut store)
+    let section_names: Vec<bloodot.core.GodotString> = match sections_variant {
+        .PackedStringArray { id } => store.packed_string_items(id),
+        _ => Vec.new(),
+    }
+    let s: u64 = 0u64
+    while s < section_names.len() {
+        let section_name: str = bloodot.core.GodotString.to_str_lossy(section_names[s])
+        let section_gs: bloodot.core.GodotString = gd_gs(section_name.clone())
+        let keys_variant: bloodot.core.Variant = cf.get_section_keys(mut store, section_gs)
+        let key_names: Vec<bloodot.core.GodotString> = match keys_variant {
+            .PackedStringArray { id } => store.packed_string_items(id),
+            _ => Vec.new(),
+        }
+        let is_configuration: bool = section_name == "configuration"
+        let is_libraries: bool = section_name == "libraries"
+        let is_dependencies: bool = section_name == "dependencies"
+        let is_icons: bool = section_name == "icons"
+        let raw_entries: Vec<ConfigTextEntry> = Vec.new()
+        let k: u64 = 0u64
+        while k < key_names.len() {
+            let key: str = bloodot.core.GodotString.to_str_lossy(key_names[k])
+            let key_gs: bloodot.core.GodotString = gd_gs(key.clone())
+            let value: bloodot.core.Variant = cf.get_value(
+                section_gs,
+                key_gs,
+                bloodot.core.Variant.nil(),
+            )
+            if is_configuration {
+                if key == "entry_symbol" {
+                    entry_symbol = .Some(gd_read_string(value, path, key)?)
+                } else if key == "compatibility_minimum" {
+                    compatibility_minimum = .Some(gd_read_string(value, path, key)?)
+                } else if key == "compatibility_maximum" {
+                    compatibility_maximum = .Some(gd_read_string(value, path, key)?)
+                } else if key == "reloadable" {
+                    reloadable = gd_read_bool(value, path, key)?
+                    reloadable_present = true
+                } else if key == "autodetect_library_prefix" {
+                    autodetect_library_prefix = .Some(gd_read_string(value, path, key)?)
+                } else if key == "include_tags" {
+                    let raw: Vec<str> = gd_read_string_list(mut store, value, path, key)?
+                    include_tags = gd_normalize_tag_list(raw, path, key)?
+                    include_tags_present = true
+                } else if key == "exclude_tags" {
+                    let raw: Vec<str> = gd_read_string_list(mut store, value, path, key)?
+                    exclude_tags = gd_normalize_tag_list(raw, path, key)?
+                    exclude_tags_present = true
+                } else {
+                    raw_entries.push(ConfigTextEntry {
+                        key: key.clone(),
+                        value: gd_format_variant(mut store, value, path, 0u64)?,
+                    })
+                }
+            } else if is_libraries {
+                let expression: str = normalize_tag_expression(key)?
+                let library_path: str = gd_read_string(value, path, key)?
+                libraries.push(ExtensionLibraryEntry {
+                    tags: tag_expression_segments(expression),
+                    path: library_path,
+                })
+                if libraries.len() > MAX_LIBRARIES {
+                    fail gd_limit_exceeded(path, "more than ${MAX_LIBRARIES} libraries entries")
+                }
+            } else if is_dependencies {
+                let expression: str = normalize_tag_expression(key)?
+                let entries: Vec<ExtensionDependencyReference> = gd_read_dependencies(
+                    mut store,
+                    value,
+                    path,
+                    key,
+                )?
+                dependencies.push(ExtensionDependencyGroup {
+                    tags: tag_expression_segments(expression),
+                    entries,
+                })
+                if dependencies.len() > MAX_DEPENDENCY_GROUPS {
+                    fail gd_limit_exceeded(path, "more than ${MAX_DEPENDENCY_GROUPS} dependency groups")
+                }
+            } else if is_icons {
+                gd_validate_class_name(key, path)?
+                let icon_path: str = gd_read_string(value, path, key)?
+                if icon_path.len() == 0u64 {
+                    fail gd_manifest_invalid(path, "icon path for '$key' must not be empty")
+                }
+                icons.push(ExtensionIconEntry {
+                    class_name: key.clone(),
+                    path: icon_path,
+                })
+                if icons.len() > MAX_ICONS {
+                    fail gd_limit_exceeded(path, "more than ${MAX_ICONS} icon entries")
+                }
+            } else {
+                raw_entries.push(ConfigTextEntry {
+                    key: key.clone(),
+                    value: gd_format_variant(mut store, value, path, 0u64)?,
+                })
+            }
+            k += 1u64
+        }
+        if !is_configuration && !is_libraries && !is_dependencies && !is_icons {
+            extra_sections.push(ConfigTextSection {
+                name: section_name,
+                entries: raw_entries,
+            })
+        } else if is_configuration && raw_entries.len() > 0u64 {
+            let r: u64 = 0u64
+            while r < raw_entries.len() {
+                configuration_extras.push(ConfigTextEntry {
+                    key: raw_entries[r].key.clone(),
+                    value: raw_entries[r].value.clone(),
+                })
+                r += 1u64
+            }
+        }
+        s += 1u64
+    }
+    ExtensionManifest {
+        path: path.clone(),
+        entry_symbol,
+        compatibility_minimum,
+        compatibility_maximum,
+        reloadable,
+        reloadable_present,
+        autodetect_library_prefix,
+        include_tags,
+        include_tags_present,
+        exclude_tags,
+        exclude_tags_present,
+        libraries,
+        dependencies,
+        icons,
+        configuration_extras,
+        extra_sections,
+    }
+}
+
+priv fn gd_join_tags(tags: Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if i > 0u64 {
+            out.push(".")
+        }
+        out.push(tags[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn gd_format_key(key: str) -> str {
+    if key.len() == 0u64 {
+        return quote_godot_string(key)
+    }
+    let safe: bool = true
+    let i: u64 = 0u64
+    while i < key.len() {
+        let b: u8 = key.byte(i)
+        if b <= 32u8 || b == 61u8 || b == 91u8 || b == 93u8 || b == 34u8
+            || b == 92u8 || b == 59u8 {
+            safe = false
+            break
+        }
+        i += 1u64
+    }
+    if safe {
+        key.clone()
+    } else {
+        quote_godot_string(key)
+    }
+}
+
+priv fn gd_format_string_list(items: Vec<str>) -> str {
+    let out: str = "PackedStringArray("
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(quote_godot_string(items[i].clone()))
+        i += 1u64
+    }
+    out.push(")")
+    out
+}
+
+priv fn gd_format_dependency_value(entries: Vec<ExtensionDependencyReference>) -> str {
+    if entries.len() == 0u64 {
+        return "{}"
+    }
+    let out: str = "{ "
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(quote_godot_string(entries[i].path.clone()))
+        out.push(": ")
+        out.push(quote_godot_string(entries[i].target.clone()))
+        i += 1u64
+    }
+    out.push(" }")
+    out
+}
+
+/// Writes a parsed manifest in canonical section and key order with deterministic formatting.
+/// Every field parsed from a manifest, including unknown configuration keys and unknown sections,
+/// is preserved so re-parsing yields the same semantic manifest.
+pub fn write_manifest(manifest: ExtensionManifest) -> str {
+    let configuration: Vec<ConfigTextEntry> = Vec.new()
+    match manifest.entry_symbol {
+        .Some(value) => configuration.push(ConfigTextEntry {
+            key: "entry_symbol".clone(),
+            value: quote_godot_string(value),
+        }),
+        .None => (),
+    }
+    match manifest.compatibility_minimum {
+        .Some(value) => configuration.push(ConfigTextEntry {
+            key: "compatibility_minimum".clone(),
+            value: quote_godot_string(value),
+        }),
+        .None => (),
+    }
+    match manifest.compatibility_maximum {
+        .Some(value) => configuration.push(ConfigTextEntry {
+            key: "compatibility_maximum".clone(),
+            value: quote_godot_string(value),
+        }),
+        .None => (),
+    }
+    if manifest.reloadable_present || manifest.reloadable {
+        configuration.push(ConfigTextEntry {
+            key: "reloadable".clone(),
+            value: if manifest.reloadable { "true" } else { "false" }.clone(),
+        })
+    }
+    match manifest.autodetect_library_prefix {
+        .Some(value) => configuration.push(ConfigTextEntry {
+            key: "autodetect_library_prefix".clone(),
+            value: quote_godot_string(value),
+        }),
+        .None => (),
+    }
+    if manifest.include_tags_present || manifest.include_tags.len() > 0u64 {
+        configuration.push(ConfigTextEntry {
+            key: "include_tags".clone(),
+            value: gd_format_string_list(manifest.include_tags),
+        })
+    }
+    if manifest.exclude_tags_present || manifest.exclude_tags.len() > 0u64 {
+        configuration.push(ConfigTextEntry {
+            key: "exclude_tags".clone(),
+            value: gd_format_string_list(manifest.exclude_tags),
+        })
+    }
+    let c: u64 = 0u64
+    while c < manifest.configuration_extras.len() {
+        configuration.push(ConfigTextEntry {
+            key: manifest.configuration_extras[c].key.clone(),
+            value: manifest.configuration_extras[c].value.clone(),
+        })
+        c += 1u64
+    }
+
+    let library_entries: Vec<ConfigTextEntry> = Vec.new()
+    let l: u64 = 0u64
+    while l < manifest.libraries.len() {
+        library_entries.push(ConfigTextEntry {
+            key: gd_join_tags(manifest.libraries[l].tags.clone()),
+            value: quote_godot_string(manifest.libraries[l].path.clone()),
+        })
+        l += 1u64
+    }
+    let dependency_entries: Vec<ConfigTextEntry> = Vec.new()
+    let d: u64 = 0u64
+    while d < manifest.dependencies.len() {
+        dependency_entries.push(ConfigTextEntry {
+            key: gd_join_tags(manifest.dependencies[d].tags.clone()),
+            value: gd_format_dependency_value(manifest.dependencies[d].entries.clone()),
+        })
+        d += 1u64
+    }
+    let icon_entries: Vec<ConfigTextEntry> = Vec.new()
+    let ic: u64 = 0u64
+    while ic < manifest.icons.len() {
+        icon_entries.push(ConfigTextEntry {
+            key: gd_format_key(manifest.icons[ic].class_name.clone()),
+            value: quote_godot_string(manifest.icons[ic].path.clone()),
+        })
+        ic += 1u64
+    }
+    let sections: Vec<ConfigTextSection> = Vec.new()
+    if configuration.len() > 0u64 {
+        sections.push(ConfigTextSection { name: "configuration".clone(), entries: configuration })
+    }
+    if library_entries.len() > 0u64 {
+        sections.push(ConfigTextSection { name: "libraries".clone(), entries: library_entries })
+    }
+    if dependency_entries.len() > 0u64 {
+        sections.push(ConfigTextSection { name: "dependencies".clone(), entries: dependency_entries })
+    }
+    if icon_entries.len() > 0u64 {
+        sections.push(ConfigTextSection { name: "icons".clone(), entries: icon_entries })
+    }
+    let e: u64 = 0u64
+    while e < manifest.extra_sections.len() {
+        sections.push(ConfigTextSection {
+            name: manifest.extra_sections[e].name.clone(),
+            entries: manifest.extra_sections[e].entries.clone(),
+        })
+        e += 1u64
+    }
+
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < sections.len() {
+        let name: str = sections[i].name.clone()
+        if name.len() == 0u64 {
+            let j: u64 = 0u64
+            while j < sections[i].entries.len() {
+                if out.len() > 0u64 {
+                    out.push("\n")
+                }
+                out.push(gd_format_key(sections[i].entries[j].key.clone()))
+                out.push(" = ")
+                out.push(sections[i].entries[j].value.clone())
+                out.push("\n")
+                j += 1u64
+            }
+        } else {
+            if out.len() > 0u64 {
+                out.push("\n")
+            }
+            out.push("[${name}]\n")
+            if sections[i].entries.len() > 0u64 {
+                out.push("\n")
+                let j: u64 = 0u64
+                while j < sections[i].entries.len() {
+                    out.push(gd_format_key(sections[i].entries[j].key.clone()))
+                    out.push(" = ")
+                    out.push(sections[i].entries[j].value.clone())
+                    out.push("\n")
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
