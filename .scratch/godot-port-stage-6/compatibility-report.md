@@ -38,6 +38,14 @@ Post-ticket-02 strict rerun (2026-12-30): `.tscn` `unique_id` no longer blocks a
 `pong`/`dodge-the-creeps`/`serialization`/`kinematic-character-3d`/`multiplayer-pong` validate
 reach their next class/property/resource layers.
 
+Post-ticket-03 strict rerun (2026-12-30): typed `for` loop variables parse, analyze, compile, and
+execute (including `for action: StringName in keymaps.keys()`); `Vector2.LEFT`-style built-in
+static constants infer their type. No P0 corpus parser/compiler syntax failure remains.
+`input-mapping` run reaches `FileAccess` (line 20) instead of the line-32 parse error; `pong`
+compiles and reaches `ColorRect` scene support. Remaining blockers: `FileAccess` (ticket 04),
+`ResourceLoader` (ticket 05), scene/resource classes (ticket 07), and `class_name` globals
+requiring `.godot/global_script_class_cache.cfg` (`serialization`, documented cache-only policy).
+
 ## Strict and probe results
 
 | Project | Tier | Strict failure (validate/run) | Settings probe (removed → next blocker) |
@@ -116,7 +124,7 @@ Full results (including `DisplayServer`/`Time`/`OS` host APIs, `ENet`/multiplaye
 | ---: | --- | --- | --- | --- |
 | 1 | [01 Standard project settings and InputMap](issues/01-project-settings-and-inputmap-compatibility.md) | P0 | resolved | Project settings/InputMap no longer block startup of any corpus project |
 | 2 | [02 `.tscn` `unique_id` attribute](issues/02-scene-unique-id-attribute-compatibility.md) | P0 | resolved | `.tscn` `unique_id` accepted, preserved, and oracle-verified; corpus advances to next layers |
-| 3 | [03 GDScript typed loop variables and corpus syntax](issues/03-gdscript-typed-loop-and-corpus-syntax.md) | P0 | ready-for-agent | Blocks `input-mapping` script compile/run |
+| 3 | [03 GDScript typed loop variables and corpus syntax](issues/03-gdscript-typed-loop-and-corpus-syntax.md) | P0 | resolved | Typed loop variables and built-in static constant inference parse/analyze/compile/execute; oracle-verified; no remaining P0 parser/compiler failures |
 | 4 | [04 FileAccess, JSON, and ConfigFile host I/O](issues/04-script-host-io-fileaccess-json-configfile.md) | P0 | ready-for-agent | Blocks `serialization`, `input-mapping` |
 | 5 | [05 ResourceLoader, ProjectSettings, and safe OS subset](issues/05-script-core-globals-resourceloader-projectsettings-os.md) | P0 | ready-for-agent | Blocks `autoload`, `serialization` |
 | 6 | [06 InputMap and InputEvent runtime APIs](issues/06-inputmap-and-input-event-runtime-apis.md) | P0 | ready-for-agent | Blocks `input-mapping`, input remapping |
