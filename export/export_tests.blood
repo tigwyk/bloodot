@@ -1,0 +1,758 @@
+namespace bloodot.export
+
+test "md5 matches RFC 1321 test vectors" {
+    assert md5_hex(md5(std.bytes.of_str(""))) == "d41d8cd98f00b204e9800998ecf8427e"
+    assert md5_hex(md5(std.bytes.of_str("a"))) == "0cc175b9c0f1b6a831c399e269772661"
+    assert md5_hex(md5(std.bytes.of_str("abc"))) == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_hex(md5(std.bytes.of_str("message digest"))) == "f96b697d7cb7938d525a2f31aaf161d0"
+    assert md5_hex(md5(std.bytes.of_str("abcdefghijklmnopqrstuvwxyz"))) == "c3fcd3d76192e4007dfb496cca67e13b"
+    assert md5_hex(md5(std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"))) == "d174ab98d277d9f5a5611c2c9f419d9f"
+    assert md5_hex(md5(std.bytes.of_str("12345678901234567890123456789012345678901234567890123456789012345678901234567890"))) == "57edf4a22be3c955ac49da2e2107b67a"
+    // 55, 56, and 64 byte boundaries exercise padding without and with an extra block.
+    assert md5_hex(md5(std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))) == "ef1772b6dff9a122358552954ad0df65"
+    assert md5_hex(md5(std.bytes.of_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))) == "3b0c8ac703f828b04c6c197006d17218"
+}
+
+priv fn pck_hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        let hi: u8 = b >> 4u8
+        let lo: u8 = b & 15u8
+        let digits: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+        out.push(digits[hi.to_u64()])
+        out.push(digits[lo.to_u64()])
+    }
+    out
+}
+
+priv fn export_outcome(bytes: [u8]) -> (str, bloodot.core.ExitClass) {
+    try {
+        let _ = parse_pck(bytes)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+test "pck writer emits deterministic v4 headers, aligned data, directory, and MD5" {
+    let files: Vec<PckSourceFile> = Vec.new()
+    files.push(PckSourceFile { path: "res://main.tscn", data: std.bytes.of_str("[gd_scene format=3]\n"), removal: false })
+    files.push(PckSourceFile { path: "project.godot", data: std.bytes.of_str("config_version=5\n"), removal: false })
+    let first: Vec<u8> = write_pck(files, 32u32)?
+    let second: Vec<u8> = write_pck(files, 32u32)?
+    assert first == second
+    assert first.len() >= 104u64
+    assert std.bytes.load_u32_le(first.view_of(), 0u64) == PCK_MAGIC
+    assert std.bytes.load_u32_le(first.view_of(), 4u64) == 4u32
+    assert std.bytes.load_u32_le(first.view_of(), 8u64) == 4u32
+    assert std.bytes.load_u32_le(first.view_of(), 12u64) == 9u32
+    assert std.bytes.load_u32_le(first.view_of(), 16u64) == 0u32
+    assert std.bytes.load_u32_le(first.view_of(), 20u64) == PCK_FLAG_REL_FILEBASE
+    let file_base: u64 = std.bytes.load_u64_le(first.view_of(), 24u64)
+    assert file_base == 128u64
+    let dir_offset: u64 = std.bytes.load_u64_le(first.view_of(), 32u64)
+    assert dir_offset % 32u64 == 0u64
+
+    let archive: PckArchive = parse_pck(first.view_of())?
+    assert archive.entries.len() == 2u64
+    assert archive.entries[0u64].path == "main.tscn"
+    assert archive.entries[1u64].path == "project.godot"
+    assert archive.entries[0u64].offset == 0u64
+    assert archive.entries[1u64].offset % 32u64 == 0u64
+    assert md5_hex(archive.entries[0u64].md5) == md5_hex(md5(std.bytes.of_str("[gd_scene format=3]\n")))
+    let read_main: Vec<u8> = read_pck_file(first.view_of(), archive, "res://main.tscn")?
+    assert read_main == std.bytes.of_str("[gd_scene format=3]\n")
+    let read_project: Vec<u8> = read_pck_file(first.view_of(), archive, "project.godot")?
+    assert read_project == std.bytes.of_str("config_version=5\n")
+
+    let aligned: Vec<u8> = write_pck(files, 1u32)?
+    assert std.bytes.load_u64_le(aligned.view_of(), 24u64) == 104u64
+    assert parse_pck(aligned.view_of())?.entries.len() == 2u64
+}
+
+test "pck packer normalizes paths, supports removals, and rejects unsupported features" {
+    let p: PckPacker = PckPacker.new()
+    let ok: (str, bloodot.core.ExitClass) = try {
+        p.start("out.pck", 32i64, "0000000000000000000000000000000000000000000000000000000000000000", false)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert ok.0 == "none"
+    p.add_file_bytes("res://dir//./a.txt", std.bytes.of_str("hello"), false)?
+    p.add_file_removal("res://removed.txt")?
+    let bytes: Vec<u8> = p.flush()?
+    let archive: PckArchive = parse_pck(bytes.view_of())?
+    assert archive.entries.len() == 2u64
+    assert archive.entries[0u64].path == "dir/a.txt"
+    assert archive.entries[1u64].removal
+    assert archive.entries[1u64].flags == PCK_FILE_FLAG_REMOVAL
+    assert pck_entry_for_path(archive, "dir/a.txt") is .Some(_)
+    assert pck_entry_for_path(archive, "removed.txt") is .None
+    let again: (str, bloodot.core.ExitClass) = try {
+        let _ = p.flush()?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert again.0 == "pck.not_started"
+
+    let encrypted_dir: (str, bloodot.core.ExitClass) = try {
+        let q: PckPacker = PckPacker.new()
+        q.start("out.pck", 32i64, "0000000000000000000000000000000000000000000000000000000000000000", true)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert encrypted_dir.0 == "pck.feature_unsupported"
+    assert encrypted_dir.1 is .Unsupported
+    let q: PckPacker = PckPacker.new()
+    q.start("out.pck", 32i64, "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", false)?
+    let encrypted_file: (str, bloodot.core.ExitClass) = try {
+        q.add_file_bytes("a.txt", std.bytes.of_str("x"), true)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert encrypted_file.0 == "pck.feature_unsupported"
+    assert encrypted_file.1 is .Unsupported
+    let bad_key: (str, bloodot.core.ExitClass) = try {
+        let r: PckPacker = PckPacker.new()
+        r.start("out.pck", 32i64, "zz", false)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert bad_key.0 == "pck.invalid_parameter"
+    let bad_alignment: (str, bloodot.core.ExitClass) = try {
+        let r: PckPacker = PckPacker.new()
+        r.start("out.pck", 0i64, "0000000000000000000000000000000000000000000000000000000000000000", false)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert bad_alignment.0 == "pck.invalid_parameter"
+    let bad_path: (str, bloodot.core.ExitClass) = try {
+        let _ = normalize_pck_path("../escape.txt")?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert bad_path.0 == "pck.path_invalid"
+}
+
+test "pck reader rejects malformed, encrypted, sparse, delta, and corrupt packs" {
+    let files: Vec<PckSourceFile> = Vec.new()
+    files.push(PckSourceFile { path: "a.txt", data: std.bytes.of_str("hello"), removal: false })
+    let good: Vec<u8> = write_pck(files, 32u32)?
+    let archive: PckArchive = parse_pck(good.view_of())?
+    assert read_pck_file(good.view_of(), archive, "a.txt")? == std.bytes.of_str("hello")
+
+    let short: Vec<u8> = std.bytes.of_str("GDPC")
+    assert export_outcome(short.view_of()).0 == "pck.malformed"
+    let bad_magic: Vec<u8> = good.clone()
+    bad_magic.put_u32_le(0u64, 0x12345678u32)
+    assert export_outcome(bad_magic.view_of()).0 == "pck.malformed"
+    let bad_version: Vec<u8> = good.clone()
+    bad_version.put_u32_le(4u64, 3u32)
+    let version_outcome = export_outcome(bad_version.view_of())
+    assert version_outcome.0 == "pck.version_unsupported"
+    assert version_outcome.1 is .Unsupported
+    let newer_engine: Vec<u8> = good.clone()
+    newer_engine.put_u32_le(12u64, 10u32)
+    assert export_outcome(newer_engine.view_of()).0 == "pck.version_unsupported"
+    let encrypted_dir: Vec<u8> = good.clone()
+    encrypted_dir.put_u32_le(20u64, PCK_FLAG_REL_FILEBASE | PCK_FLAG_DIR_ENCRYPTED)
+    let encrypted_outcome = export_outcome(encrypted_dir.view_of())
+    assert encrypted_outcome.0 == "pck.feature_unsupported"
+    assert encrypted_outcome.1 is .Unsupported
+    let sparse: Vec<u8> = good.clone()
+    sparse.put_u32_le(20u64, PCK_FLAG_REL_FILEBASE | PCK_FLAG_SPARSE_BUNDLE)
+    assert export_outcome(sparse.view_of()).0 == "pck.feature_unsupported"
+
+    // Flip encrypted and delta directory entry flags.
+    let dir_offset: u64 = std.bytes.load_u64_le(good.view_of(), 32u64)
+    let entry_flags_offset: u64 = dir_offset + 4u64 + 4u64 + 8u64 + 8u64 + 8u64 + 16u64
+    let encrypted_entry: Vec<u8> = good.clone()
+    encrypted_entry.put_u32_le(entry_flags_offset, PCK_FILE_FLAG_ENCRYPTED)
+    assert export_outcome(encrypted_entry.view_of()).0 == "pck.feature_unsupported"
+    let delta_entry: Vec<u8> = good.clone()
+    delta_entry.put_u32_le(entry_flags_offset, PCK_FILE_FLAG_DELTA)
+    assert export_outcome(delta_entry.view_of()).0 == "pck.feature_unsupported"
+
+    // Corrupt file payload so MD5 readback fails.
+    let corrupt: Vec<u8> = good.clone()
+    corrupt.put_u32_le(128u64, 119u32)
+    let archived: PckArchive = parse_pck(corrupt.view_of())?
+    let mismatch: (str, bloodot.core.ExitClass) = try {
+        let _ = read_pck_file(corrupt.view_of(), archived, "a.txt")?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert mismatch.0 == "pck.checksum_mismatch"
+    let missing: (str, bloodot.core.ExitClass) = try {
+        let _ = read_pck_file(good.view_of(), archive, "missing.txt")?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+    assert missing.0 == "pck.file_not_found"
+
+    // Truncated directory and out-of-bounds file entries are rejected.
+    let truncated: Vec<u8> = good.slice(0u64, good.len() - 1u64)
+    assert export_outcome(truncated.view_of()).0 == "pck.malformed"
+    let bad_offset: Vec<u8> = good.clone()
+    let entry_ofs_offset: u64 = dir_offset + 4u64 + 4u64 + 8u64
+    bad_offset.put_u64_le(entry_ofs_offset, 99999u64)
+    assert export_outcome(bad_offset.view_of()).0 == "pck.malformed"
+}
+
+priv fn pck_hex_value(c: u8) -> u8 {
+    if c >= 48u8 && c <= 57u8 {
+        c - 48u8
+    } else if c >= 97u8 && c <= 102u8 {
+        c - 97u8 + 10u8
+    } else {
+        c - 65u8 + 10u8
+    }
+}
+
+priv fn pck_hex_decode(text: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(text.len() / 2u64)
+    let i: u64 = 0u64
+    while i + 1u64 < text.len() {
+        let hi: u8 = pck_hex_value(text.byte(i))
+        let lo: u8 = pck_hex_value(text.byte(i + 1u64))
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+// Generated by the pinned Godot 4.9.dev oracle PCKPacker (alignment 32) for one
+// `add_file_from_buffer("res://hello.txt", PackedByteArray([104,101,108,108,111]))`.
+priv const ORACLE_PCK_HEX: str = "4744504304000000040000000900000000000000020000008000000000000000a0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000068656c6c6f000000000000000000000000000000000000000000000000000000010000000c00000068656c6c6f2e747874000000000000000000000005000000000000005d41402abc4b2a76b9719d911017c59200000000"
+
+test "pck writer matches pinned oracle bytes and parses oracle-written packs" {
+    let oracle: Vec<u8> = pck_hex_decode(ORACLE_PCK_HEX)
+    let archive: PckArchive = parse_pck(oracle.view_of())?
+    assert archive.entries.len() == 1u64
+    assert archive.entries[0u64].path == "hello.txt"
+    assert archive.entries[0u64].size == 5u64
+    assert read_pck_file(oracle.view_of(), archive, "res://hello.txt")? == std.bytes.of_str("hello")
+
+    let files: Vec<PckSourceFile> = Vec.new()
+    files.push(PckSourceFile { path: "res://hello.txt", data: std.bytes.of_str("hello"), removal: false })
+    let written: Vec<u8> = write_pck(files, 32u32)?
+    assert pck_hex(written.view_of()) == ORACLE_PCK_HEX
+}
+
+priv fn preset_parse_error(text: str) -> (str, bloodot.core.ExitClass) {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    try {
+        let _ = parse_export_presets(mut store, text)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+priv fn preset_resolve_error(presets: view ExportPresets, selection: Option<str>) -> (str, bloodot.core.ExitClass) {
+    try {
+        let _ = resolve_export_preset(presets, selection)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+priv fn preset_cfg(name: str, platform: str, extra: str) -> str {
+    "[preset.0]\n\nname=\"${name}\"\nplatform=\"${platform}\"\nexport_filter=\"all_resources\"\ninclude_filter=\"\"\nexclude_filter=\"\"\nexport_path=\"build/out.pck\"\n${extra}"
+}
+
+test "export presets parse, validate, resolve, and write canonical ConfigFile text" {
+    let text: str = "[runnable]\n\nLinux=\"Linux Desktop\"\n\n[preset.0]\n\nname=\"Linux Desktop\"\nplatform=\"Linux\"\ndedicated_server=false\ncustom_features=\"pc, x86_64\"\nexport_filter=\"all_resources\"\ninclude_filter=\"*.txt, data/*.json\"\nexclude_filter=\"tests/*\"\nexport_path=\"build/game.pck\"\npatches=PackedStringArray()\npatch_delta_encoding=false\nencryption_include_filters=\"\"\nencryption_exclude_filters=\"\"\nseed=0\nencrypt_pck=false\nencrypt_directory=false\nscript_export_mode=0\n\n[preset.0.options]\n\napplication/product_name=\"My Game\"\nbinary_format/architecture=\"x86_64\"\nbinary_format/embed_pck=false\ntexture_format/s3tc_bptc=true\n"
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let presets: ExportPresets = parse_export_presets(mut store, text)?
+    assert presets.presets.len() == 1u64
+    let p: ExportPreset = presets.presets[0u64].clone()
+    assert p.name == "Linux Desktop"
+    assert p.platform == "Linux"
+    assert p.runnable
+    assert p.export_filter is .AllResources
+    assert p.custom_features == "pc, x86_64"
+    let patterns: Vec<str> = export_filter_patterns(p.include_filter)
+    assert patterns.len() == 2u64
+    assert patterns[0u64] == "*.txt"
+    assert patterns[1u64] == "data/*.json"
+    let tags: Vec<str> = export_feature_tags(p.custom_features)
+    assert tags.len() == 2u64
+    assert tags[0u64] == "pc"
+    assert tags[1u64] == "x86_64"
+    assert p.options.len() == 4u64
+    let resolved: ExportPreset = resolve_export_preset(presets, .None)?
+    assert resolved.name == "Linux Desktop"
+    let named: ExportPreset = resolve_export_preset(presets, .Some("Linux Desktop"))?
+    assert named.platform == "Linux"
+
+    let written: str = write_export_presets(presets)?
+    assert written.starts_with("[runnable]\n\nLinux=\"Linux Desktop\"\n\n[preset.0]\n\n")
+    assert written.contains("include_filter=\"*.txt, data/*.json\"")
+    assert written.contains("texture_format/s3tc_bptc=true")
+    // Options are emitted in canonical sorted key order.
+    let arch_at: u64 = written.find("binary_format/architecture") ?? 0u64
+    let product_at: u64 = written.find("application/product_name") ?? 0u64
+    assert product_at < arch_at
+    let store2: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let reparsed: ExportPresets = parse_export_presets(mut store2, written)?
+    assert reparsed.presets.len() == 1u64
+    assert reparsed.presets[0u64].name == "Linux Desktop"
+    assert reparsed.presets[0u64].runnable
+    assert reparsed.presets[0u64].options.len() == 4u64
+    assert write_export_presets(reparsed)? == written
+}
+
+test "export presets support selected files, legacy runnable, and explicit selection" {
+    let text: str = "[preset.0]\n\nname=\"Scenes\"\nplatform=\"Web\"\nrunnable=true\nexport_filter=\"scenes\"\nexport_files=PackedStringArray(\"res://main.tscn\", \"res://level.tscn\")\ninclude_filter=\"\"\nexclude_filter=\"\"\nexport_path=\"\"\n\n[preset.1]\n\nname=\"Excluded\"\nplatform=\"Linux\"\nexport_filter=\"exclude\"\nexport_files=PackedStringArray(\"res://skip.tscn\")\ninclude_filter=\"\"\nexclude_filter=\"\"\n"
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let presets: ExportPresets = parse_export_presets(mut store, text)?
+    assert presets.presets.len() == 2u64
+    assert presets.presets[0u64].runnable
+    assert !presets.presets[1u64].runnable
+    assert presets.presets[0u64].export_filter is .Scenes
+    assert presets.presets[0u64].export_files.len() == 2u64
+    assert resolve_export_preset(presets, .None)?.name == "Scenes"
+    assert resolve_export_preset(presets, .Some("Excluded"))?.export_filter is .Exclude
+    let missing = preset_resolve_error(presets, .Some("Nope"))
+    assert missing.0 == "export.preset_not_found"
+    let written: str = write_export_presets(presets)?
+    assert written.contains("[runnable]\n\nWeb=\"Scenes\"")
+    assert written.contains("export_files=PackedStringArray(\"res://main.tscn\", \"res://level.tscn\")")
+    let store2: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let reparsed: ExportPresets = parse_export_presets(mut store2, written)?
+    assert reparsed.presets[0u64].runnable
+    assert !reparsed.presets[1u64].runnable
+}
+
+test "export presets reject malformed, unsupported, and ambiguous inputs explicitly" {
+    assert preset_parse_error("not a config").1 is .Project
+    assert preset_parse_error("[preset.0]\n\nname=\"A\"\n").0 == "export.presets_malformed"
+    assert preset_parse_error(preset_cfg("Linux", "Linux", "export_filter=\"customized\"\n")).1 is .Unsupported
+    assert preset_parse_error(preset_cfg("Linux", "Linux", "export_filter=\"customized\"\n")).0 == "export.filter_unsupported"
+    assert preset_parse_error(preset_cfg("Linux", "Linux", "encrypt_pck=true\n")).1 is .Unsupported
+    assert preset_parse_error(preset_cfg("Linux", "Linux", "script_export_mode=2\n")).0 == "export.option_unsupported"
+    assert preset_parse_error(preset_cfg("Linux", "Linux", "patch_delta_encoding=true\n")).0 == "export.option_unsupported"
+    assert preset_parse_error(preset_cfg("Linux", "Linux", "patches=PackedStringArray(\"old.pck\")\n")).0 == "export.option_unsupported"
+    assert preset_parse_error(preset_cfg("Linux", "Linux", "seed=\"bad\"\n")).0 == "export.presets_malformed"
+    assert preset_parse_error(preset_cfg("", "Linux", "")).0 == "export.preset_invalid"
+    assert preset_parse_error(preset_cfg("A", "", "")).0 == "export.preset_invalid"
+    assert preset_parse_error(preset_cfg("A", "Linux", "custom_features=\"bad\\u0001tag\"\n")).0 == "export.feature_invalid"
+    assert preset_parse_error(preset_cfg("A", "Linux", "export_filter=\"resources\"\n")).0 == "export.preset_invalid"
+    assert preset_parse_error(preset_cfg("A", "Linux", "export_filter=\"all_resources\"\nexport_files=PackedStringArray(\"res://a.tscn\")\n")).0 == "export.preset_invalid"
+    assert preset_parse_error(preset_cfg("A", "Linux", "customized_files={}\n")).1 is .Unsupported
+    assert preset_parse_error("[preset.0]\n\nname=\"A\"\nplatform=\"Linux\"\n\n[preset.0.options]\n\nunknown/option=true\n").0 == "export.option_unsupported"
+    assert preset_parse_error("[preset.0]\n\nname=\"A\"\nplatform=\"Linux\"\n\n[preset.0.options]\n\nbinary_format/embed_pck=true\n").0 == "export.option_unsupported"
+    assert preset_parse_error("[preset.0]\n\nname=\"A\"\nplatform=\"Linux\"\n\n[preset.0.options]\n\ncustom_template/debug=\"res://tpl\"\n").0 == "export.option_unsupported"
+    assert preset_parse_error("[preset.0]\n\nname=\"A\"\nplatform=\"Linux\"\n\n[preset.0.options]\n\nbinary_format/architecture=7\n").0 == "export.option_invalid"
+    assert preset_parse_error("[preset.0]\n\nname=\"A\"\nplatform=\"Linux\"\n\n[preset.1]\n\nname=\"A\"\nplatform=\"Linux\"\n").0 == "export.preset_duplicate"
+    assert preset_parse_error("[preset.1]\n\nname=\"A\"\nplatform=\"Linux\"\n").0 == "export.presets_malformed"
+    assert preset_parse_error("[other]\n\nx=1\n").0 == "export.presets_malformed"
+
+    let two_runnable: str = "[preset.0]\n\nname=\"A\"\nplatform=\"Linux\"\nrunnable=true\n\n[preset.1]\n\nname=\"B\"\nplatform=\"Web\"\nrunnable=true\n"
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let presets: ExportPresets = parse_export_presets(mut store, two_runnable)?
+    let ambiguous = preset_resolve_error(presets, .None)
+    assert ambiguous.0 == "export.preset_ambiguous"
+    assert ambiguous.1 is .Cli
+    let none_runnable: str = "[preset.0]\n\nname=\"A\"\nplatform=\"Linux\"\n\n[preset.1]\n\nname=\"B\"\nplatform=\"Web\"\n"
+    let store2: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let presets2: ExportPresets = parse_export_presets(mut store2, none_runnable)?
+    let required = preset_resolve_error(presets2, .None)
+    assert required.0 == "export.preset_required"
+    assert required.1 is .Cli
+
+    // Filter pattern limit.
+    let many: str = ""
+    let i: u64 = 0u64
+    while i < 257u64 {
+        if i > 0u64 {
+            many.push(",")
+        }
+        many.push("f${i}")
+        i += 1u64
+    }
+    let with_filter: str = preset_cfg("A", "Linux", "include_filter=\"${many}\"\n")
+    assert preset_parse_error(with_filter).0 == "export.limit_exceeded"
+}
+
+priv fn inv_file(path: str, kind: ExportFileKind, content: Option<str>) -> ExportInventoryFile {
+    ExportInventoryFile {
+        path: path.clone(),
+        kind,
+        pack_path: .None,
+        source_path: .None,
+        content: content.clone(),
+        uid: .None,
+        dependencies: Vec.new(),
+    }
+}
+
+priv fn inv_remap(
+    path: str,
+    kind: ExportFileKind,
+    pack_path: str,
+    source_path: str,
+    uid: str,
+) -> ExportInventoryFile {
+    ExportInventoryFile {
+        path: path.clone(),
+        kind,
+        pack_path: .Some(pack_path.clone()),
+        source_path: .Some(source_path.clone()),
+        content: .None,
+        uid: .Some(uid.clone()),
+        dependencies: Vec.new(),
+    }
+}
+
+priv fn inv_no_content(path: str, kind: ExportFileKind) -> ExportInventoryFile {
+    inv_file(path, kind, .None)
+}
+
+priv fn test_preset(
+    filter: ExportFilter,
+    files: Vec<str>,
+    include_filter: str,
+    exclude_filter: str,
+    features: str,
+) -> ExportPreset {
+    ExportPreset {
+        name: "Test",
+        platform: "Linux",
+        runnable: true,
+        dedicated_server: false,
+        custom_features: features.clone(),
+        export_filter: filter,
+        export_files: files.clone(),
+        include_filter: include_filter.clone(),
+        exclude_filter: exclude_filter.clone(),
+        export_path: "build/game.pck",
+        seed: 0i64,
+        options: Vec.new(),
+    }
+}
+
+priv fn manifest_outcome(
+    preset: view ExportPreset,
+    project: view ExportProjectInfo,
+    inventory: view Vec<ExportInventoryFile>,
+) -> (str, bloodot.core.ExitClass) {
+    try {
+        let _ = build_export_manifest(preset, project, inventory)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+test "export glob matching follows Godot wildcard rules" {
+    assert export_glob_match("*.tscn", "res://main.tscn")
+    assert export_glob_match("main.tscn", "res://main.tscn")
+    assert export_glob_match("scripts/*.gd", "res://scripts/main.gd")
+    assert export_glob_match("MAIN.*", "res://main.tscn")
+    assert export_glob_match("*.gd", "res://scripts/ui/button.gd")
+    assert export_glob_match("a?c", "abc")
+    assert !export_glob_match("a?c", "a.c")
+    assert !export_glob_match("*.tscn", "res://main.gd")
+    assert !export_glob_match("", "res://main.gd")
+}
+
+test "export manifest selects resources, filters, dependencies, remaps, UIDs, and feature tags" {
+    let inventory: Vec<ExportInventoryFile> = Vec.new()
+    inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    inventory.push(inv_file(
+        "res://main.tscn",
+        .Scene,
+        .Some("[gd_scene]\n[ext_resource type=\"Script\" path=\"res://scripts/main.gd\" id=\"1\"]\n[ext_resource type=\"Texture2D\" uid=\"uid://icon\" id=\"2\"]\n"),
+    ))
+    inventory.push(inv_file(
+        "res://scripts/main.gd",
+        .Script,
+        .Some("extends Node\nconst DATA = \"res://data.txt\"\n"),
+    ))
+    inventory.push(inv_no_content("res://data.txt", .Text))
+    inventory.push(inv_no_content("res://skip.txt", .Text))
+    inventory.push(inv_no_content("res://extra.txt", .Text))
+    inventory.push(inv_remap(
+        "res://icon.png",
+        .ImportedAsset,
+        "res://.godot/imported/icon.png-abc.ctex",
+        "user://cache/icon.ctex",
+        "uid://icon",
+    ))
+    inventory.push(inv_no_content("res://tests/foo.tscn", .Scene))
+    inventory.push(inv_no_content("res://extension.gdextension", .Extension))
+    let uid_sidecar: ExportInventoryFile = ExportInventoryFile {
+        path: "res://sidecar.gd.uid",
+        kind: .Uid,
+        pack_path: .None,
+        source_path: .None,
+        content: .None,
+        uid: .Some("uid://script"),
+        dependencies: Vec.new(),
+    }
+    inventory.push(uid_sidecar)
+    inventory.push(inv_no_content("res://meta.import", .ImportMetadata))
+
+    let preset: ExportPreset = test_preset(
+        .AllResources,
+        Vec.new(),
+        "*.txt",
+        "skip*, tests/*",
+        "pc, x86_64, GL Compatibility",
+    )
+    let project: ExportProjectInfo = ExportProjectInfo {
+        main_scene: .Some("res://main.tscn"),
+        project_features: {
+            let values: Vec<str> = Vec.new()
+            values.push("4.9")
+            values.push("GL Compatibility")
+            values
+        },
+    }
+    let manifest: ExportManifest = build_export_manifest(preset, project, inventory)?
+    assert manifest.preset_name == "Test"
+    assert manifest.platform == "Linux"
+    assert manifest.main_scene == .Some("res://main.tscn")
+    let tags: Vec<str> = manifest.feature_tags.clone()
+    assert tags.len() == 4u64
+    assert tags[0u64] == "4.9"
+    assert tags[1u64] == "GL Compatibility"
+    assert tags[2u64] == "pc"
+    assert tags[3u64] == "x86_64"
+    let paths: Vec<str> = Vec.new()
+    for entry in manifest.entries {
+        paths.push(entry.path.clone())
+    }
+    assert paths.len() == 8u64
+    assert paths[0u64] == "res://.godot/imported/icon.png-abc.ctex"
+    assert paths[1u64] == "res://data.txt"
+    assert paths[2u64] == "res://extension.gdextension"
+    assert paths[3u64] == "res://extra.txt"
+    assert paths[4u64] == "res://main.tscn"
+    assert paths[5u64] == "res://project.godot"
+    assert paths[6u64] == "res://scripts/main.gd"
+    assert paths[7u64] == "res://sidecar.gd.uid"
+    let imported: ExportManifestEntry = manifest.entries[0u64].clone()
+    assert imported.source_path == "user://cache/icon.ctex"
+    assert imported.kind is .ImportedAsset
+    assert imported.uid == .Some("uid://icon")
+    assert imported.remap_source == .Some("res://icon.png")
+    assert manifest.remaps.len() == 1u64
+    assert manifest.remaps[0u64].source == "res://icon.png"
+    assert manifest.remaps[0u64].target == "res://.godot/imported/icon.png-abc.ctex"
+    assert manifest.uids.len() == 2u64
+    assert manifest.uids[0u64].path == "res://icon.png"
+    assert manifest.uids[0u64].uid == "uid://icon"
+    assert manifest.uids[1u64].path == "res://sidecar.gd.uid"
+    assert manifest.uids[1u64].uid == "uid://script"
+    // Rebuilding with the same inputs is deterministic.
+    let again: ExportManifest = build_export_manifest(preset, project, inventory)?
+    assert again.entries.len() == manifest.entries.len()
+    assert again.entries[0u64].path == manifest.entries[0u64].path
+    assert again.entries[7u64].path == manifest.entries[7u64].path
+}
+
+test "export manifest supports scenes, resources, exclude, and filter exclusion" {
+    let inventory: Vec<ExportInventoryFile> = Vec.new()
+    inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    inventory.push(inv_file(
+        "res://main.tscn",
+        .Scene,
+        .Some("[ext_resource path=\"res://scripts/main.gd\" id=\"1\"]"),
+    ))
+    inventory.push(inv_no_content("res://level.tscn", .Scene))
+    inventory.push(inv_file(
+        "res://scripts/main.gd",
+        .Script,
+        .Some("extends Node\n"),
+    ))
+    inventory.push(inv_file(
+        "res://data.tres",
+        .Resource,
+        .Some("[ext_resource path=\"res://scripts/main.gd\" id=\"1\"]"),
+    ))
+    inventory.push(inv_no_content("res://data.txt", .Text))
+    let project: ExportProjectInfo = ExportProjectInfo {
+        main_scene: .Some("res://main.tscn"),
+        project_features: Vec.new(),
+    }
+
+    let scene_files: Vec<str> = Vec.new()
+    scene_files.push("res://main.tscn")
+    let scenes_preset: ExportPreset = test_preset(.Scenes, scene_files, "", "", "")
+    let scenes_manifest: ExportManifest = build_export_manifest(scenes_preset, project, inventory)?
+    let scene_paths: Vec<str> = Vec.new()
+    for entry in scenes_manifest.entries {
+        scene_paths.push(entry.path.clone())
+    }
+    assert scene_paths.len() == 3u64
+    assert scene_paths[0u64] == "res://main.tscn"
+    assert scene_paths[1u64] == "res://project.godot"
+    assert scene_paths[2u64] == "res://scripts/main.gd"
+
+    let resource_files: Vec<str> = Vec.new()
+    resource_files.push("res://data.tres")
+    let project_no_main: ExportProjectInfo = ExportProjectInfo {
+        main_scene: .None,
+        project_features: Vec.new(),
+    }
+    let resources_preset: ExportPreset = test_preset(.Resources, resource_files, "", "", "")
+    let resources_manifest: ExportManifest = build_export_manifest(resources_preset, project_no_main, inventory)?
+    assert resources_manifest.entries.len() == 3u64
+    assert resources_manifest.entries[0u64].path == "res://data.tres"
+    assert resources_manifest.entries[1u64].path == "res://project.godot"
+    assert resources_manifest.entries[2u64].path == "res://scripts/main.gd"
+
+    let excluded_files: Vec<str> = Vec.new()
+    excluded_files.push("res://level.tscn")
+    let exclude_preset: ExportPreset = test_preset(.Exclude, excluded_files, "*.txt", "*.txt", "")
+    let exclude_manifest: ExportManifest = build_export_manifest(exclude_preset, project, inventory)?
+    let exclude_paths: Vec<str> = Vec.new()
+    for entry in exclude_manifest.entries {
+        exclude_paths.push(entry.path.clone())
+    }
+    assert exclude_paths.len() == 4u64
+    assert exclude_paths[0u64] == "res://data.tres"
+    assert exclude_paths[1u64] == "res://main.tscn"
+    assert exclude_paths[2u64] == "res://project.godot"
+    assert exclude_paths[3u64] == "res://scripts/main.gd"
+}
+
+test "export manifest rejects missing files, bad metadata, invalid filters, and limits" {
+    let empty: Vec<ExportInventoryFile> = Vec.new()
+    let base_preset: ExportPreset = test_preset(.AllResources, Vec.new(), "", "", "")
+    let project_none: ExportProjectInfo = ExportProjectInfo {
+        main_scene: .None,
+        project_features: Vec.new(),
+    }
+    assert manifest_outcome(base_preset, project_none, empty).0 == "export.missing_file"
+
+    let inventory: Vec<ExportInventoryFile> = Vec.new()
+    inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    inventory.push(inv_file(
+        "res://main.tscn",
+        .Scene,
+        .Some("[ext_resource path=\"res://missing.gd\" id=\"1\"]"),
+    ))
+    let project: ExportProjectInfo = ExportProjectInfo {
+        main_scene: .Some("res://main.tscn"),
+        project_features: Vec.new(),
+    }
+    assert manifest_outcome(base_preset, project, inventory).0 == "export.missing_dependency"
+
+    let missing_main: ExportProjectInfo = ExportProjectInfo {
+        main_scene: .Some("res://nope.tscn"),
+        project_features: Vec.new(),
+    }
+    assert manifest_outcome(base_preset, missing_main, inventory).0 == "export.missing_file"
+
+    let uid_inventory: Vec<ExportInventoryFile> = Vec.new()
+    uid_inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    uid_inventory.push(inv_file(
+        "res://main.tscn",
+        .Scene,
+        .Some("[ext_resource uid=\"uid://nope\" id=\"1\"]"),
+    ))
+    assert manifest_outcome(base_preset, project, uid_inventory).0 == "export.missing_uid"
+
+    let bad_uid_inventory: Vec<ExportInventoryFile> = Vec.new()
+    bad_uid_inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    let bad_uid: ExportInventoryFile = ExportInventoryFile {
+        path: "res://a.txt",
+        kind: .Text,
+        pack_path: .None,
+        source_path: .None,
+        content: .None,
+        uid: .Some("uid://ABC"),
+        dependencies: Vec.new(),
+    }
+    bad_uid_inventory.push(bad_uid)
+    assert manifest_outcome(base_preset, project_none, bad_uid_inventory).0 == "export.uid_invalid"
+
+    let dup_inventory: Vec<ExportInventoryFile> = Vec.new()
+    dup_inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    dup_inventory.push(inv_no_content("res://a.txt", .Text))
+    dup_inventory.push(inv_no_content("res://a.txt", .Text))
+    assert manifest_outcome(base_preset, project_none, dup_inventory).0 == "export.inventory_duplicate"
+
+    let duplicate_uid_inventory: Vec<ExportInventoryFile> = Vec.new()
+    duplicate_uid_inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    let uid_file_a: ExportInventoryFile = ExportInventoryFile {
+        path: "res://a.txt",
+        kind: .Text,
+        pack_path: .None,
+        source_path: .None,
+        content: .None,
+        uid: .Some("uid://a"),
+        dependencies: Vec.new(),
+    }
+    let uid_file_b: ExportInventoryFile = ExportInventoryFile {
+        path: "res://b.txt",
+        kind: .Text,
+        pack_path: .None,
+        source_path: .None,
+        content: .None,
+        uid: .Some("uid://a"),
+        dependencies: Vec.new(),
+    }
+    duplicate_uid_inventory.push(uid_file_a)
+    duplicate_uid_inventory.push(uid_file_b)
+    assert manifest_outcome(base_preset, project_none, duplicate_uid_inventory).0 == "export.uid_duplicate"
+
+    let scene_files: Vec<str> = Vec.new()
+    scene_files.push("res://data.txt")
+    let bad_scene_preset: ExportPreset = test_preset(.Scenes, scene_files, "", "", "")
+    let text_inventory: Vec<ExportInventoryFile> = Vec.new()
+    text_inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    text_inventory.push(inv_no_content("res://data.txt", .Text))
+    assert manifest_outcome(bad_scene_preset, project_none, text_inventory).0 == "export.filter_invalid"
+
+    let missing_scene_files: Vec<str> = Vec.new()
+    missing_scene_files.push("res://missing.tscn")
+    let missing_scene_preset: ExportPreset = test_preset(.Scenes, missing_scene_files, "", "", "")
+    assert manifest_outcome(missing_scene_preset, project_none, text_inventory).0 == "export.missing_file"
+
+    let bad_features_project: ExportProjectInfo = ExportProjectInfo {
+        main_scene: .None,
+        project_features: {
+            let values: Vec<str> = Vec.new()
+            values.push("bad\ttag")
+            values
+        },
+    }
+    assert manifest_outcome(base_preset, bad_features_project, text_inventory).0 == "export.feature_invalid"
+    let bad_feature_preset: ExportPreset = test_preset(.AllResources, Vec.new(), "", "", "bad\ttag")
+    let bad_preset_result = manifest_outcome(bad_feature_preset, project_none, text_inventory)
+    assert bad_preset_result.0 == "export.feature_invalid"
+
+    let imported: Vec<ExportInventoryFile> = Vec.new()
+    imported.push(inv_no_content("res://project.godot", .ProjectSettings))
+    imported.push(inv_no_content("res://asset.import", .ImportMetadata))
+    let include_import: ExportPreset = test_preset(.AllResources, Vec.new(), "*.import", "", "")
+    let import_manifest: ExportManifest = build_export_manifest(include_import, project_none, imported)?
+    assert import_manifest.entries.len() == 1u64
+    assert import_manifest.entries[0u64].path == "res://project.godot"
+
+    let limit_inventory: Vec<ExportInventoryFile> = Vec.new()
+    limit_inventory.push(inv_no_content("res://project.godot", .ProjectSettings))
+    let li: u64 = 0u64
+    while li < EXPORT_MAX_MANIFEST_FILES {
+        limit_inventory.push(inv_no_content("res://file${li}.txt", .Text))
+        li += 1u64
+    }
+    let limit_preset: ExportPreset = test_preset(.AllResources, Vec.new(), "*.txt", "", "")
+    assert manifest_outcome(limit_preset, project_none, limit_inventory).0 == "export.limit_exceeded"
+}

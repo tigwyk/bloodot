@@ -1,0 +1,1137 @@
+namespace bloodot.export
+
+/// Maximum number of export presets accepted in one `export_presets.cfg`.
+pub const EXPORT_MAX_PRESETS: u64 = 64u64
+/// Maximum `export_presets.cfg` UTF-8 byte length accepted by the parser.
+pub const EXPORT_MAX_PRESET_BYTES: u64 = 1_048_576u64
+/// Maximum options accepted in one `preset.N.options` section.
+pub const EXPORT_MAX_OPTIONS: u64 = 128u64
+/// Maximum comma-separated include/exclude glob patterns per filter string.
+pub const EXPORT_MAX_FILTER_PATTERNS: u64 = 256u64
+/// Maximum entries in `export_files`.
+pub const EXPORT_MAX_EXPORT_FILES: u64 = 4096u64
+/// Maximum comma-separated custom feature tags.
+pub const EXPORT_MAX_FEATURES: u64 = 64u64
+
+/// Godot `EditorExportPreset::ExportFilter` subset supported by this stage.
+@derive(Copy, Eq)
+pub enum ExportFilter {
+    AllResources,
+    Scenes,
+    Resources,
+    Exclude,
+}
+
+/// One typed option value under `preset.N.options`.
+pub enum ExportOptionValue {
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    String { value: str },
+    StringArray { items: Vec<str> },
+}
+
+/// One key/value pair under `preset.N.options`.
+pub struct ExportPresetOption {
+    pub key: str,
+    pub value: ExportOptionValue,
+}
+
+/// One parsed Godot export preset section.
+pub struct ExportPreset {
+    pub name: str,
+    pub platform: str,
+    pub runnable: bool,
+    pub dedicated_server: bool,
+    pub custom_features: str,
+    pub export_filter: ExportFilter,
+    pub export_files: Vec<str>,
+    pub include_filter: str,
+    pub exclude_filter: str,
+    pub export_path: str,
+    pub seed: i64,
+    pub options: Vec<ExportPresetOption>,
+}
+
+/// Parsed `export_presets.cfg` document.
+pub struct ExportPresets {
+    pub presets: Vec<ExportPreset>,
+}
+
+pub fn ExportPresets.new() -> ExportPresets {
+    ExportPresets { presets: Vec.new() }
+}
+
+priv fn export_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+pub fn export_filter_name(filter: ExportFilter) -> str {
+    match filter {
+        .AllResources => "all_resources",
+        .Scenes => "scenes",
+        .Resources => "resources",
+        .Exclude => "exclude",
+    }
+}
+
+priv fn export_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn export_variant_string(value: bloodot.core.Variant) -> Option<str> {
+    match value {
+        .String { value: text } => .Some(bloodot.core.GodotString.to_str_lossy(text)),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+            | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn export_variant_bool(value: bloodot.core.Variant) -> Option<bool> {
+    match value {
+        .Bool { value: flag } => .Some(flag),
+        _ => .None,
+    }
+}
+
+priv fn export_variant_int(value: bloodot.core.Variant) -> Option<i64> {
+    match value {
+        .Int { value: number } => .Some(number),
+        _ => .None,
+    }
+}
+
+priv fn export_variant_float(value: bloodot.core.Variant) -> Option<f64> {
+    match value {
+        .Float { value: number } => .Some(number),
+        .Int { value: number } => .Some(number.to_f64()),
+        _ => .None,
+    }
+}
+
+priv fn export_variant_string_list(
+    value: bloodot.core.Variant,
+    store: view bloodot.core.ValueStore,
+) -> Option<Vec<str>> {
+    match value {
+        .PackedStringArray { id } => {
+            let out: Vec<str> = Vec.new()
+            for item in store.packed_string_items(id) {
+                out.push(bloodot.core.GodotString.to_str_lossy(item))
+            }
+            .Some(out)
+        },
+        .Array { id } => {
+            let out: Vec<str> = Vec.new()
+            for item in store.array_items(id) {
+                match item {
+                    .String { value: text } => out.push(bloodot.core.GodotString.to_str_lossy(text)),
+                    _ => return .None,
+                }
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn preset_key_supported(key: str) -> bool {
+    key == "name" || key == "platform" || key == "runnable" || key == "dedicated_server"
+        || key == "custom_features" || key == "export_filter" || key == "export_files"
+        || key == "include_filter" || key == "exclude_filter" || key == "export_path"
+        || key == "patches" || key == "patch_delta_encoding"
+        || key == "patch_delta_compression_level_zstd" || key == "patch_delta_min_reduction"
+        || key == "patch_delta_include_filters" || key == "patch_delta_exclude_filters"
+        || key == "encryption_include_filters" || key == "encryption_exclude_filters"
+        || key == "seed" || key == "encrypt_pck" || key == "encrypt_directory"
+        || key == "script_export_mode"
+}
+
+priv fn option_key_supported(key: str) -> bool {
+    key == "binary_format/architecture"
+        || key == "binary_format/embed_pck"
+        || key == "texture_format/s3tc_bptc"
+        || key == "texture_format/etc2_astc"
+        || key == "custom_template/debug"
+        || key == "custom_template/release"
+        || key == "application/product_name"
+        || key == "application/file_description"
+        || key == "application/copyright"
+        || key == "application/trademarks"
+        || key == "application/icon"
+        || key == "application/console_wrapper_icon"
+        || key == "application/icon_interpolation"
+        || key == "application/export_angle"
+        || key == "application/export_d3d12"
+        || key == "application/d3d12_agility_sdk_multiarch"
+        || key == "ssh_remote_deploy/enabled"
+}
+
+priv fn preset_get_string(
+    cfg: view bloodot.formats.ConfigFile,
+    section: str,
+    key: str,
+) -> Option<str> {
+    let default: bloodot.core.Variant = bloodot.core.Variant.nil()
+    let value: bloodot.core.Variant = cfg.get_value(
+        export_gs(section),
+        export_gs(key),
+        default,
+    )
+    export_variant_string(value)
+}
+
+priv fn preset_get_bool(
+    cfg: view bloodot.formats.ConfigFile,
+    section: str,
+    key: str,
+    fallback: bool,
+) -> Option<bool> {
+    let default: bloodot.core.Variant = bloodot.core.Variant.from_bool(fallback)
+    let value: bloodot.core.Variant = cfg.get_value(export_gs(section), export_gs(key), default)
+    match export_variant_bool(value) {
+        .Some(flag) => .Some(flag),
+        .None => .None,
+    }
+}
+
+priv fn preset_get_int(
+    cfg: view bloodot.formats.ConfigFile,
+    section: str,
+    key: str,
+    fallback: i64,
+) -> Option<i64> {
+    let default: bloodot.core.Variant = bloodot.core.Variant.from_int(fallback)
+    let value: bloodot.core.Variant = cfg.get_value(export_gs(section), export_gs(key), default)
+    export_variant_int(value)
+}
+
+priv fn validate_filter_string(
+    filter: str,
+    what: str,
+) -> () fails { bloodot.core.Fault } {
+    if filter.len() > EXPORT_MAX_PRESET_BYTES {
+        fail export_fault("export.limit_exceeded", "$what exceeds ${EXPORT_MAX_PRESET_BYTES} bytes", .Project)
+    }
+    let count: u64 = 0u64
+    for raw in filter.split(",") {
+        let pattern: str = raw.trim()
+        if pattern.len() == 0u64 {
+            continue
+        }
+        count += 1u64
+        if count > EXPORT_MAX_FILTER_PATTERNS {
+            fail export_fault(
+                "export.limit_exceeded",
+                "$what exceeds ${EXPORT_MAX_FILTER_PATTERNS} patterns",
+                .Project,
+            )
+        }
+        for i in 0..pattern.len() {
+            let b: u8 = pattern.byte(i)
+            if b == 0u8 || b == 92u8 {
+                fail export_fault(
+                    "export.preset_invalid",
+                    "$what pattern '$pattern' contains an unsupported character",
+                    .Project,
+                )
+            }
+        }
+    }
+}
+
+/// Splits a comma-separated Godot include/exclude filter string into trimmed patterns.
+pub fn export_filter_patterns(filter: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for raw in filter.split(",") {
+        let pattern: str = raw.trim()
+        if pattern.len() > 0u64 {
+            out.push(pattern)
+        }
+    }
+    out
+}
+
+/// Splits a comma-separated custom feature string into trimmed tags.
+pub fn export_feature_tags(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for part in raw.split(",") {
+        let tag: str = part.trim()
+        if tag.len() > 0u64 {
+            out.push(tag)
+        }
+    }
+    out
+}
+
+pub fn validate_export_preset(preset: view ExportPreset) -> () fails { bloodot.core.Fault } {
+    if preset.name.len() == 0u64 {
+        fail export_fault("export.preset_invalid", "export preset name must not be empty", .Project)
+    }
+    if preset.platform.len() == 0u64 {
+        fail export_fault("export.preset_invalid", "export preset platform must not be empty", .Project)
+    }
+    for i in 0..preset.platform.len() {
+        let b: u8 = preset.platform.byte(i)
+        if b == 0u8 || b < 32u8 || b == 127u8 {
+            fail export_fault(
+                "export.preset_invalid",
+                "export preset platform contains an unsupported character",
+                .Project,
+            )
+        }
+    }
+    if preset.name.len() > 1024u64 || preset.platform.len() > 256u64 {
+        fail export_fault("export.limit_exceeded", "export preset identity exceeds limits", .Project)
+    }
+    let features: Vec<str> = export_feature_tags(preset.custom_features)
+    if features.len() > EXPORT_MAX_FEATURES {
+        fail export_fault(
+            "export.limit_exceeded",
+            "custom_features exceeds ${EXPORT_MAX_FEATURES} tags",
+            .Project,
+        )
+    }
+    for tag in features {
+        if tag.len() > 128u64 {
+            fail export_fault("export.limit_exceeded", "custom feature tag exceeds 128 bytes", .Project)
+        }
+        for i in 0..tag.len() {
+            let b: u8 = tag.byte(i)
+            let valid: bool = b >= 32u8 && b <= 126u8
+            if !valid {
+                fail export_fault(
+                    "export.feature_invalid",
+                    "custom feature tag '${tag}' contains an unsupported character",
+                    .Project,
+                )
+            }
+        }
+    }
+    validate_filter_string(preset.include_filter, "include_filter")?
+    validate_filter_string(preset.exclude_filter, "exclude_filter")?
+    if preset.export_filter is .AllResources {
+        if preset.export_files.len() > 0u64 {
+            fail export_fault(
+                "export.preset_invalid",
+                "all_resources presets must not declare export_files",
+                .Project,
+            )
+        }
+    } else {
+        if preset.export_files.len() == 0u64 {
+            fail export_fault(
+                "export.preset_invalid",
+                "selected-file export presets require export_files",
+                .Project,
+            )
+        }
+        if preset.export_files.len() > EXPORT_MAX_EXPORT_FILES {
+            fail export_fault(
+                "export.limit_exceeded",
+                "export_files exceeds ${EXPORT_MAX_EXPORT_FILES} entries",
+                .Project,
+            )
+        }
+        for file in preset.export_files {
+            match bloodot.formats.res_file_path(file) {
+                .Some(_) => (),
+                .None => fail export_fault(
+                    "export.preset_invalid",
+                    "export_files entry '${file}' must name a file under res://",
+                    .Project,
+                ),
+            }
+        }
+    }
+    if preset.options.len() > EXPORT_MAX_OPTIONS {
+        fail export_fault(
+            "export.limit_exceeded",
+            "preset options exceed ${EXPORT_MAX_OPTIONS} entries",
+            .Project,
+        )
+    }
+}
+
+priv fn parse_export_preset_section(
+    cfg: view bloodot.formats.ConfigFile,
+    section: str,
+    runnable_legacy: bool,
+    mut store: bloodot.core.ValueStore,
+) -> ExportPreset fails { bloodot.core.Fault } {
+    let name: str = match preset_get_string(cfg, section, "name") {
+        .Some(text) => text,
+        .None => fail export_fault(
+            "export.presets_malformed",
+            "export preset '${section}' requires a string 'name'",
+            .Project,
+        ),
+    }
+    let platform: str = match preset_get_string(cfg, section, "platform") {
+        .Some(text) => text,
+        .None => fail export_fault(
+            "export.presets_malformed",
+            "export preset '${section}' requires a string 'platform'",
+            .Project,
+        ),
+    }
+    let dedicated_server: bool = match preset_get_bool(cfg, section, "dedicated_server", false) {
+        .Some(flag) => flag,
+        .None => fail export_fault(
+            "export.presets_malformed",
+            "export preset '${section}' field 'dedicated_server' must be a bool",
+            .Project,
+        ),
+    }
+    let custom_features: str = match preset_get_string(cfg, section, "custom_features") {
+        .Some(text) => text,
+        .None => "",
+    }
+    let export_filter: ExportFilter = match preset_get_string(cfg, section, "export_filter") {
+        .Some(text) => match text {
+            "all_resources" => .AllResources,
+            "scenes" => .Scenes,
+            "resources" => .Resources,
+            "exclude" => .Exclude,
+            "customized" => fail export_fault(
+                "export.filter_unsupported",
+                "customized export_filter is not supported in this stage",
+                .Unsupported,
+            ),
+            _ => fail export_fault(
+                "export.presets_malformed",
+                "export preset '${section}' has an unknown export_filter '${text}'",
+                .Project,
+            ),
+        },
+        .None => .AllResources,
+    }
+    let export_files: Vec<str> = Vec.new()
+    let has_export_files: bool = cfg.has_section_key(export_gs(section), export_gs("export_files"))
+    if has_export_files {
+        let value: bloodot.core.Variant = cfg.get_value(
+            export_gs(section),
+            export_gs("export_files"),
+            bloodot.core.Variant.nil(),
+        )
+        match export_variant_string_list(value, store) {
+            .Some(items) => for item in items {
+                match bloodot.formats.res_file_path(item) {
+                    .Some(_) => export_files.push(item.clone()),
+                    .None => if item.len() > 0u64 && !item.starts_with("/") && !item.contains("\\") {
+                        let normalized: str = match bloodot.formats.res_file_path("res://${item}") {
+                            .Some(_) => "res://${item}",
+                            .None => fail export_fault(
+                                "export.preset_invalid",
+                                "export_files entry '${item}' is not a valid res:// path",
+                                .Project,
+                            ),
+                        }
+                        export_files.push(normalized)
+                    } else {
+                        fail export_fault(
+                            "export.preset_invalid",
+                            "export_files entry '${item}' is not a valid res:// path",
+                            .Project,
+                        )
+                    },
+                }
+            },
+            .None => fail export_fault(
+                "export.presets_malformed",
+                "export preset '${section}' field 'export_files' must be a PackedStringArray",
+                .Project,
+            ),
+        }
+    }
+    let include_filter: str = match preset_get_string(cfg, section, "include_filter") {
+        .Some(text) => text,
+        .None => "",
+    }
+    let exclude_filter: str = match preset_get_string(cfg, section, "exclude_filter") {
+        .Some(text) => text,
+        .None => "",
+    }
+    let export_path: str = match preset_get_string(cfg, section, "export_path") {
+        .Some(text) => text,
+        .None => "",
+    }
+    let seed: i64 = match preset_get_int(cfg, section, "seed", 0i64) {
+        .Some(number) => number,
+        .None => fail export_fault(
+            "export.presets_malformed",
+            "export preset '${section}' field 'seed' must be an integer",
+            .Project,
+        ),
+    }
+    let patches_present: bool = cfg.has_section_key(export_gs(section), export_gs("patches"))
+    if patches_present {
+        let patches: bloodot.core.Variant = cfg.get_value(
+            export_gs(section),
+            export_gs("patches"),
+            bloodot.core.Variant.nil(),
+        )
+        match export_variant_string_list(patches, store) {
+            .Some(items) => if items.len() > 0u64 {
+                fail export_fault(
+                    "export.option_unsupported",
+                    "patch packs are not supported in this stage",
+                    .Unsupported,
+                )
+            },
+            .None => fail export_fault(
+                "export.option_unsupported",
+                "patch packs are not supported in this stage",
+                .Unsupported,
+            ),
+        }
+    }
+    let patch_delta: bool = match preset_get_bool(cfg, section, "patch_delta_encoding", false) {
+        .Some(flag) => flag,
+        .None => false,
+    }
+    if patch_delta {
+        fail export_fault(
+            "export.option_unsupported",
+            "patch delta encoding is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let encrypt_pck: bool = match preset_get_bool(cfg, section, "encrypt_pck", false) {
+        .Some(flag) => flag,
+        .None => false,
+    }
+    if encrypt_pck {
+        fail export_fault(
+            "export.option_unsupported",
+            "encrypted PCK export is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let encrypt_directory: bool = match preset_get_bool(cfg, section, "encrypt_directory", false) {
+        .Some(flag) => flag,
+        .None => false,
+    }
+    if encrypt_directory {
+        fail export_fault(
+            "export.option_unsupported",
+            "encrypted PCK directory export is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let script_mode: i64 = match preset_get_int(cfg, section, "script_export_mode", 0i64) {
+        .Some(number) => number,
+        .None => fail export_fault(
+            "export.presets_malformed",
+            "export preset '${section}' field 'script_export_mode' must be an integer",
+            .Project,
+        ),
+    }
+    if script_mode != 0i64 {
+        fail export_fault(
+            "export.option_unsupported",
+            "binary script export modes are not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let enc_in: str = match preset_get_string(cfg, section, "encryption_include_filters") {
+        .Some(text) => text,
+        .None => "",
+    }
+    let enc_ex: str = match preset_get_string(cfg, section, "encryption_exclude_filters") {
+        .Some(text) => text,
+        .None => "",
+    }
+    if enc_in.len() > 0u64 || enc_ex.len() > 0u64 {
+        fail export_fault(
+            "export.option_unsupported",
+            "encryption filters are not supported in this stage",
+            .Unsupported,
+        )
+    }
+    if cfg.has_section_key(export_gs(section), export_gs("runnable")) {
+        match preset_get_bool(cfg, section, "runnable", false) {
+            .Some(_) => (),
+            .None => fail export_fault(
+                "export.presets_malformed",
+                "export preset '${section}' field 'runnable' must be a bool",
+                .Project,
+            ),
+        }
+    }
+
+    let option_section: str = "${section}.options"
+    let options: Vec<ExportPresetOption> = Vec.new()
+    if cfg.has_section(export_gs(option_section)) {
+        let keys_variant: bloodot.core.Variant = cfg.get_section_keys(
+            mut store,
+            export_gs(option_section),
+        )
+        let keys: Vec<str> = match export_variant_string_list(keys_variant, store) {
+            .Some(items) => items,
+            .None => Vec.new(),
+        }
+        if keys.len() > EXPORT_MAX_OPTIONS {
+            fail export_fault(
+                "export.limit_exceeded",
+                "preset '${section}' options exceed ${EXPORT_MAX_OPTIONS} entries",
+                .Project,
+            )
+        }
+        for key in keys {
+            if !option_key_supported(key) {
+                fail export_fault(
+                    "export.option_unsupported",
+                    "export option '${key}' is not supported in this stage",
+                    .Unsupported,
+                )
+            }
+            let value: bloodot.core.Variant = cfg.get_value(
+                export_gs(option_section),
+                export_gs(key),
+                bloodot.core.Variant.nil(),
+            )
+            let typed: ExportOptionValue = parse_option_value(key, value, store)?
+            options.push(ExportPresetOption { key: key.clone(), value: typed })
+        }
+    }
+    let preset: ExportPreset = ExportPreset {
+        name,
+        platform,
+        runnable: runnable_legacy,
+        dedicated_server,
+        custom_features,
+        export_filter,
+        export_files,
+        include_filter,
+        exclude_filter,
+        export_path,
+        seed,
+        options,
+    }
+    validate_export_preset(preset)?
+    preset
+}
+
+priv fn parse_option_value(
+    key: str,
+    value: bloodot.core.Variant,
+    store: view bloodot.core.ValueStore,
+) -> ExportOptionValue fails { bloodot.core.Fault } {
+    if key == "binary_format/embed_pck" {
+        let .Some(flag) = export_variant_bool(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be a bool", .Project)
+        }
+        if flag {
+            fail export_fault(
+                "export.option_unsupported",
+                "embedded PCK output is not supported in this stage",
+                .Unsupported,
+            )
+        }
+        return .Bool { value: flag }
+    }
+    if key == "custom_template/debug" || key == "custom_template/release" {
+        let .Some(text) = export_variant_string(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be a string", .Project)
+        }
+        if text.len() > 0u64 {
+            fail export_fault(
+                "export.option_unsupported",
+                "custom export templates are not supported in this stage",
+                .Unsupported,
+            )
+        }
+        return .String { value: text }
+    }
+    if key == "ssh_remote_deploy/enabled" {
+        let .Some(flag) = export_variant_bool(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be a bool", .Project)
+        }
+        if flag {
+            fail export_fault(
+                "export.option_unsupported",
+                "remote deploy is not supported in this stage",
+                .Unsupported,
+            )
+        }
+        return .Bool { value: flag }
+    }
+    if key == "texture_format/s3tc_bptc" || key == "texture_format/etc2_astc" {
+        let .Some(flag) = export_variant_bool(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be a bool", .Project)
+        }
+        return .Bool { value: flag }
+    }
+    if key == "application/export_angle" || key == "application/export_d3d12"
+        || key == "application/d3d12_agility_sdk_multiarch"
+    {
+        let .Some(number) = export_variant_int(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be an integer", .Project)
+        }
+        return .Int { value: number }
+    }
+    if key == "binary_format/architecture"
+        || key == "application/product_name" || key == "application/file_description"
+        || key == "application/copyright" || key == "application/trademarks"
+        || key == "application/icon" || key == "application/console_wrapper_icon"
+    {
+        let .Some(text) = export_variant_string(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be a string", .Project)
+        }
+        return .String { value: text }
+    }
+    if ext_option_flag_boolean(key) {
+        let .Some(flag) = export_variant_bool(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be a bool", .Project)
+        }
+        return .Bool { value: flag }
+    }
+    if key == "application/icon_interpolation" {
+        let .Some(number) = export_variant_int(value) else {
+            fail export_fault("export.option_invalid", "option '${key}' must be an integer", .Project)
+        }
+        return .Int { value: number }
+    }
+    let .Some(text) = export_variant_string(value) else {
+        fail export_fault("export.option_invalid", "option '${key}' has an unsupported value", .Project)
+    }
+    .String { value: text }
+}
+
+priv fn ext_option_flag_boolean(key: str) -> bool {
+    key == "binary_format/embed_pck" || key == "texture_format/s3tc_bptc"
+        || key == "texture_format/etc2_astc" || key == "ssh_remote_deploy/enabled"
+}
+
+/// Parses a Godot `export_presets.cfg` document and resolves runnable metadata.
+pub fn parse_export_presets(
+    mut store: bloodot.core.ValueStore,
+    text: str,
+) -> ExportPresets fails { bloodot.core.Fault } {
+    if text.len() > EXPORT_MAX_PRESET_BYTES {
+        fail export_fault(
+            "export.limit_exceeded",
+            "export_presets.cfg exceeds ${EXPORT_MAX_PRESET_BYTES} bytes",
+            .Project,
+        )
+    }
+    let cfg: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    try {
+        cfg.parse(mut store, export_gs(text))?
+    } catch {
+        bloodot.core.Fault { message, line, .. } => fail bloodot.core.Fault {
+            code: "export.presets_malformed",
+            message: "export_presets.cfg could not be parsed: ${message}",
+            line,
+            class: .Project,
+        },
+    }
+    let sections_value: bloodot.core.Variant = cfg.get_sections(mut store)
+    let sections: Vec<str> = match export_variant_string_list(sections_value, store) {
+        .Some(items) => items,
+        .None => Vec.new(),
+    }
+    let mut_runnable: Map<str, str> = Map.new()
+    let runnable_section_present: bool = cfg.has_section(export_gs("runnable"))
+    if runnable_section_present {
+        let keys_value: bloodot.core.Variant = cfg.get_section_keys(mut store, export_gs("runnable"))
+        let keys: Vec<str> = match export_variant_string_list(keys_value, store) {
+            .Some(items) => items,
+            .None => Vec.new(),
+        }
+        for platform in keys {
+            let value: bloodot.core.Variant = cfg.get_value(
+                export_gs("runnable"),
+                export_gs(platform),
+                bloodot.core.Variant.nil(),
+            )
+            let .Some(preset_name) = export_variant_string(value) else {
+                fail export_fault(
+                    "export.presets_malformed",
+                    "[runnable] entry '${platform}' must be a string preset name",
+                    .Project,
+                )
+            }
+            if preset_name.len() == 0u64 {
+                fail export_fault(
+                    "export.presets_malformed",
+                    "[runnable] entry '${platform}' must not be empty",
+                    .Project,
+                )
+            }
+            let _ = mut_runnable.insert(platform.clone(), preset_name.clone())
+        }
+    }
+    let presets: Vec<ExportPreset> = Vec.new()
+    let max_index: u64 = match sections.len() {
+        0u64 => 0u64,
+        _ => sections.len(),
+    }
+    let index: u64 = 0u64
+    while index < max_index {
+        let section: str = "preset.${index}"
+        if !cfg.has_section(export_gs(section)) {
+            break
+        }
+        if presets.len() >= EXPORT_MAX_PRESETS {
+            fail export_fault(
+                "export.limit_exceeded",
+                "export_presets.cfg exceeds ${EXPORT_MAX_PRESETS} presets",
+                .Project,
+            )
+        }
+        let runnable_legacy: bool = match preset_get_bool(cfg, section, "runnable", false) {
+            .Some(flag) => flag,
+            .None => false,
+        }
+        let preset: ExportPreset = parse_export_preset_section(cfg, section, runnable_legacy, mut store)?
+        presets.push(preset)
+        index += 1u64
+    }
+    // Validate section/keys coverage and apply [runnable] resolution.
+    for section in sections {
+        if section == "runnable" {
+            continue
+        }
+        let is_preset: bool = export_section_is_preset(section)
+        let is_options: bool = export_section_is_options(section)
+        if !is_preset && !is_options {
+            fail export_fault(
+                "export.presets_malformed",
+                "unsupported export_presets.cfg section '${section}'",
+                .Project,
+            )
+        }
+        if is_preset {
+            if !export_presets_has_section_range(presets, section) {
+                fail export_fault(
+                    "export.presets_malformed",
+                    "preset section '${section}' is not contiguous from preset.0",
+                    .Project,
+                )
+            }
+        }
+        if is_options {
+            let base: str = section[0u64..section.len() - 8u64].clone()
+            let found: bool = export_presets_has_section_range(presets, base)
+            if !found {
+                fail export_fault(
+                    "export.presets_malformed",
+                    "options section '${section}' has no matching preset",
+                    .Project,
+                )
+            }
+        }
+        let keys_value: bloodot.core.Variant = cfg.get_section_keys(mut store, export_gs(section))
+        let keys: Vec<str> = match export_variant_string_list(keys_value, store) {
+            .Some(items) => items,
+            .None => Vec.new(),
+        }
+        for key in keys {
+            if is_preset {
+                if !preset_key_supported(key) {
+                    fail export_fault(
+                        "export.option_unsupported",
+                        "export preset key '${key}' is not supported in this stage",
+                        .Unsupported,
+                    )
+                }
+            }
+        }
+    }
+    // Duplicate preset names are rejected.
+    let names: Vec<str> = Vec.new()
+    for preset in presets {
+        for existing in names {
+            if existing == preset.name {
+                fail export_fault(
+                    "export.preset_duplicate",
+                    "duplicate export preset name '${preset.name}'",
+                    .Project,
+                )
+            }
+        }
+        names.push(preset.name.clone())
+    }
+    // Apply [runnable] section mapping by platform + name.
+    let resolved: Vec<ExportPreset> = Vec.new()
+    for preset in presets {
+        let mut_copy: ExportPreset = preset.clone()
+        if mut_copy.runnable {
+            resolved.push(mut_copy)
+            continue
+        }
+        match mut_runnable.lookup(mut_copy.platform.clone()) {
+            .Some(preset_name) => if preset_name == mut_copy.name {
+                mut_copy.runnable = true
+            },
+            .None => (),
+        }
+        resolved.push(mut_copy)
+    }
+    // At most one runnable preset per platform.
+    let platforms: Vec<str> = Vec.new()
+    for preset in resolved {
+        if preset.runnable {
+            for existing in platforms {
+                if existing == preset.platform {
+                    fail export_fault(
+                        "export.preset_invalid",
+                        "multiple runnable presets for platform '${preset.platform}'",
+                        .Project,
+                    )
+                }
+            }
+            platforms.push(preset.platform.clone())
+        }
+    }
+    ExportPresets { presets: resolved }
+}
+
+priv fn export_section_is_preset(section: str) -> bool {
+    if !section.starts_with("preset.") {
+        return false
+    }
+    let rest: str = section[7u64..]
+    if rest.len() == 0u64 {
+        return false
+    }
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn export_section_is_options(section: str) -> bool {
+    if !section.starts_with("preset.") || !section.ends_with(".options") {
+        return false
+    }
+    let middle: str = section[7u64..section.len() - 8u64]
+    if middle.len() == 0u64 {
+        return false
+    }
+    for i in 0..middle.len() {
+        let b: u8 = middle.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn export_presets_has_section_range(presets: view Vec<ExportPreset>, prefix: str) -> bool {
+    let index_text: str = prefix[7u64..].clone()
+    let parsed_index: u64 = try {
+        std.num.parse_u64(index_text)?
+    } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    parsed_index < presets.len()
+}
+
+/// Resolves selected preset by explicit name or runnable metadata.
+pub fn resolve_export_preset(
+    presets: view ExportPresets,
+    selection: Option<str>,
+) -> ExportPreset fails { bloodot.core.Fault } {
+    match selection {
+        .Some(name) => {
+            for preset in presets.presets {
+                if preset.name == name {
+                    validate_export_preset(preset)?
+                    return preset.clone()
+                }
+            }
+            fail export_fault(
+                "export.preset_not_found",
+                "export preset '${name}' was not found",
+                .Project,
+            )
+        },
+        .None => {
+            let runnable: Vec<ExportPreset> = Vec.new()
+            for preset in presets.presets {
+                if preset.runnable {
+                    runnable.push(preset.clone())
+                }
+            }
+            if runnable.len() == 1u64 {
+                validate_export_preset(runnable[0u64])?
+                return runnable[0u64].clone()
+            }
+            if runnable.len() > 1u64 {
+                fail export_fault(
+                    "export.preset_ambiguous",
+                    "multiple runnable export presets are configured; pass --preset <name>",
+                    .Cli,
+                )
+            }
+            if presets.presets.len() == 1u64 {
+                validate_export_preset(presets.presets[0u64])?
+                return presets.presets[0u64].clone()
+            }
+            fail export_fault(
+                "export.preset_required",
+                "no runnable export preset is configured; pass --preset <name>",
+                .Cli,
+            )
+        },
+    }
+}
+
+priv fn export_escape_string(text: str) -> str {
+    let out: str = "\""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let hex: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34u8 || b == 92u8 || b < 32u8 {
+            if start < i {
+                out.push(text[start..i])
+            }
+            if b == 34u8 {
+                out.push("\\\"")
+            } else if b == 92u8 {
+                out.push("\\\\")
+            } else if b == 10u8 {
+                out.push("\\n")
+            } else if b == 13u8 {
+                out.push("\\r")
+            } else if b == 9u8 {
+                out.push("\\t")
+            } else {
+                out.push("\\u00")
+                out.push(hex[(b >> 4u8).to_u64()])
+                out.push(hex[(b & 15u8).to_u64()])
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < text.len() {
+        out.push(text[start..text.len()])
+    }
+    out.push("\"")
+    out
+}
+
+pub fn export_option_value_text(value: view ExportOptionValue) -> str {
+    match value {
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Int { value: number } => "${number}",
+        .Float { value: number } => {
+            if number.is_nan() {
+                "nan"
+            } else if number == std.f64.INFINITY {
+                "inf"
+            } else if number == std.f64.NEG_INFINITY {
+                "-inf"
+            } else {
+                "${number}"
+            }
+        },
+        .String { value: text } => export_escape_string(text),
+        .StringArray { items } => {
+            let out: str = "PackedStringArray("
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                out.push(export_escape_string(items[i]))
+                i += 1u64
+            }
+            out.push(")")
+            out
+        },
+    }
+}
+
+/// Serializes presets as canonical Godot `ConfigFile` text matching `export_presets.cfg`.
+pub fn write_export_presets(presets: view ExportPresets) -> str fails { bloodot.core.Fault } {
+    let out: str = ""
+    let first_section: bool = true
+    let runnable: Vec<ExportPreset> = Vec.new()
+    for preset in presets.presets {
+        if preset.runnable {
+            runnable.push(preset.clone())
+        }
+    }
+    if runnable.len() > 0u64 {
+        runnable.sort_by { a, b => a.platform.cmp(b.platform) }
+        out.push("[runnable]\n\n")
+        for preset in runnable {
+            out.push(preset.platform)
+            out.push("=")
+            out.push(export_escape_string(preset.name))
+            out.push("\n")
+        }
+        first_section = false
+    }
+    let i: u64 = 0u64
+    while i < presets.presets.len() {
+        let preset: ExportPreset = presets.presets[i].clone()
+        validate_export_preset(preset)?
+        if !first_section {
+            out.push("\n")
+        }
+        first_section = false
+        out.push("[preset.${i}]\n\n")
+        out.push("name=${export_escape_string(preset.name)}\n")
+        out.push("platform=${export_escape_string(preset.platform)}\n")
+        let dedicated_text: str = if preset.dedicated_server { "true" } else { "false" }
+        out.push("dedicated_server=${dedicated_text}\n")
+        out.push("custom_features=${export_escape_string(preset.custom_features)}\n")
+        out.push("export_filter=\"${export_filter_name(preset.export_filter)}\"\n")
+        if !(preset.export_filter is .AllResources) {
+            out.push("export_files=PackedStringArray(")
+            for j in 0..preset.export_files.len() {
+                if j > 0u64 {
+                    out.push(", ")
+                }
+                out.push(export_escape_string(preset.export_files[j]))
+            }
+            out.push(")\n")
+        }
+        out.push("include_filter=${export_escape_string(preset.include_filter)}\n")
+        out.push("exclude_filter=${export_escape_string(preset.exclude_filter)}\n")
+        out.push("export_path=${export_escape_string(preset.export_path)}\n")
+        out.push("patches=PackedStringArray()\n")
+        out.push("patch_delta_encoding=false\n")
+        out.push("patch_delta_compression_level_zstd=19\n")
+        out.push("patch_delta_min_reduction=0.1\n")
+        out.push("patch_delta_include_filters=\"*\"\n")
+        out.push("patch_delta_exclude_filters=\"\"\n")
+        out.push("encryption_include_filters=\"\"\n")
+        out.push("encryption_exclude_filters=\"\"\n")
+        out.push("seed=${preset.seed}\n")
+        out.push("encrypt_pck=false\n")
+        out.push("encrypt_directory=false\n")
+        out.push("script_export_mode=0\n")
+        if preset.options.len() > 0u64 {
+            let options: Vec<ExportPresetOption> = preset.options.clone()
+            options.sort_by { a, b => a.key.cmp(b.key) }
+            out.push("\n[preset.${i}.options]\n\n")
+            for option in options {
+                out.push("${option.key}=${export_option_value_text(option.value)}")
+                out.push("\n")
+            }
+        }
+        i += 1u64
+    }
+    out
+}

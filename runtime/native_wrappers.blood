@@ -406,6 +406,153 @@ priv fn invoke_object_method(
     bloodot.binding.invoke_object_method(mut state.native, target_id, method, args)?
 }
 
+priv fn pck_host_vfs_relative(raw: str, prefix: str) -> Option<str> {
+    let relative: str = raw[prefix.len()..].clone()
+    if relative.len() == 0u64 || relative.byte(0u64) == 47u8
+        || relative.ends_with("/") || relative.contains("\\")
+    {
+        return .None
+    }
+    for part in relative.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            return .None
+        }
+    }
+    .Some(relative)
+}
+
+priv fn pck_host_vfs_path(state: view Execution, raw: str) -> Option<str> {
+    if raw.starts_with("res://") {
+        match pck_host_vfs_relative(raw, "res://") {
+            .Some(relative) => return .Some(join_path(state.project_path, relative)),
+            .None => return .None,
+        }
+    }
+    if raw.starts_with("user://") {
+        match pck_host_vfs_relative(raw, "user://") {
+            .Some(relative) => return .Some(join_path(state.user_data_root, relative)),
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn pck_host_output_path(state: view Execution, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let host: str = match pck_host_vfs_path(state, raw) {
+        .Some(value) => value,
+        .None => if raw.contains("://") {
+            return .None
+        } else if raw.starts_with("/") {
+            raw.clone()
+        } else {
+            join_path(state.project_path, raw)
+        },
+    }
+    if project_path_write_forbidden(state.project_path, host) {
+        return .None
+    }
+    .Some(host)
+}
+
+priv fn pck_host_parent_dir(path: str) -> str {
+    let i: u64 = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return path[..i].clone()
+        }
+    }
+    "."
+}
+
+/// Preloads project files into the PCKPacker host-file table so script-reflection `add_file`
+/// calls can resolve `res://` sources without introducing host I/O into the pure ScriptHost trait.
+// ponytail: eager project-file preload; replace with a capability-bearing resolver when scripting
+// gains a service seam for host file reads.
+pub fn pck_host_preload_project(
+    mut state: bloodot.binding.NativeState,
+    project_path: str,
+) needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new()
+    collect_project_files(project_path, "", mut files)
+    files.sort()
+    for rel in files {
+        let full: str = join_path(project_path, rel)
+        let bytes_opt: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(full)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(bytes) = bytes_opt else {
+            continue
+        }
+        bloodot.binding.pck_host_file_put(mut state, "res://${rel}", bytes)
+    }
+}
+
+/// Writes any pack output produced by `PCKPacker.flush` calls during scenario/script execution.
+pub fn pck_flush_pending_outputs(
+    mut state: Execution,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let count: u64 = state.native.pck_packers.len()
+    let i: u64 = 0u64
+    while i < count {
+        let id: u64 = state.native.pck_packers[i].id
+        let output_opt: Option<(str, Vec<u8>)> = bloodot.binding.pck_take_packed_output(
+            mut state.native,
+            id,
+        )
+        match output_opt {
+            .Some((raw_path, bytes)) => {
+                let host_opt: Option<str> = pck_host_output_path(state, raw_path)
+                let .Some(host_path) = host_opt else {
+                    fail bloodot.core.Fault.new(
+                        "pck.write_forbidden",
+                        "PCKPacker output path '${raw_path}' must be outside the project directory",
+                        .Project,
+                    )
+                }
+                if raw_path.starts_with("user://") {
+                    let parent: str = pck_host_parent_dir(host_path)
+                    if parent != "." {
+                        let made: bool = try {
+                            std.sys.Fs.make_dir_all(parent)?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false,
+                        }
+                        if !made {
+                            fail bloodot.core.Fault.new(
+                                "pck.write_failed",
+                                "could not create PCK output directory",
+                                .Project,
+                            )
+                        }
+                    }
+                }
+                let written: bool = try {
+                    std.sys.Fs.write_atomic(host_path, bytes.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !written {
+                    fail bloodot.core.Fault.new(
+                        "pck.write_failed",
+                        "could not write PCK output '${raw_path}'",
+                        .Project,
+                    )
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
 /// Runtime adapter forwarding to the shared native binding layer.
 priv fn lookup_node(state: view Execution, path: str) -> Option<bloodot.scene.Node> {
     bloodot.binding.lookup_node(state.native, path)
