@@ -997,6 +997,16 @@ func _execute_step(step: Dictionary, action: String):
 		if into != null:
 			_vars[str(into)] = valid
 		return null
+	if action == "platform_feature":
+		var tag_value = step.get("tag")
+		if typeof(tag_value) != TYPE_STRING or str(tag_value) == "":
+			return _err("scenario.malformed", "platform_feature requires field 'tag'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "platform_feature field 'into' must be a string")
+		if into != null:
+			_vars[str(into)] = OS.has_feature(str(tag_value))
+		return null
 	if action == "class_exists":
 		var class_value = step.get("class")
 		if typeof(class_value) != TYPE_STRING or str(class_value) == "":
