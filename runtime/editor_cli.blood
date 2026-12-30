@@ -1,0 +1,1314 @@
+namespace bloodot.runtime
+
+/// One deterministic authoring operation exposed by the `bloodot editor` command batch and
+/// the `editor_*` scenario actions.
+pub enum EditorOp {
+    Open {
+        kind: bloodot.editor.EditorDocumentKind,
+        doc: str,
+    },
+    Create {
+        kind: bloodot.editor.EditorDocumentKind,
+        doc: str,
+        root_name: str,
+        root_class: str,
+        resource_type: str,
+        uid: Option<str>,
+    },
+    Apply {
+        doc: str,
+        command: bloodot.editor.EditorCommand,
+    },
+    Undo,
+    Redo,
+    Validate { doc: str },
+    Save,
+    Inspect,
+}
+
+/// In-memory editor session plus the isolated output configuration for one CLI or scenario run.
+pub struct EditorRuntime {
+    session: bloodot.editor.EditorSession,
+    project_path: str,
+    output_dir: Option<str>,
+    allow_project_writes: bool,
+    written: Vec<str>,
+}
+
+/// Creates an editor runtime for the `bloodot editor` CLI: saves go to `--out` when given or
+/// explicitly back into the project directory otherwise.
+pub fn EditorRuntime.for_cli(project_path: str, out_dir: Option<str>) -> EditorRuntime {
+    EditorRuntime {
+        session: bloodot.editor.EditorSession.new(),
+        project_path: project_path.clone(),
+        output_dir: out_dir.clone(),
+        allow_project_writes: true,
+        written: Vec.new(),
+    }
+}
+
+/// Creates an editor runtime for scenario runs: saves require an isolated `--authoring-dir`
+/// and never write into the scenario project tree.
+pub fn EditorRuntime.for_scenario(project_path: str, authoring_dir: Option<str>) -> EditorRuntime {
+    EditorRuntime {
+        session: bloodot.editor.EditorSession.new(),
+        project_path: project_path.clone(),
+        output_dir: authoring_dir.clone(),
+        allow_project_writes: false,
+        written: Vec.new(),
+    }
+}
+
+// --- JSON helpers ---
+
+priv fn ed_json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj.get_view(key) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn ed_required_field(
+    obj: std.json.Value,
+    key: str,
+    what: str,
+) -> std.json.Value fails { bloodot.core.Fault } {
+    match ed_json_field(obj, key) {
+        .Some(v) => v,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$what requires field '$key'",
+            .Cli,
+        ),
+    }
+}
+
+priv fn ed_required_str(obj: std.json.Value, key: str, what: str) -> str fails { bloodot.core.Fault } {
+    let value: std.json.Value = ed_required_field(obj, key, what)?
+    match value.as_str() {
+        .Some(text) => {
+            if text.len() == 0u64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "$what field '$key' must not be empty",
+                    .Cli,
+                )
+            }
+            text
+        },
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$what field '$key' must be a string",
+            .Cli,
+        ),
+    }
+}
+
+priv fn ed_optional_str(obj: std.json.Value, key: str, what: str) -> Option<str> fails { bloodot.core.Fault } {
+    match ed_json_field(obj, key) {
+        .Some(value) => match value {
+            .Null => .None,
+            .Str { value: text } => {
+                if text.len() == 0u64 {
+                    fail bloodot.core.Fault.new(
+                        "scenario.malformed",
+                        "$what field '$key' must not be empty",
+                        .Cli,
+                    )
+                }
+                .Some(text)
+            },
+            .Bool { .. } | .Number { .. } | .List { .. } | .Object { .. } => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what field '$key' must be a string",
+                .Cli,
+            ),
+        },
+        .None => .None,
+    }
+}
+
+priv fn ed_optional_bool(obj: std.json.Value, key: str, what: str) -> Option<bool> fails { bloodot.core.Fault } {
+    match ed_json_field(obj, key) {
+        .Some(value) => match value.as_bool() {
+            .Some(flag) => .Some(flag),
+            .None => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what field '$key' must be a bool",
+                .Cli,
+            ),
+        },
+        .None => .None,
+    }
+}
+
+priv fn ed_optional_bool_or(
+    obj: std.json.Value,
+    key: str,
+    what: str,
+    default: bool,
+) -> bool fails { bloodot.core.Fault } {
+    match ed_optional_bool(obj, key, what)? {
+        .Some(flag) => flag,
+        .None => default,
+    }
+}
+
+priv fn ed_optional_i64(obj: std.json.Value, key: str, what: str) -> Option<i64> fails { bloodot.core.Fault } {
+    match ed_json_field(obj, key) {
+        .Some(value) => match value.as_i64() {
+            .Some(number) => .Some(number),
+            .None => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what field '$key' must be an integer",
+                .Cli,
+            ),
+        },
+        .None => .None,
+    }
+}
+
+priv fn ed_optional_i64_or(
+    obj: std.json.Value,
+    key: str,
+    what: str,
+    default: i64,
+) -> i64 fails { bloodot.core.Fault } {
+    match ed_optional_i64(obj, key, what)? {
+        .Some(number) => number,
+        .None => default,
+    }
+}
+
+priv fn ed_required_i64(obj: std.json.Value, key: str, what: str) -> i64 fails { bloodot.core.Fault } {
+    match ed_optional_i64(obj, key, what)? {
+        .Some(number) => number,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$what requires field '$key'",
+            .Cli,
+        ),
+    }
+}
+
+priv fn ed_optional_u64(obj: std.json.Value, key: str, what: str) -> Option<u64> fails { bloodot.core.Fault } {
+    match ed_optional_i64(obj, key, what)? {
+        .Some(number) => {
+            if number < 0i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "$what field '$key' must be non-negative",
+                    .Cli,
+                )
+            }
+            .Some(number.to_u64())
+        },
+        .None => .None,
+    }
+}
+
+priv fn ed_string_list(obj: std.json.Value, key: str, what: str) -> Vec<str> fails { bloodot.core.Fault } {
+    let out: Vec<str> = Vec.new()
+    match ed_json_field(obj, key) {
+        .Some(value) => match value {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let item = items.get(i)
+                    match item.as_str() {
+                        .Some(text) => out.push(text),
+                        .None => fail bloodot.core.Fault.new(
+                            "scenario.malformed",
+                            "$what field '$key' must contain only strings",
+                            .Cli,
+                        ),
+                    }
+                    i += 1u64
+                }
+            },
+            .Null => (),
+            .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what field '$key' must be an array of strings",
+                .Cli,
+            ),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn ed_property_list(
+    obj: std.json.Value,
+    key: str,
+    what: str,
+) -> Vec<bloodot.editor.EditorProperty> fails { bloodot.core.Fault } {
+    let out: Vec<bloodot.editor.EditorProperty> = Vec.new()
+    match ed_json_field(obj, key) {
+        .Some(value) => match value {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let item: std.json.Value = items.get(i).clone()
+                    let name: str = ed_required_str(item, "name", "${what} property")?
+                    let raw: str = ed_required_str(item, "value_text", "${what} property")?
+                    out.push(bloodot.editor.EditorProperty {
+                        name,
+                        raw_value: raw,
+                    })
+                    i += 1u64
+                }
+            },
+            .Null => (),
+            .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what field '$key' must be an array of {name, value_text} objects",
+                .Cli,
+            ),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn ed_parse_kind(value: std.json.Value, what: str) -> bloodot.editor.EditorDocumentKind fails { bloodot.core.Fault } {
+    match value.as_str() {
+        .Some(text) => if text == "project" {
+            .Project
+        } else if text == "scene" {
+            .Scene
+        } else if text == "resource" {
+            .Resource
+        } else {
+            fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what kind '$text' must be 'project', 'scene', or 'resource'",
+                .Cli,
+            )
+        },
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$what field 'kind' must be a string",
+            .Cli,
+        ),
+    }
+}
+
+priv fn ed_normalize_doc_path(raw: str) -> str fails { bloodot.core.Fault } {
+    let candidate: str = if raw.starts_with("res://") {
+        raw.clone()
+    } else {
+        "res://${raw}"
+    }
+    match bloodot.formats.res_file_path(candidate) {
+        .Some(_) => candidate,
+        .None => fail bloodot.core.Fault.new(
+            "editor.path_invalid",
+            "document path '$raw' must be a safe res:// path",
+            .Project,
+        ),
+    }
+}
+
+priv fn ed_property_target(
+    step: std.json.Value,
+    action: str,
+) -> bloodot.editor.PropertyTarget fails { bloodot.core.Fault } {
+    let node_path: Option<str> = ed_optional_str(step, "node", action)?
+    let resource_flag: Option<bool> = ed_optional_bool(step, "resource", action)?
+    let sub_id: Option<str> = ed_optional_str(step, "sub_resource", action)?
+    let chosen: u64 = (if node_path is .Some(_) { 1u64 } else { 0u64 })
+        + (if resource_flag is .Some(true) { 1u64 } else { 0u64 })
+        + (if sub_id is .Some(_) { 1u64 } else { 0u64 })
+    if chosen != 1u64 {
+        fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$action accepts exactly one of 'node', 'resource', or 'sub_resource'",
+            .Cli,
+        )
+    }
+    match node_path {
+        .Some(path) => .Node { path },
+        .None => match resource_flag {
+            .Some(_) => .Resource,
+            .None => match sub_id {
+                .Some(id) => .SubResource { id },
+                .None => fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "$action requires 'node', 'resource', or 'sub_resource'",
+                    .Cli,
+                ),
+            },
+        },
+    }
+}
+
+priv fn ed_parse_command(
+    step: std.json.Value,
+    action: str,
+    doc: str,
+) -> bloodot.editor.EditorCommand fails { bloodot.core.Fault } {
+    let command: str = ed_required_str(step, "command", action)?
+    if command == "create_scene" {
+        let root_name: str = match ed_optional_str(step, "root_name", action)? {
+            .Some(value) => value,
+            .None => "Main",
+        }
+        let root_class: str = match ed_optional_str(step, "root_class", action)? {
+            .Some(value) => value,
+            .None => "Node2D",
+        }
+        .CreateScene {
+            path: doc.clone(),
+            root_name,
+            root_class,
+            uid: ed_optional_str(step, "uid", action)?,
+        }
+    } else if command == "add_node" {
+        .AddNode {
+            parent: ed_required_str(step, "parent", action)?,
+            name: ed_required_str(step, "name", action)?,
+            class_name: ed_optional_str(step, "class", action)?,
+            instance_id: ed_optional_str(step, "instance_id", action)?,
+        }
+    } else if command == "remove_node" {
+        .RemoveNode { path: ed_required_str(step, "path", action)? }
+    } else if command == "rename_node" {
+        .RenameNode {
+            path: ed_required_str(step, "path", action)?,
+            name: ed_required_str(step, "name", action)?,
+        }
+    } else if command == "set_node_type" {
+        .SetNodeType {
+            path: ed_required_str(step, "path", action)?,
+            class_name: ed_required_str(step, "class", action)?,
+        }
+    } else if command == "set_node_owner" {
+        .SetNodeOwner {
+            path: ed_required_str(step, "path", action)?,
+            owner: ed_optional_str(step, "owner", action)?,
+        }
+    } else if command == "set_node_unique_name" {
+        let unique: Option<bool> = ed_optional_bool(step, "unique", action)?
+        .SetNodeUniqueName {
+            path: ed_required_str(step, "path", action)?,
+            unique: match unique {
+                .Some(flag) => flag,
+                .None => fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "$action requires field 'unique'",
+                    .Cli,
+                ),
+            },
+        }
+    } else if command == "set_node_groups" {
+        .SetNodeGroups {
+            path: ed_required_str(step, "path", action)?,
+            groups: ed_string_list(step, "groups", action)?,
+        }
+    } else if command == "reparent_node" {
+        .ReparentNode {
+            path: ed_required_str(step, "path", action)?,
+            new_parent: ed_required_str(step, "new_parent", action)?,
+            index: ed_optional_u64(step, "index", action)?,
+        }
+    } else if command == "reorder_node" {
+        .ReorderNode {
+            path: ed_required_str(step, "path", action)?,
+            index: match ed_optional_u64(step, "index", action)? {
+                .Some(value) => value,
+                .None => fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "$action requires field 'index'",
+                    .Cli,
+                ),
+            },
+        }
+    } else if command == "set_property" {
+        .SetProperty {
+            target: ed_property_target(step, action)?,
+            name: ed_required_str(step, "name", action)?,
+            value_text: ed_required_str(step, "value_text", action)?,
+        }
+    } else if command == "clear_property" {
+        .ClearProperty {
+            target: ed_property_target(step, action)?,
+            name: ed_required_str(step, "name", action)?,
+        }
+    } else if command == "add_ext_resource" {
+        .AddExtResource {
+            id: ed_optional_str(step, "id", action)?,
+            type_name: ed_required_str(step, "type", action)?,
+            path: ed_required_str(step, "path", action)?,
+            uid: ed_optional_str(step, "uid", action)?,
+        }
+    } else if command == "remove_ext_resource" {
+        .RemoveExtResource { id: ed_required_str(step, "id", action)? }
+    } else if command == "update_ext_resource" {
+        .UpdateExtResource {
+            id: ed_required_str(step, "id", action)?,
+            type_name: ed_required_str(step, "type", action)?,
+            path: ed_required_str(step, "path", action)?,
+            uid: ed_optional_str(step, "uid", action)?,
+        }
+    } else if command == "add_sub_resource" {
+        .AddSubResource {
+            id: ed_optional_str(step, "id", action)?,
+            type_name: ed_required_str(step, "type", action)?,
+            properties: ed_property_list(step, "properties", action)?,
+        }
+    } else if command == "remove_sub_resource" {
+        .RemoveSubResource { id: ed_required_str(step, "id", action)? }
+    } else if command == "update_sub_resource" {
+        .UpdateSubResource {
+            id: ed_required_str(step, "id", action)?,
+            type_name: ed_required_str(step, "type", action)?,
+            properties: ed_property_list(step, "properties", action)?,
+        }
+    } else if command == "add_connection" {
+        .AddConnection {
+            signal: ed_required_str(step, "signal", action)?,
+            from: ed_required_str(step, "from", action)?,
+            to: ed_required_str(step, "to", action)?,
+            method: ed_required_str(step, "method", action)?,
+            flags: ed_optional_i64_or(step, "flags", action, 0i64)?,
+            binds: ed_optional_str(step, "binds", action)?,
+            unbinds: match ed_optional_u64(step, "unbinds", action)? {
+                .Some(value) => value,
+                .None => 0u64,
+            },
+        }
+    } else if command == "remove_connection" {
+        .RemoveConnection {
+            signal: ed_required_str(step, "signal", action)?,
+            from: ed_required_str(step, "from", action)?,
+            to: ed_required_str(step, "to", action)?,
+            method: ed_required_str(step, "method", action)?,
+        }
+    } else if command == "attach_script" {
+        .AttachScript {
+            target: ed_property_target(step, action)?,
+            script_path: ed_required_str(step, "script_path", action)?,
+            script_uid: ed_optional_str(step, "script_uid", action)?,
+        }
+    } else if command == "clear_script" {
+        .ClearScript { target: ed_property_target(step, action)? }
+    } else if command == "set_project_setting" {
+        .SetProjectSetting {
+            section: match ed_optional_str(step, "section", action)? {
+                .Some(value) => value,
+                .None => "",
+            },
+            key: ed_required_str(step, "key", action)?,
+            value_text: ed_required_str(step, "value_text", action)?,
+        }
+    } else if command == "clear_project_setting" {
+        .ClearProjectSetting {
+            section: match ed_optional_str(step, "section", action)? {
+                .Some(value) => value,
+                .None => "",
+            },
+            key: ed_required_str(step, "key", action)?,
+        }
+    } else {
+        fail bloodot.core.Fault.new(
+            "editor.command_invalid",
+            "unsupported editor command '$command'",
+            .Project,
+        )
+    }
+}
+
+/// Parses one `editor_*` scenario action (or one `bloodot editor --commands` entry) into a
+/// deterministic authoring operation.
+pub fn parse_editor_op(step: std.json.Value) -> EditorOp fails { bloodot.core.Fault } {
+    if !step.is_object() {
+        fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "each editor command must be a JSON object",
+            .Cli,
+        )
+    }
+    let action: str = ed_required_str(step, "action", "editor step")?
+    if action == "editor_open" {
+        let kind: bloodot.editor.EditorDocumentKind = ed_parse_kind(
+            ed_required_field(step, "kind", action)?,
+            action,
+        )?
+        let doc: str = ed_normalize_doc_path(ed_required_str(step, "doc", action)?)?
+        .Open { kind, doc }
+    } else if action == "editor_create" {
+        let kind: bloodot.editor.EditorDocumentKind = ed_parse_kind(
+            ed_required_field(step, "kind", action)?,
+            action,
+        )?
+        let doc: str = ed_normalize_doc_path(ed_required_str(step, "doc", action)?)?
+        let root_name: str = match ed_optional_str(step, "root_name", action)? {
+            .Some(value) => value,
+            .None => "Main",
+        }
+        let root_class: str = match ed_optional_str(step, "root_class", action)? {
+            .Some(value) => value,
+            .None => "Node2D",
+        }
+        let resource_type: str = match ed_optional_str(step, "resource_type", action)? {
+            .Some(value) => value,
+            .None => if kind is .Resource {
+                fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "$action kind 'resource' requires field 'resource_type'",
+                    .Cli,
+                )
+            } else {
+                ""
+            },
+        }
+        .Create {
+            kind,
+            doc,
+            root_name,
+            root_class,
+            resource_type,
+            uid: ed_optional_str(step, "uid", action)?,
+        }
+    } else if action == "editor_apply" {
+        let doc: str = ed_normalize_doc_path(ed_required_str(step, "doc", action)?)?
+        let command: bloodot.editor.EditorCommand = ed_parse_command(step, action, doc)?
+        .Apply { doc, command }
+    } else if action == "editor_undo" {
+        .Undo
+    } else if action == "editor_redo" {
+        .Redo
+    } else if action == "editor_validate" {
+        let doc: str = ed_normalize_doc_path(ed_required_str(step, "doc", action)?)?
+        .Validate { doc }
+    } else if action == "editor_save" {
+        .Save
+    } else if action == "editor_inspect" {
+        .Inspect
+    } else {
+        fail bloodot.core.Fault.new(
+            "scenario.action_unknown",
+            "unknown scenario action '$action'",
+            .Cli,
+        )
+    }
+}
+
+/// Parses a `bloodot editor --commands` document: `{"schema":1,"commands":[{...},...]}` where
+/// every command object uses the same `editor_*` action vocabulary as scenarios.
+pub fn parse_editor_commands(text: str) -> Vec<EditorOp> fails { bloodot.core.Fault } {
+    let root: std.json.Value = match try std.json.Value.parse(text) {
+        .Ok(value) => value,
+        .Err(_) => fail bloodot.core.Fault.new(
+            "editor.command_invalid",
+            "editor commands file is not valid JSON",
+            .Cli,
+        ),
+    }
+    if !root.is_object() {
+        fail bloodot.core.Fault.new(
+            "editor.command_invalid",
+            "editor commands file must be a JSON object",
+            .Cli,
+        )
+    }
+    let schema_value: Option<i64> = match ed_json_field(root, "schema") {
+        .Some(value) => value.as_i64(),
+        .None => .None,
+    }
+    match schema_value {
+        .Some(schema) => if schema != 1i64 {
+            fail bloodot.core.Fault.new(
+                "editor.command_invalid",
+                "unsupported editor commands schema ${schema}; expected 1",
+                .Cli,
+            )
+        },
+        .None => fail bloodot.core.Fault.new(
+            "editor.command_invalid",
+            "editor commands file is missing integer field 'schema'",
+            .Cli,
+        ),
+    }
+    let ops: Vec<EditorOp> = Vec.new()
+    let commands_value: std.json.Value = ed_required_field(root, "commands", "editor commands file")?
+    match commands_value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                ops.push(parse_editor_op(items.get(i).clone())?)
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail bloodot.core.Fault.new(
+            "editor.command_invalid",
+            "editor commands file field 'commands' must be an array",
+            .Cli,
+        ),
+    }
+    ops
+}
+
+// --- Serialization helpers ---
+
+priv fn ed_bool_text(value: bool) -> str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+priv fn ed_kind_name(kind: view bloodot.editor.EditorDocumentKind) -> str {
+    match kind {
+        .Project => "project",
+        .Scene => "scene",
+        .Resource => "resource",
+    }
+}
+
+priv fn ed_optional_json_str(value: Option<str>) -> str {
+    match value {
+        .Some(text) => "\"${escape_json(text)}\"",
+        .None => "null",
+    }
+}
+
+priv fn ed_string_array(items: view Vec<str>) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"${escape_json(items[i].clone())}\"")
+        i += 1u64
+    }
+    out
+}
+
+priv fn ed_doc_summary(item: view bloodot.editor.EditorDocumentSnapshot) -> str {
+    "{\"path\":\"${escape_json(item.path.clone())}\",\"kind\":\"${ed_kind_name(item.kind)}\",\"dirty\":${ed_bool_text(item.dirty)},\"format_version\":${item.format_version},\"uid\":${ed_optional_json_str(item.uid.clone())},\"resource_type\":\"${escape_json(item.resource_type.clone())}\",\"config_sections\":${item.config_section_count},\"node_count\":${item.node_count},\"node_paths\":[${ed_string_array(item.node_paths)}],\"ext_resources\":[${ed_string_array(item.ext_resource_ids)}],\"sub_resources\":[${ed_string_array(item.sub_resource_ids)}],\"connections\":${item.connection_count},\"properties\":${item.property_count}}"
+}
+
+priv fn ed_snapshot_body(snapshot: view bloodot.editor.EditorSessionSnapshot) -> str {
+    let docs: str = ""
+    let i: u64 = 0u64
+    while i < snapshot.documents.len() {
+        if i > 0u64 {
+            docs.push(",")
+        }
+        docs.push(ed_doc_summary(snapshot.documents[i]))
+        i += 1u64
+    }
+    "\"dirty\":${ed_bool_text(snapshot.dirty)},\"can_undo\":${ed_bool_text(snapshot.can_undo)},\"can_redo\":${ed_bool_text(snapshot.can_redo)},\"undo_depth\":${snapshot.undo_depth},\"redo_depth\":${snapshot.redo_depth},\"documents\":[${docs}]"
+}
+
+priv fn ed_command_event(
+    event: str,
+    doc: str,
+    command: str,
+    dirty: bool,
+    undo_depth: u64,
+    redo_depth: u64,
+) -> str {
+    "{\"v\":${SCHEMA_VERSION},\"event\":\"${event}\",\"doc\":\"${escape_json(doc)}\",\"command\":\"${escape_json(command)}\",\"dirty\":${ed_bool_text(dirty)},\"undo_depth\":${undo_depth},\"redo_depth\":${redo_depth}}\n"
+}
+
+// --- Path and host helpers ---
+
+priv fn ed_path_parent(path: str) -> str {
+    let cleaned: str = trim_trailing_slash(path)
+    if cleaned == "/" {
+        return "/"
+    }
+    let i: u64 = cleaned.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cleaned.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return cleaned[..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn ed_path_leaf(path: str) -> str {
+    let cleaned: str = trim_trailing_slash(path)
+    if cleaned == "/" {
+        return ""
+    }
+    let i: u64 = cleaned.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cleaned.byte(i) == 47u8 {
+            return cleaned[i + 1u64..].clone()
+        }
+    }
+    cleaned
+}
+
+priv fn ed_cleanup_stage(path: str) needs { std.sys.Fs } {
+    let done: bool = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = done
+}
+
+/// Validates an isolated authoring output directory (`--out` for the editor CLI or
+/// `--authoring-dir` for scenarios): it must be a filesystem path outside the project tree.
+pub fn validate_authoring_dir(
+    path: str,
+    project_path: str,
+    option: str,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if path.contains("://") {
+        fail bloodot.core.Fault.new(
+            "editor.path_invalid",
+            "$option path must be a filesystem path outside the project",
+            .Cli,
+        )
+    }
+    if project_path_write_forbidden(project_path, path) {
+        fail bloodot.core.Fault.new(
+            "editor.path_invalid",
+            "$option path must not be the project directory or inside it",
+            .Cli,
+        )
+    }
+    path.clone()
+}
+
+priv fn ed_resolve_host_path(root: str, path: str) -> Option<str> {
+    if path.starts_with("res://") {
+        match bloodot.formats.res_file_path(path) {
+            .Some(relative) => .Some(join_path(root, relative)),
+            .None => .None,
+        }
+    } else if path.starts_with("/") {
+        .Some(path.clone())
+    } else {
+        .Some(join_path(root, path))
+    }
+}
+
+// --- Operation execution ---
+
+priv fn ed_open(
+    mut rt: EditorRuntime,
+    kind: bloodot.editor.EditorDocumentKind,
+    doc: str,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let .Some(relative) = bloodot.formats.res_file_path(doc) else {
+        fail bloodot.core.Fault.new(
+            "editor.path_invalid",
+            "document path '${doc}' must be a safe res:// path",
+            .Project,
+        )
+    }
+    let .Some(full) = contained_project_path(rt.project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "editor.path_invalid",
+            "document path '${doc}' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let loaded: Result<str, bloodot.core.Fault> = try {
+        .Ok(std.sys.Fs.read_text(full)?)
+    } catch {
+        std.sys.IoError { kind: io_kind, .. } => if io_kind is .NotFound {
+            .Err(bloodot.core.Fault.new(
+                "editor.document_not_found",
+                "document '${doc}' was not found in the project",
+                .Project,
+            ))
+        } else {
+            .Err(bloodot.core.Fault.new(
+                "editor.document_not_found",
+                "could not read document '${doc}'",
+                .Project,
+            ))
+        },
+        std.Malformed { .. } => .Err(bloodot.core.Fault.new(
+            "author.malformed_document",
+            "document '${doc}' is not valid UTF-8",
+            .Project,
+        )),
+    }
+    let text: str = match loaded {
+        .Ok(value) => value,
+        .Err(fault) => fail fault,
+    }
+    rt.session.load(doc, kind, text)?
+    let uid_text: str = match rt.session.document(doc) {
+        .Some(loaded_doc) => ed_optional_json_str(loaded_doc.uid),
+        .None => "null",
+    }
+    "{\"v\":${SCHEMA_VERSION},\"event\":\"authoring.document_opened\",\"path\":\"${escape_json(doc)}\",\"kind\":\"${ed_kind_name(kind)}\",\"uid\":${uid_text}}\n"
+}
+
+priv struct EdCreateSpec {
+    doc: str,
+    root_name: str,
+    root_class: str,
+    resource_type: str,
+}
+
+priv fn ed_create(
+    mut rt: EditorRuntime,
+    kind: bloodot.editor.EditorDocumentKind,
+    spec: EdCreateSpec,
+    uid: Option<str>,
+) -> str fails { bloodot.core.Fault } {
+    match kind {
+        .Project => {
+            let new_doc: bloodot.editor.EditorDocument = bloodot.editor.EditorDocument.new_project()
+            let text: str = bloodot.editor.serialize_document(new_doc)?
+            rt.session.load(spec.doc, .Project, text)?
+        },
+        .Resource => {
+            let new_doc: bloodot.editor.EditorDocument = bloodot.editor.EditorDocument.new_resource(
+                spec.resource_type,
+                uid,
+            )?
+            let text: str = bloodot.editor.serialize_document(new_doc)?
+            rt.session.load(spec.doc, .Resource, text)?
+        },
+        .Scene => {
+            rt.session.apply(spec.doc, .CreateScene {
+                path: spec.doc.clone(),
+                root_name: spec.root_name.clone(),
+                root_class: spec.root_class.clone(),
+                uid: uid.clone(),
+            })?
+        },
+    }
+    "{\"v\":${SCHEMA_VERSION},\"event\":\"authoring.document_created\",\"path\":\"${escape_json(spec.doc)}\",\"kind\":\"${ed_kind_name(kind)}\"}\n"
+}
+
+priv fn ed_cleanup_temps(paths: view Vec<str>) -> bool needs { std.sys.Fs } {
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < paths.len() {
+        let removed: bool = try {
+            std.sys.Fs.remove(paths[i].clone())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !removed {
+            let exists: bool = try {
+                std.sys.Fs.exists(paths[i].clone())?
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if exists {
+                ok = false
+            }
+        }
+        i += 1u64
+    }
+    ok
+}
+
+priv fn ed_read_existing(full: str, display: str) -> Option<str> needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let outcome: Result<Option<str>, bloodot.core.Fault> = try {
+        .Ok(.Some(std.sys.Fs.read_text(full)?))
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            .Ok(.None)
+        } else {
+            .Err(bloodot.core.Fault.new(
+                "editor.save_io_failed",
+                "could not read '${display}'",
+                .Project,
+            ))
+        },
+        std.Malformed { .. } => .Err(bloodot.core.Fault.new(
+            "editor.save_io_failed",
+            "existing file '${display}' is not valid UTF-8",
+            .Project,
+        )),
+    }
+    match outcome {
+        .Ok(existing) => existing,
+        .Err(fault) => fail fault,
+    }
+}
+
+priv fn ed_write_file(full: str, display: str, text: str) -> bool needs { std.sys.Fs } {
+    let parent: str = ed_path_parent(full)
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write_atomic(full, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn ed_restore_backup(full: str, backup: Option<str>) -> bool needs { std.sys.Fs } {
+    match backup {
+        .Some(old_text) => ed_write_file(full, full, old_text),
+        .None => {
+            let exists: bool = try {
+                std.sys.Fs.exists(full)?
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if !exists {
+                return true
+            }
+            try {
+                std.sys.Fs.remove(full)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn ed_save(mut rt: EditorRuntime) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let root: str = match rt.output_dir {
+        .Some(dir) => dir.clone(),
+        .None => if rt.allow_project_writes {
+            rt.project_path.clone()
+        } else {
+            fail bloodot.core.Fault.new(
+                "editor.output_required",
+                "editor save requires an isolated authoring output directory (--authoring-dir)",
+                .Project,
+            )
+        },
+    }
+    if rt.session.document_paths().len() == 0u64 {
+        return ""
+    }
+    let absolute_project: str = lexical_absolute_path(rt.project_path)
+    let parent: str = ed_path_parent(absolute_project)
+    let leaf: str = ed_path_leaf(absolute_project)
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    let stage: str = join_path(parent, ".bloodot-editor-stage-${seed.0}-${seed.1}")
+    ed_cleanup_stage(stage)
+    defer ed_cleanup_stage(stage)
+    let plan: bloodot.editor.SavePlan = rt.session.plan_save(.Some(stage.clone()))?
+    let writes: Vec<bloodot.editor.SaveWrite> = plan.writes.clone()
+    let count: u64 = writes.len()
+    if count > bloodot.editor.EDITOR_MAX_SAVE_FILES {
+        fail bloodot.core.Fault.new(
+            "editor.limit_exceeded",
+            "save file count exceeds ${bloodot.editor.EDITOR_MAX_SAVE_FILES}",
+            .Project,
+        )
+    }
+    let targets: Vec<str> = Vec.new()
+    let full_targets: Vec<str> = Vec.new()
+    let temp_paths: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < count {
+        let write: bloodot.editor.SaveWrite = writes[i].clone()
+        if targets.contains(write.target_path.clone()) {
+            fail bloodot.core.Fault.new(
+                "editor.save_failed",
+                "save plan contains duplicate target '${write.target_path}'",
+                .Project,
+            )
+        }
+        let .Some(full_target) = ed_resolve_host_path(root, write.target_path) else {
+            fail bloodot.core.Fault.new(
+                "editor.path_invalid",
+                "editor path '${write.target_path}' is not a safe res:// path",
+                .Project,
+            )
+        }
+        targets.push(write.target_path.clone())
+        full_targets.push(full_target)
+        temp_paths.push(write.temp_path.clone())
+        i += 1u64
+    }
+    // Backup existing targets and stage temporary files before any rename.
+    let backups: Vec<Option<str>> = Vec.new()
+    let staged: Vec<str> = Vec.new()
+    let s: u64 = 0u64
+    while s < count {
+        let write: bloodot.editor.SaveWrite = writes[s].clone()
+        let existing: Option<str> = match try ed_read_existing(
+            full_targets[s].clone(),
+            write.target_path,
+        ) {
+            .Ok(value) => value,
+            .Err(bloodot.core.Fault { message, .. }) => {
+                let cleaned: bool = ed_cleanup_temps(staged)
+                if !cleaned {
+                    fail bloodot.core.Fault.new(
+                        "editor.save_rollback_failed",
+                        "could not read '${write.target_path}' and cleanup of temporary files failed: ${message}",
+                        .Project,
+                    )
+                }
+                fail bloodot.core.Fault.new(
+                    "editor.save_io_failed",
+                    "could not read '${write.target_path}': ${message}",
+                    .Project,
+                )
+            },
+        }
+        backups.push(existing)
+        if !ed_write_file(write.temp_path, write.temp_path, write.content) {
+            let cleaned: bool = ed_cleanup_temps(staged)
+            if !cleaned {
+                fail bloodot.core.Fault.new(
+                    "editor.save_rollback_failed",
+                    "could not write temporary file '${write.temp_path}' and cleanup failed",
+                    .Project,
+                )
+            }
+            fail bloodot.core.Fault.new(
+                "editor.save_io_failed",
+                "could not write temporary file '${write.temp_path}'",
+                .Project,
+            )
+        }
+        staged.push(write.temp_path.clone())
+        s += 1u64
+    }
+    let renamed: Vec<u64> = Vec.new()
+    let c: u64 = 0u64
+    while c < count {
+        let from_path: str = temp_paths[c].clone()
+        let to_path: str = full_targets[c].clone()
+        let parent_dir: str = ed_path_parent(to_path)
+        let renamed_ok: bool = try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+            std.sys.Fs.rename(from_path, to_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !renamed_ok {
+            let rollback_ok: bool = true
+            let r: u64 = renamed.len()
+            while r > 0u64 {
+                r -= 1u64
+                let index: u64 = renamed[r]
+                if !ed_restore_backup(full_targets[index].clone(), backups[index].clone()) {
+                    rollback_ok = false
+                }
+            }
+            let remaining: Vec<str> = Vec.new()
+            let t: u64 = c
+            while t < count {
+                remaining.push(temp_paths[t].clone())
+                t += 1u64
+            }
+            if !ed_cleanup_temps(remaining) {
+                rollback_ok = false
+            }
+            if !rollback_ok {
+                fail bloodot.core.Fault.new(
+                    "editor.save_rollback_failed",
+                    "could not commit '${targets[c]}' and rollback failed",
+                    .Project,
+                )
+            }
+            fail bloodot.core.Fault.new(
+                "editor.save_commit_failed",
+                "could not commit '${targets[c]}'",
+                .Project,
+            )
+        }
+        renamed.push(c)
+        c += 1u64
+    }
+    rt.session.mark_saved(plan)
+    let events: str = ""
+    let i2: u64 = 0u64
+    while i2 < count {
+        let write: bloodot.editor.SaveWrite = writes[i2].clone()
+        let bytes: Vec<u8> = std.bytes.of_str(write.content)
+        let digest: str = std.enc.hex_32(std.hash.blake3(bytes.view_of()))
+        events.push(
+            "{\"v\":${SCHEMA_VERSION},\"event\":\"authoring.document_saved\",\"doc\":\"${escape_json(write.target_path)}\",\"blake3\":\"${digest}\",\"bytes\":${bytes.len()}}\n",
+        )
+        rt.written.push(write.target_path.clone())
+        i2 += 1u64
+    }
+    events
+}
+
+/// Executes one editor operation against the runtime session and returns normalized
+/// newline-delimited trace events for the operation.
+pub fn editor_exec_op(
+    mut rt: EditorRuntime,
+    move op: EditorOp,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    match move op {
+        .Open { kind, doc } => ed_open(mut rt, kind, doc)?,
+        .Create { kind, doc, root_name, root_class, resource_type, uid } => {
+            ed_create(
+                mut rt,
+                kind,
+                EdCreateSpec {
+                    doc,
+                    root_name,
+                    root_class,
+                    resource_type,
+                },
+                uid,
+            )?
+        },
+        .Apply { doc, command } => {
+            let command_name: str = bloodot.editor.EditorCommand.kind_name(command)
+            rt.session.apply(doc.clone(), move command)?
+            let dirty: bool = rt.session.is_dirty(doc)
+            let snapshot: bloodot.editor.EditorSessionSnapshot = rt.session.snapshot()
+            ed_command_event(
+                "editor.command_applied",
+                doc,
+                command_name,
+                dirty,
+                snapshot.undo_depth,
+                snapshot.redo_depth,
+            )
+        },
+        .Undo => {
+            let undone: Option<bloodot.editor.EditorHistoryEntry> = rt.session.undo()?
+            match undone {
+                .Some(entry) => {
+                    let doc: str = entry.document_path.clone()
+                    let command_name: str = bloodot.editor.EditorCommand.kind_name(entry.command)
+                    let dirty: bool = rt.session.is_dirty(doc)
+                    let snapshot: bloodot.editor.EditorSessionSnapshot = rt.session.snapshot()
+                    ed_command_event(
+                        "editor.command_undone",
+                        doc,
+                        command_name,
+                        dirty,
+                        snapshot.undo_depth,
+                        snapshot.redo_depth,
+                    )
+                },
+                .None => fail bloodot.core.Fault.new(
+                    "editor.nothing_to_undo",
+                    "no editor command is available to undo",
+                    .Project,
+                ),
+            }
+        },
+        .Redo => {
+            let redone: Option<bloodot.editor.EditorHistoryEntry> = rt.session.redo()?
+            match redone {
+                .Some(entry) => {
+                    let doc: str = entry.document_path.clone()
+                    let command_name: str = bloodot.editor.EditorCommand.kind_name(entry.command)
+                    let dirty: bool = rt.session.is_dirty(doc)
+                    let snapshot: bloodot.editor.EditorSessionSnapshot = rt.session.snapshot()
+                    ed_command_event(
+                        "editor.command_redone",
+                        doc,
+                        command_name,
+                        dirty,
+                        snapshot.undo_depth,
+                        snapshot.redo_depth,
+                    )
+                },
+                .None => fail bloodot.core.Fault.new(
+                    "editor.nothing_to_redo",
+                    "no editor command is available to redo",
+                    .Project,
+                ),
+            }
+        },
+        .Validate { doc } => {
+            match rt.session.validate(doc) {
+                .Some(result) => {
+                    if !result.valid {
+                        let first: bloodot.editor.EditorDiagnostic = result.diagnostics[0u64].clone()
+                        fail bloodot.core.Fault.new(
+                            first.code,
+                            first.message,
+                            first.class,
+                        )
+                    }
+                    "{\"v\":${SCHEMA_VERSION},\"event\":\"editor.validation\",\"doc\":\"${escape_json(doc)}\",\"valid\":true,\"diagnostics\":0}\n"
+                },
+                .None => fail bloodot.core.Fault.new(
+                    "editor.document_not_found",
+                    "document '${doc}' is not open in the editor session",
+                    .Project,
+                ),
+            }
+        },
+        .Save => ed_save(mut rt)?,
+        .Inspect => {
+            let snapshot: bloodot.editor.EditorSessionSnapshot = rt.session.snapshot()
+            "{\"v\":${SCHEMA_VERSION},\"event\":\"editor.session_state\",${ed_snapshot_body(snapshot)}}\n"
+        },
+    }
+}
+
+/// Runs `bloodot editor --path <project> --commands <file> [--out <dir>]`. Commands are the
+/// same `editor_*` JSON action objects used by scenarios; output is a deterministic JSON
+/// session report on standard output. Files are written only by `editor_save`.
+pub fn run_editor_command(
+    project_path: str,
+    commands_path: str,
+    out_dir: Option<str>,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
+    if project_path.len() == 0u64 || project_path.contains("://") {
+        fail bloodot.core.Fault.new(
+            "editor.path_invalid",
+            "--path must be a filesystem project directory",
+            .Cli,
+        )
+    }
+    let validated_out: Option<str> = match out_dir {
+        .Some(path) => .Some(validate_authoring_dir(path, project_path, "--out")?),
+        .None => .None,
+    }
+    let commands_text: str = try {
+        std.sys.Fs.read_text(commands_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            fail bloodot.core.Fault.new(
+                "cli.file_missing",
+                "editor commands file '${commands_path}' not found",
+                .Cli,
+            )
+        } else {
+            fail bloodot.core.Fault.new(
+                "cli.file_missing",
+                "could not read editor commands file '${commands_path}'",
+                .Cli,
+            )
+        },
+        std.Malformed { .. } => fail bloodot.core.Fault.new(
+            "editor.command_invalid",
+            "editor commands file '${commands_path}' is not valid UTF-8",
+            .Cli,
+        ),
+    }
+    let ops: Vec<EditorOp> = parse_editor_commands(commands_text)?
+    let rt: EditorRuntime = EditorRuntime.for_cli(project_path, validated_out)
+    for op in ops {
+        let _ = editor_exec_op(mut rt, op.clone())?
+    }
+    let snapshot: bloodot.editor.EditorSessionSnapshot = rt.session.snapshot()
+    let report: str = "{\"schema\":1,${ed_snapshot_body(snapshot)},\"written\":[${ed_string_array(rt.written)}]}\n"
+    try {
+        std.sys.Stdio.write_out(report)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "io.write_failed",
+            "could not write editor session report to standard output",
+            .Project,
+        ),
+    }
+}

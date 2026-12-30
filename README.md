@@ -3179,6 +3179,14 @@ undo/redo and history bounds, dirty tracking and snapshots, validation diagnosti
 malformed/unsupported loads, and transactional save success/rollback including injected host
 failures. `metadata/editor_surface.json` records the editor surface, diagnostics, and limits.
 
+`bloodot editor --path <project> --commands <file> [--out <dir>]` runs headless authoring
+commands parsed from newline-delimited command text (`runtime/editor_cli.blood`), and scenario
+actions named `editor_*` apply the same operations and emit normalized `authoring.*`/`editor.*`
+trace events. `--authoring-dir <dir>` validates an explicit writable authoring output directory
+for scenario runs; non-writing operations never modify project files. The editor CLI/scenario
+integration is currently a Partial implementation: conformance fixtures/goldens and manifest
+entries for this ticket are not yet registered.
+
 ## Stage 5 project manager
 
 `bloodot project create|info|validate` is split between the pure `bloodot.formats` project
