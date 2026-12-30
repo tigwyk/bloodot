@@ -1,0 +1,882 @@
+namespace bloodot.physics
+
+/// Collision object kinds tracked by the deterministic 2D physics world.
+@derive(Copy, Eq)
+pub enum BodyKind {
+    Static,
+    Rigid,
+    Character,
+    Area,
+}
+
+/// One collision shape with its world-space transform.
+pub struct ColliderShape {
+    pub shape: ShapeDef,
+    pub xform: Xform,
+}
+
+/// Snapshot record for one CollisionObject2D and its attached CollisionShape2D children.
+pub struct Collider {
+    pub node_id: u64,
+    pub kind: BodyKind,
+    pub layer: u32,
+    pub mask: u32,
+    pub xform: Xform,
+    pub shapes: Vec<ColliderShape>,
+    pub disabled: bool,
+    pub linear_velocity_x: f64,
+    pub linear_velocity_y: f64,
+}
+
+pub fn Collider.new(
+    node_id: u64,
+    kind: BodyKind,
+    layer: u32,
+    mask: u32,
+    xform: Xform,
+) -> Collider {
+    Collider {
+        node_id,
+        kind,
+        layer,
+        mask,
+        xform,
+        shapes: Vec.new(),
+        disabled: false,
+        linear_velocity_x: 0.0,
+        linear_velocity_y: 0.0,
+    }
+}
+
+pub fn Collider.add_shape(mut c: Collider, shape: ShapeDef, xform: Xform) {
+    c.shapes.push(ColliderShape { shape: shape.clone(), xform })
+}
+
+pub fn Collider.is_solid(c: view Collider) -> bool {
+    c.kind != .Area && !c.disabled
+}
+
+priv fn ph_excluded(excluded: view Vec<u64>, node_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < excluded.len() {
+        if excluded[i] == node_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the first shape contact between collider A and collider B, or `.None`.
+pub fn collider_contact(a: view Collider, b: view Collider, tol: f64) -> Option<Contact> {
+    let i: u64 = 0u64
+    while i < a.shapes.len() {
+        let sa: view ColliderShape = a.shapes[i]
+        let j: u64 = 0u64
+        while j < b.shapes.len() {
+            let sb: view ColliderShape = b.shapes[j]
+            let c: Option<Contact> = collide(sa.shape, sa.xform, sb.shape, sb.xform, tol)
+            match c {
+                .Some(value) => return .Some(value),
+                .None => (),
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Tests whether any shapes of two colliders overlap.
+pub fn colliders_overlap(a: view Collider, b: view Collider, tol: f64) -> bool {
+    match collider_contact(a, b, tol) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// One ray intersection against the world snapshot.
+@derive(Copy)
+pub struct RaycastHit {
+    pub collider_index: u64,
+    pub shape_index: u64,
+    pub t: f64,
+    pub px: f64,
+    pub py: f64,
+    pub nx: f64,
+    pub ny: f64,
+}
+
+/// Filter flags shared by ray, shape, and point world queries.
+@derive(Copy)
+pub struct QueryFilter {
+    pub bodies: bool,
+    pub areas: bool,
+    pub hit_from_inside: bool,
+}
+
+/// State flags governing one rigid-body integration step.
+@derive(Copy)
+pub struct RigidFlags {
+    pub freeze: bool,
+    pub lock_rotation: bool,
+}
+
+/// Casts a ray from (`ox`,`oy`) to (`tx`,`ty`) and returns the closest hit in deterministic
+/// collider-order/shape-order priority.
+pub fn raycast(
+    colliders: view Vec<Collider>,
+    ox: f64,
+    oy: f64,
+    tx: f64,
+    ty: f64,
+    collision_mask: u32,
+    filter: QueryFilter,
+    excluded: view Vec<u64>,
+) -> Option<RaycastHit> {
+    let best_t: f64 = 2.0
+    let best: Option<RaycastHit> = .None
+    let i: u64 = 0u64
+    while i < colliders.len() {
+        let c: view Collider = colliders[i]
+        let allowed: bool = !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph_excluded(excluded, c.node_id)
+            && if c.kind == .Area { filter.areas } else { filter.bodies }
+        if allowed {
+            let j: u64 = 0u64
+            while j < c.shapes.len() {
+                let s: view ColliderShape = c.shapes[j]
+                let hit: Option<RayHit> = ray_shape_hit(
+                    s.shape,
+                    s.xform,
+                    ox,
+                    oy,
+                    tx,
+                    ty,
+                    filter.hit_from_inside,
+                )
+                match hit {
+                    .Some(h) => if h.t < best_t {
+                        best_t = h.t
+                        best = .Some(RaycastHit {
+                            collider_index: i,
+                            shape_index: j,
+                            t: h.t,
+                            px: h.px,
+                            py: h.py,
+                            nx: h.nx,
+                            ny: h.ny,
+                        })
+                    },
+                    .None => (),
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// One shape/point query hit against the world snapshot.
+@derive(Copy)
+pub struct QueryHit {
+    pub collider_index: u64,
+    pub shape_index: u64,
+    pub nx: f64,
+    pub ny: f64,
+    pub depth: f64,
+    pub px: f64,
+    pub py: f64,
+}
+
+/// Finds colliders whose shapes overlap the query shape.
+pub fn intersect_shape(
+    colliders: view Vec<Collider>,
+    query_shape: view ShapeDef,
+    query_xform: Xform,
+    collision_mask: u32,
+    filter: QueryFilter,
+    excluded: view Vec<u64>,
+    max_results: u64,
+) -> Vec<QueryHit> {
+    let hits: Vec<QueryHit> = Vec.new()
+    let limit: u64 = if max_results == 0u64 || max_results > PHYSICS_MAX_QUERY_RESULTS {
+        PHYSICS_MAX_QUERY_RESULTS
+    } else {
+        max_results
+    }
+    if limit == 0u64 {
+        return hits
+    }
+    let i: u64 = 0u64
+    while i < colliders.len() && hits.len() < limit {
+        let c: view Collider = colliders[i]
+        let allowed: bool = !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph_excluded(excluded, c.node_id)
+            && if c.kind == .Area { filter.areas } else { filter.bodies }
+        if allowed {
+            let j: u64 = 0u64
+            while j < c.shapes.len() && hits.len() < limit {
+                let s: view ColliderShape = c.shapes[j]
+                match collide(query_shape, query_xform, s.shape, s.xform, 0.0) {
+                    .Some(contact) => hits.push(QueryHit {
+                        collider_index: i,
+                        shape_index: j,
+                        nx: contact.nx,
+                        ny: contact.ny,
+                        depth: contact.depth,
+                        px: contact.px,
+                        py: contact.py,
+                    }),
+                    .None => (),
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    hits
+}
+
+/// Finds colliders with a shape containing the world-space point.
+pub fn intersect_point(
+    colliders: view Vec<Collider>,
+    px: f64,
+    py: f64,
+    collision_mask: u32,
+    filter: QueryFilter,
+    excluded: view Vec<u64>,
+    max_results: u64,
+) -> Vec<QueryHit> {
+    let hits: Vec<QueryHit> = Vec.new()
+    let limit: u64 = if max_results == 0u64 || max_results > PHYSICS_MAX_QUERY_RESULTS {
+        PHYSICS_MAX_QUERY_RESULTS
+    } else {
+        max_results
+    }
+    let i: u64 = 0u64
+    while i < colliders.len() && hits.len() < limit {
+        let c: view Collider = colliders[i]
+        let allowed: bool = !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph_excluded(excluded, c.node_id)
+            && if c.kind == .Area { filter.areas } else { filter.bodies }
+        if allowed {
+            let j: u64 = 0u64
+            while j < c.shapes.len() {
+                let s: view ColliderShape = c.shapes[j]
+                if shape_contains_point(s.shape, s.xform, px, py) {
+                    hits.push(QueryHit {
+                        collider_index: i,
+                        shape_index: j,
+                        nx: 0.0,
+                        ny: 0.0,
+                        depth: 0.0,
+                        px,
+                        py,
+                    })
+                    j = c.shapes.len()
+                } else {
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    hits
+}
+
+/// One swept-motion hit from `sweep_shape`.
+@derive(Copy)
+pub struct SweepHit {
+    pub collider_index: u64,
+    pub shape_index: u64,
+    pub t: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub depth: f64,
+    pub px: f64,
+    pub py: f64,
+}
+
+/// Characteristic collision extent used for conservative sweep sampling.
+pub fn shape_extent(shape: view ShapeDef) -> f64 {
+    let extent: f64 = match shape.kind {
+        .Circle => shape.radius,
+        .Rectangle => {
+            let a: f64 = shape.size_x * 0.5
+            let b: f64 = shape.size_y * 0.5
+            if a < b { a } else { b }
+        },
+        .Capsule => {
+            let half: f64 = shape.height * 0.5
+            if shape.radius < half { shape.radius } else { half }
+        },
+        .Segment => {
+            let e: f64 = 0.5 * std.f64.sqrt(
+                (shape.bx - shape.ax) * (shape.bx - shape.ax)
+                    + (shape.by - shape.ay) * (shape.by - shape.ay),
+            )
+            if e < 0.5 { 0.5 } else { e }
+        },
+        .WorldBoundary => 1.0,
+        .ConvexPolygon => {
+            if shape.points.len() == 0u64 {
+                return 0.5
+            }
+            let min_x: f64 = shape.points[0u64].x
+            let max_x: f64 = min_x
+            let min_y: f64 = shape.points[0u64].y
+            let max_y: f64 = min_y
+            let pi: u64 = 0u64
+            while pi < shape.points.len() {
+                let p: bloodot.core.Vector2 = shape.points[pi]
+                if p.x < min_x {
+                    min_x = p.x
+                }
+                if p.x > max_x {
+                    max_x = p.x
+                }
+                if p.y < min_y {
+                    min_y = p.y
+                }
+                if p.y > max_y {
+                    max_y = p.y
+                }
+                pi += 1u64
+            }
+            let w: f64 = (max_x - min_x) * 0.5
+            let h: f64 = (max_y - min_y) * 0.5
+            if w <= 0.0 || h <= 0.0 {
+                return 0.5
+            }
+            if w < h { w } else { h }
+        },
+    }
+    if extent < 0.1 { 0.1 } else { extent }
+}
+
+priv fn ph_overlap_collider(
+    shape: view ShapeDef,
+    xform: Xform,
+    collider: view Collider,
+    tol: f64,
+) -> Option<(u64, Contact)> {
+    let j: u64 = 0u64
+    while j < collider.shapes.len() {
+        let s: view ColliderShape = collider.shapes[j]
+        match collide(shape, xform, s.shape, s.xform, tol) {
+            .Some(contact) => return .Some((j, contact)),
+            .None => (),
+        }
+        j += 1u64
+    }
+    .None
+}
+
+/// Sweeps a shape from `start` by (`mx`,`my`) and reports the earliest collision against solid
+/// colliders matching `collision_mask`.
+pub fn sweep_shape(
+    shape: view ShapeDef,
+    start: Xform,
+    mx: f64,
+    my: f64,
+    colliders: view Vec<Collider>,
+    collision_mask: u32,
+    excluded: view Vec<u64>,
+) -> Option<SweepHit> {
+    let best: Option<SweepHit> = .None
+    let motion_len: f64 = std.f64.sqrt(mx * mx + my * my)
+    let mover_extent: f64 = shape_extent(shape)
+    let i: u64 = 0u64
+    while i < colliders.len() {
+        let c: view Collider = colliders[i]
+        let allowed: bool = c.kind != .Area && !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph_excluded(excluded, c.node_id)
+        if allowed {
+            let initial: Option<(u64, Contact)> = ph_overlap_collider(shape, start, c, 0.0)
+            let candidate: Option<SweepHit> = match initial {
+                .Some(pair) => .Some(SweepHit {
+                    collider_index: i,
+                    shape_index: pair.0,
+                    t: 0.0,
+                    nx: pair.1.nx,
+                    ny: pair.1.ny,
+                    depth: pair.1.depth,
+                    px: pair.1.px,
+                    py: pair.1.py,
+                }),
+                .None => if motion_len <= 0.0 {
+                    .None
+                } else {
+                    ph_sweep_one(
+                        shape,
+                        start,
+                        mx,
+                        my,
+                        motion_len,
+                        mover_extent,
+                        c,
+                        i,
+                    )
+                },
+            }
+            match candidate {
+                .Some(hit) => match best {
+                    .Some(current) => if hit.t < current.t {
+                        best = .Some(hit)
+                    },
+                    .None => best = .Some(hit),
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn ph_sweep_one(
+    shape: view ShapeDef,
+    start: Xform,
+    mx: f64,
+    my: f64,
+    motion_len: f64,
+    mover_extent: f64,
+    collider: view Collider,
+    collider_index: u64,
+) -> Option<SweepHit> {
+    let other_extent: f64 = if collider.shapes.len() > 0u64 {
+        shape_extent(collider.shapes[0u64].shape)
+    } else {
+        0.5
+    }
+    let base: f64 = if other_extent < mover_extent { other_extent } else { mover_extent }
+    let step: f64 = if base * 0.5 < 0.25 { 0.25 } else { base * 0.5 }
+    let raw_samples: f64 = std.f64.ceil(motion_len / step)
+    let samples: u64 = if raw_samples < 1.0 {
+        1u64
+    } else if raw_samples > 64.0 {
+        64u64
+    } else {
+        raw_samples.to_u64()
+    }
+    let i: u64 = 1u64
+    while i <= samples {
+        let t: f64 = i.to_f64() / samples.to_f64()
+        let moved: Xform = Xform.translated(start, mx * t, my * t)
+        match ph_overlap_collider(shape, moved, collider, 0.0) {
+            .Some(_) => {
+                let t_prev: f64 = (i - 1u64).to_f64() / samples.to_f64()
+                let lo: f64 = t_prev
+                let hi: f64 = t
+                let iteration: u64 = 0u64
+                while iteration < 30u64 {
+                    let mid: f64 = 0.5 * (lo + hi)
+                    let mid_x: Xform = Xform.translated(start, mx * mid, my * mid)
+                    match ph_overlap_collider(shape, mid_x, collider, 0.0) {
+                        .Some(_) => hi = mid,
+                        .None => lo = mid,
+                    }
+                    iteration += 1u64
+                }
+                let hi_xform: Xform = Xform.translated(start, mx * hi, my * hi)
+                match ph_overlap_collider(shape, hi_xform, collider, 0.0) {
+                    .Some(pair) => return .Some(SweepHit {
+                        collider_index,
+                        shape_index: pair.0,
+                        t: lo,
+                        nx: pair.1.nx,
+                        ny: pair.1.ny,
+                        depth: pair.1.depth,
+                        px: pair.1.px,
+                        py: pair.1.py,
+                    }),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// One result of a rigid-body integration step (all values quantized to Godot `f32`).
+@derive(Copy)
+pub struct RigidStepResult {
+    pub x: f64,
+    pub y: f64,
+    pub rotation: f64,
+    pub vx: f64,
+    pub vy: f64,
+    pub angular: f64,
+}
+
+/// Advances a RigidBody2D by one fixed physics tick using Godot's integration order:
+/// damp existing velocity, add gravity/force, integrate position/rotation, keep pre-damp
+/// velocity exposed (matching the pinned oracle's `linear_velocity` readback).
+pub fn step_rigid(
+    x: f64,
+    y: f64,
+    rotation: f64,
+    vx: f64,
+    vy: f64,
+    angular: f64,
+    gravity_x: f64,
+    gravity_y: f64,
+    gravity_scale: f64,
+    mass: f64,
+    linear_damp: f64,
+    angular_damp: f64,
+    force_x: f64,
+    force_y: f64,
+    torque: f64,
+    inertia: f64,
+    dt: f64,
+    flags: RigidFlags,
+) -> RigidStepResult {
+    if flags.freeze {
+        return RigidStepResult { x, y, rotation, vx, vy, angular }
+    }
+    let lock_rotation: bool = flags.lock_rotation
+    let dt32: f32 = dt.to_f32()
+    let mut_vx: f64 = vx
+    let mut_vy: f64 = vy
+    let mut_angular: f64 = angular
+    let mut_x: f64 = x
+    let mut_y: f64 = y
+    let mut_rotation: f64 = rotation
+    let damp_lin: f32 = {
+        let raw: f32 = 1.0f32 - linear_damp.to_f32() * dt32
+        if raw < 0.0f32 { 0.0f32 } else { raw }
+    }
+    let damp_ang: f32 = {
+        let raw: f32 = 1.0f32 - angular_damp.to_f32() * dt32
+        if raw < 0.0f32 { 0.0f32 } else { raw }
+    }
+    let vx_damped: f32 = mut_vx.to_f32() * damp_lin
+    let vy_damped: f32 = mut_vy.to_f32() * damp_lin
+    let ang_damped: f32 = mut_angular.to_f32() * damp_ang
+    let inv_mass: f64 = if mass > 0.0 { 1.0 / mass } else { 0.0 }
+    let accel_x: f64 = gravity_x * gravity_scale + force_x * inv_mass
+    let accel_y: f64 = gravity_y * gravity_scale + force_y * inv_mass
+    let vx_new: f32 = vx_damped + (accel_x * dt).to_f32()
+    let vy_new: f32 = vy_damped + (accel_y * dt).to_f32()
+    let inv_inertia: f64 = if inertia > 0.0 { 1.0 / inertia } else { 0.0 }
+    let ang_new: f32 = if lock_rotation {
+        0.0f32
+    } else {
+        ang_damped + (torque * inv_inertia * dt).to_f32()
+    }
+    let x_new: f32 = mut_x.to_f32() + vx_new * dt32
+    let y_new: f32 = mut_y.to_f32() + vy_new * dt32
+    let rot_new: f32 = if lock_rotation {
+        mut_rotation.to_f32()
+    } else {
+        mut_rotation.to_f32() + ang_new * dt32
+    }
+    RigidStepResult {
+        x: x_new.to_f64(),
+        y: y_new.to_f64(),
+        rotation: rot_new.to_f64(),
+        vx: vx_new.to_f64(),
+        vy: vy_new.to_f64(),
+        angular: ang_new.to_f64(),
+    }
+}
+
+/// Input configuration for `move_and_slide`.
+@derive(Copy)
+pub struct CharacterConfig {
+    pub up_x: f64,
+    pub up_y: f64,
+    pub floor_max_angle: f64,
+    pub max_slides: u64,
+    pub slide_on_ceiling: bool,
+    pub floor_stop_on_slope: bool,
+    pub floor_snap_length: f64,
+    pub motion_mode: i64,
+    pub safe_margin: f64,
+}
+
+pub fn CharacterConfig.default() -> CharacterConfig {
+    CharacterConfig {
+        up_x: 0.0,
+        up_y: -1.0,
+        floor_max_angle: 0.7853981852531433,
+        max_slides: 4u64,
+        slide_on_ceiling: true,
+        floor_stop_on_slope: true,
+        floor_snap_length: 1.0,
+        motion_mode: 0i64,
+        safe_margin: 0.08,
+    }
+}
+
+/// One slide collision recorded by `move_and_slide`.
+pub struct SlideCollision {
+    pub collider_index: u64,
+    pub collider_node_id: u64,
+    pub collider_shape: u64,
+    pub normal_x: f64,
+    pub normal_y: f64,
+    pub position_x: f64,
+    pub position_y: f64,
+    pub travel_x: f64,
+    pub travel_y: f64,
+    pub remainder_x: f64,
+    pub remainder_y: f64,
+    pub depth: f64,
+    pub angle: f64,
+}
+
+/// Result of the deterministic `move_and_slide` algorithm.
+pub struct CharacterMoveResult {
+    pub x: f64,
+    pub y: f64,
+    pub velocity_x: f64,
+    pub velocity_y: f64,
+    pub on_floor: bool,
+    pub on_wall: bool,
+    pub on_ceiling: bool,
+    pub floor_nx: f64,
+    pub floor_ny: f64,
+    pub wall_nx: f64,
+    pub wall_ny: f64,
+    pub ceiling_nx: f64,
+    pub ceiling_ny: f64,
+    pub last_motion_x: f64,
+    pub last_motion_y: f64,
+    pub real_velocity_x: f64,
+    pub real_velocity_y: f64,
+    pub platform_velocity_x: f64,
+    pub platform_velocity_y: f64,
+    pub collisions: Vec<SlideCollision>,
+}
+
+/// Deterministic `CharacterBody2D.move_and_slide`: sweeps, slides along collision planes, tracks
+/// floor/wall/ceiling classification, platform velocity, and optional floor snapping.
+pub fn move_and_slide(
+    shape: view ShapeDef,
+    start: Xform,
+    velocity_x: f64,
+    velocity_y: f64,
+    delta: f64,
+    config: CharacterConfig,
+    colliders: view Vec<Collider>,
+    collision_mask: u32,
+    excluded: view Vec<u64>,
+    was_on_floor: bool,
+) -> CharacterMoveResult {
+    let up_len: f64 = std.f64.sqrt(config.up_x * config.up_x + config.up_y * config.up_y)
+    let up_x: f64 = if up_len > 0.0 { config.up_x / up_len } else { 0.0 }
+    let up_y: f64 = if up_len > 0.0 { config.up_y / up_len } else { -1.0 }
+    let cos_floor: f64 = std.f64.cos(config.floor_max_angle)
+    let mut_x: f64 = start.ox
+    let mut_y: f64 = start.oy
+    let mut_vx: f64 = velocity_x
+    let mut_vy: f64 = velocity_y
+    let rem_x: f64 = velocity_x * delta
+    let rem_y: f64 = velocity_y * delta
+    let work_rem_x: f64 = rem_x
+    let work_rem_y: f64 = rem_y
+    let actual_x: f64 = 0.0
+    let actual_y: f64 = 0.0
+    let on_floor: bool = false
+    let on_wall: bool = false
+    let on_ceiling: bool = false
+    let floor_nx: f64 = 0.0
+    let floor_ny: f64 = 0.0
+    let wall_nx: f64 = 0.0
+    let wall_ny: f64 = 0.0
+    let ceil_nx: f64 = 0.0
+    let ceil_ny: f64 = 0.0
+    let platform_vx: f64 = 0.0
+    let platform_vy: f64 = 0.0
+    let platform_applied: bool = false
+    let collisions: Vec<SlideCollision> = Vec.new()
+    let slide: u64 = 0u64
+    let max_slides: u64 = if config.max_slides == 0u64 { 1u64 } else { config.max_slides }
+    let stopped: bool = false
+    while slide < max_slides && !stopped {
+        let at_x: Xform = Xform.translated(start, mut_x - start.ox, mut_y - start.oy)
+        let hit: Option<SweepHit> = sweep_shape(
+            shape,
+            at_x,
+            work_rem_x,
+            work_rem_y,
+            colliders,
+            collision_mask,
+            excluded,
+        )
+        match hit {
+            .None => {
+                mut_x += work_rem_x
+                mut_y += work_rem_y
+                actual_x += work_rem_x
+                actual_y += work_rem_y
+                work_rem_x = 0.0
+                work_rem_y = 0.0
+                stopped = true
+            },
+            .Some(h) => {
+                let t: f64 = h.t
+                let travel_x: f64 = work_rem_x * t
+                let travel_y: f64 = work_rem_y * t
+                mut_x += travel_x
+                mut_y += travel_y
+                actual_x += travel_x
+                actual_y += travel_y
+                if t <= 0.0 && h.depth > 0.0 {
+                    mut_x += h.nx * h.depth
+                    mut_y += h.ny * h.depth
+                    actual_x += h.nx * h.depth
+                    actual_y += h.ny * h.depth
+                }
+                let leftover_x: f64 = work_rem_x * (1.0 - t)
+                let leftover_y: f64 = work_rem_y * (1.0 - t)
+                let col: view Collider = colliders[h.collider_index]
+                collisions.push(SlideCollision {
+                    collider_index: h.collider_index,
+                    collider_node_id: col.node_id,
+                    collider_shape: h.shape_index,
+                    normal_x: h.nx,
+                    normal_y: h.ny,
+                    position_x: h.px,
+                    position_y: h.py,
+                    travel_x,
+                    travel_y,
+                    remainder_x: leftover_x,
+                    remainder_y: leftover_y,
+                    depth: h.depth,
+                    angle: std.f64.atan2(h.ny, h.nx),
+                })
+                let dot_up: f64 = h.nx * up_x + h.ny * up_y
+                let is_floor: bool = dot_up >= cos_floor
+                let is_ceiling: bool = dot_up <= -cos_floor
+                if is_floor {
+                    on_floor = true
+                    floor_nx = h.nx
+                    floor_ny = h.ny
+                    if col.linear_velocity_x != 0.0 || col.linear_velocity_y != 0.0 {
+                        platform_vx = col.linear_velocity_x
+                        platform_vy = col.linear_velocity_y
+                    }
+                } else if is_ceiling {
+                    on_ceiling = true
+                    ceil_nx = h.nx
+                    ceil_ny = h.ny
+                } else {
+                    on_wall = true
+                    wall_nx = h.nx
+                    wall_ny = h.ny
+                }
+                // Project velocity and remaining motion onto the collision plane.
+                let vdot: f64 = mut_vx * h.nx + mut_vy * h.ny
+                if vdot < 0.0 {
+                    mut_vx -= h.nx * vdot
+                    mut_vy -= h.ny * vdot
+                }
+                let mut_rem_x: f64 = leftover_x
+                let mut_rem_y: f64 = leftover_y
+                let rdot: f64 = mut_rem_x * h.nx + mut_rem_y * h.ny
+                if rdot < 0.0 {
+                    mut_rem_x -= h.nx * rdot
+                    mut_rem_y -= h.ny * rdot
+                }
+                if is_ceiling && !config.slide_on_ceiling {
+                    mut_rem_x = 0.0
+                    mut_rem_y = 0.0
+                    mut_vx = 0.0
+                    mut_vy = 0.0
+                }
+                if is_floor && config.motion_mode == 0i64 {
+                    if config.floor_stop_on_slope {
+                        // Cancel the downward gravity component along the floor when stopping.
+                        let vdot_up: f64 = mut_vx * up_x + mut_vy * up_y
+                        if vdot_up > 0.0 {
+                            mut_vx -= up_x * vdot_up
+                            mut_vy -= up_y * vdot_up
+                        }
+                    }
+                    if !platform_applied
+                        && (platform_vx != 0.0 || platform_vy != 0.0)
+                    {
+                        mut_rem_x += platform_vx * delta
+                        mut_rem_y += platform_vy * delta
+                        platform_applied = true
+                    }
+                }
+                work_rem_x = mut_rem_x
+                work_rem_y = mut_rem_y
+                if std.f64.abs(work_rem_x) + std.f64.abs(work_rem_y)
+                    <= 0.000000000001
+                {
+                    stopped = true
+                }
+            },
+        }
+        slide += 1u64
+    }
+    // Floor snap.
+    if config.floor_snap_length > 0.0
+        && config.motion_mode == 0i64
+        && (was_on_floor || on_floor)
+        && mut_vx * up_x + mut_vy * up_y <= 0.0
+    {
+        let at_x: Xform = Xform.translated(start, mut_x - start.ox, mut_y - start.oy)
+        let snap_x: f64 = -up_x * config.floor_snap_length
+        let snap_y: f64 = -up_y * config.floor_snap_length
+        match sweep_shape(
+            shape,
+            at_x,
+            snap_x,
+            snap_y,
+            colliders,
+            collision_mask,
+            excluded,
+        ) {
+            .Some(h) => {
+                let dot_up: f64 = h.nx * up_x + h.ny * up_y
+                if dot_up >= cos_floor {
+                    mut_x += snap_x * h.t
+                    mut_y += snap_y * h.t
+                    actual_x += snap_x * h.t
+                    actual_y += snap_y * h.t
+                    on_floor = true
+                    floor_nx = h.nx
+                    floor_ny = h.ny
+                }
+            },
+            .None => (),
+        }
+    }
+    let inv_delta: f64 = if delta > 0.0 { 1.0 / delta } else { 0.0 }
+    CharacterMoveResult {
+        x: mut_x,
+        y: mut_y,
+        velocity_x: mut_vx,
+        velocity_y: mut_vy,
+        on_floor,
+        on_wall,
+        on_ceiling,
+        floor_nx,
+        floor_ny,
+        wall_nx,
+        wall_ny,
+        ceiling_nx: ceil_nx,
+        ceiling_ny: ceil_ny,
+        last_motion_x: actual_x,
+        last_motion_y: actual_y,
+        real_velocity_x: actual_x * inv_delta,
+        real_velocity_y: actual_y * inv_delta,
+        platform_velocity_x: platform_vx,
+        platform_velocity_y: platform_vy,
+        collisions,
+    }
+}
