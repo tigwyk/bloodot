@@ -45,6 +45,12 @@ deterministic limits fail with stable `physics.*`, `navigation.*`, `ui.*`, `font
 `animation.*`, `tilemap.*`, `particles.*`, `render3d.*`, `shader.*`, `gltf.*`, `helpers.*`, and
 `viewport.*` diagnostics instead of silently approximating.
 
+Stage 5 adds deterministic writers in `bloodot.formats` for Godot 4.9 text formats: text
+Variants and property fields, `ConfigFile`/`project.godot`, text `.tres` resources, and text
+`.tscn` scenes (headers, UIDs, external/internal resources, nodes, groups, instances,
+properties, and connections). Writers emit canonical syntax with bounded output and fail with
+stable `format.*` diagnostics/limits instead of approximating unsupported values.
+
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -355,12 +361,13 @@ explicit oracle jobs below.
 - `bloodot.presentation` — pure deterministic 2D/3D software reference rendering, canonical
   RGBA8 PNG encoding/decoding (via the pinned Blood `image` package), and frame diff reporting.
   No capabilities, no FFI; depends on `bloodot.core`, `bloodot.shader`, and `image`.
-- `bloodot.formats` — pure readers and codecs for `project.godot`, text `.tscn`/`.tres`
-  documents, Godot text Variant syntax with `ExtResource`/`SubResource` references, UID
-  canonicalization, `ConfigFile` (`parse`, `get_value`, `get_sections`, `has_section`,
-  `has_section_key`, `get_section_keys`), `ProjectSettings` parsing/lookup and validation
-  (including physics and UI settings), WAV/FLAC/BMFont/glTF 2.0 source readers, and PNG/atlas
-  helpers. No capabilities, no FFI; depends on `bloodot.core`, `image`, and `flac`.
+- `bloodot.formats` — pure readers and deterministic Godot 4.9 text writers for
+  `project.godot`, text `.tscn`/`.tres` documents, Godot text Variant syntax with
+  `ExtResource`/`SubResource` references, UID canonicalization, `ConfigFile` (`parse`,
+  `set_value`, `get_value`, `get_sections`, `has_section`, `has_section_key`,
+  `get_section_keys`), `ProjectSettings` parsing/lookup and validation (including physics and
+  UI settings), WAV/FLAC/BMFont/glTF 2.0 source readers, and PNG/atlas helpers. No capabilities,
+  no FFI; depends on `bloodot.core`, `image`, and `flac`.
 - `bloodot.scene` — pure node model with ids, owners, groups, unique-name flags, scene file
   paths, stored connections, recursion/path lookup and mutation helpers, a minimal `SceneTree`,
   `Node` state, `Timer` processing helpers, `CanvasItem`/`Node2D`/`Node3D`/`Control` state and
@@ -2761,6 +2768,32 @@ set, additional native node or resource classes, presentation node/resource memb
 supported surface, embedded/compiled script payloads in binary resources, deep resource
 duplication, editor/LSP/hot-reload features, and the other out-of-scope subsystems below are
 rejected with explicit diagnostics rather than silently succeeding.
+
+## Stage 5 text writers
+
+`bloodot.formats` exposes pure deterministic writers: `write_variant`,
+`write_property_name`, `write_property_field`, `write_config_file`,
+`write_project_file`, `write_project_settings`, `write_text_resource`,
+`write_text_tres`, and `write_text_scene`. They canonicalize escapes, numeric formatting,
+typed containers, packed arrays, object literals, headers, UIDs, ext/sub resources, node
+attributes, and connection fields while preserving semantic document order and dictionary key
+sorting. `project.godot` output emits the standard Godot header comment, `config_version=5`,
+top-level keys, and named sections; `ConfigFile.set_value` mirrors Godot replacement/erasure.
+
+Output and input are bounded by `format.max_text_bytes` (8388608),
+`format.max_value_depth` (128), `format.max_document_entries` (65536), and
+`format.max_variant_items` (65536). Invalid, malformed, or unsupported documents/values fail
+with `format.limit_exceeded`, `format.unsupported_value` (`ExitClass.Unsupported`),
+`format.malformed_value`, `format.invalid_identifier`, `format.invalid_uid`, or
+`format.invalid_document`.
+
+`formats/text_writer_tests.blood` covers canonical output, diagnostics, limits, typed
+containers, and references. `conformance/text_writer_tests.blood` proves every parseable
+existing fixture round-trips deterministically and that `fixtures/stage5-text-roundtrip/`
+(`project.godot`, `main.tscn`, `sub.tscn`, `gradient.tres`) is byte-identical to writer
+output. The registered oracle-derived `stage5-text-roundtrip` case loads that fixture in both
+the pinned Godot oracle and Bloodot runtime and verifies project settings, resources, scene
+references, node overrides, groups, and bound connection delivery.
 
 ## Out of scope
 
