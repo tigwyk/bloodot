@@ -45,6 +45,18 @@ deterministic limits fail with stable `physics.*`, `navigation.*`, `ui.*`, `font
 `animation.*`, `tilemap.*`, `particles.*`, `render3d.*`, `shader.*`, `gltf.*`, `helpers.*`, and
 `viewport.*` diagnostics instead of silently approximating.
 
+Stage 5 begins with the pure `bloodot.platform` package and its runtime/CLI/scenario query
+surface: canonical Godot target profiles (`macos-arm64`, `macos-x86_64`, `macos-universal`,
+`linux-x86_64`, `linux-arm64`, `windows-x86_64`, `web-wasm32`), Godot-style intrinsic/runtime/
+export feature-tag composition (dot-separated group matching, include/exclude/config selection,
+most-specific tagged entry selection), executable/library/template naming and extension rules,
+target/template compatibility validation, and honest support metadata separating the verified
+`macos-arm64` executable target, the unverified native `linux-x86_64` target, and metadata-only
+targets that never claim executable support. Platform query output is exposed through
+`bloodot platform`, scenario actions, and `metadata/supported_surface.json`; export/template and
+GDExtension consumers (Stage 5 follow-up tickets) use this single shared API instead of
+duplicating feature matching.
+
 Stage 5 adds deterministic networking: the pure `bloodot.net` package models packet/stream
 serialization, bounded fragmentation/reassembly, reliable acknowledgements/retransmission/
 ordering, unreliable and unreliable-ordered delivery, channels, and seeded virtual-link
@@ -395,6 +407,11 @@ explicit oracle jobs below.
   3D scene/lighting/environment/skinning, and the supported resource/node classes, properties,
   defaults, reflection conversions, packed copy-on-get/copy-on-set boundaries, and shallow
   duplication. No capabilities, no FFI; depends on `bloodot.core` and `bloodot.shader`.
+- `bloodot.platform` — pure modeled Godot target profiles, honest support/verification metadata,
+  intrinsic/runtime/export feature-tag composition, tag validation and matching, include/exclude/
+  config library selection, executable/library/template naming and extension rules, and
+  target/architecture/template compatibility validation. No capabilities, no FFI; depends only
+  on `bloodot.core`.
 - `bloodot.physics` — pure deterministic fixed-step 2D/3D physics geometry and world model:
   convex shapes, broadphase/collision contacts, sweeps, rigid/character/static/area bodies,
   ray/point/shape queries, signals, and 3D joint anchor correction. No capabilities, no FFI;
@@ -420,13 +437,14 @@ explicit oracle jobs below.
   services, capability output, and trace output.
   Filesystem, environment, and standard-stream access are confined here; it has no process
   capability. Its `caps` are `.Fs`, `.Env`, and `.Stdio`; dependencies are `bloodot.core`,
-  `bloodot.binding`, `bloodot.scripting`, `bloodot.formats`, `bloodot.presentation`,
-  `bloodot.scene`, `bloodot.physics`, `bloodot.shader`, `bloodot.net`, `ui`, and `audio`. It uses the
+  `bloodot.binding`, `bloodot.scripting`, `bloodot.formats`, `bloodot.platform`,
+  `bloodot.presentation`, `bloodot.scene`, `bloodot.physics`, `bloodot.shader`, `bloodot.net`,
+  `ui`, and `audio`. It uses the
   `ui` package's host FFI (`blood_ui_*`) for the live window layer and the `audio_device.c`
   C shim (`bloodot_audio_*`) for live audio output.
 - `bloodot.conformance` — test-only golden harness and the explicit oracle verification,
   regeneration, release verification, provenance, and metadata generation commands. Its `caps`
-  include `.Process`; it depends on `bloodot.runtime`, `bloodot.formats`,
+  include `.Process`; it depends on `bloodot.runtime`, `bloodot.formats`, `bloodot.platform`,
   `bloodot.presentation`, `bloodot.scene`, `bloodot.physics`, and `bloodot.shader` (the latter
   pure dependencies support manifest limit/constant verification). Oracle-only driving code
   (`conformance/oracle/oracle_driver.gd`) and checked-in metadata generators live here, outside
@@ -441,6 +459,7 @@ bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [
   [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
 bloodot capabilities
+bloodot platform [--target <id>] [--feature <tag>] [--require-executable|--require-verified]
 ```
 
 - `--path <project>` or `--path=<project>` is required by `run` and `scenario` and names the
@@ -530,6 +549,18 @@ bloodot capabilities
   invalid names, duplicate names, unsupported targets, and unsafe paths fail with
   `capture.name_invalid`/`capture.name_duplicate`/`capture.target_unsupported`/
   `capture.path_invalid` without leaving a trace.
+- `platform` prints the machine-readable platform report: modeled target profiles, built-in
+  feature tags, honest host target/status, verified-executable, unverified-executable, and
+  metadata-only target lists. `--target <id>` (or `--target=<id>`) prints one target profile
+  JSON document (aliases such as `linux-x64` and `macos-aarch64` resolve; unknown or malformed
+  ids fail with `platform.unknown_target`/`platform.invalid_target`, exit 2).
+  `--feature <tag>` (or `--feature=<tag>`) prints a feature-tag report listing modeled targets
+  that support the tag and whether the running host supports it; malformed or unknown catalog
+  tags fail with `platform.invalid_tag`/`platform.unknown_tag` (exit 2). `--require-executable`
+  with `--target` rejects metadata-only targets (`platform.unsupported_target`, exit 3);
+  `--require-verified` also rejects unverified native targets (`platform.unverified_target`,
+  exit 3). Conflicting `--target`/`--feature` or requirement flags without `--target` fail with
+  `cli.invalid_value` (exit 2). Platform queries need no project flags.
 - `-h` / `--help` prints usage and exits 0.
 - `capabilities` prints the self-contained machine-readable supported-surface JSON report
   (supported classes/members, built-ins with verified methods, utilities, global enums and
@@ -545,8 +576,8 @@ bloodot capabilities
 | --- | --- | --- |
 | `0` | Success or help | Fixture run, scenario run (including nonfatal runtime script errors recorded as diagnostics/trace events), `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting (including physics ticks/steps/gravity/damping and malformed UI theme/font projects); malformed project, scene, resource, ConfigFile, or text Variant; malformed BMFont/glTF/shader/theme inputs; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure (`cache.*`, `import.cache_failed`); trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); script load/parse/analyze/compile failure, missing script/preload, inheritance cycle, warning escalated to error, or script limit breach (`script.*`, `autoload.*`); I/O failure |
-| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), unsupported physics engine/interpolation or UI project setting, unsupported font/glTF/shader/particles/animation/tilemap/navigation/render3d feature or mode, exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`), unsupported GDScript syntax/annotation/language feature, unsupported script base/native class/member/built-in/utility (`script.unsupported_feature`, `script.base_unsupported`, `script.native_class_unsupported`, `script.native_member_unsupported`, `script.builtin_unsupported`, `script.utility_unsupported`), and unsupported autoload/input-event resource type |
+| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument, malformed/unknown platform target or feature tag (`platform.invalid_target`, `platform.unknown_target`, `platform.invalid_tag`, `platform.unknown_tag`, `platform.invalid_architecture`, `platform.architecture_mismatch`, `platform.limit_exceeded`) |
+| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), unsupported physics engine/interpolation or UI project setting, unsupported font/glTF/shader/particles/animation/tilemap/navigation/render3d feature or mode, exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`), unsupported GDScript syntax/annotation/language feature, unsupported script base/native class/member/built-in/utility (`script.unsupported_feature`, `script.base_unsupported`, `script.native_class_unsupported`, `script.native_member_unsupported`, `script.builtin_unsupported`, `script.utility_unsupported`), and unsupported autoload/input-event resource type, metadata-only or unverified platform target when execution is required (`platform.unsupported_target`, `platform.unverified_target`), and incompatible target/template target, architecture, build, or feature tags (`platform.template_target_mismatch`, `platform.template_arch_mismatch`, `platform.template_build_mismatch`, `platform.template_feature_mismatch`) |
 
 ## Diagnostics
 
@@ -589,6 +620,13 @@ runtime, CLI, capture, and resource codes:
 - `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
 - `viewport.limit_exceeded` (more than 32 SubViewports or more than 64,000,000 total
   SubViewport render-target pixels)
+- Platform diagnostics: `platform.invalid_tag`, `platform.unknown_tag`, `platform.invalid_target`,
+  `platform.unknown_target`, `platform.invalid_architecture`, `platform.architecture_mismatch`,
+  `platform.unsupported_target`, `platform.unverified_target`,
+  `platform.template_target_mismatch`, `platform.template_arch_mismatch`,
+  `platform.template_build_mismatch`, `platform.template_feature_mismatch`, and
+  `platform.limit_exceeded` (all listed in `metadata/supported_surface.json` with source/scenario
+  evidence)
 - Stage 4 diagnostics (all 121 listed in `metadata/supported_surface.json` with linked
   scenario/golden or source evidence; deterministic limit violations use `*.limit_exceeded`
   except `render3d.mesh_limit_exceeded`, and unsupported modes/members use `*.unsupported*` or
@@ -1495,6 +1533,68 @@ classes/members and limit violations report the stable codes listed under Diagno
   `stage4-helpers` and Bloodot-only `stage4-helpers-runtime`; violations/diagnostics use
   `helpers.*` codes and the detailed helper paragraph below.
 
+### Platform targets, feature tags, and honest support
+
+`bloodot.platform` is the shared pure target/feature model consumed by runtime queries and the
+follow-up Stage 5 export, template, and GDExtension consumers. Target IDs and aliases are
+lowercase and exact (`linuxbsd` aliases `linux`, `osx`/`darwin` alias `macos`, `webassembly`
+aliases `web`; `x64`/`amd64` alias the `x86_64` architecture, `aarch64` aliases `arm64`, and
+`wasm` aliases `wasm32`; `x64` is an architecture alias only and is not a built-in Godot feature
+tag). Canonical modeled targets and support statuses:
+
+| Target | Export platform | Support status | Intrinsic Godot feature tags | Library name | Executable name | Debug template |
+| --- | --- | --- | --- | --- | --- | --- |
+| `macos-arm64` | `macOS` | `verified_executable` | `pc`, `macos`, `arm64`, `64`, `universal` | `lib<name>.dylib` | `<name>.app` | `macos.zip` |
+| `macos-x86_64` | `macOS` | `metadata_only` | `pc`, `macos`, `x86_64`, `x86`, `64`, `universal` | `lib<name>.dylib` | `<name>.app` | `macos.zip` |
+| `macos-universal` | `macOS` | `metadata_only` | `pc`, `macos`, `universal`, `x86_64`, `x86`, `arm64`, `64` | `lib<name>.dylib` | `<name>.app` | `macos.zip` |
+| `linux-x86_64` | `Linux` | `unverified_executable` | `pc`, `linux`, `linuxbsd`, `x86_64`, `x86`, `64` | `lib<name>.so` | `<name>.x86_64` | `linux_debug.x86_64` |
+| `linux-arm64` | `Linux` | `metadata_only` | `pc`, `linux`, `linuxbsd`, `arm64`, `64` | `lib<name>.so` | `<name>.arm64` | `linux_debug.arm64` |
+| `windows-x86_64` | `Windows Desktop` | `metadata_only` | `pc`, `windows`, `x86_64`, `x86`, `64` | `<name>.dll` | `<name>.exe` | `windows_debug_x86_64.exe` |
+| `web-wasm32` | `Web` | `metadata_only` | `web`, `wasm32`, `wasm`, `32` | `lib<name>.wasm` | `<name>.html` | `web_debug.zip` |
+
+Honest support contract: only `macos-arm64` is marked verified executable from this evidence
+set; `linux-x86_64` is a native tier-one target whose executable is modeled but recorded as
+`unverified_executable` until a Linux gate actually runs; every other profile is metadata/
+validation-only and `require_executable_target` rejects it with `platform.unsupported_target`
+(`platform.unverified_target` when verification is required for an unverified native target).
+Library names use `lib<name>.dylib` (macOS), `lib<name>.so` (Linux), `<name>.dll` (Windows), and
+`lib<name>.wasm` (Web); executable extensions/defaults are macOS `app,zip,dmg,pkg`/`app`, Linux
+`<arch>,zip`/`<arch>`, Windows `exe,zip`/`exe`, and Web `html`/`html`. Release templates use
+`macos.zip`, `linux_release.<arch>`, `windows_release_<arch>.exe`, and
+`web[_dlink][_nothreads]_<debug|release>.zip`.
+
+Feature tags follow Godot `.gdextension`/export matching: tags are case-sensitive
+`[A-Za-z0-9_-]` values of 1-64 bytes (`platform.invalid_tag`, `platform.limit_exceeded`); dot
+groups (`linux.x86_64.template_debug`) are ANDed, include/exclude lists OR across groups,
+best-tagged library selection picks the entry with the most dot tags (first occurrence wins
+ties), and `.none`/unknown catalog validation reports `platform.unknown_tag` where a built-in
+tag is required. Export feature composition orders platform intrinsic tags, preset tags
+(including dynamic Web `s3tc`/`bptc`, `threads`/`nothreads`, `web_extensions`/
+`web_noextensions`, `wasm32`), `template`, `debug`/`release` with `template_debug`/
+`template_release`, `single`/`double`, then validated custom features, dropping duplicates while
+preserving first occurrence. Runtime feature tags add `threads`, optional `template`/build tags,
+and single/double precision. Template compatibility validation checks target OS match,
+architecture match (a macOS universal template is accepted for macOS arm64/x86_64),
+debug/release template build, and every required template feature tag
+(`platform.template_target_mismatch`, `platform.template_arch_mismatch`,
+`platform.template_build_mismatch`, `platform.template_feature_mismatch`). Limits:
+`platform.max_tags` 256, `platform.max_tag_length` 64, `platform.max_tag_group_segments` 16.
+
+Queries: `bloodot platform` prints the full report; `--target <id>` prints one profile JSON;
+`--feature <tag>` prints tag-target/host support JSON. Scenario actions are `platform_targets`
+(JSON array of profiles), `platform_target` (`target`, optional `require_executable`/
+`require_verified`, `into`), `platform_feature` (`tag`, optional `target`, `into`; intrinsic
+`OS.has_feature`-style membership), `platform_tags` (`target`, optional `build`, `template`,
+`threads`, `extensions`, `double_precision`, `features`, `into`; composed export tags CSV),
+`platform_match` (`group`, optional `target`/build fields, `into`; dot-group match bool), and
+`platform_report` (`into`; host-dependent full report). Evidence: oracle-derived
+`platform-host-features` compares intrinsic macOS arm64 tag queries against the pinned oracle
+(`OS.has_feature`), while Bloodot-only `platform-targets` (`generator: "bloodot-runtime"`) covers
+profile metadata, composition, matching, and stable diagnostics. Export/template/GDExtension
+integration (Stage 5 tickets 06/07/09) is the declared follow-up hook: those packages consume
+`bloodot.platform` directly, and this ticket does not modify `bloodot.export` or export CLI/
+template code.
+
 ## Stage 5 networking
 
 Stage 5 behavior is deterministic, bounded, and host-socket-free. `metadata/supported_surface.json`
@@ -1579,6 +1679,12 @@ the fixture tree is byte-for-byte unchanged.
 | `class_exists` | `class`, optional `into` | Queries the generated `ClassDB` descriptors and stores a `bool`, with no trace event |
 | `class_parent` | `class`, optional `into` | Stores the direct parent class as a `StringName` (empty for `Object`), with no trace event; unknown classes fail with `scenario.class_unsupported` |
 | `class_property_default` | `class`, `property`, optional `into` | Stores the generated ClassDB property default (`null` when absent), with no trace event; unknown classes fail with `scenario.class_unsupported` |
+| `platform_targets` | optional `into` | Stores the deterministic JSON array of modeled target profiles, with no trace event |
+| `platform_target` | `target`, optional `require_executable`/`require_verified` bools (default `false`), optional `into` | Stores one target profile JSON document; unknown/malformed targets fail `platform.unknown_target`/`platform.invalid_target`, and execution requirements reject metadata-only/unverified targets with `platform.unsupported_target`/`platform.unverified_target` |
+| `platform_feature` | `tag`, optional `target` (default running host), optional `into` | Validates the tag syntax (`platform.invalid_tag`) and stores whether the target's intrinsic feature-tag set (or host intrinsic set) contains the tag, matching `OS.has_feature` semantics, with no trace event |
+| `platform_tags` | `target`, optional `build` (`debug`/`release`, default `debug`), optional `template`/`threads` (default `true`), `extensions`/`double_precision` (default `false`), optional `features` CSV, optional `into` | Stores the composed export feature tags as a comma-joined string, with no trace event; invalid build strings fail `scenario.argument_invalid` and invalid custom tags fail `platform.invalid_tag` |
+| `platform_match` | `group` (dot-separated tags), optional `target` (default running host), same optional build fields, optional `into` | Stores whether every tag in the group is active in the target's composed export feature set, with no trace event; malformed groups fail `platform.invalid_tag`/`platform.limit_exceeded` |
+| `platform_report` | optional `into` | Stores the full platform report JSON including the running host's target and honest support status, with no trace event |
 | `callable` | `target_var`, `method`, optional `into` | Creates a `Callable` bound to an object variable and method `StringName`, with no trace event; non-object targets fail with `scenario.argument_invalid` |
 | `probe` | `parent`, `name`, optional `label`, optional `into`, optional `process`/`physics_process` bools (default `true`), optional `process_mode`/`process_priority`/`physics_priority` ints | Creates an instrumented child Node and emits `probe` events for `parented`, `enter_tree`, `post_enter_tree`, `ready`, `exit_tree`, `process`, `physics_process`, `unparented`, and `predelete` in Godot order |
 | `watch_signal` | `target` or `target_var`, `signal`, `name` | Connects an internal trace recorder to a signal; each emission emits `signal_emitted` with `name` as its label and satisfies `wait_signal` for that label; missing targets/signals fail with `scenario.target_not_found`/`scenario.argument_invalid` |
@@ -2880,6 +2986,11 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   extensions/compression (Draco/KTX2/BasisU/meshopt), sparse accessors, morph targets, and
   unsupported animation forms are rejected with `gltf.*`/`import.*` diagnostics as documented in
   the Stage 4 glTF paragraph.
+- Platform target/feature query JSON: deterministic target profile documents, feature-tag
+  reports, and the full platform report (`schema: 1`, target list, support status booleans,
+  naming/extension/template rules, intrinsic/runtime/export feature tags, feature-tag catalog,
+  platform limits, and honest host support) emitted by `bloodot platform` and the `platform_*`
+  scenario actions; consumed by follow-up export/template/GDExtension tickets.
 - Global script class cache (`.godot/global_script_class_cache.cfg`): the single permitted
   read-only `.godot` input, parsed into `class_name` globals; missing/malformed caches leave the
   registry empty and stale entries are trusted/failed as Godot does. Bloodot never writes
