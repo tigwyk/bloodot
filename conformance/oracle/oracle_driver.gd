@@ -474,6 +474,11 @@ func _execute_step(step: Dictionary, action: String):
 		if typeof(name) != TYPE_STRING or str(name) == "":
 			return _err("scenario.malformed", "snapshot requires field 'name'")
 		return _step_snapshot(str(name), step)
+	if action == "ui_state":
+		var state_name = step.get("name")
+		if typeof(state_name) != TYPE_STRING or str(state_name) == "":
+			return _err("scenario.malformed", "ui_state requires field 'name'")
+		return _step_ui_state(str(state_name))
 	if action == "watch_signal":
 		return _step_watch_signal(step)
 	if action == "watch_physics_signal":
@@ -2373,7 +2378,11 @@ func _control_property_kind(cls_name: String, prop: String) -> String:
 			"offset_left", "offset_top", "offset_right", "offset_bottom",
 			"size_flags_stretch_ratio"]:
 		return "float"
-	if prop in ["grow_horizontal", "grow_vertical", "size_flags_horizontal", "size_flags_vertical"]:
+	if prop in ["grow_horizontal", "grow_vertical", "size_flags_horizontal", "size_flags_vertical", "focus_mode", "mouse_filter"]:
+		return "int"
+	if prop in ["focus_neighbor_left", "focus_neighbor_top", "focus_neighbor_right", "focus_neighbor_bottom", "focus_next", "focus_previous"]:
+		return "node_path"
+	if cls_name in ["BaseButton", "Button"] and prop == "action_mode":
 		return "int"
 	if prop == "theme":
 		return "object"
@@ -3974,6 +3983,7 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		"get_layer", "get_transform", "get_final_transform",
 		"get_follow_viewport_scale", "get_size", "get_update_mode",
 		"get_texture", "has_transparent_background",
+		"gui_release_focus", "gui_get_focus_owner", "gui_get_hovered_control",
 	]
 	var one_bool := [
 		"set_visible", "set_draw_behind_parent", "set_as_top_level",
@@ -4359,7 +4369,11 @@ func _control_core_method_supported(method: String) -> bool:
 		"has_theme_color_override", "has_theme_constant_override",
 		"get_theme_stylebox", "get_theme_font", "get_theme_font_size",
 		"get_theme_color", "get_theme_constant", "get_theme_default_font_size",
-		"get_parent_control",
+		"get_parent_control", "accept_event", "set_focus_mode", "get_focus_mode",
+		"has_focus", "grab_focus", "release_focus", "find_prev_valid_focus",
+		"find_next_valid_focus", "set_focus_neighbor", "get_focus_neighbor",
+		"set_focus_next", "get_focus_next", "set_focus_previous",
+		"get_focus_previous", "set_mouse_filter", "get_mouse_filter",
 	]
 
 
@@ -4419,7 +4433,8 @@ func _ui_class_method_supported(cls_name: String, method: String) -> bool:
 		]
 	if cls_name in ["BaseButton", "Button"]:
 		if method in ["is_disabled", "set_disabled", "is_toggle_mode",
-				"set_toggle_mode", "is_pressed", "set_pressed", "set_pressed_no_signal"]:
+				"set_toggle_mode", "is_pressed", "set_pressed", "set_pressed_no_signal",
+				"is_hovered", "set_action_mode", "get_action_mode", "press"]:
 			return true
 	if cls_name == "Button":
 		return method in ["get_text", "set_text", "get_text_alignment",
@@ -4431,6 +4446,7 @@ func _ui_class_method_supported(cls_name: String, method: String) -> bool:
 			"set_caret_column", "get_placeholder", "set_placeholder",
 			"is_editable", "set_editable", "get_max_length", "set_max_length",
 			"get_horizontal_alignment", "set_horizontal_alignment",
+			"edit", "unedit", "is_editing",
 		]
 	return false
 
@@ -4674,6 +4690,9 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D", "CollisionShape2D"]:
 		return _node_class_method_supported("Node2D", method) \
 			or _physics_node_method_supported(cls_name, method)
+	if cls_name in ["Window", "Viewport", "SubViewport"]:
+		if method in ["gui_release_focus", "gui_get_focus_owner", "gui_get_hovered_control"]:
+			return true
 	if cls_name == "SubViewport":
 		return method in [
 			"get_texture", "has_transparent_background", "set_transparent_background",
@@ -4791,6 +4810,11 @@ func _node_class_call(node, method: String, args: Array):
 		call_args[0] = StringName(str(args[0]))
 	elif method == "set_theme_type_variation" and call_args.size() == 1:
 		call_args[0] = StringName(str(args[0]))
+	elif method == "set_focus_neighbor" and call_args.size() == 2:
+		call_args[0] = int(args[0])
+		call_args[1] = NodePath(str(args[1]))
+	elif method in ["set_focus_next", "set_focus_previous"] and call_args.size() == 1:
+		call_args[0] = NodePath(str(args[0]))
 	elif method in ["add_theme_stylebox_override", "add_theme_font_override",
 			"add_theme_font_size_override", "add_theme_color_override",
 			"add_theme_constant_override", "remove_theme_stylebox_override",
@@ -5321,7 +5345,9 @@ func _window_method_allowed(method: String) -> bool:
 		or method == "show" or method == "hide" \
 		or method == "has_focus" or method == "grab_focus" \
 		or method == "move_to_center" or method == "request_attention" \
-		or method == "get_window_id" or method == "get_mouse_position"
+		or method == "get_window_id" or method == "get_mouse_position" \
+		or method == "gui_release_focus" or method == "gui_get_focus_owner" \
+		or method == "gui_get_hovered_control"
 
 
 func _input_method_allowed(method: String) -> bool:
@@ -7059,6 +7085,11 @@ func _step_inject_input(step: Dictionary):
 			return location["error"]
 		if int(location["value"]) < 0 or int(location["value"]) > 2:
 			return _err("scenario.argument_invalid", "inject_input field 'location' must be between 0 and 2")
+		var unicode = _inject_read_int(step, "unicode", false, 0)
+		if unicode.has("error"):
+			return unicode["error"]
+		if int(unicode["value"]) < 0 or int(unicode["value"]) > 1114111:
+			return _err("scenario.argument_invalid", "inject_input field 'unicode' must be a Unicode code point between 0 and 1114111")
 		var device = _inject_read_device(step, 16)
 		if device.has("error"):
 			return device["error"]
@@ -7075,6 +7106,7 @@ func _step_inject_input(step: Dictionary):
 			"pressed": bool(pressed["value"]),
 			"echo": bool(echo["value"]),
 			"modifiers": int(modifiers["value"]),
+			"unicode": int(unicode["value"]),
 		})
 		return null
 	if kind == "mouse_button":
@@ -7184,6 +7216,7 @@ func _flush_pending_inputs() -> void:
 			ev.location = int(item["location"])
 			ev.pressed = bool(item["pressed"])
 			ev.echo = bool(item["echo"])
+			ev.unicode = int(item["unicode"])
 			_apply_event_modifiers(ev, int(item["modifiers"]))
 			Input.parse_input_event(ev)
 			Input.flush_buffered_events()
@@ -7252,6 +7285,24 @@ func _flush_pending_inputs() -> void:
 				+ ',"focused":' + _js(focused)
 				+ "}"
 			)
+
+
+func _step_ui_state(name: String):
+	var focus_path := ""
+	var hover_path := ""
+	var focus_control = root.gui_get_focus_owner()
+	if focus_control != null:
+		focus_path = str(focus_control.get_path())
+	var hover_control = root.gui_get_hovered_control()
+	if hover_control != null:
+		hover_path = str(hover_control.get_path())
+	_trace_lines.append(
+		'{"v":1,"event":"ui_state","name":' + _js(name)
+		+ ',"focus":' + _js(focus_path)
+		+ ',"hover":' + _js(hover_path)
+		+ "}"
+	)
+	return null
 
 
 func _step_snapshot(name: String, step: Dictionary):
