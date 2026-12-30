@@ -1,0 +1,1507 @@
+namespace bloodot.scene
+
+/// Default map RID exposed by `NavigationServer2D.map_get_maps` and used when no map RID is given.
+pub const NAVIGATION_DEFAULT_MAP_RID: i64 = 1i64
+/// Maximum vertices accepted by a navigation polygon.
+pub const NAVIGATION_MAX_VERTICES: u64 = 4096u64
+/// Maximum convex polygons accepted by a navigation polygon.
+pub const NAVIGATION_MAX_POLYGONS: u64 = 2048u64
+/// Maximum total polygon edges accepted by a navigation polygon.
+pub const NAVIGATION_MAX_EDGES: u64 = 16384u64
+/// Maximum polygons merged into one navigation query graph.
+pub const NAVIGATION_MAX_GRAPH_POLYGONS: u64 = 4096u64
+/// Maximum links merged into one navigation query graph.
+pub const NAVIGATION_MAX_LINKS: u64 = 256u64
+/// Maximum points returned in one path.
+pub const NAVIGATION_MAX_PATH_POINTS: u64 = 4096u64
+/// Maximum vertices accepted on one navigation obstacle.
+pub const NAVIGATION_MAX_OBSTACLE_VERTICES: u64 = 64u64
+/// Maximum avoidance agents tracked in one runtime.
+pub const NAVIGATION_MAX_AVOIDANCE_AGENTS: u64 = 256u64
+/// Maximum avoidance obstacles tracked in one runtime.
+pub const NAVIGATION_MAX_AVOIDANCE_OBSTACLES: u64 = 256u64
+/// Maximum deterministic avoidance neighbors considered per agent.
+pub const NAVIGATION_MAX_AVOIDANCE_NEIGHBORS: u64 = 64u64
+
+/// One navigation map runtime record.
+@derive(Copy)
+pub struct NavMapInfo {
+    pub rid: i64,
+    pub active: bool,
+    pub cell_size: f64,
+    pub use_edge_connections: bool,
+    pub edge_connection_margin: f64,
+    pub link_connection_radius: f64,
+    pub iteration_id: u64,
+}
+
+/// Persistent per-agent runtime state keyed by scene-node id.
+pub struct NavAgentRuntime {
+    pub node_id: u64,
+    pub map_rid: i64,
+    pub path: Vec<bloodot.core.Vector2>,
+    pub path_types: Vec<i64>,
+    pub path_owner_ids: Vec<i64>,
+    pub path_length: f64,
+    pub path_index: u64,
+    pub target: bloodot.core.Vector2,
+    pub reachable: bool,
+    pub target_reached_emitted: bool,
+    pub finished_emitted: bool,
+    pub link_reached_emitted: bool,
+    pub waypoint_index_emitted: u64,
+    pub computed_velocity: bloodot.core.Vector2,
+    pub result_owner_id: u64,
+    pub initialized: bool,
+}
+
+/// Process-wide navigation state: maps and persistent agent runtime entries.
+pub struct NavigationState {
+    pub maps: Vec<NavMapInfo>,
+    pub agents: Vec<NavAgentRuntime>,
+    pub next_map_rid: i64,
+}
+
+pub fn NavigationState.new() -> NavigationState {
+    let maps: Vec<NavMapInfo> = Vec.new()
+    maps.push(NavMapInfo {
+        rid: NAVIGATION_DEFAULT_MAP_RID,
+        active: true,
+        cell_size: 1.0,
+        use_edge_connections: true,
+        edge_connection_margin: 0.0,
+        link_connection_radius: 0.5,
+        iteration_id: 0u64,
+    })
+    NavigationState {
+        maps: maps,
+        agents: Vec.new(),
+        next_map_rid: 2i64,
+    }
+}
+
+/// Copies a `Vector2` for use in stored navigation structures.
+pub fn nav_vector2(x: f64, y: f64) -> bloodot.core.Vector2 {
+    bloodot.core.Vector2.new(x.to_f32().to_f64(), y.to_f32().to_f64())
+}
+
+/// Euclidean distance between two points.
+pub fn nav_distance(a: bloodot.core.Vector2, b: bloodot.core.Vector2) -> f64 {
+    let dx: f64 = a.x - b.x
+    let dy: f64 = a.y - b.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+/// Closest point on segment `a`-`b` to `p`.
+pub fn nav_closest_point_on_segment(
+    p: bloodot.core.Vector2,
+    a: bloodot.core.Vector2,
+    b: bloodot.core.Vector2,
+) -> bloodot.core.Vector2 {
+    let abx: f64 = b.x - a.x
+    let aby: f64 = b.y - a.y
+    let len2: f64 = abx * abx + aby * aby
+    if len2 <= 0.000000000001 {
+        return a
+    }
+    let t_raw: f64 = ((p.x - a.x) * abx + (p.y - a.y) * aby) / len2
+    let t: f64 = if t_raw < 0.0 { 0.0 } else if t_raw > 1.0 { 1.0 } else { t_raw }
+    nav_vector2(a.x + abx * t, a.y + aby * t)
+}
+
+pub fn nav_point_in_convex_polygon(
+    p: bloodot.core.Vector2,
+    vertices: [bloodot.core.Vector2],
+) -> bool {
+    if vertices.len() < 3u64 {
+        return false
+    }
+    let area: f64 = nav_polygon_signed_area(vertices)
+    if area == 0.0 {
+        return false
+    }
+    let eps: f64 = 0.000001
+    let i: u64 = 0u64
+    while i < vertices.len() {
+        let a: bloodot.core.Vector2 = vertices[i]
+        let b: bloodot.core.Vector2 = vertices[(i + 1u64) % vertices.len()]
+        let cross: f64 = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+        if area > 0.0 {
+            if cross < -eps {
+                return false
+            }
+        } else {
+            if cross > eps {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn nav_polygon_signed_area(vertices: [bloodot.core.Vector2]) -> f64 {
+    if vertices.len() < 3u64 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    let i: u64 = 0u64
+    while i < vertices.len() {
+        let a: bloodot.core.Vector2 = vertices[i]
+        let b: bloodot.core.Vector2 = vertices[(i + 1u64) % vertices.len()]
+        sum += a.x * b.y - b.x * a.y
+        i += 1u64
+    }
+    sum * 0.5
+}
+
+pub fn nav_polygon_centroid(vertices: [bloodot.core.Vector2]) -> bloodot.core.Vector2 {
+    if vertices.len() == 0u64 {
+        return nav_vector2(0.0, 0.0)
+    }
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let i: u64 = 0u64
+    while i < vertices.len() {
+        sx += vertices[i].x
+        sy += vertices[i].y
+        i += 1u64
+    }
+    let count: f64 = vertices.len().to_f64()
+    nav_vector2(sx / count, sy / count)
+}
+
+pub fn nav_polygon_closest_point(
+    p: bloodot.core.Vector2,
+    vertices: [bloodot.core.Vector2],
+) -> bloodot.core.Vector2 {
+    if vertices.len() == 0u64 {
+        return p
+    }
+    if nav_point_in_convex_polygon(p, vertices) {
+        return p
+    }
+    let best: bloodot.core.Vector2 = vertices[0u64]
+    let best_dist: f64 = nav_distance(p, best)
+    let i: u64 = 0u64
+    while i < vertices.len() {
+        let a: bloodot.core.Vector2 = vertices[i]
+        let b: bloodot.core.Vector2 = vertices[(i + 1u64) % vertices.len()]
+        let candidate: bloodot.core.Vector2 = nav_closest_point_on_segment(p, a, b)
+        let dist: f64 = nav_distance(p, candidate)
+        if dist < best_dist {
+            best = candidate
+            best_dist = dist
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Validates convex polygon vertices as seen by `NavigationPolygon.vertices`.
+pub fn navigation_validate_vertices(
+    vertices: [bloodot.core.Vector2],
+) fails { bloodot.core.Fault } {
+    if vertices.len() > NAVIGATION_MAX_VERTICES {
+        fail bloodot.core.Fault.new(
+            "navigation.limit_exceeded",
+            "navigation polygon vertex count ${vertices.len()} exceeds limit ${NAVIGATION_MAX_VERTICES}",
+            .Project,
+        )
+    }
+    let i: u64 = 0u64
+    while i < vertices.len() {
+        let v: bloodot.core.Vector2 = vertices[i]
+        if !v.x.is_finite() || !v.y.is_finite() {
+            fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "navigation polygon vertex ${i} must be finite",
+                .Project,
+            )
+        }
+        i += 1u64
+    }
+}
+
+/// Validates convex polygon indices and geometry as seen by `NavigationPolygon.polygons`.
+pub fn navigation_validate_polygons(
+    vertices: [bloodot.core.Vector2],
+    polygons: [Vec<u64>],
+) fails { bloodot.core.Fault } {
+    if polygons.len() > NAVIGATION_MAX_POLYGONS {
+        fail bloodot.core.Fault.new(
+            "navigation.limit_exceeded",
+            "navigation polygon count ${polygons.len()} exceeds limit ${NAVIGATION_MAX_POLYGONS}",
+            .Project,
+        )
+    }
+    let total_edges: u64 = 0u64
+    let p: u64 = 0u64
+    while p < polygons.len() {
+        let poly: [u64] = polygons[p]
+        if poly.len() < 3u64 {
+            fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "navigation polygon ${p} requires at least 3 vertices",
+                .Project,
+            )
+        }
+        total_edges += poly.len()
+        if total_edges > NAVIGATION_MAX_EDGES {
+            fail bloodot.core.Fault.new(
+                "navigation.limit_exceeded",
+                "navigation polygon edge count exceeds limit ${NAVIGATION_MAX_EDGES}",
+                .Project,
+            )
+        }
+        let pts: Vec<bloodot.core.Vector2> = Vec.new()
+        let i: u64 = 0u64
+        while i < poly.len() {
+            let index: u64 = poly[i]
+            if index >= vertices.len() {
+                fail bloodot.core.Fault.new(
+                    "navigation.invalid_polygon",
+                    "navigation polygon ${p} references vertex ${index} outside vertex list",
+                    .Project,
+                )
+            }
+            let pt: bloodot.core.Vector2 = vertices[index]
+            if i > 0u64 && nav_distance(pts[i - 1u64], pt) <= 0.0000001 {
+                fail bloodot.core.Fault.new(
+                    "navigation.invalid_polygon",
+                    "navigation polygon ${p} has duplicate consecutive vertices",
+                    .Project,
+                )
+            }
+            pts.push(pt)
+            i += 1u64
+        }
+        if nav_distance(pts[0u64], pts[pts.len() - 1u64]) <= 0.0000001 {
+            fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "navigation polygon ${p} has duplicate consecutive vertices",
+                .Project,
+            )
+        }
+        let area: f64 = nav_polygon_signed_area(pts)
+        if !area.is_finite() || std.f64.abs(area) <= 0.0000001 {
+            fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "navigation polygon ${p} is degenerate",
+                .Project,
+            )
+        }
+        let eps: f64 = 0.000001
+        let pos: bool = false
+        let neg: bool = false
+        let k: u64 = 0u64
+        while k < pts.len() {
+            let a: bloodot.core.Vector2 = pts[k]
+            let b: bloodot.core.Vector2 = pts[(k + 1u64) % pts.len()]
+            let c: bloodot.core.Vector2 = pts[(k + 2u64) % pts.len()]
+            let cross: f64 = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+            if cross > eps {
+                pos = true
+            } else if cross < -eps {
+                neg = true
+            }
+            k += 1u64
+        }
+        if pos && neg {
+            fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "navigation polygon ${p} must be convex",
+                .Project,
+            )
+        }
+        p += 1u64
+    }
+}
+
+/// Validates combined polygon data.
+pub fn navigation_validate_polygon_data(
+    vertices: [bloodot.core.Vector2],
+    polygons: [Vec<u64>],
+) fails { bloodot.core.Fault } {
+    navigation_validate_vertices(vertices)?
+    navigation_validate_polygons(vertices, polygons)?
+}
+
+/// Extracts a `PackedVector2Array` (or convertible Array) from a Variant.
+pub fn navigation_extract_vertices(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Option<Vec<bloodot.core.Vector2>> {
+    match value {
+        .PackedVector2Array { id } => .Some(store.packed_vector2_items(id)),
+        .Array { id } => {
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            let out: Vec<bloodot.core.Vector2> = Vec.new()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Vector2 { value: pt } => out.push(nav_vector2(pt.x, pt.y)),
+                    _ => return .None,
+                }
+                i += 1u64
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// Extracts `NavigationPolygon.polygons` (Array of PackedInt32Array / Array of ints).
+pub fn navigation_extract_polygons(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Option<Vec<Vec<u64>>> {
+    let .Array { id } = value else {
+        return .None
+    }
+    let items: Vec<bloodot.core.Variant> = store.array_items(id)
+    let out: Vec<Vec<u64>> = Vec.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let poly: Vec<u64> = Vec.new()
+        match items[i] {
+            .PackedInt32Array { id: packed_id } => {
+                for index in store.packed_int32_items(packed_id) {
+                    if index < 0i32 {
+                        return .None
+                    }
+                    poly.push(index.to_u64())
+                }
+            },
+            .PackedInt64Array { id: packed_id } => {
+                for index in store.packed_int64_items(packed_id) {
+                    if index < 0i64 {
+                        return .None
+                    }
+                    poly.push(index.to_u64())
+                }
+            },
+            .Array { id: inner_id } => {
+                let inner: Vec<bloodot.core.Variant> = store.array_items(inner_id)
+                let k: u64 = 0u64
+                while k < inner.len() {
+                    match inner[k] {
+                        .Int { value: index } => {
+                            if index < 0i64 {
+                                return .None
+                            }
+                            poly.push(index.to_u64())
+                        },
+                        _ => return .None,
+                    }
+                    k += 1u64
+                }
+            },
+            _ => return .None,
+        }
+        out.push(poly)
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Validates the current `vertices` and `polygons` properties of a `NavigationPolygon` object.
+pub fn navigation_polygon_validate(
+    store: view bloodot.core.ValueStore,
+    handle: u64,
+) fails { bloodot.core.Fault } {
+    let vertices: Vec<bloodot.core.Vector2> = match store.object_get_property(
+        handle,
+        "vertices",
+    ) {
+        .Some(value) => match navigation_extract_vertices(store, value) {
+            .Some(items) => items,
+            .None => fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "NavigationPolygon.vertices must be a PackedVector2Array",
+                .Project,
+            ),
+        },
+        .None => Vec.new(),
+    }
+    let polygons: Vec<Vec<u64>> = match store.object_get_property(handle, "polygons") {
+        .Some(value) => match navigation_extract_polygons(store, value) {
+            .Some(items) => items,
+            .None => fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "NavigationPolygon.polygons must be an Array of PackedInt32Array",
+                .Project,
+            ),
+        },
+        .None => Vec.new(),
+    }
+    navigation_validate_polygon_data(vertices, polygons)?
+}
+
+/// Validates a `NavigationPolygon` property write against the other stored property before apply.
+pub fn navigation_polygon_validate_property_set(
+    store: view bloodot.core.ValueStore,
+    handle: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) fails { bloodot.core.Fault } {
+    if property != "vertices" && property != "polygons" {
+        return
+    }
+    if property == "vertices" {
+        let vertices: Vec<bloodot.core.Vector2> = match navigation_extract_vertices(store, value) {
+            .Some(items) => items,
+            .None => fail bloodot.core.Fault.new(
+                "navigation.invalid_polygon",
+                "NavigationPolygon.vertices must be a PackedVector2Array",
+                .Project,
+            ),
+        }
+        let polygons: Vec<Vec<u64>> = match store.object_get_property(handle, "polygons") {
+            .Some(existing) => match navigation_extract_polygons(store, existing) {
+                .Some(items) => items,
+                .None => Vec.new(),
+            },
+            .None => Vec.new(),
+        }
+        navigation_validate_polygon_data(vertices, polygons)?
+        return
+    }
+    let vertices: Vec<bloodot.core.Vector2> = match store.object_get_property(handle, "vertices") {
+        .Some(existing) => match navigation_extract_vertices(store, existing) {
+            .Some(items) => items,
+            .None => Vec.new(),
+        },
+        .None => Vec.new(),
+    }
+    let polygons: Vec<Vec<u64>> = match navigation_extract_polygons(store, value) {
+        .Some(items) => items,
+        .None => fail bloodot.core.Fault.new(
+            "navigation.invalid_polygon",
+            "NavigationPolygon.polygons must be an Array of PackedInt32Array",
+            .Project,
+        ),
+    }
+    navigation_validate_polygon_data(vertices, polygons)?
+}
+
+/// One convex navigation polygon in world coordinates.
+pub struct NavPoly {
+    pub owner_id: u64,
+    pub region_id: u64,
+    pub vertices: Vec<bloodot.core.Vector2>,
+    pub layers: i64,
+    pub enter_cost: f64,
+    pub travel_cost: f64,
+    pub use_edge_connections: bool,
+}
+
+/// One traversable navigation link in world coordinates.
+pub struct NavLink {
+    pub owner_id: u64,
+    pub start: bloodot.core.Vector2,
+    pub end: bloodot.core.Vector2,
+    pub bidirectional: bool,
+    pub layers: i64,
+    pub enter_cost: f64,
+    pub travel_cost: f64,
+}
+
+/// One avoidance obstacle in world coordinates.
+pub struct NavObstacleData {
+    pub owner_id: u64,
+    pub position: bloodot.core.Vector2,
+    pub radius: f64,
+    pub vertices: Vec<bloodot.core.Vector2>,
+    pub layers: i64,
+    pub velocity: bloodot.core.Vector2,
+}
+
+/// Result of one deterministic path query.
+pub struct NavPathOutcome {
+    pub path: Vec<bloodot.core.Vector2>,
+    pub path_types: Vec<i64>,
+    pub path_owner_ids: Vec<i64>,
+    pub path_length: f64,
+    pub reachable: bool,
+}
+
+/// One directed graph edge with the portal points used to enter the destination node.
+@derive(Copy)
+struct NavEdge {
+    to: u64,
+    entry_a: bloodot.core.Vector2,
+    entry_b: bloodot.core.Vector2,
+    cost: f64,
+}
+
+/// Canonical edge endpoint key quantized to 1/1024 units.
+fn nav_point_key(p: bloodot.core.Vector2) -> str {
+    let qx: i64 = std.f64.floor(p.x * 1024.0 + 0.5).to_i64()
+    let qy: i64 = std.f64.floor(p.y * 1024.0 + 0.5).to_i64()
+    "${qx},${qy}"
+}
+
+fn nav_edge_key(a: bloodot.core.Vector2, b: bloodot.core.Vector2) -> str {
+    let ka: str = nav_point_key(a)
+    let kb: str = nav_point_key(b)
+    if ka <= kb {
+        "${ka}|${kb}"
+    } else {
+        "${kb}|${ka}"
+    }
+}
+
+// ponytail: O(n^2) priority scan over graph nodes; swap for a binary heap if large maps matter.
+/// Deterministic A* path query over convex polygons and links.
+pub fn navigation_find_path(
+    polys: view Vec<NavPoly>,
+    links: view Vec<NavLink>,
+    origin: bloodot.core.Vector2,
+    destination: bloodot.core.Vector2,
+    layers: i64,
+    optimize: bool,
+    max_polygons: u64,
+    max_length: f64,
+    max_snap_distance: f64,
+    max_radius: f64,
+    link_connection_radius: f64,
+) -> NavPathOutcome fails { bloodot.core.Fault } {
+    let outcome: NavPathOutcome = NavPathOutcome {
+        path: Vec.new(),
+        path_types: Vec.new(),
+        path_owner_ids: Vec.new(),
+        path_length: 0.0,
+        reachable: false,
+    }
+    let active_polys: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < polys.len() {
+        if (polys[i].layers & layers) != 0i64 {
+            active_polys.push(i)
+        }
+        i += 1u64
+    }
+    if active_polys.len() > NAVIGATION_MAX_GRAPH_POLYGONS {
+        fail bloodot.core.Fault.new(
+            "navigation.limit_exceeded",
+            "navigation query polygon count ${active_polys.len()} exceeds limit ${NAVIGATION_MAX_GRAPH_POLYGONS}",
+            .Project,
+        )
+    }
+    let active_links: Vec<u64> = Vec.new()
+    i = 0u64
+    while i < links.len() {
+        if (links[i].layers & layers) != 0i64 {
+            active_links.push(i)
+        }
+        i += 1u64
+    }
+    if active_links.len() > NAVIGATION_MAX_LINKS {
+        fail bloodot.core.Fault.new(
+            "navigation.limit_exceeded",
+            "navigation query link count ${active_links.len()} exceeds limit ${NAVIGATION_MAX_LINKS}",
+            .Project,
+        )
+    }
+
+    if active_polys.len() == 0u64 {
+        return outcome
+    }
+
+    // Graph node layout: polygon nodes, then link endpoints, then start, then goal.
+    let node_pos: Vec<bloodot.core.Vector2> = Vec.new()
+    let node_center: Vec<bloodot.core.Vector2> = Vec.new()
+    let node_owner: Vec<i64> = Vec.new()
+    let node_poly: Vec<u64> = Vec.new()
+    let adj: Vec<Vec<NavEdge>> = Vec.new()
+    i = 0u64
+    while i < active_polys.len() {
+        let poly_index: u64 = active_polys[i]
+        let center: bloodot.core.Vector2 = nav_polygon_centroid(polys[poly_index].vertices)
+        node_pos.push(center)
+        node_center.push(center)
+        node_owner.push(polys[poly_index].owner_id.to_i64())
+        node_poly.push(poly_index)
+        adj.push(Vec.new())
+        i += 1u64
+    }
+    let poly_count: u64 = active_polys.len()
+
+    // Connect polygons that share a quantized edge.
+    let edge_keys: Vec<str> = Vec.new()
+    let edge_lists: Vec<Vec<u64>> = Vec.new()
+    let pnode: u64 = 0u64
+    while pnode < poly_count {
+        let poly_index: u64 = active_polys[pnode]
+        let verts: [bloodot.core.Vector2] = polys[poly_index].vertices
+        let e: u64 = 0u64
+        while e < verts.len() {
+            let a: bloodot.core.Vector2 = verts[e]
+            let b: bloodot.core.Vector2 = verts[(e + 1u64) % verts.len()]
+            let key: str = nav_edge_key(a, b)
+            let found: i64 = -1i64
+            let t: u64 = 0u64
+            while t < edge_keys.len() {
+                if edge_keys[t] == key {
+                    found = t.to_i64()
+                    break
+                }
+                t += 1u64
+            }
+            if found >= 0i64 {
+                edge_lists[found.to_u64()].push(pnode)
+            } else {
+                let list: Vec<u64> = Vec.new()
+                list.push(pnode)
+                edge_keys.push(key)
+                edge_lists.push(list)
+            }
+            e += 1u64
+        }
+        pnode += 1u64
+    }
+    pnode = 0u64
+    while pnode < poly_count {
+        let poly_index: u64 = active_polys[pnode]
+        let verts: [bloodot.core.Vector2] = polys[poly_index].vertices
+        let e: u64 = 0u64
+        while e < verts.len() {
+            let a: bloodot.core.Vector2 = verts[e]
+            let b: bloodot.core.Vector2 = verts[(e + 1u64) % verts.len()]
+            let key: str = nav_edge_key(a, b)
+            let found: i64 = -1i64
+            let t: u64 = 0u64
+            while t < edge_keys.len() {
+                if edge_keys[t] == key {
+                    found = t.to_i64()
+                    break
+                }
+                t += 1u64
+            }
+            if found >= 0i64 {
+                let list: [u64] = edge_lists[found.to_u64()]
+                let k: u64 = 0u64
+                while k < list.len() {
+                    let other: u64 = list[k]
+                    if other != pnode && pnode < other {
+                        let other_index: u64 = active_polys[other]
+                        let allow: bool = if polys[poly_index].region_id
+                            == polys[other_index].region_id
+                        {
+                            true
+                        } else {
+                            polys[poly_index].use_edge_connections
+                                && polys[other_index].use_edge_connections
+                        }
+                        if allow {
+                            let cost_forward: f64 = nav_distance(
+                                node_center[pnode],
+                                node_center[other],
+                            ) * nav_cost_factor(polys[other_index].travel_cost)
+                                + nav_enter_cost(polys[other_index].enter_cost)
+                            let cost_backward: f64 = nav_distance(
+                                node_center[other],
+                                node_center[pnode],
+                            ) * nav_cost_factor(polys[poly_index].travel_cost)
+                                + nav_enter_cost(polys[poly_index].enter_cost)
+                            adj[pnode].push(NavEdge {
+                                to: other,
+                                entry_a: a,
+                                entry_b: b,
+                                cost: cost_forward,
+                            })
+                            adj[other].push(NavEdge {
+                                to: pnode,
+                                entry_a: a,
+                                entry_b: b,
+                                cost: cost_backward,
+                            })
+                        }
+                    }
+                    k += 1u64
+                }
+            }
+            e += 1u64
+        }
+        pnode += 1u64
+    }
+
+    // Add link endpoint nodes and their connections.
+    i = 0u64
+    while i < active_links.len() {
+        let link_index: u64 = active_links[i]
+        let link_start: bloodot.core.Vector2 = links[link_index].start
+        let link_end: bloodot.core.Vector2 = links[link_index].end
+        let link_bidirectional: bool = links[link_index].bidirectional
+        let link_enter_cost: f64 = links[link_index].enter_cost
+        let link_travel_cost: f64 = links[link_index].travel_cost
+        let link_owner_id: u64 = links[link_index].owner_id
+        let start_node: u64 = node_pos.len()
+        node_pos.push(link_start)
+        node_center.push(link_start)
+        node_owner.push(link_owner_id.to_i64())
+        node_poly.push(0xffffffffffffffffu64)
+        adj.push(Vec.new())
+        let end_node: u64 = node_pos.len()
+        node_pos.push(link_end)
+        node_center.push(link_end)
+        node_owner.push(link_owner_id.to_i64())
+        node_poly.push(0xffffffffffffffffu64)
+        adj.push(Vec.new())
+
+
+        let start_match: Option<u64> = nav_find_connection_poly(
+            polys,
+            active_polys,
+            link_start,
+            link_connection_radius,
+        )
+        let end_match: Option<u64> = nav_find_connection_poly(
+            polys,
+            active_polys,
+            link_end,
+            link_connection_radius,
+        )
+        let start_poly: i64 = match start_match {
+            .Some(found) => {
+                let p_index: u64 = active_polys[found]
+                let cost_enter: f64 = nav_distance(
+                    node_center[found],
+                    link_start,
+                ) * nav_cost_factor(polys[p_index].travel_cost)
+                    + nav_enter_cost(polys[p_index].enter_cost)
+                if link_bidirectional {
+                    adj[start_node].push(NavEdge {
+                        to: found,
+                        entry_a: link_start,
+                        entry_b: link_start,
+                        cost: cost_enter,
+                    })
+                }
+                let cost_leave: f64 = nav_distance(
+                    node_center[found],
+                    link_start,
+                ) * nav_cost_factor(polys[p_index].travel_cost)
+                adj[found].push(NavEdge {
+                    to: start_node,
+                    entry_a: link_start,
+                    entry_b: link_start,
+                    cost: cost_leave + nav_enter_cost(link_enter_cost),
+                })
+                found.to_i64()
+            },
+            .None => -1i64,
+        }
+        let end_poly: i64 = match end_match {
+            .Some(found) => {
+                let p_index: u64 = active_polys[found]
+                let cost_leave: f64 = nav_distance(
+                    node_center[found],
+                    link_end,
+                ) * nav_cost_factor(polys[p_index].travel_cost)
+                adj[end_node].push(NavEdge {
+                    to: found,
+                    entry_a: link_end,
+                    entry_b: link_end,
+                    cost: cost_leave + nav_enter_cost(polys[p_index].enter_cost),
+                })
+                if link_bidirectional {
+                    let cost_enter: f64 = nav_distance(
+                        node_center[found],
+                        link_end,
+                    ) * nav_cost_factor(polys[p_index].travel_cost)
+                    adj[found].push(NavEdge {
+                        to: end_node,
+                        entry_a: link_end,
+                        entry_b: link_end,
+                        cost: cost_enter + nav_enter_cost(link_enter_cost),
+                    })
+                }
+                found.to_i64()
+            },
+            .None => -1i64,
+        }
+        let _ = start_poly
+        let _ = end_poly
+
+        let link_cost: f64 = nav_distance(link_start, link_end)
+            * nav_cost_factor(link_travel_cost)
+            + nav_enter_cost(link_enter_cost)
+        adj[start_node].push(NavEdge {
+            to: end_node,
+            entry_a: link_end,
+            entry_b: link_end,
+            cost: link_cost,
+        })
+        if link_bidirectional {
+            adj[end_node].push(NavEdge {
+                to: start_node,
+                entry_a: link_start,
+                entry_b: link_start,
+                cost: link_cost,
+            })
+        }
+        i += 1u64
+    }
+
+    // Start and goal virtual nodes.
+    let start_node: u64 = node_pos.len()
+    node_pos.push(origin)
+    node_center.push(origin)
+    node_owner.push(0i64)
+    node_poly.push(0xffffffffffffffffu64)
+    adj.push(Vec.new())
+    let goal_node: u64 = node_pos.len()
+    node_pos.push(destination)
+    node_center.push(destination)
+    node_owner.push(0i64)
+    node_poly.push(0xffffffffffffffffu64)
+    adj.push(Vec.new())
+
+    let start_snap: Option<(u64, bloodot.core.Vector2)> = nav_find_poly_snap(
+        polys,
+        active_polys,
+        origin,
+        max_snap_distance,
+    )
+    let target_snap: Option<(u64, bloodot.core.Vector2)> = nav_find_poly_snap(
+        polys,
+        active_polys,
+        destination,
+        max_snap_distance,
+    )
+    let .Some((start_poly_node, snapped_start)) = start_snap else {
+        return outcome
+    }
+    let .Some((target_poly_node, snapped_target)) = target_snap else {
+        return outcome
+    }
+    let start_poly_index: u64 = active_polys[start_poly_node]
+    let target_poly_index: u64 = active_polys[target_poly_node]
+    adj[start_node].push(NavEdge {
+        to: start_poly_node,
+        entry_a: snapped_start,
+        entry_b: snapped_start,
+        cost: nav_distance(snapped_start, node_center[start_poly_node])
+            * nav_cost_factor(polys[start_poly_index].travel_cost)
+            + nav_enter_cost(polys[start_poly_index].enter_cost),
+    })
+    adj[target_poly_node].push(NavEdge {
+        to: goal_node,
+        entry_a: snapped_target,
+        entry_b: snapped_target,
+        cost: nav_distance(node_center[target_poly_node], snapped_target)
+            * nav_cost_factor(polys[target_poly_index].travel_cost),
+    })
+
+    let count: u64 = node_pos.len()
+    let g_cost: Vec<f64> = Vec.new()
+    let f_cost: Vec<f64> = Vec.new()
+    let prev: Vec<i64> = Vec.new()
+    let prev_a: Vec<bloodot.core.Vector2> = Vec.new()
+    let prev_b: Vec<bloodot.core.Vector2> = Vec.new()
+    let visited: Vec<bool> = Vec.new()
+    let zero: bloodot.core.Vector2 = nav_vector2(0.0, 0.0)
+    let n: u64 = 0u64
+    while n < count {
+        g_cost.push(std.f64.INFINITY)
+        f_cost.push(std.f64.INFINITY)
+        prev.push(-1i64)
+        prev_a.push(zero)
+        prev_b.push(zero)
+        visited.push(false)
+        n += 1u64
+    }
+    g_cost[start_node] = 0.0
+    f_cost[start_node] = nav_distance(origin, snapped_target)
+    let budget: u64 = if max_polygons == 0u64 {
+        4096u64
+    } else if max_polygons > 4096u64 {
+        4096u64
+    } else {
+        max_polygons
+    }
+    let expanded: u64 = 0u64
+    while true {
+        let current: i64 = -1i64
+        let current_f: f64 = std.f64.INFINITY
+        let scan: u64 = 0u64
+        while scan < count {
+            if !visited[scan] && f_cost[scan] < current_f {
+                current = scan.to_i64()
+                current_f = f_cost[scan]
+            }
+            scan += 1u64
+        }
+        if current < 0i64 {
+            break
+        }
+        let cur: u64 = current.to_u64()
+        if cur == goal_node {
+            visited[cur] = true
+            break
+        }
+        if expanded >= budget {
+            break
+        }
+        visited[cur] = true
+        expanded += 1u64
+        let edges: [NavEdge] = adj[cur]
+        let e: u64 = 0u64
+        while e < edges.len() {
+            let edge: NavEdge = edges[e]
+            if !visited[edge.to] {
+                let candidate: f64 = g_cost[cur] + edge.cost
+                let better: bool = if candidate < g_cost[edge.to] - 0.000000001 {
+                    true
+                } else if std.f64.abs(candidate - g_cost[edge.to]) <= 0.000000001 {
+                    let current_prev: i64 = prev[edge.to]
+                    current_prev < 0i64 || cur.to_i64() < current_prev
+                } else {
+                    false
+                }
+                if better {
+                    g_cost[edge.to] = candidate
+                    f_cost[edge.to] = candidate + nav_distance(
+                        node_pos[edge.to],
+                        snapped_target,
+                    )
+                    prev[edge.to] = cur.to_i64()
+                    prev_a[edge.to] = edge.entry_a
+                    prev_b[edge.to] = edge.entry_b
+                }
+            }
+            e += 1u64
+        }
+    }
+    if !visited[goal_node] && g_cost[goal_node] == std.f64.INFINITY {
+        return outcome
+    }
+    if prev[goal_node] < 0i64 {
+        return outcome
+    }
+    // Reconstruct node sequence from goal back to start.
+    let sequence: Vec<u64> = Vec.new()
+    let cursor: i64 = goal_node.to_i64()
+    let guard: u64 = 0u64
+    while cursor >= 0i64 && guard <= count {
+        let node: u64 = cursor.to_u64()
+        sequence.push(node)
+        if node == start_node {
+            break
+        }
+        cursor = prev[node]
+    }
+    if sequence.len() < 2u64 || sequence[sequence.len() - 1u64] != start_node {
+        return outcome
+    }
+    // Reverse into forward order.
+    let forward: Vec<u64> = Vec.new()
+    let r: u64 = 0u64
+    while r < sequence.len() {
+        forward.push(sequence[sequence.len() - 1u64 - r])
+        r += 1u64
+    }
+    let raw: Vec<bloodot.core.Vector2> = Vec.new()
+    raw.push(snapped_start)
+    let f: u64 = 1u64
+    while f < forward.len() {
+        let node: u64 = forward[f]
+        let pa: bloodot.core.Vector2 = prev_a[node]
+        let pb: bloodot.core.Vector2 = prev_b[node]
+        let point: bloodot.core.Vector2 = if nav_distance(pa, pb) <= 0.0001 {
+            pa
+        } else {
+            nav_vector2((pa.x + pb.x) * 0.5, (pa.y + pb.y) * 0.5)
+        }
+        if nav_distance(raw[raw.len() - 1u64], point) > 0.0001 {
+            raw.push(point)
+        }
+        f += 1u64
+    }
+    if nav_distance(raw[raw.len() - 1u64], snapped_target) > 0.0001 {
+        raw.push(snapped_target)
+    }
+    let final_path: Vec<bloodot.core.Vector2> = if optimize
+        && raw.len() > 2u64
+    {
+        nav_simplify_path(
+            polys,
+            active_polys,
+            links,
+            active_links,
+            raw,
+        )
+    } else {
+        raw
+    }
+    if final_path.len() > NAVIGATION_MAX_PATH_POINTS {
+        fail bloodot.core.Fault.new(
+            "navigation.limit_exceeded",
+            "navigation path point count ${final_path.len()} exceeds limit ${NAVIGATION_MAX_PATH_POINTS}",
+            .Project,
+        )
+    }
+    let path_length: f64 = nav_path_length(final_path)
+    if max_length > 0.0 && path_length > max_length {
+        return outcome
+    }
+    if max_radius > 0.0 {
+        let k: u64 = 0u64
+        while k < final_path.len() {
+            if nav_distance(final_path[k], destination) > max_radius {
+                return outcome
+            }
+            k += 1u64
+        }
+    }
+    let types: Vec<i64> = Vec.new()
+    let owners: Vec<i64> = Vec.new()
+    let p: u64 = 0u64
+    while p < final_path.len() {
+        let point: bloodot.core.Vector2 = final_path[p]
+        let is_link_point: bool = p + 1u64 < final_path.len()
+            && nav_segment_matches_link(
+                point,
+                final_path[p + 1u64],
+                links,
+                active_links,
+            )
+        if is_link_point {
+            types.push(1i64)
+        } else {
+            types.push(0i64)
+        }
+        owners.push(nav_point_owner(polys, active_polys, point))
+        p += 1u64
+    }
+    NavPathOutcome {
+        path: final_path,
+        path_types: types,
+        path_owner_ids: owners,
+        path_length: path_length,
+        reachable: true,
+    }
+}
+
+fn nav_cost_factor(cost: f64) -> f64 {
+    if cost < 0.0 || !cost.is_finite() {
+        1.0
+    } else {
+        cost
+    }
+}
+
+fn nav_enter_cost(cost: f64) -> f64 {
+    if cost < 0.0 || !cost.is_finite() {
+        0.0
+    } else {
+        cost
+    }
+}
+
+fn nav_point_owner(
+    polys: view Vec<NavPoly>,
+    active_polys: view Vec<u64>,
+    point: bloodot.core.Vector2,
+) -> i64 {
+    let i: u64 = 0u64
+    while i < active_polys.len() {
+        let index: u64 = active_polys[i]
+        if nav_point_in_convex_polygon(point, polys[index].vertices) {
+            return polys[index].owner_id.to_i64()
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+fn nav_path_length(path: [bloodot.core.Vector2]) -> f64 {
+    let total: f64 = 0.0
+    let i: u64 = 1u64
+    while i < path.len() {
+        total += nav_distance(path[i - 1u64], path[i])
+        i += 1u64
+    }
+    total
+}
+
+fn nav_find_poly_snap(
+    polys: view Vec<NavPoly>,
+    active_polys: view Vec<u64>,
+    point: bloodot.core.Vector2,
+    max_distance: f64,
+) -> Option<(u64, bloodot.core.Vector2)> {
+    let i: u64 = 0u64
+    while i < active_polys.len() {
+        let index: u64 = active_polys[i]
+        if nav_point_in_convex_polygon(point, polys[index].vertices) {
+            return .Some((i, point))
+        }
+        i += 1u64
+    }
+    let best_node: i64 = -1i64
+    let best_point: bloodot.core.Vector2 = point
+    let best_distance: f64 = std.f64.INFINITY
+    i = 0u64
+    while i < active_polys.len() {
+        let index: u64 = active_polys[i]
+        let candidate: bloodot.core.Vector2 = nav_polygon_closest_point(
+            point,
+            polys[index].vertices,
+        )
+        let dist: f64 = nav_distance(point, candidate)
+        if dist < best_distance - 0.000000001 {
+            best_node = i.to_i64()
+            best_point = candidate
+            best_distance = dist
+        }
+        i += 1u64
+    }
+    if best_node < 0i64 {
+        return .None
+    }
+    if max_distance > 0.0 && best_distance > max_distance {
+        return .None
+    }
+    .Some((best_node.to_u64(), best_point))
+}
+
+fn nav_find_connection_poly(
+    polys: view Vec<NavPoly>,
+    active_polys: view Vec<u64>,
+    point: bloodot.core.Vector2,
+    radius: f64,
+) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < active_polys.len() {
+        let index: u64 = active_polys[i]
+        if nav_point_in_convex_polygon(point, polys[index].vertices) {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let best: i64 = -1i64
+    let best_dist: f64 = if radius > 0.0 { radius } else { 0.0 }
+    let found_any: bool = false
+    let limit: f64 = if radius > 0.0 { radius } else { std.f64.INFINITY }
+    i = 0u64
+    while i < active_polys.len() {
+        let index: u64 = active_polys[i]
+        let candidate: bloodot.core.Vector2 = nav_polygon_closest_point(
+            point,
+            polys[index].vertices,
+        )
+        let dist: f64 = nav_distance(point, candidate)
+        if dist <= limit && (!found_any || dist < best_dist - 0.000000001) {
+            best = i.to_i64()
+            found_any = true
+        }
+        i += 1u64
+    }
+    if best < 0i64 {
+        return .None
+    }
+    .Some(best.to_u64())
+}
+
+fn nav_point_in_any_poly(
+    polys: view Vec<NavPoly>,
+    active_polys: view Vec<u64>,
+    point: bloodot.core.Vector2,
+) -> bool {
+    let i: u64 = 0u64
+    while i < active_polys.len() {
+        let index: u64 = active_polys[i]
+        if nav_point_in_convex_polygon(point, polys[index].vertices) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns whether the segment `a`-`b` stays inside the union of active convex polygons.
+pub fn nav_segment_walkable(
+    polys: view Vec<NavPoly>,
+    active_polys: view Vec<u64>,
+    a: bloodot.core.Vector2,
+    b: bloodot.core.Vector2,
+) -> bool {
+    if nav_distance(a, b) <= 0.000001 {
+        return nav_point_in_any_poly(polys, active_polys, a)
+    }
+    let ts: Vec<f64> = Vec.new()
+    ts.push(0.0)
+    ts.push(1.0)
+    let dx: f64 = b.x - a.x
+    let dy: f64 = b.y - a.y
+    let i: u64 = 0u64
+    while i < active_polys.len() {
+        let index: u64 = active_polys[i]
+        let verts: [bloodot.core.Vector2] = polys[index].vertices
+        let e: u64 = 0u64
+        while e < verts.len() {
+            let p: bloodot.core.Vector2 = verts[e]
+            let q: bloodot.core.Vector2 = verts[(e + 1u64) % verts.len()]
+            let ex: f64 = q.x - p.x
+            let ey: f64 = q.y - p.y
+            let denom: f64 = dx * ey - dy * ex
+            if std.f64.abs(denom) > 0.0000000001 {
+                let t: f64 = ((p.x - a.x) * ey - (p.y - a.y) * ex) / denom
+                let u: f64 = ((p.x - a.x) * dy - (p.y - a.y) * dx) / denom
+                if t > 0.000001 && t < 0.999999 && u >= -0.000001 && u <= 1.000001 {
+                    ts.push(t)
+                }
+            } else {
+                let len2: f64 = dx * dx + dy * dy
+                if len2 > 0.0 {
+                    let tp: f64 = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2
+                    let tq: f64 = ((q.x - a.x) * dx + (q.y - a.y) * dy) / len2
+                    let lo: f64 = if tp < tq { tp } else { tq }
+                    let hi: f64 = if tp < tq { tq } else { tp }
+                    if hi >= -0.000001 && lo <= 1.000001 {
+                        let clamped: f64 = if lo < 0.0 { 0.0 } else if lo > 1.0 { 1.0 } else { lo }
+                        if clamped > 0.000001 && clamped < 0.999999 {
+                            ts.push(clamped)
+                        }
+                    }
+                }
+            }
+            e += 1u64
+        }
+        i += 1u64
+    }
+    ts.sort_by(|x: f64, y: f64| x.cmp(y))
+    let unique: Vec<f64> = Vec.new()
+    let u: u64 = 0u64
+    while u < ts.len() {
+        if unique.len() == 0u64 || ts[u] - unique[unique.len() - 1u64] > 0.000001 {
+            unique.push(ts[u])
+        }
+        u += 1u64
+    }
+    let s: u64 = 1u64
+    while s < unique.len() {
+        let t0: f64 = unique[s - 1u64]
+        let t1: f64 = unique[s]
+        if t1 - t0 > 0.000001 {
+            let mid_t: f64 = (t0 + t1) * 0.5
+            let mid: bloodot.core.Vector2 = nav_vector2(
+                a.x + dx * mid_t,
+                a.y + dy * mid_t,
+            )
+            if !nav_point_in_any_poly(polys, active_polys, mid) {
+                return false
+            }
+        }
+        s += 1u64
+    }
+    true
+}
+
+fn nav_segment_matches_link(
+    a: bloodot.core.Vector2,
+    b: bloodot.core.Vector2,
+    links: view Vec<NavLink>,
+    active_links: view Vec<u64>,
+) -> bool {
+    let i: u64 = 0u64
+    while i < active_links.len() {
+        let link_index: u64 = active_links[i]
+        let link_start: bloodot.core.Vector2 = links[link_index].start
+        let link_end: bloodot.core.Vector2 = links[link_index].end
+        let link_bidirectional: bool = links[link_index].bidirectional
+        if nav_distance(a, link_start) <= 0.0001 && nav_distance(b, link_end) <= 0.0001 {
+            return true
+        }
+        if link_bidirectional
+            && nav_distance(a, link_end) <= 0.0001
+            && nav_distance(b, link_start) <= 0.0001
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn nav_simplify_path(
+    polys: view Vec<NavPoly>,
+    active_polys: view Vec<u64>,
+    links: view Vec<NavLink>,
+    active_links: view Vec<u64>,
+    raw: [bloodot.core.Vector2],
+) -> Vec<bloodot.core.Vector2> {
+    let kept: Vec<bloodot.core.Vector2> = Vec.new()
+    kept.push(raw[0u64])
+    let i: u64 = 1u64
+    while i + 1u64 < raw.len() {
+        let anchor: bloodot.core.Vector2 = kept[kept.len() - 1u64]
+        let next: bloodot.core.Vector2 = raw[i + 1u64]
+        let walkable: bool = nav_segment_walkable(polys, active_polys, anchor, next)
+            || nav_segment_matches_link(anchor, next, links, active_links)
+        if !walkable {
+            kept.push(raw[i])
+        }
+        i += 1u64
+    }
+    kept.push(raw[raw.len() - 1u64])
+    // Drop consecutive duplicates introduced by simplification.
+    let clean: Vec<bloodot.core.Vector2> = Vec.new()
+    let k: u64 = 0u64
+    while k < kept.len() {
+        if clean.len() == 0u64 || nav_distance(clean[clean.len() - 1u64], kept[k]) > 0.0001 {
+            clean.push(kept[k])
+        }
+        k += 1u64
+    }
+    clean
+}
+
+/// Deterministic velocity avoidance for one agent against sorted neighbor positions.
+pub fn navigation_compute_avoidance_velocity(
+    position: bloodot.core.Vector2,
+    desired: bloodot.core.Vector2,
+    radius: f64,
+    max_speed: f64,
+    time_horizon: f64,
+    neighbors: view Vec<bloodot.core.Vector2>,
+) -> bloodot.core.Vector2 {
+    let velocity: bloodot.core.Vector2 = desired
+    let horizon: f64 = if time_horizon > 0.0 { time_horizon } else { 1.0 }
+    let i: u64 = 0u64
+    while i < neighbors.len() {
+        let other: bloodot.core.Vector2 = neighbors[i]
+        let dx: f64 = position.x - other.x
+        let dy: f64 = position.y - other.y
+        let dist: f64 = std.f64.sqrt(dx * dx + dy * dy)
+        let min_dist: f64 = if radius > 0.0 { radius * 2.0 } else { 1.0 }
+        if dist < min_dist && dist <= min_dist * horizon {
+            let nx: f64 = if dist > 0.000001 { dx / dist } else { 1.0 }
+            let ny: f64 = if dist > 0.000001 { dy / dist } else { 0.0 }
+            let push: f64 = min_dist - dist
+            velocity.x = velocity.x + nx * push
+            velocity.y = velocity.y + ny * push
+        }
+        i += 1u64
+    }
+    let speed: f64 = std.f64.sqrt(velocity.x * velocity.x + velocity.y * velocity.y)
+    if max_speed > 0.0 && speed > max_speed {
+        let scale: f64 = max_speed / speed
+        velocity = nav_vector2(velocity.x * scale, velocity.y * scale)
+    }
+    nav_vector2(velocity.x, velocity.y)
+}
+
+/// Deterministic obstacle avoidance push applied after neighbor avoidance.
+pub fn navigation_avoid_obstacles(
+    position: bloodot.core.Vector2,
+    desired: bloodot.core.Vector2,
+    radius: f64,
+    max_speed: f64,
+    obstacles: [NavObstacleData],
+    layers: i64,
+) -> bloodot.core.Vector2 {
+    let velocity: bloodot.core.Vector2 = desired
+    let agent_radius: f64 = if radius > 0.0 { radius } else { 1.0 }
+    let i: u64 = 0u64
+    while i < obstacles.len() {
+        let obstacle: NavObstacleData = obstacles[i].clone()
+        if (obstacle.layers & layers) != 0i64 {
+            if obstacle.radius > 0.0 {
+                nav_push_away_from_circle(
+                    position,
+                    obstacle.position,
+                    obstacle.radius,
+                    agent_radius,
+                    mut velocity,
+                )
+            } else if obstacle.vertices.len() > 0u64 {
+                let verts: Vec<bloodot.core.Vector2> = obstacle.vertices.clone()
+                nav_push_away_from_polygon(
+                    position,
+                    verts.view_of(),
+                    agent_radius,
+                    mut velocity,
+                )
+            }
+        }
+        i += 1u64
+    }
+    let speed: f64 = std.f64.sqrt(velocity.x * velocity.x + velocity.y * velocity.y)
+    if max_speed > 0.0 && speed > max_speed {
+        let scale: f64 = max_speed / speed
+        velocity = nav_vector2(velocity.x * scale, velocity.y * scale)
+    }
+    nav_vector2(velocity.x, velocity.y)
+}
+
+priv fn nav_push_away_from_circle(
+    position: bloodot.core.Vector2,
+    center: bloodot.core.Vector2,
+    obstacle_radius: f64,
+    agent_radius: f64,
+    mut velocity: bloodot.core.Vector2,
+) {
+    let dx: f64 = position.x - center.x
+    let dy: f64 = position.y - center.y
+    let dist: f64 = std.f64.sqrt(dx * dx + dy * dy)
+    let min_dist: f64 = obstacle_radius + agent_radius
+    if dist < min_dist {
+        let nx: f64 = if dist > 0.000001 { dx / dist } else { 1.0 }
+        let ny: f64 = if dist > 0.000001 { dy / dist } else { 0.0 }
+        let push: f64 = min_dist - dist
+        velocity.x = velocity.x + nx * push
+        velocity.y = velocity.y + ny * push
+    }
+}
+
+priv fn nav_push_away_from_polygon(
+    position: bloodot.core.Vector2,
+    vertices: [bloodot.core.Vector2],
+    agent_radius: f64,
+    mut velocity: bloodot.core.Vector2,
+) {
+    if vertices.len() < 2u64 {
+        return
+    }
+    if vertices.len() >= 3u64 && nav_point_in_convex_polygon(position, vertices) {
+        let center: bloodot.core.Vector2 = nav_polygon_centroid(vertices)
+        let dx: f64 = position.x - center.x
+        let dy: f64 = position.y - center.y
+        let dist: f64 = std.f64.sqrt(dx * dx + dy * dy)
+        let nx: f64 = if dist > 0.000001 { dx / dist } else { 1.0 }
+        let ny: f64 = if dist > 0.000001 { dy / dist } else { 0.0 }
+        velocity.x = velocity.x + nx * agent_radius
+        velocity.y = velocity.y + ny * agent_radius
+        return
+    }
+    let best: bloodot.core.Vector2 = vertices[0u64]
+    let best_dist: f64 = std.f64.INFINITY
+    let i: u64 = 0u64
+    while i + 1u64 < vertices.len() {
+        let candidate: bloodot.core.Vector2 = nav_closest_point_on_segment(
+            position,
+            vertices[i],
+            vertices[i + 1u64],
+        )
+        let dist: f64 = nav_distance(position, candidate)
+        if dist < best_dist {
+            best = candidate
+            best_dist = dist
+        }
+        i += 1u64
+    }
+    if best_dist < agent_radius {
+        let dx: f64 = position.x - best.x
+        let dy: f64 = position.y - best.y
+        let dist: f64 = std.f64.sqrt(dx * dx + dy * dy)
+        let nx: f64 = if dist > 0.000001 { dx / dist } else { 1.0 }
+        let ny: f64 = if dist > 0.000001 { dy / dist } else { 0.0 }
+        let push: f64 = agent_radius - best_dist
+        velocity.x = velocity.x + nx * push
+        velocity.y = velocity.y + ny * push
+    }
+}

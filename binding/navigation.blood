@@ -1,0 +1,3585 @@
+namespace bloodot.binding
+
+/// One signal event produced by deterministic navigation ticking.
+pub struct NavigationSignal {
+    pub node_id: u64,
+    pub signal: str,
+    pub args: Vec<bloodot.core.Variant>,
+}
+
+/// Navigation geometry collected from in-tree nodes for one map.
+pub struct NavigationMapGraph {
+    pub polys: Vec<bloodot.scene.NavPoly>,
+    pub links: Vec<bloodot.scene.NavLink>,
+    pub obstacles: Vec<bloodot.scene.NavObstacleData>,
+}
+
+/// Sorted avoidance neighbor record.
+@derive(Copy)
+struct NavNeighbor {
+    distance: f64,
+    node_id: u64,
+    position: bloodot.core.Vector2,
+}
+
+fn nav_variant_bool(value: bool) -> bloodot.core.Variant {
+    bloodot.core.Variant.from_bool(value)
+}
+
+fn nav_variant_int(value: i64) -> bloodot.core.Variant {
+    bloodot.core.Variant.from_int(value)
+}
+
+fn nav_variant_float(value: f64) -> bloodot.core.Variant {
+    bloodot.core.Variant.from_float(value.to_f32().to_f64())
+}
+
+fn nav_variant_vector2(value: bloodot.core.Vector2) -> bloodot.core.Variant {
+    bloodot.core.Variant.Vector2 { value: bloodot.scene.nav_vector2(value.x, value.y) }
+}
+
+fn nav_variant_object(id: Option<u64>, store: view bloodot.core.ValueStore) -> bloodot.core.Variant {
+    match id {
+        .Some(handle) => {
+            if store.object_is_valid(handle) {
+                bloodot.core.Variant.from_object(handle)
+            } else {
+                bloodot.core.Variant.nil()
+            }
+        },
+        .None => bloodot.core.Variant.nil(),
+    }
+}
+
+fn nav_value_finite(value: bloodot.core.Variant, property: str) -> f64 fails { bloodot.core.Fault } {
+    let number: f64 = match value {
+        .Int { value: int_value } => int_value.to_f64(),
+        .Float { value: float_value } => float_value,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "property '$property' requires a number",
+            .Cli,
+        ),
+    }
+    if !number.is_finite() {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "property '$property' must be finite",
+            .Cli,
+        )
+    }
+    number
+}
+
+fn nav_require_no_args(args: Vec<bloodot.core.Variant>, what: str) fails { bloodot.core.Fault } {
+    bloodot.binding.ensure_no_args(args, what)?
+}
+
+fn nav_require_arg_count(
+    args: Vec<bloodot.core.Variant>,
+    count: u64,
+    what: str,
+) fails { bloodot.core.Fault } {
+    if args.len() != count {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} requires ${count} argument(s)",
+            .Cli,
+        )
+    }
+}
+
+fn nav_require_args_range(
+    args: Vec<bloodot.core.Variant>,
+    min: u64,
+    max: u64,
+    what: str,
+) fails { bloodot.core.Fault } {
+    if args.len() < min || args.len() > max {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} requires between ${min} and ${max} arguments",
+            .Cli,
+        )
+    }
+}
+
+/// Reads the persistent runtime record for one agent, creating a default if absent.
+fn nav_agent_runtime_index(mut state: NativeState, node: view bloodot.scene.Node) -> u64 {
+    let i: u64 = 0u64
+    while i < state.nav.agents.len() {
+        if state.nav.agents[i].node_id == node.id {
+            return i
+        }
+        i += 1u64
+    }
+    let empty_path: Vec<bloodot.core.Vector2> = Vec.new()
+    let empty_types: Vec<i64> = Vec.new()
+    let empty_owners: Vec<i64> = Vec.new()
+    state.nav.agents.push(bloodot.scene.NavAgentRuntime {
+        node_id: node.id,
+        map_rid: node.agent_navigation_map,
+        path: empty_path,
+        path_types: empty_types,
+        path_owner_ids: empty_owners,
+        path_length: 0.0,
+        path_index: 0u64,
+        target: node.agent_target_position,
+        reachable: false,
+        target_reached_emitted: false,
+        finished_emitted: false,
+        link_reached_emitted: false,
+        waypoint_index_emitted: 0u64,
+        computed_velocity: node.agent_velocity,
+        result_owner_id: 0u64,
+        initialized: false,
+    })
+    state.nav.agents.len() - 1u64
+}
+
+fn nav_agent_runtime_opt(state: view NativeState, node_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.nav.agents.len() {
+        if state.nav.agents[i].node_id == node_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn nav_agent_current_velocity(state: view NativeState, node: view bloodot.scene.Node) -> bloodot.core.Vector2 {
+    match nav_agent_runtime_opt(state, node.id) {
+        .Some(index) => state.nav.agents[index].computed_velocity,
+        .None => node.agent_velocity,
+    }
+}
+
+/// Global position of a NavigationAgent2D (its parent Node2D global position, or origin).
+fn nav_agent_position(state: view NativeState, node: view bloodot.scene.Node) -> bloodot.core.Vector2 {
+    let parent_opt: Option<u64> = if state.loaded {
+        state.tree.parent_id_by_id(node.id)
+    } else {
+        .None
+    }
+    let .Some(parent_id) = parent_opt else {
+        return bloodot.scene.nav_vector2(0.0, 0.0)
+    }
+    let .Some(parent) = find_node_anywhere(state, parent_id) else {
+        return bloodot.scene.nav_vector2(0.0, 0.0)
+    }
+    if !bloodot.core.surface_class_inherits(parent.class, "Node2D") {
+        return bloodot.scene.nav_vector2(0.0, 0.0)
+    }
+    let xf: bloodot.scene.Transform2DMat = bloodot.binding.node2d_global_transform_for(
+        state,
+        parent,
+    )
+    let (x, y) = bloodot.scene.transform2d_xform(xf, 0.0f32, 0.0f32)
+    bloodot.scene.nav_vector2(x.to_f64(), y.to_f64())
+}
+
+fn nav_node_global_transform(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> bloodot.scene.Transform2DMat {
+    bloodot.binding.node2d_global_transform_for(state, node)
+}
+
+fn nav_transform_point(
+    xf: bloodot.scene.Transform2DMat,
+    point: bloodot.core.Vector2,
+) -> bloodot.core.Vector2 {
+    let (x, y) = bloodot.scene.transform2d_xform(
+        xf,
+        point.x.to_f32(),
+        point.y.to_f32(),
+    )
+    bloodot.scene.nav_vector2(x.to_f64(), y.to_f64())
+}
+
+fn nav_inverse_transform_point(
+    xf: bloodot.scene.Transform2DMat,
+    point: bloodot.core.Vector2,
+) -> bloodot.core.Vector2 {
+    let inv: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_inverse(xf)
+    nav_transform_point(inv, point)
+}
+
+fn nav_collect_scene_nodes(state: view NativeState) -> Vec<bloodot.scene.Node> {
+    let out: Vec<bloodot.scene.Node> = Vec.new()
+    if !state.loaded {
+        return out
+    }
+    for id in state.tree.node_ids_preorder() {
+        match state.tree.find_node_by_id(id) {
+            .Some(node) => out.push(node),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn nav_map_index(state: view NativeState, rid: i64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.nav.maps.len() {
+        if state.nav.maps[i].rid == rid {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn nav_require_map_index(state: view NativeState, rid: i64) -> u64 fails { bloodot.core.Fault } {
+    match nav_map_index(state, rid) {
+        .Some(index) => index,
+        .None => fail bloodot.core.Fault.new(
+            "navigation.map_invalid",
+            "navigation map RID ${rid} is not valid",
+            .Project,
+        ),
+    }
+}
+
+fn nav_map_iteration_bump(mut state: NativeState, rid: i64) {
+    match nav_map_index(state, rid) {
+        .Some(index) => {
+            state.nav.maps[index].iteration_id += 1u64
+        },
+        .None => (),
+    }
+}
+
+/// Collects active regions, links, and obstacles for one map from the live scene tree.
+fn nav_collect_graph(
+    mut state: NativeState,
+    map_rid: i64,
+    layers: i64,
+    included: [i64],
+    excluded: [i64],
+) -> NavigationMapGraph fails { bloodot.core.Fault } {
+    let polys: Vec<bloodot.scene.NavPoly> = Vec.new()
+    let links: Vec<bloodot.scene.NavLink> = Vec.new()
+    let obstacles: Vec<bloodot.scene.NavObstacleData> = Vec.new()
+    let map_index: u64 = nav_require_map_index(state, map_rid)?
+    let map_active: bool = state.nav.maps[map_index].active
+    if !map_active {
+        return NavigationMapGraph { polys, links, obstacles }
+    }
+    let nodes: Vec<bloodot.scene.Node> = nav_collect_scene_nodes(state)
+    for node in nodes {
+        if bloodot.core.surface_class_inherits(node.class, "NavigationRegion2D") {
+            if node.region_navigation_map != map_rid || !node.region_enabled {
+                continue
+            }
+            let region_key: i64 = node.id.to_i64()
+            let include_ok: bool = included.len() == 0u64
+                || nav_i64_contains(included, region_key)
+            if !include_ok || nav_i64_contains(excluded, region_key) {
+                continue
+            }
+            let .Some(polygon_handle) = node.navigation_polygon else {
+                continue
+            }
+            if !state.store.object_is_valid(polygon_handle) {
+                fail bloodot.core.Fault.new(
+                    "navigation.resource_invalid",
+                    "NavigationRegion2D '${node.name}' references an invalid NavigationPolygon",
+                    .Project,
+                )
+            }
+            let class_opt: Option<str> = state.store.object_class_name(polygon_handle)
+            match class_opt {
+                .Some(found) if found == "NavigationPolygon" => (),
+                _ => fail bloodot.core.Fault.new(
+                    "navigation.resource_invalid",
+                    "NavigationRegion2D '${node.name}' navigation_polygon must be a NavigationPolygon",
+                    .Project,
+                ),
+            }
+            bloodot.scene.navigation_polygon_validate(state.store, polygon_handle)?
+            let verts_variant: bloodot.core.Variant = match state.store.object_get_property(
+                polygon_handle,
+                "vertices",
+            ) {
+                .Some(value) => value,
+                .None => bloodot.core.Variant.nil(),
+            }
+            let vertices: Vec<bloodot.core.Vector2> = match bloodot.scene.navigation_extract_vertices(
+                state.store,
+                verts_variant,
+            ) {
+                .Some(items) => items,
+                .None => fail bloodot.core.Fault.new(
+                    "navigation.invalid_polygon",
+                    "NavigationPolygon.vertices must be a PackedVector2Array",
+                    .Project,
+                ),
+            }
+            let polygons_variant: bloodot.core.Variant = match state.store.object_get_property(
+                polygon_handle,
+                "polygons",
+            ) {
+                .Some(value) => value,
+                .None => bloodot.core.Variant.nil(),
+            }
+            let polygons: Vec<Vec<u64>> = match bloodot.scene.navigation_extract_polygons(
+                state.store,
+                polygons_variant,
+            ) {
+                .Some(items) => items,
+                .None => fail bloodot.core.Fault.new(
+                    "navigation.invalid_polygon",
+                    "NavigationPolygon.polygons must be an Array of PackedInt32Array",
+                    .Project,
+                ),
+            }
+            let xf: bloodot.scene.Transform2DMat = nav_node_global_transform(state, node)
+            let world_vertices: Vec<bloodot.core.Vector2> = Vec.new()
+            for vertex in vertices {
+                world_vertices.push(nav_transform_point(xf, vertex))
+            }
+            for polygon in polygons {
+                if polys.len() >= bloodot.scene.NAVIGATION_MAX_GRAPH_POLYGONS {
+                    fail bloodot.core.Fault.new(
+                        "navigation.limit_exceeded",
+                        "navigation map polygon count exceeds limit ${bloodot.scene.NAVIGATION_MAX_GRAPH_POLYGONS}",
+                        .Project,
+                    )
+                }
+                let out: Vec<bloodot.core.Vector2> = Vec.new()
+                for index in polygon {
+                    out.push(world_vertices[index])
+                }
+                polys.push(bloodot.scene.NavPoly {
+                    owner_id: node.id,
+                    region_id: node.id,
+                    vertices: out,
+                    layers: node.region_navigation_layers,
+                    enter_cost: node.region_enter_cost,
+                    travel_cost: node.region_travel_cost,
+                    use_edge_connections: node.region_use_edge_connections,
+                })
+            }
+        } else if bloodot.core.surface_class_inherits(node.class, "NavigationLink2D") {
+            if node.link_navigation_map != map_rid || !node.link_enabled {
+                continue
+            }
+            if (node.link_navigation_layers & layers) == 0i64 && layers != 0i64 {
+                // Keep links for all layers; finder filters by query layers.
+            }
+            let xf: bloodot.scene.Transform2DMat = nav_node_global_transform(state, node)
+            links.push(bloodot.scene.NavLink {
+                owner_id: node.id,
+                start: nav_transform_point(xf, node.link_start_position),
+                end: nav_transform_point(xf, node.link_end_position),
+                bidirectional: node.link_bidirectional,
+                layers: node.link_navigation_layers,
+                enter_cost: node.link_enter_cost,
+                travel_cost: node.link_travel_cost,
+            })
+        } else if bloodot.core.surface_class_inherits(node.class, "NavigationObstacle2D") {
+            if node.obstacle_navigation_map != map_rid {
+                continue
+            }
+            if node.obstacle_affect_navigation_mesh || node.obstacle_carve_navigation_mesh {
+                fail bloodot.core.Fault.new(
+                    "navigation.unsupported",
+                    "NavigationObstacle2D mesh baking/affect options are not supported",
+                    .Unsupported,
+                )
+            }
+            if !node.obstacle_avoidance_enabled {
+                continue
+            }
+            let xf: bloodot.scene.Transform2DMat = nav_node_global_transform(state, node)
+            let mut_vertices: Vec<bloodot.core.Vector2> = Vec.new()
+            match node.obstacle_vertices {
+                .Some(handle) => {
+                    for vertex in state.store.packed_vector2_items(handle) {
+                        mut_vertices.push(nav_transform_point(xf, vertex))
+                    }
+                },
+                .None => (),
+            }
+            if mut_vertices.len() > bloodot.scene.NAVIGATION_MAX_OBSTACLE_VERTICES {
+                fail bloodot.core.Fault.new(
+                    "navigation.limit_exceeded",
+                    "navigation obstacle vertex count ${mut_vertices.len()} exceeds limit ${bloodot.scene.NAVIGATION_MAX_OBSTACLE_VERTICES}",
+                    .Project,
+                )
+            }
+            obstacles.push(bloodot.scene.NavObstacleData {
+                owner_id: node.id,
+                position: nav_transform_point(xf, bloodot.scene.nav_vector2(0.0, 0.0)),
+                radius: node.obstacle_radius,
+                vertices: mut_vertices,
+                layers: node.obstacle_avoidance_layers,
+                velocity: node.obstacle_velocity,
+            })
+        }
+    }
+    NavigationMapGraph { polys, links, obstacles }
+}
+
+fn nav_i64_contains(values: [i64], needle: i64) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn nav_int_array_items(store: view bloodot.core.ValueStore, value: bloodot.core.Variant) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    match value {
+        .Array { id } => {
+            for item in store.array_items(id) {
+                match item {
+                    .Int { value: number } => out.push(number),
+                    _ => (),
+                }
+            }
+        },
+        .PackedInt32Array { id } => {
+            for item in store.packed_int32_items(id) {
+                out.push(item.to_i64())
+            }
+        },
+        .PackedInt64Array { id } => {
+            for item in store.packed_int64_items(id) {
+                out.push(item)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn nav_int_array_variant(mut store: bloodot.core.ValueStore, values: Vec<i64>) -> bloodot.core.Variant {
+    let items: Vec<bloodot.core.Variant> = Vec.new()
+    for value in values {
+        items.push(bloodot.core.Variant.from_int(value))
+    }
+    store.array_new(move items)
+}
+
+fn nav_packed_int32_variant(mut store: bloodot.core.ValueStore, values: Vec<i64>) -> bloodot.core.Variant {
+    let packed: Vec<i32> = Vec.new()
+    for value in values {
+        packed.push(value.to_i32())
+    }
+    store.packed_int32_new(move packed)
+}
+
+fn nav_packed_int64_variant(mut store: bloodot.core.ValueStore, values: Vec<i64>) -> bloodot.core.Variant {
+    store.packed_int64_new(values.clone())
+}
+
+fn nav_packed_vector2_variant(
+    mut store: bloodot.core.ValueStore,
+    values: Vec<bloodot.core.Vector2>,
+) -> bloodot.core.Variant {
+    store.packed_vector2_new(values.clone())
+}
+
+/// Deterministic path query against one map built from the live scene tree.
+pub fn navigation_query_map(
+    mut state: NativeState,
+    map_rid: i64,
+    origin: bloodot.core.Vector2,
+    destination: bloodot.core.Vector2,
+    layers: i64,
+    optimize: bool,
+    max_polygons: u64,
+    max_length: f64,
+    max_snap_distance: f64,
+    max_radius: f64,
+    metadata_flags: i64,
+    included: Vec<i64>,
+    excluded: Vec<i64>,
+) -> bloodot.scene.NavPathOutcome fails { bloodot.core.Fault } {
+    let map_index: u64 = nav_require_map_index(state, map_rid)?
+    let link_radius: f64 = state.nav.maps[map_index].link_connection_radius
+    let active: bool = state.nav.maps[map_index].active
+    if !active {
+        return bloodot.scene.NavPathOutcome {
+            path: Vec.new(),
+            path_types: Vec.new(),
+            path_owner_ids: Vec.new(),
+            path_length: 0.0,
+            reachable: false,
+        }
+    }
+    let graph: NavigationMapGraph = nav_collect_graph(
+        mut state,
+        map_rid,
+        layers,
+        included,
+        excluded,
+    )?
+    let outcome: bloodot.scene.NavPathOutcome = bloodot.scene.navigation_find_path(
+        graph.polys,
+        graph.links,
+        origin,
+        destination,
+        layers,
+        optimize,
+        max_polygons,
+        max_length,
+        max_snap_distance,
+        max_radius,
+        link_radius,
+    )?
+    let out: bloodot.scene.NavPathOutcome = bloodot.scene.NavPathOutcome {
+        path: outcome.path,
+        path_types: if (metadata_flags & 1i64) != 0i64 {
+            outcome.path_types
+        } else {
+            Vec.new()
+        },
+        path_owner_ids: if (metadata_flags & 4i64) != 0i64 {
+            outcome.path_owner_ids
+        } else {
+            Vec.new()
+        },
+        path_length: outcome.path_length,
+        reachable: outcome.reachable,
+    }
+    out
+}
+
+
+fn nav_write_result_object(
+    mut state: NativeState,
+    result_id: u64,
+    outcome: bloodot.scene.NavPathOutcome,
+) {
+    let path_variant: bloodot.core.Variant = nav_packed_vector2_variant(
+        mut state.store,
+        outcome.path,
+    )
+    let types_variant: bloodot.core.Variant = nav_packed_int32_variant(
+        mut state.store,
+        outcome.path_types,
+    )
+    let owners_variant: bloodot.core.Variant = nav_packed_int64_variant(
+        mut state.store,
+        outcome.path_owner_ids,
+    )
+    let rids: Vec<bloodot.core.Variant> = Vec.new()
+    let rids_variant: bloodot.core.Variant = state.store.array_new(move rids)
+    let _ = state.store.object_set_property(result_id, "path", path_variant)
+    let _ = state.store.object_set_property(result_id, "path_types", types_variant)
+    let _ = state.store.object_set_property(result_id, "path_rids", rids_variant)
+    let _ = state.store.object_set_property(
+        result_id,
+        "path_owner_ids",
+        owners_variant,
+    )
+    let _ = state.store.object_set_property(
+        result_id,
+        "path_length",
+        bloodot.core.Variant.from_float(outcome.path_length),
+    )
+}
+
+fn nav_default_query_property(property: str) -> bloodot.core.Variant {
+    if property == "start_position" || property == "target_position" {
+        return nav_variant_vector2(bloodot.scene.nav_vector2(0.0, 0.0))
+    }
+    if property == "simplify_path" {
+        return nav_variant_bool(false)
+    }
+    if property == "navigation_layers" || property == "pathfinding_algorithm"
+        || property == "path_postprocessing" || property == "metadata_flags"
+        || property == "path_search_max_polygons"
+    {
+        if property == "path_postprocessing" {
+            return nav_variant_int(0i64)
+        }
+        if property == "metadata_flags" {
+            return nav_variant_int(7i64)
+        }
+        if property == "path_search_max_polygons" {
+            return nav_variant_int(4096i64)
+        }
+        return nav_variant_int(1i64)
+    }
+    if property == "map" || property == "path_length" {
+        return nav_variant_int(0i64)
+    }
+    if property == "simplify_epsilon" || property == "path_return_max_length"
+        || property == "path_return_max_radius" || property == "path_search_max_distance"
+    {
+        return nav_variant_float(0.0)
+    }
+    if property == "path" || property == "path_types" || property == "path_owner_ids"
+        || property == "excluded_regions" || property == "included_regions"
+    {
+        return bloodot.core.Variant.nil()
+    }
+    bloodot.core.Variant.nil()
+}
+
+fn nav_query_property_kind(class_name: str, property: str) -> Option<str> {
+    if class_name == "NavigationPathQueryParameters2D" {
+        if property == "map" {
+            return .Some("int")
+        }
+        if property == "start_position" || property == "target_position" {
+            return .Some("vector2")
+        }
+        if property == "navigation_layers" || property == "pathfinding_algorithm"
+            || property == "path_postprocessing" || property == "metadata_flags"
+            || property == "path_search_max_polygons"
+        {
+            return .Some("int")
+        }
+        if property == "simplify_path" {
+            return .Some("bool")
+        }
+        if property == "simplify_epsilon" || property == "path_return_max_length"
+            || property == "path_return_max_radius" || property == "path_search_max_distance"
+        {
+            return .Some("float")
+        }
+        if property == "excluded_regions" || property == "included_regions" {
+            return .Some("array")
+        }
+        return .None
+    }
+    if class_name == "NavigationPathQueryResult2D" {
+        if property == "path" {
+            return .Some("packed_vector2")
+        }
+        if property == "path_types" {
+            return .Some("packed_int32")
+        }
+        if property == "path_owner_ids" {
+            return .Some("packed_int64")
+        }
+        if property == "path_rids" {
+            return .Some("array")
+        }
+        if property == "path_length" {
+            return .Some("float")
+        }
+        return .None
+    }
+    .None
+}
+
+fn nav_convert_query_value(
+    mut store: bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    kind: str,
+    what: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if kind == "bool" {
+        match value {
+            .Bool { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires a boolean value",
+                .Cli,
+            ),
+        }
+    }
+    if kind == "int" {
+        match value {
+            .Int { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires an integer value",
+                .Cli,
+            ),
+        }
+    }
+    if kind == "float" {
+        match value {
+            .Int { value: number } => return bloodot.core.Variant.from_float(number.to_f64()),
+            .Float { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires a numeric value",
+                .Cli,
+            ),
+        }
+    }
+    if kind == "vector2" {
+        match value {
+            .Vector2 { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires a Vector2 value",
+                .Cli,
+            ),
+        }
+    }
+    if kind == "packed_vector2" {
+        match value {
+            .PackedVector2Array { .. } => return value.clone(),
+            .Array { .. } => {
+                let items: Option<Vec<bloodot.core.Vector2>> = bloodot.scene.navigation_extract_vertices(
+                    store,
+                    value,
+                )
+                match items {
+                    .Some(found) => return store.packed_vector2_new(move found),
+                    .None => fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "${what} requires a PackedVector2Array value",
+                        .Cli,
+                    ),
+                }
+            },
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires a PackedVector2Array value",
+                .Cli,
+            ),
+        }
+    }
+    if kind == "packed_int32" {
+        match value {
+            .PackedInt32Array { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires a PackedInt32Array value",
+                .Cli,
+            ),
+        }
+    }
+    if kind == "packed_int64" {
+        match value {
+            .PackedInt64Array { .. } => return value.clone(),
+            .PackedInt32Array { id } => {
+                let items: Vec<i64> = Vec.new()
+                for item in store.packed_int32_items(id) {
+                    items.push(item.to_i64())
+                }
+                return store.packed_int64_new(move items)
+            },
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires a PackedInt64Array value",
+                .Cli,
+            ),
+        }
+    }
+    if kind == "array" {
+        match value {
+            .Array { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} requires an Array value",
+                .Cli,
+            ),
+        }
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.property_unsupported",
+        "${what} is not supported",
+        .Unsupported,
+    )
+}
+
+fn nav_query_get_property(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let .Some(kind) = nav_query_property_kind(class_name, property) else {
+        fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "property '${property}' is not supported on '${class_name}'",
+            .Unsupported,
+        )
+    }
+    match state.store.object_get_property(id, property) {
+        .Some(value) => {
+            if kind == "packed_vector2" || kind == "packed_int32" || kind == "packed_int64"
+                || kind == "array"
+            {
+                match value {
+                    .PackedVector2Array { id: packed } => {
+                        return state.store.packed_vector2_duplicate(packed)
+                    },
+                    .PackedInt32Array { id: packed } => {
+                        return state.store.packed_int32_duplicate(packed)
+                    },
+                    .PackedInt64Array { id: packed } => {
+                        return state.store.packed_int64_duplicate(packed)
+                    },
+                    .Array { id: array } => return state.store.array_duplicate(array),
+                    _ => return value,
+                }
+            }
+            value
+        },
+        .None => nav_default_query_property(property),
+    }
+}
+
+fn nav_query_set_property(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+    value: bloodot.core.Variant,
+) fails { bloodot.core.Fault } {
+    let .Some(kind) = nav_query_property_kind(class_name, property) else {
+        fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "property '${property}' is not supported on '${class_name}'",
+            .Unsupported,
+        )
+    }
+    let converted: bloodot.core.Variant = nav_convert_query_value(
+        mut state.store,
+        value,
+        kind,
+        "${class_name}.${property}",
+    )?
+    if property == "pathfinding_algorithm" {
+        match converted {
+            .Int { value: number } => if number != 0i64 {
+                fail bloodot.core.Fault.new(
+                    "navigation.unsupported",
+                    "NavigationPathQueryParameters2D.pathfinding_algorithm ${number} is not supported",
+                    .Unsupported,
+                )
+            },
+            _ => (),
+        }
+    }
+    if property == "path_postprocessing" {
+        match converted {
+            .Int { value: number } => if number == 1i64 {
+                fail bloodot.core.Fault.new(
+                    "navigation.unsupported",
+                    "NavigationPathQueryParameters2D.path_postprocessing 1 (edge centered) is not supported",
+                    .Unsupported,
+                )
+            } else if number != 0i64 && number != 2i64 {
+                fail bloodot.core.Fault.new(
+                    "navigation.unsupported",
+                    "NavigationPathQueryParameters2D.path_postprocessing ${number} is not supported",
+                    .Unsupported,
+                )
+            },
+            _ => (),
+        }
+    }
+    if kind == "float" {
+        let _ = nav_value_finite(converted, property)?
+    }
+    let _ = state.store.object_set_property(id, property, converted)
+}
+
+fn nav_init_query_object(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    class_name: str,
+) {
+    if class_name == "NavigationPathQueryParameters2D" {
+        let _ = store.object_set_property(id, "map", bloodot.core.Variant.from_int(0i64))
+        let zero: bloodot.core.Vector2 = bloodot.scene.nav_vector2(0.0, 0.0)
+        let _ = store.object_set_property(
+            id,
+            "start_position",
+            nav_variant_vector2(zero),
+        )
+        let _ = store.object_set_property(
+            id,
+            "target_position",
+            nav_variant_vector2(zero),
+        )
+        let _ = store.object_set_property(id, "navigation_layers", bloodot.core.Variant.from_int(1i64))
+        let _ = store.object_set_property(id, "pathfinding_algorithm", bloodot.core.Variant.from_int(0i64))
+        let _ = store.object_set_property(id, "path_postprocessing", bloodot.core.Variant.from_int(0i64))
+        let _ = store.object_set_property(id, "metadata_flags", bloodot.core.Variant.from_int(7i64))
+        let _ = store.object_set_property(id, "simplify_path", bloodot.core.Variant.from_bool(false))
+        let _ = store.object_set_property(id, "simplify_epsilon", bloodot.core.Variant.from_float(0.0))
+        let empty_a: Vec<bloodot.core.Variant> = Vec.new()
+        let _ = store.object_set_property(id, "excluded_regions", store.array_new(move empty_a))
+        let empty_b: Vec<bloodot.core.Variant> = Vec.new()
+        let _ = store.object_set_property(id, "included_regions", store.array_new(move empty_b))
+        let _ = store.object_set_property(id, "path_return_max_length", bloodot.core.Variant.from_float(0.0))
+        let _ = store.object_set_property(id, "path_return_max_radius", bloodot.core.Variant.from_float(0.0))
+        let _ = store.object_set_property(id, "path_search_max_polygons", bloodot.core.Variant.from_int(4096i64))
+        let _ = store.object_set_property(id, "path_search_max_distance", bloodot.core.Variant.from_float(0.0))
+    } else if class_name == "NavigationPathQueryResult2D" {
+        let empty_pts: Vec<bloodot.core.Vector2> = Vec.new()
+        let _ = store.object_set_property(id, "path", store.packed_vector2_new(move empty_pts))
+        let empty_types: Vec<i32> = Vec.new()
+        let _ = store.object_set_property(id, "path_types", store.packed_int32_new(move empty_types))
+        let rids: Vec<bloodot.core.Variant> = Vec.new()
+        let _ = store.object_set_property(id, "path_rids", store.array_new(move rids))
+        let empty_owners: Vec<i64> = Vec.new()
+        let _ = store.object_set_property(id, "path_owner_ids", store.packed_int64_new(move empty_owners))
+        let _ = store.object_set_property(id, "path_length", bloodot.core.Variant.from_float(0.0))
+    }
+}
+
+/// Constructs a NavigationPathQueryParameters2D / NavigationPathQueryResult2D object.
+pub fn navigation_construct_query(
+    mut state: NativeState,
+    class_name: str,
+) -> bloodot.core.Variant {
+    let id: u64 = state.store.object_new(class_name, true)
+    nav_init_query_object(mut state.store, id, class_name)
+    bloodot.core.Variant.from_object(id)
+}
+
+/// Initializes a query parameter/result object constructed through scenario instantiate.
+pub fn navigation_init_query_handle(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+) {
+    nav_init_query_object(mut state.store, id, class_name)
+}
+
+fn nav_try_query_property(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if nav_query_property_kind(class_name, property) is .None {
+        return .None
+    }
+    .Some(nav_query_get_property(mut state, id, class_name, property)?)
+}
+
+fn nav_try_set_query_property(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if nav_query_property_kind(class_name, property) is .None {
+        return .None
+    }
+    nav_query_set_property(mut state, id, class_name, property, value)?
+    .Some(bloodot.core.Variant.nil())
+}
+
+/// Reflection getter for query parameter/result objects and unsupported NavigationPolygon properties.
+pub fn navigation_reflection_get(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if class_name == "NavigationPathQueryParameters2D"
+        || class_name == "NavigationPathQueryResult2D"
+    {
+        return nav_try_query_property(mut state, id, class_name, property)?
+    }
+    if class_name == "NavigationPolygon" {
+        if property == "outlines" || property == "sample_partition_type"
+            || property == "parsed_geometry_type" || property == "parsed_collision_mask"
+            || property == "source_geometry_mode" || property == "source_geometry_group_name"
+            || property == "cell_size" || property == "border_size" || property == "agent_radius"
+            || property == "baking_rect" || property == "baking_rect_offset"
+        {
+            fail bloodot.core.Fault.new(
+                "navigation.unsupported",
+                "NavigationPolygon property '${property}' is not supported without mesh baking",
+                .Unsupported,
+            )
+        }
+    }
+    .None
+}
+
+/// Reflection setter for query parameter/result objects and unsupported NavigationPolygon properties.
+pub fn navigation_reflection_set(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if class_name == "NavigationPathQueryParameters2D"
+        || class_name == "NavigationPathQueryResult2D"
+    {
+        return nav_try_set_query_property(mut state, id, class_name, property, value)?
+    }
+    if class_name == "NavigationPolygon" {
+        if property == "outlines" || property == "sample_partition_type"
+            || property == "parsed_geometry_type" || property == "parsed_collision_mask"
+            || property == "source_geometry_mode" || property == "source_geometry_group_name"
+            || property == "cell_size" || property == "border_size" || property == "agent_radius"
+            || property == "baking_rect" || property == "baking_rect_offset"
+        {
+            fail bloodot.core.Fault.new(
+                "navigation.unsupported",
+                "NavigationPolygon property '${property}' is not supported without mesh baking",
+                .Unsupported,
+            )
+        }
+        if property == "vertices" || property == "polygons" {
+            let converted: bloodot.core.Variant = match bloodot.scene.resource_convert_value(
+                mut state.store,
+                class_name,
+                property,
+                value,
+            ) {
+                .Ok { value: found } => found,
+                .Invalid => fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "property '${property}' has an invalid value type",
+                    .Cli,
+                ),
+                .Unknown => fail bloodot.core.Fault.new(
+                    "scenario.property_unsupported",
+                    "property '${property}' is not supported on '${class_name}'",
+                    .Unsupported,
+                ),
+            }
+            bloodot.scene.navigation_polygon_validate_property_set(
+                state.store,
+                id,
+                property,
+                converted,
+            )?
+            let _ = bloodot.scene.resource_apply_value(
+                mut state.store,
+                id,
+                property,
+                converted,
+            )
+            return .Some(bloodot.core.Variant.nil())
+        }
+    }
+    .None
+}
+
+fn nav_polygon_indices_from_variant(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Option<Vec<i64>> {
+    let out: Vec<i64> = Vec.new()
+    match value {
+        .PackedInt32Array { id } => {
+            for item in store.packed_int32_items(id) {
+                if item < 0i32 {
+                    return .None
+                }
+                out.push(item.to_i64())
+            }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+fn nav_polygon_current_indices(store: view bloodot.core.ValueStore, id: u64) -> Vec<Vec<i64>> {
+    let out: Vec<Vec<i64>> = Vec.new()
+    let value_opt: Option<bloodot.core.Variant> = store.object_get_property(id, "polygons")
+    match value_opt {
+        .Some(.Array { id: array_id }) => {
+            for item in store.array_items(array_id) {
+                let row: Vec<i64> = match nav_polygon_indices_from_variant(store, item) {
+                    .Some(found) => found,
+                    .None => Vec.new(),
+                }
+                out.push(row)
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn nav_polygon_store_polygons(
+    mut state: NativeState,
+    id: u64,
+    rows: Vec<Vec<i64>>,
+) fails { bloodot.core.Fault } {
+    let items: Vec<bloodot.core.Variant> = Vec.new()
+    for row in rows {
+        let packed: Vec<i32> = Vec.new()
+        for index in row {
+            packed.push(index.to_i32())
+        }
+        items.push(state.store.packed_int32_new(move packed))
+    }
+    let array_variant: bloodot.core.Variant = state.store.array_new(move items)
+    let _ = navigation_reflection_set(
+        mut state,
+        id,
+        "NavigationPolygon",
+        "polygons",
+        array_variant,
+    )?
+}
+
+fn nav_polygon_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if method == "get_vertices" {
+        nav_require_no_args(args, "NavigationPolygon.get_vertices")?
+        let value: bloodot.core.Variant = match bloodot.scene.resource_get_property(
+            mut state.store,
+            id,
+            "vertices",
+        ) {
+            .Some(found) => found,
+            .None => bloodot.core.Variant.nil(),
+        }
+        return .Some(value)
+    }
+    if method == "set_vertices" {
+        nav_require_arg_count(args, 1u64, "NavigationPolygon.set_vertices")?
+        let _ = navigation_reflection_set(
+            mut state,
+            id,
+            "NavigationPolygon",
+            "vertices",
+            args[0u64].clone(),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "_get_polygons" || method == "get_polygons" {
+        nav_require_no_args(args, "NavigationPolygon._get_polygons")?
+        let value: bloodot.core.Variant = match bloodot.scene.resource_get_property(
+            mut state.store,
+            id,
+            "polygons",
+        ) {
+            .Some(found) => found,
+            .None => bloodot.core.Variant.nil(),
+        }
+        return .Some(value)
+    }
+    if method == "_set_polygons" || method == "set_polygons" {
+        nav_require_arg_count(args, 1u64, "NavigationPolygon._set_polygons")?
+        let _ = navigation_reflection_set(
+            mut state,
+            id,
+            "NavigationPolygon",
+            "polygons",
+            args[0u64].clone(),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_polygon_count" {
+        nav_require_no_args(args, "NavigationPolygon.get_polygon_count")?
+        let rows: Vec<Vec<i64>> = nav_polygon_current_indices(state.store, id)
+        return .Some(bloodot.core.Variant.from_int(rows.len().to_i64()))
+    }
+    if method == "get_polygon" {
+        nav_require_arg_count(args, 1u64, "NavigationPolygon.get_polygon")?
+        let index: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationPolygon.get_polygon")?
+        let rows: Vec<Vec<i64>> = nav_polygon_current_indices(state.store, id)
+        if index < 0i64 || index.to_u64() >= rows.len() {
+            return .Some(nav_packed_int32_variant(mut state.store, Vec.new()))
+        }
+        return .Some(nav_packed_int32_variant(mut state.store, rows[index.to_u64()].clone()))
+    }
+    if method == "add_polygon" {
+        nav_require_arg_count(args, 1u64, "NavigationPolygon.add_polygon")?
+        let .Some(polygon) = nav_polygon_indices_from_variant(
+            state.store,
+            args[0u64].clone(),
+        ) else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "NavigationPolygon.add_polygon requires a PackedInt32Array",
+                .Cli,
+            )
+        }
+        let rows: Vec<Vec<i64>> = nav_polygon_current_indices(state.store, id)
+        rows.push(polygon)
+        nav_polygon_store_polygons(mut state, id, rows)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "clear_polygons" {
+        nav_require_no_args(args, "NavigationPolygon.clear_polygons")?
+        nav_polygon_store_polygons(mut state, id, Vec.new())?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "clear" {
+        nav_require_no_args(args, "NavigationPolygon.clear")?
+        nav_polygon_store_polygons(mut state, id, Vec.new())?
+        let empty_vertices: Vec<bloodot.core.Vector2> = Vec.new()
+        let packed: bloodot.core.Variant = nav_packed_vector2_variant(
+            mut state.store,
+            empty_vertices,
+        )
+        let _ = navigation_reflection_set(
+            mut state,
+            id,
+            "NavigationPolygon",
+            "vertices",
+            packed,
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "add_outline" || method == "add_outline_at_index" || method == "get_outline_count"
+        || method == "set_outline" || method == "get_outline" || method == "remove_outline"
+        || method == "clear_outlines" || method == "make_polygons_from_outlines"
+        || method == "get_navigation_mesh" || method == "_get_outlines"
+        || method == "_set_outlines" || method == "set_cell_size" || method == "get_cell_size"
+        || method == "set_border_size" || method == "get_border_size"
+        || method == "set_sample_partition_type" || method == "get_sample_partition_type"
+        || method == "set_parsed_geometry_type" || method == "get_parsed_geometry_type"
+        || method == "set_parsed_collision_mask" || method == "get_parsed_collision_mask"
+        || method == "set_source_geometry_mode" || method == "get_source_geometry_mode"
+        || method == "set_source_geometry_group_name" || method == "get_source_geometry_group_name"
+        || method == "set_agent_radius" || method == "get_agent_radius"
+        || method == "set_baking_rect" || method == "get_baking_rect"
+        || method == "set_baking_rect_offset" || method == "get_baking_rect_offset"
+    {
+        fail bloodot.core.Fault.new(
+            "navigation.unsupported",
+            "NavigationPolygon method '${method}' requires mesh baking/outlines and is not supported",
+            .Unsupported,
+        )
+    }
+    .None
+}
+
+fn nav_region_property_for_getter(method: str) -> Option<str> {
+    if method == "get_navigation_polygon" || method == "get_rid" {
+        if method == "get_rid" {
+            return .None
+        }
+        return .Some("navigation_polygon")
+    }
+    if method == "is_enabled" {
+        return .Some("enabled")
+    }
+    if method == "get_use_edge_connections" {
+        return .Some("use_edge_connections")
+    }
+    if method == "get_navigation_layers" {
+        return .Some("navigation_layers")
+    }
+    if method == "get_enter_cost" {
+        return .Some("enter_cost")
+    }
+    if method == "get_travel_cost" {
+        return .Some("travel_cost")
+    }
+    .None
+}
+
+fn nav_region_property_for_setter(method: str) -> Option<str> {
+    if method == "set_navigation_polygon" {
+        return .Some("navigation_polygon")
+    }
+    if method == "set_enabled" {
+        return .Some("enabled")
+    }
+    if method == "set_use_edge_connections" {
+        return .Some("use_edge_connections")
+    }
+    if method == "set_navigation_layers" {
+        return .Some("navigation_layers")
+    }
+    if method == "set_enter_cost" {
+        return .Some("enter_cost")
+    }
+    if method == "set_travel_cost" {
+        return .Some("travel_cost")
+    }
+    .None
+}
+
+fn nav_agent_property_for_getter(method: str) -> Option<str> {
+    if method == "get_target_position" {
+        return .Some("target_position")
+    }
+    if method == "get_path_desired_distance" {
+        return .Some("path_desired_distance")
+    }
+    if method == "get_target_desired_distance" {
+        return .Some("target_desired_distance")
+    }
+    if method == "get_path_max_distance" {
+        return .Some("path_max_distance")
+    }
+    if method == "get_navigation_layers" {
+        return .Some("navigation_layers")
+    }
+    if method == "get_pathfinding_algorithm" {
+        return .Some("pathfinding_algorithm")
+    }
+    if method == "get_path_postprocessing" {
+        return .Some("path_postprocessing")
+    }
+    if method == "get_path_metadata_flags" {
+        return .Some("path_metadata_flags")
+    }
+    if method == "get_simplify_path" {
+        return .Some("simplify_path")
+    }
+    if method == "get_simplify_epsilon" {
+        return .Some("simplify_epsilon")
+    }
+    if method == "get_path_return_max_length" {
+        return .Some("path_return_max_length")
+    }
+    if method == "get_path_return_max_radius" {
+        return .Some("path_return_max_radius")
+    }
+    if method == "get_path_search_max_polygons" {
+        return .Some("path_search_max_polygons")
+    }
+    if method == "get_path_search_max_distance" {
+        return .Some("path_search_max_distance")
+    }
+    if method == "get_avoidance_enabled" {
+        return .Some("avoidance_enabled")
+    }
+    if method == "get_velocity" {
+        return .Some("velocity")
+    }
+    if method == "get_radius" {
+        return .Some("radius")
+    }
+    if method == "get_neighbor_distance" {
+        return .Some("neighbor_distance")
+    }
+    if method == "get_max_neighbors" {
+        return .Some("max_neighbors")
+    }
+    if method == "get_time_horizon_agents" {
+        return .Some("time_horizon_agents")
+    }
+    if method == "get_time_horizon_obstacles" {
+        return .Some("time_horizon_obstacles")
+    }
+    if method == "get_max_speed" {
+        return .Some("max_speed")
+    }
+    if method == "get_avoidance_layers" {
+        return .Some("avoidance_layers")
+    }
+    if method == "get_avoidance_mask" {
+        return .Some("avoidance_mask")
+    }
+    if method == "get_avoidance_priority" {
+        return .Some("avoidance_priority")
+    }
+    .None
+}
+
+fn nav_agent_property_for_setter(method: str) -> Option<str> {
+    if method == "set_target_position" {
+        return .Some("target_position")
+    }
+    if method == "set_path_desired_distance" {
+        return .Some("path_desired_distance")
+    }
+    if method == "set_target_desired_distance" {
+        return .Some("target_desired_distance")
+    }
+    if method == "set_path_max_distance" {
+        return .Some("path_max_distance")
+    }
+    if method == "set_navigation_layers" {
+        return .Some("navigation_layers")
+    }
+    if method == "set_pathfinding_algorithm" {
+        return .Some("pathfinding_algorithm")
+    }
+    if method == "set_path_postprocessing" {
+        return .Some("path_postprocessing")
+    }
+    if method == "set_path_metadata_flags" {
+        return .Some("path_metadata_flags")
+    }
+    if method == "set_simplify_path" {
+        return .Some("simplify_path")
+    }
+    if method == "set_simplify_epsilon" {
+        return .Some("simplify_epsilon")
+    }
+    if method == "set_path_return_max_length" {
+        return .Some("path_return_max_length")
+    }
+    if method == "set_path_return_max_radius" {
+        return .Some("path_return_max_radius")
+    }
+    if method == "set_path_search_max_polygons" {
+        return .Some("path_search_max_polygons")
+    }
+    if method == "set_path_search_max_distance" {
+        return .Some("path_search_max_distance")
+    }
+    if method == "set_avoidance_enabled" {
+        return .Some("avoidance_enabled")
+    }
+    if method == "set_velocity" || method == "set_velocity_forced" {
+        return .Some("velocity")
+    }
+    if method == "set_radius" {
+        return .Some("radius")
+    }
+    if method == "set_neighbor_distance" {
+        return .Some("neighbor_distance")
+    }
+    if method == "set_max_neighbors" {
+        return .Some("max_neighbors")
+    }
+    if method == "set_time_horizon_agents" {
+        return .Some("time_horizon_agents")
+    }
+    if method == "set_time_horizon_obstacles" {
+        return .Some("time_horizon_obstacles")
+    }
+    if method == "set_max_speed" {
+        return .Some("max_speed")
+    }
+    if method == "set_avoidance_layers" {
+        return .Some("avoidance_layers")
+    }
+    if method == "set_avoidance_mask" {
+        return .Some("avoidance_mask")
+    }
+    if method == "set_avoidance_priority" {
+        return .Some("avoidance_priority")
+    }
+    .None
+}
+
+fn nav_obstacle_property_for_getter(method: str) -> Option<str> {
+    if method == "get_radius" {
+        return .Some("radius")
+    }
+    if method == "get_vertices" {
+        return .Some("vertices")
+    }
+    if method == "get_affect_navigation_mesh" {
+        return .Some("affect_navigation_mesh")
+    }
+    if method == "get_carve_navigation_mesh" {
+        return .Some("carve_navigation_mesh")
+    }
+    if method == "get_avoidance_enabled" {
+        return .Some("avoidance_enabled")
+    }
+    if method == "get_velocity" {
+        return .Some("velocity")
+    }
+    if method == "get_avoidance_layers" {
+        return .Some("avoidance_layers")
+    }
+    .None
+}
+
+fn nav_obstacle_property_for_setter(method: str) -> Option<str> {
+    if method == "set_radius" {
+        return .Some("radius")
+    }
+    if method == "set_vertices" {
+        return .Some("vertices")
+    }
+    if method == "set_affect_navigation_mesh" {
+        return .Some("affect_navigation_mesh")
+    }
+    if method == "set_carve_navigation_mesh" {
+        return .Some("carve_navigation_mesh")
+    }
+    if method == "set_avoidance_enabled" {
+        return .Some("avoidance_enabled")
+    }
+    if method == "set_velocity" {
+        return .Some("velocity")
+    }
+    if method == "set_avoidance_layers" {
+        return .Some("avoidance_layers")
+    }
+    .None
+}
+
+fn nav_link_property_for_getter(method: str) -> Option<str> {
+    if method == "is_enabled" {
+        return .Some("enabled")
+    }
+    if method == "is_bidirectional" {
+        return .Some("bidirectional")
+    }
+    if method == "get_navigation_layers" {
+        return .Some("navigation_layers")
+    }
+    if method == "get_start_position" {
+        return .Some("start_position")
+    }
+    if method == "get_end_position" {
+        return .Some("end_position")
+    }
+    if method == "get_enter_cost" {
+        return .Some("enter_cost")
+    }
+    if method == "get_travel_cost" {
+        return .Some("travel_cost")
+    }
+    .None
+}
+
+fn nav_link_property_for_setter(method: str) -> Option<str> {
+    if method == "set_enabled" {
+        return .Some("enabled")
+    }
+    if method == "set_bidirectional" {
+        return .Some("bidirectional")
+    }
+    if method == "set_navigation_layers" {
+        return .Some("navigation_layers")
+    }
+    if method == "set_start_position" {
+        return .Some("start_position")
+    }
+    if method == "set_end_position" {
+        return .Some("end_position")
+    }
+    if method == "set_enter_cost" {
+        return .Some("enter_cost")
+    }
+    if method == "set_travel_cost" {
+        return .Some("travel_cost")
+    }
+    .None
+}
+
+/// Reads a navigation node property value.
+pub fn navigation_node_property(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+) -> Option<bloodot.core.Variant> {
+    if bloodot.core.surface_class_inherits(node.class, "NavigationRegion2D") {
+        if property == "navigation_polygon" {
+            return .Some(nav_variant_object(node.navigation_polygon, state.store))
+        }
+        if property == "enabled" {
+            return .Some(nav_variant_bool(node.region_enabled))
+        }
+        if property == "use_edge_connections" {
+            return .Some(nav_variant_bool(node.region_use_edge_connections))
+        }
+        if property == "navigation_layers" {
+            return .Some(nav_variant_int(node.region_navigation_layers))
+        }
+        if property == "enter_cost" {
+            return .Some(nav_variant_float(node.region_enter_cost))
+        }
+        if property == "travel_cost" {
+            return .Some(nav_variant_float(node.region_travel_cost))
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D") {
+        if property == "target_position" {
+            return .Some(nav_variant_vector2(node.agent_target_position))
+        }
+        if property == "path_desired_distance" {
+            return .Some(nav_variant_float(node.agent_path_desired_distance))
+        }
+        if property == "target_desired_distance" {
+            return .Some(nav_variant_float(node.agent_target_desired_distance))
+        }
+        if property == "path_max_distance" {
+            return .Some(nav_variant_float(node.agent_path_max_distance))
+        }
+        if property == "navigation_layers" {
+            return .Some(nav_variant_int(node.agent_navigation_layers))
+        }
+        if property == "pathfinding_algorithm" {
+            return .Some(nav_variant_int(node.agent_pathfinding_algorithm))
+        }
+        if property == "path_postprocessing" {
+            return .Some(nav_variant_int(node.agent_path_postprocessing))
+        }
+        if property == "path_metadata_flags" {
+            return .Some(nav_variant_int(node.agent_path_metadata_flags))
+        }
+        if property == "simplify_path" {
+            return .Some(nav_variant_bool(node.agent_simplify_path))
+        }
+        if property == "simplify_epsilon" {
+            return .Some(nav_variant_float(node.agent_simplify_epsilon))
+        }
+        if property == "path_return_max_length" {
+            return .Some(nav_variant_float(node.agent_path_return_max_length))
+        }
+        if property == "path_return_max_radius" {
+            return .Some(nav_variant_float(node.agent_path_return_max_radius))
+        }
+        if property == "path_search_max_polygons" {
+            return .Some(nav_variant_int(node.agent_path_search_max_polygons))
+        }
+        if property == "path_search_max_distance" {
+            return .Some(nav_variant_float(node.agent_path_search_max_distance))
+        }
+        if property == "avoidance_enabled" {
+            return .Some(nav_variant_bool(node.agent_avoidance_enabled))
+        }
+        if property == "velocity" {
+            return .Some(nav_variant_vector2(nav_agent_current_velocity(state, node)))
+        }
+        if property == "radius" {
+            return .Some(nav_variant_float(node.agent_radius))
+        }
+        if property == "neighbor_distance" {
+            return .Some(nav_variant_float(node.agent_neighbor_distance))
+        }
+        if property == "max_neighbors" {
+            return .Some(nav_variant_int(node.agent_max_neighbors))
+        }
+        if property == "time_horizon_agents" {
+            return .Some(nav_variant_float(node.agent_time_horizon_agents))
+        }
+        if property == "time_horizon_obstacles" {
+            return .Some(nav_variant_float(node.agent_time_horizon_obstacles))
+        }
+        if property == "max_speed" {
+            return .Some(nav_variant_float(node.agent_max_speed))
+        }
+        if property == "avoidance_layers" {
+            return .Some(nav_variant_int(node.agent_avoidance_layers))
+        }
+        if property == "avoidance_mask" {
+            return .Some(nav_variant_int(node.agent_avoidance_mask))
+        }
+        if property == "avoidance_priority" {
+            return .Some(nav_variant_float(node.agent_avoidance_priority))
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "NavigationObstacle2D") {
+        if property == "radius" {
+            return .Some(nav_variant_float(node.obstacle_radius))
+        }
+        if property == "vertices" {
+            match node.obstacle_vertices {
+                .Some(handle) => {
+                    return .Some(state.store.packed_vector2_duplicate(handle))
+                },
+                .None => (),
+            }
+            let empty: Vec<bloodot.core.Vector2> = Vec.new()
+            return .Some(state.store.packed_vector2_new(move empty))
+        }
+        if property == "affect_navigation_mesh" {
+            return .Some(nav_variant_bool(node.obstacle_affect_navigation_mesh))
+        }
+        if property == "carve_navigation_mesh" {
+            return .Some(nav_variant_bool(node.obstacle_carve_navigation_mesh))
+        }
+        if property == "avoidance_enabled" {
+            return .Some(nav_variant_bool(node.obstacle_avoidance_enabled))
+        }
+        if property == "velocity" {
+            return .Some(nav_variant_vector2(node.obstacle_velocity))
+        }
+        if property == "avoidance_layers" {
+            return .Some(nav_variant_int(node.obstacle_avoidance_layers))
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "NavigationLink2D") {
+        if property == "enabled" {
+            return .Some(nav_variant_bool(node.link_enabled))
+        }
+        if property == "bidirectional" {
+            return .Some(nav_variant_bool(node.link_bidirectional))
+        }
+        if property == "navigation_layers" {
+            return .Some(nav_variant_int(node.link_navigation_layers))
+        }
+        if property == "start_position" {
+            return .Some(nav_variant_vector2(node.link_start_position))
+        }
+        if property == "end_position" {
+            return .Some(nav_variant_vector2(node.link_end_position))
+        }
+        if property == "enter_cost" {
+            return .Some(nav_variant_float(node.link_enter_cost))
+        }
+        if property == "travel_cost" {
+            return .Some(nav_variant_float(node.link_travel_cost))
+        }
+    }
+    .None
+}
+
+fn nav_emit_node_signal(
+    mut state: NativeState,
+    node_id: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+) fails { bloodot.core.Fault } {
+    let .Some(handle) = bloodot.binding.ensure_node_signal_handle(mut state, node_id) else {
+        return
+    }
+    let _ = bloodot.binding.emit_signal_on(mut state, handle, signal, args)?
+}
+
+fn nav_validate_node_property_value(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let class_name: str = node.class.clone()
+    if bloodot.core.surface_class_inherits(class_name, "NavigationRegion2D") {
+        if property == "navigation_polygon" {
+            match value {
+                .Null => return bloodot.core.Variant.nil(),
+                .Object { id } => {
+                    if !state.store.object_is_valid(id) {
+                        fail bloodot.core.Fault.new(
+                            "navigation.resource_invalid",
+                            "navigation_polygon must be a valid NavigationPolygon resource",
+                            .Project,
+                        )
+                    }
+                    match state.store.object_class_name(id) {
+                        .Some(found) if found == "NavigationPolygon" => {
+                            bloodot.scene.navigation_polygon_validate(state.store, id)?
+                            return bloodot.core.Variant.from_object(id)
+                        },
+                        _ => fail bloodot.core.Fault.new(
+                            "navigation.resource_invalid",
+                            "navigation_polygon must be a NavigationPolygon resource",
+                            .Project,
+                        ),
+                    }
+                },
+                _ => fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "property 'navigation_polygon' has an invalid value type",
+                    .Cli,
+                ),
+            }
+        }
+        if property == "enter_cost" || property == "travel_cost" {
+            let number: f64 = nav_value_finite(value, property)?
+            if number < 0.0 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "property '${property}' must not be negative",
+                    .Cli,
+                )
+            }
+        }
+        return value.clone()
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationAgent2D") {
+        if property == "pathfinding_algorithm" {
+            match value {
+                .Int { value: number } => if number != 0i64 {
+                    fail bloodot.core.Fault.new(
+                        "navigation.unsupported",
+                        "NavigationAgent2D.pathfinding_algorithm ${number} is not supported; only A* (0) is supported",
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if property == "path_postprocessing" {
+            match value {
+                .Int { value: number } => if number == 1i64 {
+                    fail bloodot.core.Fault.new(
+                        "navigation.unsupported",
+                        "NavigationAgent2D.path_postprocessing 1 (edge centered) is not supported",
+                        .Unsupported,
+                    )
+                } else if number != 0i64 && number != 2i64 {
+                    fail bloodot.core.Fault.new(
+                        "navigation.unsupported",
+                        "NavigationAgent2D.path_postprocessing ${number} is not supported",
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if property == "path_desired_distance" || property == "target_desired_distance"
+            || property == "path_max_distance" || property == "radius"
+            || property == "neighbor_distance" || property == "max_speed"
+            || property == "time_horizon_agents" || property == "time_horizon_obstacles"
+            || property == "avoidance_priority" || property == "simplify_epsilon"
+            || property == "path_return_max_length" || property == "path_return_max_radius"
+            || property == "path_search_max_distance"
+        {
+            let number: f64 = nav_value_finite(value, property)?
+            if number < 0.0 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "property '${property}' must not be negative",
+                    .Cli,
+                )
+            }
+        }
+        if property == "path_search_max_polygons" {
+            match value {
+                .Int { value: number } => if number <= 0i64 {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "property 'path_search_max_polygons' must be positive",
+                        .Cli,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if property == "max_neighbors" {
+            match value {
+                .Int { value: number } => if number < 0i64 {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "property 'max_neighbors' must not be negative",
+                        .Cli,
+                    )
+                },
+                _ => (),
+            }
+        }
+        return value.clone()
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationObstacle2D") {
+        if property == "affect_navigation_mesh" || property == "carve_navigation_mesh" {
+            match value {
+                .Bool { value: flag } => if flag {
+                    fail bloodot.core.Fault.new(
+                        "navigation.unsupported",
+                        "NavigationObstacle2D '${property}' is not supported without mesh baking",
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if property == "vertices" {
+            let items: Vec<bloodot.core.Vector2> = match bloodot.scene.navigation_extract_vertices(
+                state.store,
+                value,
+            ) {
+                .Some(found) => found,
+                .None => fail bloodot.core.Fault.new(
+                    "navigation.invalid_polygon",
+                    "NavigationObstacle2D.vertices must be a PackedVector2Array",
+                    .Project,
+                ),
+            }
+            if items.len() > bloodot.scene.NAVIGATION_MAX_OBSTACLE_VERTICES {
+                fail bloodot.core.Fault.new(
+                    "navigation.limit_exceeded",
+                    "navigation obstacle vertex count ${items.len()} exceeds limit ${bloodot.scene.NAVIGATION_MAX_OBSTACLE_VERTICES}",
+                    .Project,
+                )
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                if !items[i].x.is_finite() || !items[i].y.is_finite() {
+                    fail bloodot.core.Fault.new(
+                        "navigation.invalid_polygon",
+                        "NavigationObstacle2D.vertices[${i}] must be finite",
+                        .Project,
+                    )
+                }
+                i += 1u64
+            }
+            return state.store.packed_vector2_new(move items)
+        }
+
+        if property == "radius" {
+            let number: f64 = nav_value_finite(value, property)?
+            if number < 0.0 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "property 'radius' must not be negative",
+                    .Cli,
+                )
+            }
+        }
+        return value.clone()
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationLink2D") {
+        if property == "enter_cost" || property == "travel_cost" {
+            let number: f64 = nav_value_finite(value, property)?
+            if number < 0.0 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "property '${property}' must not be negative",
+                    .Cli,
+                )
+            }
+        }
+        return value.clone()
+    }
+    value.clone()
+}
+
+/// Applies a navigation node property through the shared binding layer.
+pub fn navigation_apply_node_property(
+    mut state: NativeState,
+    node: bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let is_nav: bool = bloodot.core.surface_class_inherits(node.class, "NavigationRegion2D")
+        || bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D")
+        || bloodot.core.surface_class_inherits(node.class, "NavigationObstacle2D")
+        || bloodot.core.surface_class_inherits(node.class, "NavigationLink2D")
+    if !is_nav {
+        return .None
+    }
+    let normalized: bloodot.core.Variant = nav_validate_node_property_value(
+        mut state,
+        node,
+        property,
+        value,
+    )?
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    updated.apply_property(property, normalized)
+    let old_polygon: Option<u64> = node.navigation_polygon
+    if property == "navigation_polygon" {
+        match normalized.clone() {
+            .Object { id } => state.store.retain_value_objects(normalized),
+            _ => (),
+        }
+    }
+    let _ = bloodot.binding.install_node_update(mut state, updated)
+    if property == "navigation_polygon" {
+        match old_polygon {
+            .Some(old_id) => {
+                let same: bool = match normalized {
+                    .Object { id } => id == old_id,
+                    _ => false,
+                }
+                if !same && state.store.object_is_valid(old_id) {
+                    state.store.release_value_objects(
+                        bloodot.core.Variant.from_object(old_id),
+                    )
+                }
+            },
+            .None => (),
+        }
+        let changed: bool = match normalized {
+            .Object { id } => old_polygon != .Some(id),
+            .Null => old_polygon is .Some(_),
+            _ => false,
+        }
+        if changed {
+            nav_emit_node_signal(
+                mut state,
+                node.id,
+                "navigation_polygon_changed",
+                Vec.new(),
+            )?
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D")
+        && property == "velocity"
+    {
+        let index: u64 = nav_agent_runtime_index(mut state, node)
+        match normalized {
+            .Vector2 { value: vec } => {
+                state.nav.agents[index].computed_velocity = bloodot.scene.nav_vector2(
+                    vec.x,
+                    vec.y,
+                )
+            },
+            _ => (),
+        }
+    }
+    let fresh: bloodot.core.Variant = bloodot.binding.read_fresh_node_property(
+        mut state,
+        node.id,
+        property,
+    )?
+    return .Some(fresh)
+}
+
+fn nav_region_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    match nav_region_property_for_getter(method) {
+        .Some(property) => {
+            nav_require_no_args(args, "NavigationRegion2D.${method}")?
+            let value: bloodot.core.Variant = match navigation_node_property(
+                mut state,
+                node,
+                property,
+            ) {
+                .Some(found) => found,
+                .None => bloodot.core.Variant.nil(),
+            }
+            return .Some(value)
+        },
+        .None => (),
+    }
+    match nav_region_property_for_setter(method) {
+        .Some(property) => {
+            nav_require_arg_count(args, 1u64, "NavigationRegion2D.${method}")?
+            let _ = bloodot.binding.node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                property,
+                args[0u64].clone(),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    if method == "get_rid" || method == "get_region_rid" {
+        nav_require_no_args(args, "NavigationRegion2D.get_rid")?
+        return .Some(bloodot.core.Variant.from_int(node.id.to_i64()))
+    }
+    if method == "set_navigation_map" {
+        nav_require_arg_count(args, 1u64, "NavigationRegion2D.set_navigation_map")?
+        let rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationRegion2D.set_navigation_map")?
+        let _ = nav_require_map_index(state, rid)?
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.region_navigation_map = rid
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        nav_map_iteration_bump(mut state, rid)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_navigation_map" {
+        nav_require_no_args(args, "NavigationRegion2D.get_navigation_map")?
+        return .Some(bloodot.core.Variant.from_int(node.region_navigation_map))
+    }
+    if method == "set_navigation_layer_value" {
+        nav_require_arg_count(args, 2u64, "NavigationRegion2D.set_navigation_layer_value")?
+        let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationRegion2D.set_navigation_layer_value")?
+        let flag: bool = bloodot.binding.bool_argument(args, 1u64, "NavigationRegion2D.set_navigation_layer_value")?
+        if layer < 1i64 || layer > 32i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "NavigationRegion2D.set_navigation_layer_value layer must be between 1 and 32",
+                .Cli,
+            )
+        }
+        let bit: i64 = 1i64 << (layer - 1i64)
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        if flag {
+            updated.region_navigation_layers = node.region_navigation_layers | bit
+        } else {
+            updated.region_navigation_layers = node.region_navigation_layers & (0xffffffffi64 ^ bit)
+        }
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_navigation_layer_value" {
+        nav_require_arg_count(args, 1u64, "NavigationRegion2D.get_navigation_layer_value")?
+        let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationRegion2D.get_navigation_layer_value")?
+        if layer < 1i64 || layer > 32i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "NavigationRegion2D.get_navigation_layer_value layer must be between 1 and 32",
+                .Cli,
+            )
+        }
+        let bit: i64 = 1i64 << (layer - 1i64)
+        return .Some(bloodot.core.Variant.from_bool((node.region_navigation_layers & bit) != 0i64))
+    }
+    if method == "bake_navigation_polygon" || method == "is_baking" {
+        fail bloodot.core.Fault.new(
+            "navigation.unsupported",
+            "NavigationRegion2D.${method} is not supported without mesh baking",
+            .Unsupported,
+        )
+    }
+    .None
+}
+
+fn nav_agent_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    match nav_agent_property_for_getter(method) {
+        .Some(property) => {
+            nav_require_no_args(args, "NavigationAgent2D.${method}")?
+            return .Some(navigation_node_property(mut state, node, property) ?? bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    match nav_agent_property_for_setter(method) {
+        .Some(property) => {
+            nav_require_arg_count(args, 1u64, "NavigationAgent2D.${method}")?
+            let _ = bloodot.binding.node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                property,
+                args[0u64].clone(),
+            )?
+            if method == "set_velocity_forced" {
+                let index: u64 = nav_agent_runtime_index(mut state, node)
+                let fresh: Option<bloodot.scene.Node> = find_node_anywhere(state, node.id)
+                match fresh {
+                    .Some(current) => {
+                        state.nav.agents[index].computed_velocity = current.agent_velocity
+                    },
+                    .None => (),
+                }
+            }
+            return .Some(bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    if method == "get_rid" {
+        nav_require_no_args(args, "NavigationAgent2D.get_rid")?
+        return .Some(bloodot.core.Variant.from_int(node.id.to_i64()))
+    }
+    if method == "set_navigation_map" {
+        nav_require_arg_count(args, 1u64, "NavigationAgent2D.set_navigation_map")?
+        let rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationAgent2D.set_navigation_map")?
+        let _ = nav_require_map_index(state, rid)?
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.agent_navigation_map = rid
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let index: u64 = nav_agent_runtime_index(mut state, node)
+        state.nav.agents[index].map_rid = rid
+        nav_map_iteration_bump(mut state, rid)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_navigation_map" {
+        nav_require_no_args(args, "NavigationAgent2D.get_navigation_map")?
+        return .Some(bloodot.core.Variant.from_int(node.agent_navigation_map))
+    }
+    if method == "set_navigation_layer_value" || method == "set_avoidance_layer_value"
+        || method == "set_avoidance_mask_value"
+    {
+        nav_require_arg_count(args, 2u64, "NavigationAgent2D.${method}")?
+        let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationAgent2D.${method}")?
+        let flag: bool = bloodot.binding.bool_argument(args, 1u64, "NavigationAgent2D.${method}")?
+        if layer < 1i64 || layer > 32i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "NavigationAgent2D.${method} layer must be between 1 and 32",
+                .Cli,
+            )
+        }
+        let bit: i64 = 1i64 << (layer - 1i64)
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        if method == "set_navigation_layer_value" {
+            if flag {
+                updated.agent_navigation_layers = node.agent_navigation_layers | bit
+            } else {
+                updated.agent_navigation_layers = node.agent_navigation_layers & (0xffffffffi64 ^ bit)
+            }
+        } else if method == "set_avoidance_layer_value" {
+            if flag {
+                updated.agent_avoidance_layers = node.agent_avoidance_layers | bit
+            } else {
+                updated.agent_avoidance_layers = node.agent_avoidance_layers & (0xffffffffi64 ^ bit)
+            }
+        } else {
+            if flag {
+                updated.agent_avoidance_mask = node.agent_avoidance_mask | bit
+            } else {
+                updated.agent_avoidance_mask = node.agent_avoidance_mask & (0xffffffffi64 ^ bit)
+            }
+        }
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_navigation_layer_value" || method == "get_avoidance_layer_value"
+        || method == "get_avoidance_mask_value"
+    {
+        nav_require_arg_count(args, 1u64, "NavigationAgent2D.${method}")?
+        let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationAgent2D.${method}")?
+        if layer < 1i64 || layer > 32i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "NavigationAgent2D.${method} layer must be between 1 and 32",
+                .Cli,
+            )
+        }
+        let bit: i64 = 1i64 << (layer - 1i64)
+        let value: i64 = if method == "get_navigation_layer_value" {
+            node.agent_navigation_layers
+        } else if method == "get_avoidance_layer_value" {
+            node.agent_avoidance_layers
+        } else {
+            node.agent_avoidance_mask
+        }
+        return .Some(bloodot.core.Variant.from_bool((value & bit) != 0i64))
+    }
+    if method == "get_path_length" {
+        nav_require_no_args(args, "NavigationAgent2D.get_path_length")?
+        return .Some(bloodot.core.Variant.from_float(match nav_agent_runtime_opt(state, node.id) {
+            .Some(index) => state.nav.agents[index].path_length,
+            .None => 0.0,
+        }))
+    }
+    if method == "get_next_path_position" {
+        nav_require_no_args(args, "NavigationAgent2D.get_next_path_position")?
+        let position: bloodot.core.Vector2 = match nav_agent_runtime_opt(state, node.id) {
+            .Some(index) => {
+                let rt: bloodot.scene.NavAgentRuntime = state.nav.agents[index].clone()
+                if rt.path.len() == 0u64 {
+                    nav_agent_position(state, node)
+                } else {
+                    let idx: u64 = if rt.path_index < rt.path.len() {
+                        rt.path_index
+                    } else {
+                        rt.path.len() - 1u64
+                    }
+                    rt.path[idx]
+                }
+            },
+            .None => nav_agent_position(state, node),
+        }
+        return .Some(nav_variant_vector2(position))
+    }
+    if method == "distance_to_target" {
+        nav_require_no_args(args, "NavigationAgent2D.distance_to_target")?
+        return .Some(bloodot.core.Variant.from_float(bloodot.scene.nav_distance(
+            nav_agent_position(state, node),
+            node.agent_target_position,
+        )))
+    }
+    if method == "get_current_navigation_path" {
+        nav_require_no_args(args, "NavigationAgent2D.get_current_navigation_path")?
+        let path_pts: Vec<bloodot.core.Vector2> = match nav_agent_runtime_opt(state, node.id) {
+            .Some(index) => state.nav.agents[index].path.clone(),
+            .None => Vec.new(),
+        }
+        return .Some(nav_packed_vector2_variant(mut state.store, path_pts))
+    }
+    if method == "get_current_navigation_path_index" {
+        nav_require_no_args(args, "NavigationAgent2D.get_current_navigation_path_index")?
+        let index_value: i64 = match nav_agent_runtime_opt(state, node.id) {
+            .Some(index) => state.nav.agents[index].path_index.to_i64(),
+            .None => 0i64,
+        }
+        return .Some(bloodot.core.Variant.from_int(index_value))
+    }
+    if method == "is_target_reachable" {
+        nav_require_no_args(args, "NavigationAgent2D.is_target_reachable")?
+        let reachable: bool = match nav_agent_runtime_opt(state, node.id) {
+            .Some(index) => state.nav.agents[index].reachable,
+            .None => false,
+        }
+        return .Some(bloodot.core.Variant.from_bool(reachable))
+    }
+    if method == "is_target_reached" || method == "is_navigation_finished" {
+        nav_require_no_args(args, "NavigationAgent2D.${method}")?
+        let reached: bool = match nav_agent_runtime_opt(state, node.id) {
+            .Some(index) => {
+                let rt: bloodot.scene.NavAgentRuntime = state.nav.agents[index].clone()
+                rt.reachable && rt.path.len() > 0u64
+                    && bloodot.scene.nav_distance(
+                        nav_agent_position(state, node),
+                        rt.path[rt.path.len() - 1u64],
+                    ) <= node.agent_target_desired_distance
+            },
+            .None => false,
+        }
+        return .Some(bloodot.core.Variant.from_bool(reached))
+    }
+    if method == "get_final_position" {
+        nav_require_no_args(args, "NavigationAgent2D.get_final_position")?
+        let final_pos: bloodot.core.Vector2 = match nav_agent_runtime_opt(state, node.id) {
+            .Some(index) => {
+                let rt: bloodot.scene.NavAgentRuntime = state.nav.agents[index].clone()
+                if rt.path.len() > 0u64 {
+                    rt.path[rt.path.len() - 1u64]
+                } else {
+                    node.agent_target_position
+                }
+            },
+            .None => node.agent_target_position,
+        }
+        return .Some(nav_variant_vector2(final_pos))
+    }
+    if method == "get_current_navigation_result" {
+        nav_require_no_args(args, "NavigationAgent2D.get_current_navigation_result")?
+        let index: u64 = nav_agent_runtime_index(mut state, node)
+        let result_id: u64 = state.nav.agents[index].result_owner_id
+        let valid: bool = result_id != 0u64 && state.store.object_is_valid(result_id)
+        if !valid {
+            let new_id: u64 = state.store.object_new("NavigationPathQueryResult2D", true)
+            nav_init_query_object(mut state.store, new_id, "NavigationPathQueryResult2D")
+            state.nav.agents[index].result_owner_id = new_id
+            let rt: bloodot.scene.NavAgentRuntime = state.nav.agents[index].clone()
+            let outcome: bloodot.scene.NavPathOutcome = bloodot.scene.NavPathOutcome {
+                path: rt.path,
+                path_types: rt.path_types,
+                path_owner_ids: rt.path_owner_ids,
+                path_length: rt.path_length,
+                reachable: rt.reachable,
+            }
+            nav_write_result_object(mut state, new_id, outcome)
+            return .Some(bloodot.core.Variant.from_object(new_id))
+        }
+        let rt: bloodot.scene.NavAgentRuntime = state.nav.agents[index].clone()
+        let outcome: bloodot.scene.NavPathOutcome = bloodot.scene.NavPathOutcome {
+            path: rt.path,
+            path_types: rt.path_types,
+            path_owner_ids: rt.path_owner_ids,
+            path_length: rt.path_length,
+            reachable: rt.reachable,
+        }
+        nav_write_result_object(mut state, result_id, outcome)
+        return .Some(bloodot.core.Variant.from_object(result_id))
+    }
+    if method == "_avoidance_done" {
+        nav_require_arg_count(args, 1u64, "NavigationAgent2D._avoidance_done")?
+        let velocity: bloodot.core.Vector2 = bloodot.binding.vector2_arg_value(
+            args,
+            0u64,
+            "NavigationAgent2D._avoidance_done",
+        )?
+        let index: u64 = nav_agent_runtime_index(mut state, node)
+        state.nav.agents[index].computed_velocity = velocity
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+fn nav_obstacle_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    match nav_obstacle_property_for_getter(method) {
+        .Some(property) => {
+            nav_require_no_args(args, "NavigationObstacle2D.${method}")?
+            return .Some(navigation_node_property(mut state, node, property) ?? bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    match nav_obstacle_property_for_setter(method) {
+        .Some(property) => {
+            nav_require_arg_count(args, 1u64, "NavigationObstacle2D.${method}")?
+            let _ = bloodot.binding.node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                property,
+                args[0u64].clone(),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    if method == "get_rid" {
+        nav_require_no_args(args, "NavigationObstacle2D.get_rid")?
+        return .Some(bloodot.core.Variant.from_int(node.id.to_i64()))
+    }
+    if method == "set_navigation_map" {
+        nav_require_arg_count(args, 1u64, "NavigationObstacle2D.set_navigation_map")?
+        let rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationObstacle2D.set_navigation_map")?
+        let _ = nav_require_map_index(state, rid)?
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.obstacle_navigation_map = rid
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        nav_map_iteration_bump(mut state, rid)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_navigation_map" {
+        nav_require_no_args(args, "NavigationObstacle2D.get_navigation_map")?
+        return .Some(bloodot.core.Variant.from_int(node.obstacle_navigation_map))
+    }
+    if method == "set_avoidance_layer_value" || method == "get_avoidance_layer_value" {
+        if method == "set_avoidance_layer_value" {
+            nav_require_arg_count(args, 2u64, "NavigationObstacle2D.${method}")?
+            let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationObstacle2D.${method}")?
+            let flag: bool = bloodot.binding.bool_argument(args, 1u64, "NavigationObstacle2D.${method}")?
+            if layer < 1i64 || layer > 32i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "NavigationObstacle2D.${method} layer must be between 1 and 32",
+                    .Cli,
+                )
+            }
+            let bit: i64 = 1i64 << (layer - 1i64)
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            if flag {
+                updated.obstacle_avoidance_layers = node.obstacle_avoidance_layers | bit
+            } else {
+                updated.obstacle_avoidance_layers = node.obstacle_avoidance_layers & (0xffffffffi64 ^ bit)
+            }
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+        } else {
+            nav_require_arg_count(args, 1u64, "NavigationObstacle2D.${method}")?
+            let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationObstacle2D.${method}")?
+            if layer < 1i64 || layer > 32i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "NavigationObstacle2D.${method} layer must be between 1 and 32",
+                    .Cli,
+                )
+            }
+            let bit: i64 = 1i64 << (layer - 1i64)
+            return .Some(bloodot.core.Variant.from_bool((node.obstacle_avoidance_layers & bit) != 0i64))
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+fn nav_link_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    match nav_link_property_for_getter(method) {
+        .Some(property) => {
+            nav_require_no_args(args, "NavigationLink2D.${method}")?
+            return .Some(navigation_node_property(mut state, node, property) ?? bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    match nav_link_property_for_setter(method) {
+        .Some(property) => {
+            nav_require_arg_count(args, 1u64, "NavigationLink2D.${method}")?
+            let _ = bloodot.binding.node_set_property_for_node(
+                mut state,
+                path,
+                node,
+                property,
+                args[0u64].clone(),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    if method == "get_rid" {
+        nav_require_no_args(args, "NavigationLink2D.get_rid")?
+        return .Some(bloodot.core.Variant.from_int(node.id.to_i64()))
+    }
+    if method == "set_navigation_map" {
+        nav_require_arg_count(args, 1u64, "NavigationLink2D.set_navigation_map")?
+        let rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationLink2D.set_navigation_map")?
+        let _ = nav_require_map_index(state, rid)?
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.link_navigation_map = rid
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        nav_map_iteration_bump(mut state, rid)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_navigation_map" {
+        nav_require_no_args(args, "NavigationLink2D.get_navigation_map")?
+        return .Some(bloodot.core.Variant.from_int(node.link_navigation_map))
+    }
+    if method == "get_global_start_position" {
+        nav_require_no_args(args, "NavigationLink2D.get_global_start_position")?
+        let xf: bloodot.scene.Transform2DMat = nav_node_global_transform(state, node)
+        return .Some(nav_variant_vector2(nav_transform_point(xf, node.link_start_position)))
+    }
+    if method == "get_global_end_position" {
+        nav_require_no_args(args, "NavigationLink2D.get_global_end_position")?
+        let xf: bloodot.scene.Transform2DMat = nav_node_global_transform(state, node)
+        return .Some(nav_variant_vector2(nav_transform_point(xf, node.link_end_position)))
+    }
+    if method == "set_global_start_position" || method == "set_global_end_position" {
+        nav_require_arg_count(args, 1u64, "NavigationLink2D.${method}")?
+        let world: bloodot.core.Vector2 = bloodot.binding.vector2_arg_value(
+            args,
+            0u64,
+            "NavigationLink2D.${method}",
+        )?
+        let xf: bloodot.scene.Transform2DMat = nav_node_global_transform(state, node)
+        let local: bloodot.core.Vector2 = nav_inverse_transform_point(xf, world)
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        if method == "set_global_start_position" {
+            updated.link_start_position = local
+        } else {
+            updated.link_end_position = local
+        }
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_navigation_layer_value" || method == "get_navigation_layer_value" {
+        if method == "set_navigation_layer_value" {
+            nav_require_arg_count(args, 2u64, "NavigationLink2D.${method}")?
+            let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationLink2D.${method}")?
+            let flag: bool = bloodot.binding.bool_argument(args, 1u64, "NavigationLink2D.${method}")?
+            if layer < 1i64 || layer > 32i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "NavigationLink2D.${method} layer must be between 1 and 32",
+                    .Cli,
+                )
+            }
+            let bit: i64 = 1i64 << (layer - 1i64)
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            if flag {
+                updated.link_navigation_layers = node.link_navigation_layers | bit
+            } else {
+                updated.link_navigation_layers = node.link_navigation_layers & (0xffffffffi64 ^ bit)
+            }
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+        } else {
+            nav_require_arg_count(args, 1u64, "NavigationLink2D.${method}")?
+            let layer: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationLink2D.${method}")?
+            if layer < 1i64 || layer > 32i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "NavigationLink2D.${method} layer must be between 1 and 32",
+                    .Cli,
+                )
+            }
+            let bit: i64 = 1i64 << (layer - 1i64)
+            return .Some(bloodot.core.Variant.from_bool((node.link_navigation_layers & bit) != 0i64))
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+/// Dispatches supported NavigationRegion2D / NavigationAgent2D / obstacle / link methods.
+pub fn navigation_node_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if bloodot.core.surface_class_inherits(node.class, "NavigationRegion2D") {
+        match nav_region_method(mut state, path, node, method, args)? {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D") {
+        match nav_agent_method(mut state, path, node, method, args)? {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "NavigationObstacle2D") {
+        match nav_obstacle_method(mut state, path, node, method, args)? {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "NavigationLink2D") {
+        match nav_link_method(mut state, path, node, method, args)? {
+            .Some(value) => return .Some(value),
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn nav_agent_refresh(
+    mut state: NativeState,
+    node: bloodot.scene.Node,
+    mut signals: Vec<NavigationSignal>,
+) fails { bloodot.core.Fault } {
+    let index: u64 = nav_agent_runtime_index(mut state, node)
+    let mut_runtime: bloodot.scene.NavAgentRuntime = state.nav.agents[index].clone()
+    let position: bloodot.core.Vector2 = nav_agent_position(state, node)
+    let target_changed: bool = !mut_runtime.initialized
+        || bloodot.scene.nav_distance(mut_runtime.target, node.agent_target_position) > 0.0001
+    if target_changed {
+        mut_runtime.target = node.agent_target_position
+        mut_runtime.target_reached_emitted = false
+        mut_runtime.finished_emitted = false
+        mut_runtime.link_reached_emitted = false
+        mut_runtime.waypoint_index_emitted = 0u64
+        mut_runtime.initialized = true
+    }
+    let optimize: bool = node.agent_path_postprocessing == 0i64
+    let max_polygons: u64 = if node.agent_path_search_max_polygons > 0i64 {
+        node.agent_path_search_max_polygons.to_u64()
+    } else {
+        4096u64
+    }
+    let outcome: bloodot.scene.NavPathOutcome = navigation_query_map(
+        mut state,
+        node.agent_navigation_map,
+        position,
+        node.agent_target_position,
+        node.agent_navigation_layers,
+        optimize,
+        max_polygons,
+        node.agent_path_return_max_length,
+        node.agent_path_search_max_distance,
+        node.agent_path_return_max_radius,
+        node.agent_path_metadata_flags,
+        Vec.new(),
+        Vec.new(),
+    )?
+    let path_changed: bool = !nav_paths_equal(mut_runtime.path.view_of(), outcome.path.view_of())
+    if path_changed {
+        mut_runtime.path = outcome.path.clone()
+        mut_runtime.path_types = outcome.path_types.clone()
+        mut_runtime.path_owner_ids = outcome.path_owner_ids.clone()
+        mut_runtime.path_length = outcome.path_length
+        mut_runtime.reachable = outcome.reachable
+        mut_runtime.path_index = 0u64
+        mut_runtime.waypoint_index_emitted = 0u64
+        signals.push(NavigationSignal {
+            node_id: node.id,
+            signal: "path_changed",
+            args: Vec.new(),
+        })
+    } else {
+        mut_runtime.path_length = outcome.path_length
+        mut_runtime.reachable = outcome.reachable
+    }
+    // Update or create the result object for script/scenario access.
+    let result_valid: bool = mut_runtime.result_owner_id != 0u64
+        && state.store.object_is_valid(mut_runtime.result_owner_id)
+    if !result_valid {
+        let new_id: u64 = state.store.object_new("NavigationPathQueryResult2D", true)
+        nav_init_query_object(mut state.store, new_id, "NavigationPathQueryResult2D")
+        mut_runtime.result_owner_id = new_id
+    }
+    nav_write_result_object(mut state, mut_runtime.result_owner_id, outcome)
+
+    // Advance waypoint index based on arrival radius.
+    let path_len: u64 = mut_runtime.path.len()
+    if path_len > 0u64 {
+        mut_runtime.path_index = nav_agent_path_index(
+            mut_runtime.path.view_of(),
+            mut_runtime.path_index,
+            position,
+            node.agent_path_desired_distance,
+        )
+    }
+    let final_pos: bloodot.core.Vector2 = if path_len > 0u64 {
+        mut_runtime.path[path_len - 1u64]
+    } else {
+        node.agent_target_position
+    }
+    let target_reached_now: bool = mut_runtime.reachable && path_len > 0u64
+        && bloodot.scene.nav_distance(position, final_pos)
+            <= node.agent_target_desired_distance
+    if target_reached_now && !mut_runtime.target_reached_emitted {
+        mut_runtime.target_reached_emitted = true
+        signals.push(NavigationSignal {
+            node_id: node.id,
+            signal: "target_reached",
+            args: Vec.new(),
+        })
+    }
+    if target_reached_now && !mut_runtime.finished_emitted {
+        mut_runtime.finished_emitted = true
+        signals.push(NavigationSignal {
+            node_id: node.id,
+            signal: "navigation_finished",
+            args: Vec.new(),
+        })
+    }
+    // Emit link_reached when a link segment is in the path and its start is near.
+    if !mut_runtime.link_reached_emitted && path_len > 0u64 {
+        let t: u64 = 0u64
+        while t + 1u64 < path_len {
+            let is_link: bool = nav_path_segment_is_link(
+                mut_runtime.path[t],
+                mut_runtime.path[t + 1u64],
+                mut state,
+                node.agent_navigation_map,
+            )?
+            if is_link
+                && bloodot.scene.nav_distance(position, mut_runtime.path[t])
+                    <= node.agent_path_desired_distance
+            {
+                mut_runtime.link_reached_emitted = true
+                let details: bloodot.core.Variant = state.store.dict_new(Vec.new())
+                let mut_args: Vec<bloodot.core.Variant> = Vec.new()
+                mut_args.push(details)
+                signals.push(NavigationSignal {
+                    node_id: node.id,
+                    signal: "link_reached",
+                    args: mut_args,
+                })
+                break
+            }
+            t += 1u64
+        }
+    }
+    // Emit waypoint_reached when the waypoint index advances.
+    if mut_runtime.path_index > mut_runtime.waypoint_index_emitted {
+        let new_index: u64 = mut_runtime.path_index
+        let old_index: u64 = mut_runtime.waypoint_index_emitted
+        mut_runtime.waypoint_index_emitted = new_index
+        let _ = old_index
+        let details: bloodot.core.Variant = state.store.dict_new(Vec.new())
+        let mut_args: Vec<bloodot.core.Variant> = Vec.new()
+        mut_args.push(details)
+        signals.push(NavigationSignal {
+            node_id: node.id,
+            signal: "waypoint_reached",
+            args: mut_args,
+        })
+    }
+    state.nav.agents[index] = mut_runtime
+}
+
+fn nav_paths_equal(a: [bloodot.core.Vector2], b: [bloodot.core.Vector2]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if bloodot.scene.nav_distance(a[i], b[i]) > 0.0001 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn nav_agent_path_index(
+    path: [bloodot.core.Vector2],
+    start_index: u64,
+    position: bloodot.core.Vector2,
+    desired_distance: f64,
+) -> u64 {
+    let index: u64 = if start_index < path.len() { start_index } else { 0u64 }
+    let limit: u64 = if path.len() > 0u64 { path.len() - 1u64 } else { 0u64 }
+    while index < limit
+        && bloodot.scene.nav_distance(position, path[index]) <= desired_distance
+    {
+        index += 1u64
+    }
+    index
+}
+
+fn nav_path_segment_is_link(
+    a: bloodot.core.Vector2,
+    b: bloodot.core.Vector2,
+    mut state: NativeState,
+    map_rid: i64,
+) -> bool fails { bloodot.core.Fault } {
+    let no_included: Vec<i64> = Vec.new()
+    let no_excluded: Vec<i64> = Vec.new()
+    let graph: NavigationMapGraph = nav_collect_graph(
+        mut state,
+        map_rid,
+        1i64,
+        no_included.view_of(),
+        no_excluded.view_of(),
+    )?
+    let i: u64 = 0u64
+    while i < graph.links.len() {
+        let link: bloodot.scene.NavLink = graph.links[i].clone()
+        if bloodot.scene.nav_distance(a, link.start) <= 0.0001
+            && bloodot.scene.nav_distance(b, link.end) <= 0.0001
+        {
+            return true
+        }
+        if link.bidirectional
+            && bloodot.scene.nav_distance(a, link.end) <= 0.0001
+            && bloodot.scene.nav_distance(b, link.start) <= 0.0001
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn nav_apply_avoidance(
+    mut state: NativeState,
+    nodes: [bloodot.scene.Node],
+    mut signals: Vec<NavigationSignal>,
+) fails { bloodot.core.Fault } {
+    for node in nodes {
+        if !bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D") {
+            continue
+        }
+        if !node.agent_avoidance_enabled {
+            continue
+        }
+        let position: bloodot.core.Vector2 = nav_agent_position(state, node)
+        let count: u64 = 0u64
+        for other in nodes {
+            if !bloodot.core.surface_class_inherits(other.class, "NavigationAgent2D") {
+                continue
+            }
+            if !other.agent_avoidance_enabled || other.id == node.id {
+                continue
+            }
+            if other.agent_navigation_map != node.agent_navigation_map {
+                continue
+            }
+            if (other.agent_avoidance_layers & node.agent_avoidance_mask) == 0i64 {
+                continue
+            }
+            count += 1u64
+        }
+        if count > bloodot.scene.NAVIGATION_MAX_AVOIDANCE_AGENTS {
+            fail bloodot.core.Fault.new(
+                "navigation.limit_exceeded",
+                "avoidance agent count ${count} exceeds limit ${bloodot.scene.NAVIGATION_MAX_AVOIDANCE_AGENTS}",
+                .Project,
+            )
+        }
+        let candidates: Vec<NavNeighbor> = Vec.new()
+        for other in nodes {
+            if !bloodot.core.surface_class_inherits(other.class, "NavigationAgent2D") {
+                continue
+            }
+            if !other.agent_avoidance_enabled || other.id == node.id {
+                continue
+            }
+            if other.agent_navigation_map != node.agent_navigation_map {
+                continue
+            }
+            if (other.agent_avoidance_layers & node.agent_avoidance_mask) == 0i64 {
+                continue
+            }
+            let other_pos: bloodot.core.Vector2 = nav_agent_position(state, other)
+            let dist: f64 = bloodot.scene.nav_distance(position, other_pos)
+            if dist <= node.agent_neighbor_distance {
+                candidates.push(NavNeighbor {
+                    distance: dist,
+                    node_id: other.id,
+                    position: other_pos,
+                })
+            }
+        }
+        candidates.sort_by(|a: NavNeighbor, b: NavNeighbor| -> std.Ordering {
+            if a.distance < b.distance - 0.000001 {
+                std.Ordering.Less
+            } else if a.distance > b.distance + 0.000001 {
+                std.Ordering.Greater
+            } else {
+                a.node_id.cmp(b.node_id)
+            }
+        })
+        let neighbor_cap: u64 = if node.agent_max_neighbors < 0i64 {
+            0u64
+        } else if node.agent_max_neighbors.to_u64()
+            > bloodot.scene.NAVIGATION_MAX_AVOIDANCE_NEIGHBORS
+        {
+            bloodot.scene.NAVIGATION_MAX_AVOIDANCE_NEIGHBORS
+        } else {
+            node.agent_max_neighbors.to_u64()
+        }
+        let neighbor_positions: Vec<bloodot.core.Vector2> = Vec.new()
+        let n: u64 = 0u64
+        while n < candidates.len() && n < neighbor_cap {
+            neighbor_positions.push(candidates[n].position)
+            n += 1u64
+        }
+        let desired: bloodot.core.Vector2 = node.agent_velocity
+        let steered: bloodot.core.Vector2 = bloodot.scene.navigation_compute_avoidance_velocity(
+            position,
+            desired,
+            node.agent_radius,
+            node.agent_max_speed,
+            node.agent_time_horizon_agents,
+            neighbor_positions,
+        )
+        let no_included: Vec<i64> = Vec.new()
+        let no_excluded: Vec<i64> = Vec.new()
+        let graph: NavigationMapGraph = nav_collect_graph(
+            mut state,
+            node.agent_navigation_map,
+            1i64,
+            no_included.view_of(),
+            no_excluded.view_of(),
+        )?
+        let obstacle_count: u64 = graph.obstacles.len()
+        if obstacle_count > bloodot.scene.NAVIGATION_MAX_AVOIDANCE_OBSTACLES {
+            fail bloodot.core.Fault.new(
+                "navigation.limit_exceeded",
+                "avoidance obstacle count ${obstacle_count} exceeds limit ${bloodot.scene.NAVIGATION_MAX_AVOIDANCE_OBSTACLES}",
+                .Project,
+            )
+        }
+        let safe: bloodot.core.Vector2 = bloodot.scene.navigation_avoid_obstacles(
+            position,
+            steered,
+            node.agent_radius,
+            node.agent_max_speed,
+            graph.obstacles.view_of(),
+            node.agent_avoidance_mask,
+        )
+        let index: u64 = nav_agent_runtime_index(mut state, node)
+        state.nav.agents[index].computed_velocity = safe
+        let mut_args: Vec<bloodot.core.Variant> = Vec.new()
+        mut_args.push(nav_variant_vector2(safe))
+        signals.push(NavigationSignal {
+            node_id: node.id,
+            signal: "velocity_computed",
+            args: mut_args,
+        })
+    }
+}
+
+/// Runs one synchronous deterministic navigation tick, returning signals to emit.
+pub fn navigation_tick(mut state: NativeState) -> Vec<NavigationSignal> fails { bloodot.core.Fault } {
+    let signals: Vec<NavigationSignal> = Vec.new()
+    if !state.loaded {
+        return signals
+    }
+    let nodes: Vec<bloodot.scene.Node> = nav_collect_scene_nodes(state)
+    // Prune runtime entries for agents no longer in the tree.
+    let active_agents: Vec<u64> = Vec.new()
+    for node in nodes {
+        if bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D") {
+            active_agents.push(node.id)
+        }
+    }
+    let kept_agents: Vec<bloodot.scene.NavAgentRuntime> = Vec.new()
+    for entry in state.nav.agents {
+        let keep: bool = nav_u64_contains(active_agents.view_of(), entry.node_id)
+        if keep {
+            kept_agents.push(entry.clone())
+        } else {
+            if entry.result_owner_id != 0u64 && state.store.object_is_valid(entry.result_owner_id) {
+                let _ = state.store.release_value_objects(
+                    bloodot.core.Variant.from_object(entry.result_owner_id),
+                )
+                let _ = state.store.object_free_if_unreferenced(entry.result_owner_id)
+            }
+        }
+    }
+    state.nav.agents = kept_agents
+    for node in nodes {
+        if bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D") {
+            nav_agent_refresh(mut state, node, mut signals)?
+        }
+    }
+    nav_apply_avoidance(mut state, nodes.view_of(), mut signals)?
+    signals
+}
+
+fn nav_u64_contains(values: [u64], needle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn nav_server_require_map(state: view NativeState, args: Vec<bloodot.core.Variant>, method: str) -> u64 fails { bloodot.core.Fault } {
+    let rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationServer2D.${method}")?
+    nav_require_map_index(state, rid)?
+}
+
+fn nav_query_object_handle(
+    state: view NativeState,
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    expected_class: str,
+    what: str,
+) -> u64 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bloodot.binding.variant_arg(args, index, what)?
+    let .Object { id } = value else {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} requires a ${expected_class} object",
+            .Cli,
+        )
+    }
+    if !state.store.object_is_valid(id) {
+        fail bloodot.core.Fault.new(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        )
+    }
+    match state.store.object_class_name(id) {
+        .Some(found) if found == expected_class => id,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} requires a ${expected_class} object",
+            .Cli,
+        ),
+    }
+}
+
+fn nav_validate_query_parameters(
+    mut state: NativeState,
+    params_id: u64,
+) fails { bloodot.core.Fault } {
+    let algorithm: bloodot.core.Variant = nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "pathfinding_algorithm",
+    )?
+    match algorithm {
+        .Int { value: number } => if number != 0i64 {
+            fail bloodot.core.Fault.new(
+                "navigation.unsupported",
+                "NavigationPathQueryParameters2D.pathfinding_algorithm ${number} is not supported",
+                .Unsupported,
+            )
+        },
+        _ => (),
+    }
+    let post: bloodot.core.Variant = nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "path_postprocessing",
+    )?
+    match post {
+        .Int { value: number } => if number == 1i64 {
+            fail bloodot.core.Fault.new(
+                "navigation.unsupported",
+                "NavigationPathQueryParameters2D.path_postprocessing 1 (edge centered) is not supported",
+                .Unsupported,
+            )
+        } else if number != 0i64 && number != 2i64 {
+            fail bloodot.core.Fault.new(
+                "navigation.unsupported",
+                "NavigationPathQueryParameters2D.path_postprocessing ${number} is not supported",
+                .Unsupported,
+            )
+        },
+        _ => (),
+    }
+}
+
+fn nav_query_execute(
+    mut state: NativeState,
+    params_id: u64,
+    result_id: u64,
+) fails { bloodot.core.Fault } {
+    nav_validate_query_parameters(mut state, params_id)?
+    let map_rid_raw: i64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "map",
+    )? {
+        .Int { value: number } => number,
+        _ => 0i64,
+    }
+    let map_rid: i64 = if map_rid_raw == 0i64 { 1i64 } else { map_rid_raw }
+    let start: bloodot.core.Vector2 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "start_position",
+    )? {
+        .Vector2 { value } => value,
+        _ => bloodot.scene.nav_vector2(0.0, 0.0),
+    }
+    let target: bloodot.core.Vector2 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "target_position",
+    )? {
+        .Vector2 { value } => value,
+        _ => bloodot.scene.nav_vector2(0.0, 0.0),
+    }
+    let layers: i64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "navigation_layers",
+    )? {
+        .Int { value: number } => number,
+        _ => 1i64,
+    }
+    let post: i64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "path_postprocessing",
+    )? {
+        .Int { value: number } => number,
+        _ => 0i64,
+    }
+    let metadata_flags: i64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "metadata_flags",
+    )? {
+        .Int { value: number } => number,
+        _ => 7i64,
+    }
+    let max_polygons: i64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "path_search_max_polygons",
+    )? {
+        .Int { value: number } => number,
+        _ => 4096i64,
+    }
+    let max_length: f64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "path_return_max_length",
+    )? {
+        .Float { value: number } => number,
+        .Int { value: number } => number.to_f64(),
+        _ => 0.0,
+    }
+    let max_radius: f64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "path_return_max_radius",
+    )? {
+        .Float { value: number } => number,
+        .Int { value: number } => number.to_f64(),
+        _ => 0.0,
+    }
+    let max_distance: f64 = match nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "path_search_max_distance",
+    )? {
+        .Float { value: number } => number,
+        .Int { value: number } => number.to_f64(),
+        _ => 0.0,
+    }
+    let included_variant: bloodot.core.Variant = nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "included_regions",
+    )?
+    let excluded_variant: bloodot.core.Variant = nav_query_get_property(
+        mut state,
+        params_id,
+        "NavigationPathQueryParameters2D",
+        "excluded_regions",
+    )?
+    let included: Vec<i64> = nav_int_array_items(state.store, included_variant)
+    let excluded: Vec<i64> = nav_int_array_items(state.store, excluded_variant)
+    let outcome: bloodot.scene.NavPathOutcome = navigation_query_map(
+        mut state,
+        map_rid,
+        start,
+        target,
+        layers,
+        post == 0i64,
+        if max_polygons <= 0i64 { 4096u64 } else { max_polygons.to_u64() },
+        max_length,
+        max_distance,
+        max_radius,
+        metadata_flags,
+        included,
+        excluded,
+    )?
+    nav_write_result_object(mut state, result_id, outcome)
+}
+
+fn nav_server_method(
+    mut state: NativeState,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if method == "get_maps" {
+        nav_require_no_args(args, "NavigationServer2D.get_maps")?
+        let rids: Vec<i64> = Vec.new()
+        for map in state.nav.maps {
+            rids.push(map.rid)
+        }
+        return .Some(nav_int_array_variant(mut state.store, rids))
+    }
+    if method == "map_create" {
+        nav_require_no_args(args, "NavigationServer2D.map_create")?
+        let rid: i64 = state.nav.next_map_rid
+        state.nav.next_map_rid += 1i64
+        state.nav.maps.push(bloodot.scene.NavMapInfo {
+            rid,
+            active: true,
+            cell_size: 1.0,
+            use_edge_connections: true,
+            edge_connection_margin: 0.0,
+            link_connection_radius: 0.5,
+            iteration_id: 1u64,
+        })
+        return .Some(bloodot.core.Variant.from_int(rid))
+    }
+    if method == "free_rid" {
+        nav_require_arg_count(args, 1u64, "NavigationServer2D.free_rid")?
+        let rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationServer2D.free_rid")?
+        let index: u64 = nav_require_map_index(state, rid)?
+        let kept: Vec<bloodot.scene.NavMapInfo> = Vec.new()
+        let i: u64 = 0u64
+        while i < state.nav.maps.len() {
+            if i != index {
+                kept.push(state.nav.maps[i])
+            }
+            i += 1u64
+        }
+        state.nav.maps = kept
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "map_set_active" || method == "map_set_use_edge_connections"
+        || method == "map_set_use_async_iterations"
+    {
+        nav_require_arg_count(args, 2u64, "NavigationServer2D.${method}")?
+        let index: u64 = nav_server_require_map(state, args, method)?
+        let flag: bool = bloodot.binding.bool_argument(args, 1u64, "NavigationServer2D.${method}")?
+        if method == "map_set_use_async_iterations" && flag {
+            fail bloodot.core.Fault.new(
+                "navigation.unsupported",
+                "NavigationServer2D.map_set_use_async_iterations(true) is not supported; map updates are synchronous",
+                .Unsupported,
+            )
+        }
+        if method == "map_set_active" {
+            state.nav.maps[index].active = flag
+        } else if method == "map_set_use_edge_connections" {
+            state.nav.maps[index].use_edge_connections = flag
+        }
+        state.nav.maps[index].iteration_id += 1u64
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "map_set_cell_size" || method == "map_set_edge_connection_margin"
+        || method == "map_set_link_connection_radius"
+    {
+        nav_require_arg_count(args, 2u64, "NavigationServer2D.${method}")?
+        let index: u64 = nav_server_require_map(state, args, method)?
+        let number: f64 = bloodot.binding.numeric_f64_arg(
+            args,
+            1u64,
+            "NavigationServer2D.${method}",
+        )?
+        if !number.is_finite() || number < 0.0 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "NavigationServer2D.${method} requires a finite non-negative value",
+                .Cli,
+            )
+        }
+        if method == "map_set_cell_size" {
+            state.nav.maps[index].cell_size = number.to_f32().to_f64()
+        } else if method == "map_set_edge_connection_margin" {
+            state.nav.maps[index].edge_connection_margin = number.to_f32().to_f64()
+        } else {
+            state.nav.maps[index].link_connection_radius = number.to_f32().to_f64()
+        }
+        state.nav.maps[index].iteration_id += 1u64
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "map_is_active" || method == "map_get_use_edge_connections"
+        || method == "map_get_use_async_iterations"
+    {
+        nav_require_arg_count(args, 1u64, "NavigationServer2D.${method}")?
+        let index: u64 = nav_server_require_map(state, args, method)?
+        if method == "map_is_active" {
+            return .Some(bloodot.core.Variant.from_bool(state.nav.maps[index].active))
+        }
+        if method == "map_get_use_edge_connections" {
+            return .Some(bloodot.core.Variant.from_bool(state.nav.maps[index].use_edge_connections))
+        }
+        return .Some(bloodot.core.Variant.from_bool(false))
+    }
+    if method == "map_get_cell_size" || method == "map_get_edge_connection_margin"
+        || method == "map_get_link_connection_radius"
+    {
+        nav_require_arg_count(args, 1u64, "NavigationServer2D.${method}")?
+        let index: u64 = nav_server_require_map(state, args, method)?
+        if method == "map_get_cell_size" {
+            return .Some(nav_variant_float(state.nav.maps[index].cell_size))
+        }
+        if method == "map_get_edge_connection_margin" {
+            return .Some(nav_variant_float(state.nav.maps[index].edge_connection_margin))
+        }
+        return .Some(nav_variant_float(state.nav.maps[index].link_connection_radius))
+    }
+    if method == "map_get_iteration_id" {
+        nav_require_arg_count(args, 1u64, "NavigationServer2D.map_get_iteration_id")?
+        let index: u64 = nav_server_require_map(state, args, method)?
+        return .Some(bloodot.core.Variant.from_int(
+            state.nav.maps[index].iteration_id.to_i64(),
+        ))
+    }
+    if method == "map_force_update" {
+        nav_require_arg_count(args, 1u64, "NavigationServer2D.map_force_update")?
+        let index: u64 = nav_server_require_map(state, args, method)?
+        state.nav.maps[index].iteration_id += 1u64
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "map_get_path" {
+        nav_require_args_range(args, 4u64, 5u64, "NavigationServer2D.map_get_path")?
+        let map_rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationServer2D.map_get_path")?
+        let origin: bloodot.core.Vector2 = bloodot.binding.vector2_arg_value(
+            args,
+            1u64,
+            "NavigationServer2D.map_get_path",
+        )?
+        let destination: bloodot.core.Vector2 = bloodot.binding.vector2_arg_value(
+            args,
+            2u64,
+            "NavigationServer2D.map_get_path",
+        )?
+        let optimize: bool = bloodot.binding.bool_argument(
+            args,
+            3u64,
+            "NavigationServer2D.map_get_path",
+        )?
+        let layers: i64 = if args.len() == 5u64 {
+            bloodot.binding.int_arg(args, 4u64, "NavigationServer2D.map_get_path")?
+        } else {
+            1i64
+        }
+        let outcome: bloodot.scene.NavPathOutcome = navigation_query_map(
+            mut state,
+            map_rid,
+            origin,
+            destination,
+            layers,
+            optimize,
+            4096u64,
+            0.0,
+            0.0,
+            0.0,
+            7i64,
+            Vec.new(),
+            Vec.new(),
+        )?
+        return .Some(nav_packed_vector2_variant(mut state.store, outcome.path))
+    }
+    if method == "map_get_closest_point" || method == "map_get_closest_point_owner" {
+        nav_require_arg_count(args, 2u64, "NavigationServer2D.${method}")?
+        let map_rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationServer2D.${method}")?
+        let point: bloodot.core.Vector2 = bloodot.binding.vector2_arg_value(
+            args,
+            1u64,
+            "NavigationServer2D.${method}",
+        )?
+        let no_included: Vec<i64> = Vec.new()
+        let no_excluded: Vec<i64> = Vec.new()
+        let graph: NavigationMapGraph = nav_collect_graph(
+            mut state,
+            map_rid,
+            0i64,
+            no_included.view_of(),
+            no_excluded.view_of(),
+        )?
+        if method == "map_get_closest_point" {
+            let best: bloodot.core.Vector2 = point
+            let best_dist: f64 = std.f64.INFINITY
+            let i: u64 = 0u64
+            while i < graph.polys.len() {
+                let candidate: bloodot.core.Vector2 = bloodot.scene.nav_polygon_closest_point(
+                    point,
+                    graph.polys[i].vertices,
+                )
+                let dist: f64 = bloodot.scene.nav_distance(point, candidate)
+                if dist < best_dist - 0.000000001 {
+                    best = candidate
+                    best_dist = dist
+                }
+                i += 1u64
+            }
+            return .Some(nav_variant_vector2(best))
+        }
+        let owner: i64 = 0i64
+        let best_dist: f64 = std.f64.INFINITY
+        let i: u64 = 0u64
+        while i < graph.polys.len() {
+            let candidate: bloodot.core.Vector2 = bloodot.scene.nav_polygon_closest_point(
+                point,
+                graph.polys[i].vertices,
+            )
+            let dist: f64 = bloodot.scene.nav_distance(point, candidate)
+            if dist < best_dist - 0.000000001 {
+                owner = graph.polys[i].owner_id.to_i64()
+                best_dist = dist
+            }
+            i += 1u64
+        }
+        return .Some(bloodot.core.Variant.from_int(owner))
+    }
+    if method == "query_path" {
+        nav_require_args_range(args, 2u64, 3u64, "NavigationServer2D.query_path")?
+        let params_id: u64 = nav_query_object_handle(
+            state,
+            args,
+            0u64,
+            "NavigationPathQueryParameters2D",
+            "NavigationServer2D.query_path",
+        )?
+        let result_id: u64 = nav_query_object_handle(
+            state,
+            args,
+            1u64,
+            "NavigationPathQueryResult2D",
+            "NavigationServer2D.query_path",
+        )?
+        if args.len() == 3u64 {
+            match args[2u64].clone() {
+                .Null => (),
+                .Callable { id } => {
+                    let target: u64 = match state.store.callable_object(id) {
+                        .Some(found) => found,
+                        .None => 0u64,
+                    }
+                    let method_text: str = match state.store.callable_method(id) {
+                        .Some(found) => bloodot.core.GodotString.to_str_lossy(
+                            state.store.string_name_text(found),
+                        ),
+                        .None => "",
+                    }
+                    if target != 0u64 || method_text.len() > 0u64 {
+                        fail bloodot.core.Fault.new(
+                            "navigation.unsupported",
+                            "NavigationServer2D.query_path async callback is not supported; queries are synchronous",
+                            .Unsupported,
+                        )
+                    }
+                },
+                _ => fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "NavigationServer2D.query_path callback must be a Callable or null",
+                    .Cli,
+                ),
+            }
+        }
+        nav_query_execute(mut state, params_id, result_id)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "map_get_regions" || method == "map_get_links"
+        || method == "map_get_agents" || method == "map_get_obstacles"
+    {
+        nav_require_arg_count(args, 1u64, "NavigationServer2D.${method}")?
+        let map_rid: i64 = bloodot.binding.int_arg(args, 0u64, "NavigationServer2D.${method}")?
+        let _ = nav_require_map_index(state, map_rid)?
+        let ids: Vec<i64> = Vec.new()
+        for node in nav_collect_scene_nodes(state) {
+            if method == "map_get_regions"
+                && bloodot.core.surface_class_inherits(node.class, "NavigationRegion2D")
+                && node.region_navigation_map == map_rid
+            {
+                ids.push(node.id.to_i64())
+            } else if method == "map_get_links"
+                && bloodot.core.surface_class_inherits(node.class, "NavigationLink2D")
+                && node.link_navigation_map == map_rid
+            {
+                ids.push(node.id.to_i64())
+            } else if method == "map_get_agents"
+                && bloodot.core.surface_class_inherits(node.class, "NavigationAgent2D")
+                && node.agent_navigation_map == map_rid
+            {
+                ids.push(node.id.to_i64())
+            } else if method == "map_get_obstacles"
+                && bloodot.core.surface_class_inherits(node.class, "NavigationObstacle2D")
+                && node.obstacle_navigation_map == map_rid
+            {
+                ids.push(node.id.to_i64())
+            }
+        }
+        return .Some(nav_int_array_variant(mut state.store, ids))
+    }
+    if method == "parse_source_geometry_data" || method == "bake_from_source_geometry_data"
+        || method == "bake_from_source_geometry_data_async"
+        || method == "is_baking_navigation_polygon" || method == "source_geometry_parser_create"
+        || method == "source_geometry_parser_set_callback"
+    {
+        fail bloodot.core.Fault.new(
+            "navigation.unsupported",
+            "NavigationServer2D.${method} is not supported without mesh baking",
+            .Unsupported,
+        )
+    }
+    .None
+}
+
+/// Dispatches NavigationServer2D and query object methods through the binding layer.
+pub fn navigation_object_method(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if class_name == "NavigationServer2D" {
+        match nav_server_method(mut state, method, args)? {
+            .Some(value) => return .Some(value),
+            .None => fail bloodot.core.Fault.new(
+                "scenario.method_unsupported",
+                "method '${method}' is not supported on 'NavigationServer2D'",
+                .Unsupported,
+            ),
+        }
+    }
+    if class_name == "NavigationPathQueryParameters2D"
+        || class_name == "NavigationPathQueryResult2D"
+    {
+        if method == "reset" && class_name == "NavigationPathQueryResult2D" {
+            nav_require_no_args(args, "NavigationPathQueryResult2D.reset")?
+            nav_init_query_object(mut state.store, id, class_name)
+            return .Some(bloodot.core.Variant.nil())
+        }
+        let prefix_len: u64 = 4u64
+        if method.len() > prefix_len && method[0u64..4u64] == "get_" {
+            let property: str = method[prefix_len..].clone()
+            if method == "get_path_rids" {
+                let _ = nav_require_no_args(args, "NavigationPathQueryResult2D.get_path_rids")?
+                return .Some(nav_query_get_property(
+                    mut state,
+                    id,
+                    class_name,
+                    "path_rids",
+                )?)
+            }
+            if nav_query_property_kind(class_name, property) is .Some(_) {
+                let _ = nav_require_no_args(args, "Object.${method}")?
+                return .Some(nav_query_get_property(
+                    mut state,
+                    id,
+                    class_name,
+                    property,
+                )?)
+            }
+        }
+        if method.len() > prefix_len && method[0u64..4u64] == "set_" {
+            let property: str = method[prefix_len..].clone()
+            if method == "set_path_rids" {
+                let _ = nav_require_arg_count(args, 1u64, "NavigationPathQueryResult2D.set_path_rids")?
+                nav_query_set_property(
+                    mut state,
+                    id,
+                    class_name,
+                    "path_rids",
+                    args[0u64].clone(),
+                )?
+                return .Some(bloodot.core.Variant.nil())
+            }
+            if nav_query_property_kind(class_name, property) is .Some(_) {
+                let _ = nav_require_arg_count(args, 1u64, "Object.${method}")?
+                nav_query_set_property(
+                    mut state,
+                    id,
+                    class_name,
+                    property,
+                    args[0u64].clone(),
+                )?
+                return .Some(bloodot.core.Variant.nil())
+            }
+        }
+    }
+    .None
+}
