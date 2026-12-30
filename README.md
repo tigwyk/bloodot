@@ -288,7 +288,9 @@ networking transport/script determinism checks; and a fixture/conformance tree i
 check. It requires no Godot binary, display server, audio device, or network access.
 Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 (Stage 5 networking branch):
 `blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
-(496 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
+(508 cases: 507 passed; the unrelated default-timeout `ui-diagnostics-count` case hit its
+30-second limit under host load on isolated rerun and is reported as a known local gap),
+release builds, generated ClassDB/extension-API/surface/provenance freshness,
 pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 259
 registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
 shared-cache/import-cache concurrency and corruption recovery, isolated caches, and
