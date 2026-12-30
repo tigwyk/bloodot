@@ -767,15 +767,16 @@ runtime, CLI, capture, and resource codes:
 - `.tres` documents use `[gd_resource type="..." format=3|4]` (format 3 and 4 are accepted;
   other versions report `resource.format_unsupported`). The resource type must be non-empty and
   supported; supported resource classes include `Resource`, `Gradient`, `PackedScene`,
-  `ViewportTexture`, images/textures, audio stream/layout resources, `Animation`, and
-  `AnimationLibrary`. Header `uid="..."` values are
+  `TileSet`, `TileSetAtlasSource`, `ViewportTexture`, images/textures, audio stream/layout
+  resources, `Animation`, and `AnimationLibrary`. Header `uid="..."` values are
   canonicalized with Godot's historical base-34 UID encoding (including the `z`/`9` digit
   overlap); malformed UID text is ignored as absent for fallback purposes.
 - `.tscn` documents use `[gd_scene format=3|4]`, a root `[node name="..." type="Node"]` section,
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
   `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, `Sprite2D`,
-  `Camera2D`, `CanvasLayer`, `SubViewport`, `Timer`, `AudioStreamPlayer`, and `AnimationPlayer`.
+  `Camera2D`, `CanvasLayer`, `SubViewport`, `Timer`, `AudioStreamPlayer`, `TileMapLayer`, and
+  `AnimationPlayer`.
   Supported audio stream properties and methods are listed under "Audio streams" below.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
@@ -786,7 +787,10 @@ runtime, CLI, capture, and resource codes:
   enabled/zoom/offset/anchor_mode/ignore_rotation properties, the `CanvasLayer` layer/visible/
   offset/rotation/scale/transform/follow_viewport_enabled/follow_viewport_scale properties, the
   `Viewport` `transparent_bg` and `SubViewport` `size`/
-  `render_target_update_mode` properties, the `Timer`
+  `render_target_update_mode` properties, the `TileMapLayer` tile_set/tile_map_data/enabled/
+  occlusion_enabled/y_sort_origin/x_draw_order_reversed/rendering_quadrant_size/collision_enabled/
+  use_kinematic_bodies/collision_visibility_mode/physics_quadrant_size/navigation_enabled/
+  navigation_visibility_mode properties, the `Timer`
   wait_time/autostart/one_shot/paused/process_callback/ignore_time_scale properties, and the
   `AudioStreamPlayer` stream/volume_db/volume_linear/pitch_scale/playing/autoplay/stream_paused/
   bus/max_polyphony/mix_target/playback_type properties, and the `AnimationPlayer` /
@@ -1007,6 +1011,47 @@ runtime, CLI, capture, and resource codes:
   fixtures so the movie writer's WAV rate matches the project mix rate). Infinite audio inputs
   are not supported; capture is bounded by the scenario's fixed frame count.
 
+## TileMapLayer and tile sets
+
+- Square single-cell atlas tile sets are supported through flattened `.tres` keys
+  (`sources/<id>`, `<atlas_coords>/<alternative>/...`, `physics_layer_*`, `navigation_layer_*`),
+  script/scenario reflection, and `TileMapLayer` scene nodes. `TileData` is returned as a live
+  proxy object (`get_cell_tile_data`, `TileSetAtlasSource.get_tile_data`) whose mutation updates
+  the owning atlas source; base alternative `0` rejects flip/transpose transforms.
+- `TileMapLayer` cells store source id, atlas coordinates, alternative id, and transform flags;
+  `tile_map_data` uses Godot format-0 packed records (2-byte header, 12 bytes per cell,
+  little-endian). Cell updates/erasure/fixing, typed used-cell queries, cell data lookup,
+  coordinate conversion, neighbor/surrounding queries, and runtime update notifications are
+  exposed through the scenario and script binding surface.
+- Tile rendering uses Godot's transformed destination-rect geometry (flips, transpose, tile
+  modulation, z index, texture origin) inside the existing CanvasItem draw order, layer
+  transforms, visibility/modulate, per-tile material fallback, texture filter/repeat, and
+  captures. Tiles render after behind-parent children and before normal children; per-cell
+  y-sort integration with sibling nodes and clipping are not implemented.
+- TileSet physics layers feed static 2D physics colliders (collision layer/mask, priority,
+  convex polygon points, constant linear velocity) and TileSet navigation layers feed
+  `NavigationServer2D` regions (layer mask, edge connections, enter/travel costs) without editor
+  baking. `use_kinematic_bodies`, one-way collision, and non-zero angular velocity report
+  `tilemap.unsupported`.
+- Deterministic limits: 256 sources, source ids `0..65535`, 4096 tiles per source, 64
+  alternatives per tile, alternative ids `0..4095`, 4096 cells, 16 physics layers, 16
+  navigation layers, 16 collision polygons per tile, 64 polygon points, 4096 physics shapes per
+  layer, signed 16-bit cell coordinates, and atlas dimensions up to `65535`. Malformed data
+  reports `tilemap.invalid_layer`, invalid tilesets/TileData report `tilemap.invalid_tileset`,
+  unsupported modes report `tilemap.unsupported`, and over-limit requests report
+  `tilemap.limit_exceeded`.
+- Unsupported: non-square/stacked/offset tile shapes and layouts, multi-cell atlas tiles,
+  tile animation/terrain/custom data/occluders/tile proxies/patterns/scene collection sources,
+  `Rect2i`-returning `get_used_rect`/`get_tile_texture_region`, `physics_layer`
+  material/layer-value helpers absent from the pinned Godot binding, and raw multi-cell
+  `tile_map_data` byte order parity (Bloodot emits deterministic sorted cell order).
+- `fixtures/tilemap` covers atlas sources, alternative tiles, transforms, multiple layers,
+  rendering capture, reflection, physics/navigation queries, and diagnostics;
+  `fixtures/tilemap-bad` covers malformed/unsupported scene/resource inputs. `tilemap-cells`
+  and `tilemap-resources` use pinned-oracle goldens; `tilemap-physics-nav` and the diagnostics
+  cases are explicitly marked Bloodot-runtime goldens because pinned Godot TileMapLayer
+  physics/navigation updates are deferred across internal update frames.
+
 ## Scenario schema v1
 
 A scenario is a JSON object with integer `schema` (`1`), non-empty string `name`, and array
@@ -1048,7 +1093,7 @@ the fixture tree is byte-for-byte unchanged.
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -1283,6 +1328,15 @@ Value conventions:
   stop. Tree pause and per-node process modes are honored through `can_process`; paused timers
   do not advance. `timeout` and visibility signals use the standard signal delivery/connection
   path, including stored `.tscn` connections.
+- `TileMapLayer` methods/properties match the supported surface listed under "TileMapLayer and
+  tile sets", including `set_cell`/`erase_cell`/`fix_invalid_tiles`/`clear`,
+  `get_cell_source_id`/`get_cell_atlas_coords`/`get_cell_alternative_tile`/`get_cell_tile_data`,
+  `is_cell_flipped_h`/`is_cell_flipped_v`/`is_cell_transposed`, `get_used_cells`/
+  `get_used_cells_by_id`, `map_to_local`/`local_to_map`, `get_surrounding_cells`/
+  `get_neighbor_cell`, `set/get_tile_map_data_from_array`/`get_tile_map_data_as_array`,
+  per-property getter/setters, `update_internals`, `notify_runtime_tile_data_update`, and
+  `get/set_navigation_map`. TileSet/TileSetSource/TileSetAtlasSource/TileData methods and
+  properties mirror the pinned ClassDB surface covered in `metadata/supported_surface.json`.
 - `Animation`, `AnimationLibrary`, and `AnimationPlayer` support value, position/rotation/scale
   3D, blend-shape, and method tracks with nearest, linear, cubic (smoothstep), linear-angle, and
   cubic-angle interpolation, transition curves, discrete update mode, markers, lengths, loop
@@ -1397,7 +1451,7 @@ generation counters never appear.
 | `script_output` | `text` (one captured `print`/`prints`/`printt`/`printraw` output string) |
 | `script_diagnostic` | `phase` (`parse`, `analyze`, `compile`, `load`, or `runtime`), `severity` (`error` or `warning`), `code` (stable `script.*` code), `path` (normalized `res://...`), `line`, `column`, `function`, `message` |
 | `script_backtrace` | `frames` (array ordered innermost first of `{path, line, column, function}`); emitted with runtime `script_diagnostic` events that capture call frames |
-| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, or `"AudioStreamPlayer"`) |
+| `node_added` | `path` (`/root/<root node name>` and descendants in preorder), `class` (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"TileMapLayer"`, or `"AudioStreamPlayer"`) |
 | `frame_started` | `frame` (0-based) |
 | `frame_finished` | `frame` (same index as its start) |
 | `property_read` | `target`, `property`, `value` (normalized value) |
@@ -1564,6 +1618,12 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `format: "wav_pcm_s32le"`, sidecar path under `conformance/captures/<case>/<name>.wav`,
   BLAKE3 digest, exact or tolerance policy (`max_sample_delta` in `0..2`, normalized
   `max_over_tolerance_ratio` in `0..1`), profile, origin, generator, and license.
+- `fixtures/tilemap` and `fixtures/tilemap-bad` cover `TileSet`/`TileMapLayer` atlas tiles,
+  transforms, layer composition/modulation, physics/navigation data, and malformed or
+  unsupported diagnostics; `tilemap-cells` and `tilemap-resources` are pinned-oracle
+  scenarios (including a 64x64 capture), while `tilemap-physics-nav`,
+  `tilemap-diagnostics`, and `tilemap-limits-diagnostics` are explicitly labelled
+  `bloodot-runtime` goldens.
 - `fixtures/sprite2d` and `fixtures/sprite2d-transformed` cover `Sprite2D` textured rendering
   against the pinned Godot oracle: `sprite2d-render.json` captures centered, flipped, framed,
   region, uncentered/offset, scaled, alpha-blended, missing/invisible/empty-region, and
@@ -2040,10 +2100,11 @@ rejected with explicit diagnostics rather than silently succeeding.
   parsed/validated and reflected only), threads/workers, audio effects, and networking.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
-- Native classes/members outside the supported surface and gameplay/UI/animation/tilemap/
-  particle/glTF, 3D lighting/shadows/environments, and other subsystems belonging to later
-  stages; script
-  access to these fails explicitly.
+- Native classes/members outside the supported surface and gameplay/3D/UI/animation/
+  particle/glTF subsystems belonging to later stages; script access to these fails explicitly.
+- TileMapLayer/tile-set subsets not listed under "TileMapLayer and tile sets" (multi-cell atlas
+  tiles, animations, terrain, custom data, occluders, tile proxies/patterns, kinematic tile
+  bodies, one-way/rotating tile colliders, per-cell y-sort clipping).
 - Custom main-loop script execution replacing the engine main loop, script-defined export
   templates, real-display smoke runs in the gating tier-one lane (documented above as optional
   and un-gated), and platforms beyond macOS arm64 and Linux x64.

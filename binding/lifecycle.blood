@@ -848,6 +848,10 @@ pub fn release_node_values(
             store.release_value_objects(override.value)
         }
     }
+    match node.tile_set {
+        .Some(tile_set_id) => store.release_value_objects(bloodot.core.Variant.from_object(tile_set_id)),
+        .None => (),
+    }
     for slot in node.animation_libraries {
         store.release_value_objects(bloodot.core.Variant.from_object(slot.handle))
     }
@@ -1021,12 +1025,19 @@ priv fn sprite_shader_data(
     mut state: NativeState,
     node: view bloodot.scene.Node,
 ) -> SpriteShaderData {
+    material_shader_data(mut state, node_effective_material_id(state, node))
+}
+
+priv fn material_shader_data(
+    mut state: NativeState,
+    material_opt: Option<u64>,
+) -> SpriteShaderData {
     let empty: SpriteShaderData = SpriteShaderData {
         program_index: .None,
         uniforms: Vec.new(),
         textures: Vec.new(),
     }
-    let .Some(material_id) = node_effective_material_id(state, node) else {
+    let .Some(material_id) = material_opt else {
         return empty
     }
     if !state.store.object_is_valid(material_id) {
@@ -1178,6 +1189,7 @@ priv fn canvas_sprite_quad(
         src_h: src.h.to_f32(),
         flip_h: node.sprite_flip_h,
         flip_v: node.sprite_flip_v,
+        transpose: false,
         texture_width: tex_w.to_u32(),
         texture_height: tex_h.to_u32(),
         pixels,
@@ -1191,6 +1203,82 @@ priv fn canvas_sprite_quad(
         shader_textures: shader_data.textures,
         shader_time: state.scene_time,
     })
+}
+
+priv fn canvas_tilemap_quads(
+    mut state: NativeState,
+    canvas_node: view CanvasNode,
+    xform: bloodot.scene.Transform2DMat,
+    modulate_this: bloodot.core.Color,
+    effective_z: i64,
+    cfg: view CanvasRenderConfig,
+    mut out: Vec<DrawEntry>,
+) {
+    let node: view bloodot.scene.Node = canvas_node.node
+    if !bloodot.core.surface_class_inherits(node.class, "TileMapLayer") {
+        return
+    }
+    let tiles: Vec<bloodot.scene.TilemapRenderTile> = bloodot.scene.tilemap_render_tiles(
+        mut state.store,
+        node,
+        node.tile_cells,
+    )
+    if tiles.len() == 0u64 {
+        return
+    }
+    let (xx, xy, yx, yy, ox, oy) = bloodot.scene.transform2d_components(xform)
+    let filter: i64 = canvas_node.filter
+    let linear_filter: bool = filter != 1i64 && filter != 3i64 && filter != 5i64
+    let base_modulate: bloodot.core.Color = canvas_color_mul(modulate_this, node.self_modulate)
+    let parent_material: Option<u64> = node_effective_material_id(state, node)
+    let mut_i: u64 = 0u64
+    while mut_i < tiles.len() {
+        let tile: bloodot.scene.TilemapRenderTile = tiles[mut_i]
+        mut_i += 1u64
+        let pixels: Vec<u8> = bloodot.scene.texture_rgba_bytes(state.store, tile.texture_id)
+        if pixels.len() < tile.texture_width.to_u64() * tile.texture_height.to_u64() * 4u64 {
+            continue
+        }
+        let material_id: Option<u64> = match tile.material {
+            .Some(id) => if state.store.object_is_valid(id) { .Some(id) } else { parent_material },
+            .None => parent_material,
+        }
+        let shader_data: SpriteShaderData = material_shader_data(mut state, material_id)
+        let quad: bloodot.presentation.SpriteQuad = bloodot.presentation.SpriteQuad {
+            transform: bloodot.presentation.CanvasTransform {
+                xx,
+                xy,
+                yx,
+                yy,
+                ox,
+                oy,
+            },
+            dst_x: tile.dst_x.to_f32(),
+            dst_y: tile.dst_y.to_f32(),
+            dst_w: tile.dst_w.to_f32(),
+            dst_h: tile.dst_h.to_f32(),
+            src_x: tile.src_x.to_f32(),
+            src_y: tile.src_y.to_f32(),
+            src_w: tile.src_w.to_f32(),
+            src_h: tile.src_h.to_f32(),
+            flip_h: tile.flip_h,
+            flip_v: tile.flip_v,
+            transpose: tile.transpose,
+            texture_width: tile.texture_width.to_u32(),
+            texture_height: tile.texture_height.to_u32(),
+            pixels,
+            linear_filter,
+            region_clip: false,
+            texture_repeat: canvas_node.repeat,
+            modulate: canvas_color_mul(base_modulate, tile.modulate),
+            snap_vertices: cfg.snap_vertices,
+            shader_program: shader_data.program_index,
+            shader_uniforms: shader_data.uniforms,
+            shader_textures: shader_data.textures,
+            shader_time: state.scene_time,
+        }
+        emit_quad_entry(mut out, clamp_canvas_z(effective_z + tile.z_index), .Some(quad))
+    }
 }
 
 priv fn node_state_value(state: view NativeState, node_id: u64) -> NodeState {
@@ -1383,6 +1471,7 @@ priv fn clip_mask_from_quad(quad: view bloodot.presentation.SpriteQuad) -> blood
         src_h: quad.src_h,
         flip_h: quad.flip_h,
         flip_v: quad.flip_v,
+        transpose: quad.transpose,
         texture_width: quad.texture_width,
         texture_height: quad.texture_height,
         pixels: quad.pixels.clone(),
@@ -2518,6 +2607,7 @@ fn ui_white_sprite_quad(
         src_h: 1.0f32,
         flip_h: false,
         flip_v: false,
+        transpose: false,
         texture_width: 1u32,
         texture_height: 1u32,
         pixels,
@@ -2705,6 +2795,7 @@ priv fn ui_append_text_draws(
                     src_h: glyph.uv_h.to_f32(),
                     flip_h: false,
                     flip_v: false,
+                    transpose: false,
                     texture_width: page.width,
                     texture_height: page.height,
                     pixels: page.pixels,
@@ -3335,14 +3426,26 @@ priv fn cull_resolved_item(
             }
             return
         }
-        let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-            mut state,
-            canvas_node,
-            final_xform,
-            modulate_this,
-            cfg,
-        )
-        emit_quad_entry(mut out, effective_z, own_quad)
+        if bloodot.core.surface_class_inherits(node.class, "TileMapLayer") {
+            canvas_tilemap_quads(
+                mut state,
+                canvas_node,
+                final_xform,
+                modulate_this,
+                effective_z,
+                cfg,
+                mut out,
+            )
+        } else {
+            let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
+                mut state,
+                canvas_node,
+                final_xform,
+                modulate_this,
+                cfg,
+            )
+            emit_quad_entry(mut out, effective_z, own_quad)
+        }
         return
     }
 
@@ -3404,14 +3507,26 @@ priv fn cull_resolved_item(
             )
         }
     }
-    let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-        mut state,
-        canvas_node,
-        final_xform,
-        modulate_this,
-        cfg,
-    )
-    emit_quad_entry(mut out, effective_z, own_quad)
+    if bloodot.core.surface_class_inherits(node.class, "TileMapLayer") {
+        canvas_tilemap_quads(
+            mut state,
+            canvas_node,
+            final_xform,
+            modulate_this,
+            effective_z,
+            cfg,
+            mut out,
+        )
+    } else {
+        let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
+            mut state,
+            canvas_node,
+            final_xform,
+            modulate_this,
+            cfg,
+        )
+        emit_quad_entry(mut out, effective_z, own_quad)
+    }
     for child in canvas_node.children {
         if !child.node.show_behind_parent {
             cull_canvas_node(
