@@ -3139,6 +3139,47 @@ and metadata diagnostics, and created-project runs. The registered oracle-derive
 `stage5-project-scaffold` case loads the scaffold fixture in both the pinned Godot oracle and
 Bloodot runtime, verifying script attachment and scene startup.
 
+## Stage 5 localization
+
+`bloodot.formats` parses and writes Godot-compatible `.po` catalogs (headers including
+`Content-Type`, `Language`/`X-Language`, and `Plural-Forms`, contexts, `msgid_plural` and
+`msgstr[n]` forms, multiline strings, escapes, comments, shuffled entry order) and provides the
+deterministic locale metadata, standard locale comparison/standardization, and 30-row
+plural-rule evaluator used by the runtime. Unsupported or invalid catalogs fail with
+`translation.po_malformed`, `translation.po_truncated`, `translation.po_missing_header`,
+`translation.po_limit_exceeded`, `translation.plural_invalid`, or
+`translation.plural_unsupported`; missing files and unsupported `.mo` inputs fail with
+`translation.file_missing` and `translation.format_unsupported`.
+
+The `Translation` resource loads from `res://` `.po` sources (and text `.tres` resources) through
+the standard resource transaction/cache, invalidating on source changes and staging canonical
+`locale`, `plural_rules_override`, and `messages` properties. Project settings
+`internationalization/locale/test`, `internationalization/locale/fallback`,
+`internationalization/locale/translations`, and `internationalization/locale/translation_remaps`
+initialize the translation server at startup; locale-specific remap paths are applied before
+loading and cached per resolved path. Malformed settings emit `translation.locale_unsupported`,
+`translation.remap_invalid`, or `translation.domain_invalid`; invalid resources emit
+`translation.resource_invalid`.
+
+The supported runtime subset includes the `Translation` message and plural methods/properties,
+`TranslationServer` locale queries, domain management, translation lookup/plural lookup, locale
+comparison/standardization and language/script/country names, `TranslationDomain` detached and
+named domain behavior with locale overrides, and `Object`/`Node` `tr`, `tr_n`,
+`can_translate_messages`, and translation-domain accessors. Scenario actions
+`translation_locale`, `translation_translate`, and `translation_translate_plural` emit normalized
+`translation` trace events. Limits are `translation.max_messages` (10000),
+`translation.max_message_length` (65536), `translation.max_plurals` (16), `translation.max_domains`
+(64), `translation.max_plural_instructions` (512), `translation.max_po_bytes` (4194304), and
+`translation.max_po_entries` (10000), enforced with `translation.limit_exceeded`.
+
+`fixtures/translation/` and the registered `translation-project` case exercise startup catalog
+loading, `tr`/`tr_n`, the `Translation` resource, and `TranslationDomain` lookup. That golden is
+honestly labeled `generator: "bloodot-runtime"` (`runtime_only: true`); the pinned oracle driver
+does not yet execute translation scenario actions. `.mo` binary catalogs, pseudolocalization,
+number/date/currency formatting, project/editor localization tools, and `Translation` virtual
+method overrides (`_get_message`, `_get_plural_message`, `_translate`) remain unsupported or
+partial.
+
 ## Out of scope
 
 - Full interactive GUI editor shell (docks, 2D/3D viewport editing and gizmos, script

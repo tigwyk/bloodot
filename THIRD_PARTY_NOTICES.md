@@ -39,6 +39,8 @@ Derived reference data covered by this notice:
   `fixtures/upstream-triage/**` (standard Godot fixture projects containing script cases copied
   or adapted from the pinned Godot GDScript test corpus by
   `conformance/oracle/generate_upstream_corpus.py`)
+- locale, script, country, and plural-rule tables in `formats/translation.blood` (adapted from
+  the pinned Godot Engine localization data and MIT-licensed source)
 - `fixtures/**/.godot/global_script_class_cache.cfg` (checked-in read-only global script class
   cache fixtures derived from pinned Godot metadata or hand-authored malformed cache fixtures;
   each fixture entry records its origin in `metadata/provenance_manifest.json`)

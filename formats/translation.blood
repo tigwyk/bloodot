@@ -1,0 +1,2198 @@
+namespace bloodot.formats
+
+/// Maximum byte length of a locale identifier accepted by Bloodot.
+pub const LOCALE_MAX_LENGTH: u64 = 64u64
+
+/// Maximum number of message entries in one Translation resource.
+pub const TRANSLATION_MAX_MESSAGES: u64 = 10_000u64
+
+/// Maximum byte length of one context, source message, or translated message.
+pub const TRANSLATION_MAX_MESSAGE_LENGTH: u64 = 65_536u64
+
+/// Maximum plural forms accepted in one plural rule or translation entry.
+pub const TRANSLATION_MAX_PLURALS: u64 = 16u64
+
+/// Maximum number of named TranslationDomain entries.
+pub const TRANSLATION_MAX_DOMAINS: u64 = 64u64
+
+/// Maximum number of parsed plural expression instructions.
+pub const TRANSLATION_MAX_PLURAL_INSTRUCTIONS: u64 = 512u64
+
+/// One locale query result split into canonical parts.
+priv struct LocaleParts {
+    pub language: str,
+    pub script: str,
+    pub country: str,
+    pub variant: str,
+}
+
+/// One declared translation domain with insertion-ordered translation handles.
+pub struct TranslationDomainData {
+    pub id: u64,
+    pub name: str,
+    pub enabled: bool,
+    pub locale_override: str,
+    pub translation_ids: Vec<u64>,
+}
+
+/// One parsed Translation resource record keyed by its object handle.
+pub struct TranslationRecord {
+    pub id: u64,
+    pub data: TranslationData,
+}
+
+/// One parsed `Plural-Forms` rule and its compiled postfix form.
+pub struct PluralRules {
+    pub nplurals: i64,
+    priv instructions: Vec<PluralInstr>,
+}
+
+/// Result of parsing a plural-rules string without throwing. `error` is empty on success.
+pub struct PluralRulesParse {
+    pub rules: PluralRules,
+    pub error: str,
+}
+
+@derive(Copy)
+priv enum PluralInstr {
+    PushN,
+    PushConst { value: i64 },
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Not,
+    Neg,
+    Select,
+}
+
+/// One message entry: `context` is empty for context-free messages, `translations` holds one
+/// singular translation or the plural forms selected by the entry's plural rules.
+pub struct TranslationEntry {
+    pub context: str,
+    pub message: str,
+    pub translations: Vec<str>,
+}
+
+/// Complete parsed state of a Translation resource.
+pub struct TranslationData {
+    pub locale: str,
+    pub plural_rules_override: str,
+    pub entries: Vec<TranslationEntry>,
+}
+
+/// Deterministic translation server and domain state shared by native bindings and tests.
+pub struct TranslationStore {
+    pub locale: str,
+    pub fallback: str,
+    pub main_domain_id: u64,
+    pub next_domain_id: u64,
+    pub domains: Vec<TranslationDomainData>,
+    pub translations: Vec<TranslationRecord>,
+}
+
+/// One project `translation_remaps` entry: source path plus `(path, locale)` variants.
+pub struct TranslationRemap {
+    pub source_path: str,
+    pub variants: Vec<TranslationRemapVariant>,
+}
+
+/// One localized remap target and its locale suffix.
+pub struct TranslationRemapVariant {
+    pub path: str,
+    pub locale: str,
+}
+
+fn ascii_upper(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+fn ascii_lower(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+fn ascii_alpha(b: u8) -> bool {
+    ascii_upper(b) || ascii_lower(b)
+}
+
+fn ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn ascii_alnum(b: u8) -> bool {
+    ascii_alpha(b) || ascii_digit(b)
+}
+
+fn ascii_lower_str(text: str) -> str {
+    let out: str = ""
+    for code in text.chars() {
+        if code >= 65u32 && code <= 90u32 {
+            out.push_byte((code + 32u32).to_u8())
+        } else if code < 128u32 {
+            out.push_byte(code.to_u8())
+        } else {
+            out.push(std.text.from_scalar(code))
+        }
+    }
+    out
+}
+
+fn str_find_byte_from(text: str, needle: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < text.len() {
+        if text.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn str_find_byte(text: str, needle: u8) -> Option<u64> {
+    str_find_byte_from(text, needle, 0u64)
+}
+
+fn str_rfind_byte(text: str, needle: u8) -> Option<u64> {
+    let i: u64 = text.len()
+    while i > 0u64 {
+        i -= 1u64
+        if text.byte(i) == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn locale_upper_pair(text: str) -> bool {
+    text.len() == 2u64 && ascii_upper(text.byte(0u64)) && ascii_upper(text.byte(1u64))
+}
+
+fn locale_script_code(text: str) -> bool {
+    text.len() == 4u64 && ascii_upper(text.byte(0u64)) && ascii_lower(text.byte(1u64))
+        && ascii_lower(text.byte(2u64)) && ascii_lower(text.byte(3u64))
+}
+
+fn str_in_list(values: view Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == wanted {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Whether `locale` is a non-empty ASCII locale tag accepted by the declared subset.
+pub fn locale_syntax_valid(locale: str) -> bool {
+    if locale.len() == 0u64 || locale.len() > LOCALE_MAX_LENGTH {
+        return false
+    }
+    if !ascii_alpha(locale.byte(0u64)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < locale.len() {
+        let b: u8 = locale.byte(i)
+        let allowed: bool = ascii_alnum(b) || b == 95u8 || b == 45u8 || b == 64u8
+            || b == 46u8 || b == 59u8
+        if !allowed {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn locale_rename(language: str) -> str {
+    if language == "in" {
+        return "id"
+    }
+    if language == "iw" {
+        return "he"
+    }
+    if language == "no" {
+        return "nb"
+    }
+    if language == "C" {
+        return "en"
+    }
+    language.clone()
+}
+
+fn country_rename(country: str) -> str {
+    if country == "BU" {
+        return "MM"
+    }
+    if country == "KV" {
+        return "XK"
+    }
+    if country == "TP" {
+        return "TL"
+    }
+    if country == "UK" {
+        return "GB"
+    }
+    country.clone()
+}
+
+fn locale_variant_language(variant_lower: str) -> str {
+    if variant_lower == "valencia" {
+        return "ca"
+    }
+    if variant_lower == "iqtelif" {
+        return "tt"
+    }
+    if variant_lower == "saaho" {
+        return "aa"
+    }
+    if variant_lower == "tradnl" {
+        return "es"
+    }
+    ""
+}
+
+/// Declared locale script defaults, in Godot's table order.
+priv fn locale_script_entry(index: u64) -> Option<(str, str, str, str)> {
+    if index == 0u64 {
+        return .Some(("az", "Latn", "", "AZ"))
+    }
+    if index == 1u64 {
+        return .Some(("az", "Arab", "", "IR"))
+    }
+    if index == 2u64 {
+        return .Some(("bs", "Latn", "", "BA"))
+    }
+    if index == 3u64 {
+        return .Some(("ff", "Latn", "", "BF,CM,GH,GM,GN,GW,LR,MR,NE,NG,SL,SN"))
+    }
+    if index == 4u64 {
+        return .Some(("pa", "Arab", "PK", "PK"))
+    }
+    if index == 5u64 {
+        return .Some(("pa", "Guru", "IN", "IN"))
+    }
+    if index == 6u64 {
+        return .Some(("sd", "Arab", "PK", "PK"))
+    }
+    if index == 7u64 {
+        return .Some(("sd", "Deva", "IN", "IN"))
+    }
+    if index == 8u64 {
+        return .Some(("shi", "Tfng", "", "MA"))
+    }
+    if index == 9u64 {
+        return .Some(("sr", "Cyrl", "", "BA,RS,XK"))
+    }
+    if index == 10u64 {
+        return .Some(("sr", "Latn", "", "ME"))
+    }
+    if index == 11u64 {
+        return .Some(("uz", "Latn", "", "UZ"))
+    }
+    if index == 12u64 {
+        return .Some(("uz", "Arab", "AF", "AF"))
+    }
+    if index == 13u64 {
+        return .Some(("vai", "Vaii", "", "LR"))
+    }
+    if index == 14u64 {
+        return .Some(("yue", "Hans", "CN", "CN"))
+    }
+    if index == 15u64 {
+        return .Some(("yue", "Hant", "HK", "HK"))
+    }
+    if index == 16u64 {
+        return .Some(("zh", "Hans", "CN", "CN,SG"))
+    }
+    if index == 17u64 {
+        return .Some(("zh", "Hant", "TW", "HK,MO,TW"))
+    }
+    .None
+}
+
+fn locale_script_known(code: str) -> bool {
+    let names: Vec<str> = script_codes()
+    str_in_list(names, code)
+}
+
+fn locale_script_applies(language: str, country: str, script: str, index: u64) -> bool {
+    let .Some((lang, candidate, _, supported)) = locale_script_entry(index) else {
+        return false
+    }
+    if lang != language {
+        return false
+    }
+    if script.len() > 0u64 && candidate != script {
+        return false
+    }
+    if country.len() == 0u64 {
+        return true
+    }
+    str_in_list(supported.split(","), country)
+}
+
+fn locale_script_default_country(language: str, script: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < 18u64 {
+        let .Some((lang, candidate, default_country, _)) = locale_script_entry(i) else {
+            break
+        }
+        if lang == language && candidate == script {
+            return .Some(default_country)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn locale_parts(locale: str, add_defaults: bool) -> LocaleParts {
+    let univ: str = ""
+    for code in locale.chars() {
+        if code == 45u32 {
+            univ.push_byte(95u8)
+        } else if code < 128u32 {
+            univ.push_byte(code.to_u8())
+        } else {
+            univ.push(std.text.from_scalar(code))
+        }
+    }
+    let base: str = match str_find_byte(univ, 64u8) {
+        .Some(at) => univ[..at].clone(),
+        .None => univ.clone(),
+    }
+    let extra: str = match str_find_byte(univ, 64u8) {
+        .Some(at) => univ[at + 1u64..].clone(),
+        .None => "",
+    }
+    let elements: Vec<str> = base.split("_")
+    let language: str = if elements.len() > 0u64 {
+        elements[0u64].clone()
+    } else {
+        ""
+    }
+    let script: str = ""
+    let country: str = ""
+    let variant: str = ""
+    if elements.len() >= 2u64 {
+        let second: str = elements[1u64]
+        if locale_script_code(second) {
+            script = second.clone()
+        }
+        if locale_upper_pair(second) {
+            country = second.clone()
+        }
+    }
+    if elements.len() >= 3u64 {
+        let third: str = elements[2u64]
+        if locale_upper_pair(third) {
+            country = third.clone()
+        } else {
+            let lower_third: str = ascii_lower_str(third)
+            let lang_lower: str = ascii_lower_str(language)
+            if locale_variant_language(lower_third) == lang_lower {
+                variant = lower_third
+            }
+        }
+    }
+    if elements.len() >= 4u64 {
+        let fourth: str = elements[3u64]
+        let lower_fourth: str = ascii_lower_str(fourth)
+        if locale_variant_language(lower_fourth) == ascii_lower_str(language) {
+            variant = lower_fourth
+        }
+    }
+    if extra.len() > 0u64 {
+        let parts: Vec<str> = extra.split(";")
+        let j: u64 = 0u64
+        while j < parts.len() {
+            let lower_part: str = ascii_lower_str(parts[j])
+            if lower_part == "cyrillic" {
+                script = "Cyrl"
+                break
+            } else if lower_part == "latin" {
+                script = "Latn"
+                break
+            } else if lower_part == "devanagari" {
+                script = "Deva"
+                break
+            } else if locale_variant_language(lower_part) == ascii_lower_str(language) {
+                variant = lower_part
+            }
+            j += 1u64
+        }
+    }
+    let renamed_language: str = locale_rename(language)
+    language = renamed_language
+    let renamed_country: str = country_rename(country)
+    country = renamed_country
+    if !locale_script_known(script) {
+        script = ""
+    }
+    if add_defaults {
+        if script.len() == 0u64 {
+            let i: u64 = 0u64
+            while i < 18u64 {
+                let .Some((lang, candidate, _, _)) = locale_script_entry(i) else {
+                    break
+                }
+                if lang == language {
+                    if locale_script_applies(language, country, "", i) {
+                        script = candidate
+                        break
+                    }
+                }
+                i += 1u64
+            }
+        }
+        if script.len() > 0u64 && country.len() == 0u64 {
+            match locale_script_default_country(language, script) {
+                .Some(default_country) => country = default_country,
+                .None => (),
+            }
+        }
+    }
+    LocaleParts { language, script, country, variant }
+}
+
+fn locale_parts_string(parts: view LocaleParts) -> str {
+    let out: str = parts.language.clone()
+    if parts.script.len() > 0u64 {
+        out.push("_")
+        out.push(parts.script)
+    }
+    if parts.country.len() > 0u64 {
+        out.push("_")
+        out.push(parts.country)
+    }
+    if parts.variant.len() > 0u64 {
+        out.push("_")
+        out.push(parts.variant)
+    }
+    out
+}
+
+fn locale_parts_equal(a: view LocaleParts, b: view LocaleParts) -> bool {
+    a.language == b.language && a.script == b.script && a.country == b.country
+        && a.variant == b.variant
+}
+
+/// Standardizes a locale with Godot's rename, script, and country default rules.
+pub fn locale_standardize(locale: str, add_defaults: bool) -> str {
+    let parts: LocaleParts = locale_parts(locale, add_defaults)
+    locale_parts_string(parts)
+}
+
+/// Compares two locales by language/script/country/variant relevance (0..10).
+pub fn locale_compare(a: str, b: str) -> i64 {
+    if a == b {
+        return 10i64
+    }
+    let pa: LocaleParts = locale_parts(a, true)
+    let pb: LocaleParts = locale_parts(b, true)
+    if locale_parts_equal(pa, pb) {
+        return 10i64
+    }
+    if pa.language != pb.language {
+        return 0i64
+    }
+    let score: i64 = 5i64
+    if pa.script.len() > 0u64 && pb.script.len() > 0u64 {
+        if pa.script == pb.script {
+            score += 1i64
+        } else {
+            score -= 1i64
+        }
+    }
+    if pa.country.len() > 0u64 && pb.country.len() > 0u64 {
+        if pa.country == pb.country {
+            score += 1i64
+        } else {
+            score -= 1i64
+        }
+    }
+    if pa.variant.len() > 0u64 && pb.variant.len() > 0u64 {
+        if pa.variant == pb.variant {
+            score += 1i64
+        } else {
+            score -= 1i64
+        }
+    }
+    score
+}
+
+/// Declared supported languages `(code, English name)` in table order.
+pub fn language_names() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("af", "Afrikaans"))
+    out.push(("am", "Amharic"))
+    out.push(("ar", "Arabic"))
+    out.push(("az", "Azerbaijani"))
+    out.push(("be", "Belarusian"))
+    out.push(("bg", "Bulgarian"))
+    out.push(("bn", "Bengali"))
+    out.push(("bs", "Bosnian"))
+    out.push(("ca", "Catalan"))
+    out.push(("cs", "Czech"))
+    out.push(("cy", "Welsh"))
+    out.push(("da", "Danish"))
+    out.push(("de", "German"))
+    out.push(("el", "Greek"))
+    out.push(("en", "English"))
+    out.push(("es", "Spanish"))
+    out.push(("et", "Estonian"))
+    out.push(("eu", "Basque"))
+    out.push(("fa", "Persian"))
+    out.push(("ff", "Fulah"))
+    out.push(("fi", "Finnish"))
+    out.push(("fil", "Filipino"))
+    out.push(("fr", "French"))
+    out.push(("ga", "Irish"))
+    out.push(("gl", "Galician"))
+    out.push(("ha", "Hausa"))
+    out.push(("he", "Hebrew"))
+    out.push(("hi", "Hindi"))
+    out.push(("hr", "Croatian"))
+    out.push(("hu", "Hungarian"))
+    out.push(("hy", "Armenian"))
+    out.push(("id", "Indonesian"))
+    out.push(("ig", "Igbo"))
+    out.push(("is", "Icelandic"))
+    out.push(("it", "Italian"))
+    out.push(("ja", "Japanese"))
+    out.push(("ka", "Georgian"))
+    out.push(("kk", "Kazakh"))
+    out.push(("km", "Central Khmer"))
+    out.push(("kn", "Kannada"))
+    out.push(("ko", "Korean"))
+    out.push(("ky", "Kirghiz"))
+    out.push(("lo", "Lao"))
+    out.push(("lt", "Lithuanian"))
+    out.push(("lv", "Latvian"))
+    out.push(("mk", "Macedonian"))
+    out.push(("ml", "Malayalam"))
+    out.push(("mn", "Mongolian"))
+    out.push(("mr", "Marathi"))
+    out.push(("ms", "Malay"))
+    out.push(("mt", "Maltese"))
+    out.push(("my", "Burmese"))
+    out.push(("nb", "Norwegian Bokmål"))
+    out.push(("ne", "Nepali"))
+    out.push(("nl", "Dutch"))
+    out.push(("nn", "Norwegian Nynorsk"))
+    out.push(("om", "Oromo"))
+    out.push(("pa", "Panjabi"))
+    out.push(("pl", "Polish"))
+    out.push(("pt", "Portuguese"))
+    out.push(("ro", "Romanian"))
+    out.push(("ru", "Russian"))
+    out.push(("sd", "Sindhi"))
+    out.push(("shi", "Tachelhit"))
+    out.push(("si", "Sinhala"))
+    out.push(("sk", "Slovak"))
+    out.push(("sl", "Slovenian"))
+    out.push(("sn", "Shona"))
+    out.push(("so", "Somali"))
+    out.push(("sq", "Albanian"))
+    out.push(("sr", "Serbian"))
+    out.push(("sv", "Swedish"))
+    out.push(("sw", "Swahili"))
+    out.push(("ta", "Tamil"))
+    out.push(("te", "Telugu"))
+    out.push(("th", "Thai"))
+    out.push(("tl", "Tagalog"))
+    out.push(("tr", "Turkish"))
+    out.push(("uk", "Ukrainian"))
+    out.push(("ur", "Urdu"))
+    out.push(("uz", "Uzbek"))
+    out.push(("vai", "Vai"))
+    out.push(("vi", "Vietnamese"))
+    out.push(("xh", "Xhosa"))
+    out.push(("yo", "Yoruba"))
+    out.push(("yue", "Yue Chinese"))
+    out.push(("zh", "Chinese"))
+    out.push(("zu", "Zulu"))
+    out
+}
+
+/// Declared supported scripts `(code, English name)` in table order.
+pub fn script_codes() -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("Arab")
+    out.push("Beng")
+    out.push("Cyrl")
+    out.push("Deva")
+    out.push("Grek")
+    out.push("Gujr")
+    out.push("Guru")
+    out.push("Hans")
+    out.push("Hant")
+    out.push("Hebr")
+    out.push("Hira")
+    out.push("Kana")
+    out.push("Knda")
+    out.push("Latn")
+    out.push("Mlym")
+    out.push("Orya")
+    out.push("Taml")
+    out.push("Telu")
+    out.push("Tfng")
+    out.push("Thai")
+    out.push("Vaii")
+    out
+}
+
+pub fn script_names() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("Arab", "Arabic"))
+    out.push(("Beng", "Bengali"))
+    out.push(("Cyrl", "Cyrillic"))
+    out.push(("Deva", "Devanagari"))
+    out.push(("Grek", "Greek"))
+    out.push(("Gujr", "Gujarati"))
+    out.push(("Guru", "Gurmukhi"))
+    out.push(("Hans", "Simplified Han"))
+    out.push(("Hant", "Traditional Han"))
+    out.push(("Hebr", "Hebrew"))
+    out.push(("Hira", "Hiragana"))
+    out.push(("Kana", "Katakana"))
+    out.push(("Knda", "Kannada"))
+    out.push(("Latn", "Latin"))
+    out.push(("Mlym", "Malayalam"))
+    out.push(("Orya", "Oriya"))
+    out.push(("Taml", "Tamil"))
+    out.push(("Telu", "Telugu"))
+    out.push(("Tfng", "Tifinagh"))
+    out.push(("Thai", "Thai"))
+    out.push(("Vaii", "Vai"))
+    out
+}
+
+/// Declared supported country codes and English names in table order.
+pub fn country_names() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    out.push(("AE", "United Arab Emirates"))
+    out.push(("AR", "Argentina"))
+    out.push(("AT", "Austria"))
+    out.push(("AU", "Australia"))
+    out.push(("AZ", "Azerbaijan"))
+    out.push(("BA", "Bosnia and Herzegovina"))
+    out.push(("BE", "Belgium"))
+    out.push(("BG", "Bulgaria"))
+    out.push(("BH", "Bahrain"))
+    out.push(("BR", "Brazil"))
+    out.push(("CA", "Canada"))
+    out.push(("CH", "Switzerland"))
+    out.push(("CI", "Côte d'Ivoire"))
+    out.push(("CL", "Chile"))
+    out.push(("CM", "Cameroon"))
+    out.push(("CN", "China"))
+    out.push(("CO", "Colombia"))
+    out.push(("CZ", "Czechia"))
+    out.push(("DE", "Germany"))
+    out.push(("DK", "Denmark"))
+    out.push(("DZ", "Algeria"))
+    out.push(("EG", "Egypt"))
+    out.push(("ES", "Spain"))
+    out.push(("ET", "Ethiopia"))
+    out.push(("FI", "Finland"))
+    out.push(("FR", "France"))
+    out.push(("GB", "United Kingdom"))
+    out.push(("GH", "Ghana"))
+    out.push(("GR", "Greece"))
+    out.push(("HK", "Hong Kong"))
+    out.push(("HR", "Croatia"))
+    out.push(("HU", "Hungary"))
+    out.push(("ID", "Indonesia"))
+    out.push(("IE", "Ireland"))
+    out.push(("IL", "Israel"))
+    out.push(("IN", "India"))
+    out.push(("IQ", "Iraq"))
+    out.push(("IR", "Iran"))
+    out.push(("IT", "Italy"))
+    out.push(("JO", "Jordan"))
+    out.push(("JP", "Japan"))
+    out.push(("KE", "Kenya"))
+    out.push(("KR", "South Korea"))
+    out.push(("KW", "Kuwait"))
+    out.push(("LB", "Lebanon"))
+    out.push(("LY", "Libya"))
+    out.push(("MA", "Morocco"))
+    out.push(("MO", "Macao"))
+    out.push(("MX", "Mexico"))
+    out.push(("NG", "Nigeria"))
+    out.push(("NL", "Netherlands"))
+    out.push(("NO", "Norway"))
+    out.push(("NZ", "New Zealand"))
+    out.push(("OM", "Oman"))
+    out.push(("PE", "Peru"))
+    out.push(("PK", "Pakistan"))
+    out.push(("PL", "Poland"))
+    out.push(("PR", "Puerto Rico"))
+    out.push(("PT", "Portugal"))
+    out.push(("QA", "Qatar"))
+    out.push(("RO", "Romania"))
+    out.push(("RS", "Serbia"))
+    out.push(("RU", "Russia"))
+    out.push(("SA", "Saudi Arabia"))
+    out.push(("SD", "Sudan"))
+    out.push(("SE", "Sweden"))
+    out.push(("SG", "Singapore"))
+    out.push(("SK", "Slovakia"))
+    out.push(("SN", "Senegal"))
+    out.push(("SY", "Syria"))
+    out.push(("TH", "Thailand"))
+    out.push(("TN", "Tunisia"))
+    out.push(("TR", "Turkey"))
+    out.push(("TW", "Taiwan"))
+    out.push(("TZ", "Tanzania"))
+    out.push(("UA", "Ukraine"))
+    out.push(("UG", "Uganda"))
+    out.push(("US", "United States of America"))
+    out.push(("UZ", "Uzbekistan"))
+    out.push(("VE", "Venezuela"))
+    out.push(("VN", "Viet Nam"))
+    out.push(("YE", "Yemen"))
+    out.push(("ZA", "South Africa"))
+    out.push(("ZM", "Zambia"))
+    out.push(("ZW", "Zimbabwe"))
+    out
+}
+
+/// Looks up an English language name; unknown codes return the input unchanged.
+pub fn locale_language_name(language: str) -> str {
+    for entry in language_names() {
+        if entry.0 == language {
+            return entry.1.clone()
+        }
+    }
+    language.clone()
+}
+
+/// Looks up an English script name; unknown codes return the input unchanged.
+pub fn locale_script_name(script: str) -> str {
+    for entry in script_names() {
+        if entry.0 == script {
+            return entry.1.clone()
+        }
+    }
+    script.clone()
+}
+
+/// Looks up an English country name; unknown codes return the input unchanged.
+pub fn locale_country_name(country: str) -> str {
+    for entry in country_names() {
+        if entry.0 == country {
+            return entry.1.clone()
+        }
+    }
+    country.clone()
+}
+
+/// Returns the human-readable localized locale name, matching Godot's formatting.
+pub fn locale_name(locale: str) -> str {
+    let standardized: str = locale_standardize(locale, false)
+    let elements: Vec<str> = standardized.split("_")
+    let language: str = if elements.len() > 0u64 {
+        elements[0u64].clone()
+    } else {
+        ""
+    }
+    let script: str = ""
+    let country: str = ""
+    if elements.len() >= 2u64 {
+        let second: str = elements[1u64]
+        if locale_script_code(second) {
+            script = second.clone()
+        }
+        if locale_upper_pair(second) {
+            country = second.clone()
+        }
+    }
+    if elements.len() >= 3u64 {
+        let third: str = elements[2u64]
+        if locale_upper_pair(third) {
+            country = third.clone()
+        }
+    }
+    let out: str = locale_language_name(language)
+    if script.len() > 0u64 {
+        out.push(" (")
+        out.push(locale_script_name(script))
+        out.push(")")
+    }
+    if country.len() > 0u64 {
+        out.push(", ")
+        out.push(locale_country_name(country))
+    }
+    out
+}
+
+fn plural_rule_row(index: u64) -> Option<(str, str)> {
+    if index == 0u64 {
+        return .Some(("bm bo dz hnj id ig ii in ja jbo jv jw kde kea km ko lkt lo ms my nqo osa root sah ses sg su th to tpi vi wo yo yue zh", "nplurals=1; plural=0;"))
+    }
+    if index == 1u64 {
+        return .Some(("af an asa ast az bal bem bez bg brx ca ce cgg chr ckb da de dv ee el en eo es et eu fi fo fur fy gl gsw ha haw he hu ia io it jgo ji jmc ka kaj kcg kk kkj kl ks ksb ku ky lb lg lij mas mgo ml mn mr nah nb nd ne nl nn nnh no nr ny nyn om or os pap ps pt rm rof rwk saq sc sd sdh seh sn so sq ss ssy st sv sw syr ta te teo tig tk tn tr ts ug ur uz ve vo vun wae xh xog yi", "nplurals=2; plural=(n != 1);"))
+    }
+    if index == 2u64 {
+        return .Some(("ak bho csw ff fr guw hy kab ln mg nso pa pt_BR si ti wa", "nplurals=2; plural=(n > 1);"))
+    }
+    if index == 3u64 {
+        return .Some(("is mk", "nplurals=2; plural=(n%10==1 && n%100!=11);"))
+    }
+    if index == 4u64 {
+        return .Some(("tzm", "nplurals=2; plural=(n<=1 || (n>=11 && n<=99));"))
+    }
+    if index == 5u64 {
+        return .Some(("am as bn doi fa gu hi kn pcm zu", "nplurals=2; plural=(n==0 || n==1);"))
+    }
+    if index == 6u64 {
+        return .Some(("ceb fil tl", "nplurals=2; plural=(n==1 || n==2 || n==3 || (n%10!=4 && n%10!=6 && n%10!=9));"))
+    }
+    if index == 7u64 {
+        return .Some(("prg", "nplurals=3; plural=(n%10==0 || (n%100>=11 && n%100<=19) ? 0 : n%10==1 && n%100!=11 ? 1 : 2);"))
+    }
+    if index == 8u64 {
+        return .Some(("lv", "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n != 0 ? 1 : 2);"))
+    }
+    if index == 9u64 {
+        return .Some(("lt", "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && (n%100<10 || n%100>=20) ? 1 : 2);"))
+    }
+    if index == 10u64 {
+        return .Some(("be hr ru sr uk", "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);"))
+    }
+    if index == 11u64 {
+        return .Some(("bs sh", "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<12 || n%100>14) ? 1 : 2);"))
+    }
+    if index == 12u64 {
+        return .Some(("lag", "nplurals=3; plural=(n==0 ? 0 : (n==0 || n==1) && n!=0 ? 1 : 2);"))
+    }
+    if index == 13u64 {
+        return .Some(("blo ksh", "nplurals=3; plural=(n==0 ? 0 : n==1 ? 1 : 2);"))
+    }
+    if index == 14u64 {
+        return .Some(("shi", "nplurals=3; plural=(n==0 || n==1 ? 0 : n>=2 && n<=10 ? 1 : 2);"))
+    }
+    if index == 15u64 {
+        return .Some(("pl", "nplurals=3; plural=(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);"))
+    }
+    if index == 16u64 {
+        return .Some(("mo", "nplurals=3; plural=(n==1 ? 0 : n==0 || (n!=1 && n%100>=1 && n%100<=19) ? 1 : 2);"))
+    }
+    if index == 17u64 {
+        return .Some(("iu iw naq sat se sma smi smj smn sms", "nplurals=3; plural=(n==1 ? 0 : n==2 ? 1 : 2);"))
+    }
+    if index == 18u64 {
+        return .Some(("cs sk", "nplurals=3; plural=(n==1) ? 0 : (n>=2 && n<=4) ? 1 : 2;"))
+    }
+    if index == 19u64 {
+        return .Some(("ro", "nplurals=3; plural=n==1 ? 0 : (n==0 || (n%100 > 0 && n%100 < 20)) ? 1 : 2;"))
+    }
+    if index == 20u64 {
+        return .Some(("ga", "nplurals=3; plural=n==1 ? 0 : n==2 ? 1 : 2;"))
+    }
+    if index == 21u64 {
+        return .Some(("sl", "nplurals=4; plural=(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3);"))
+    }
+    if index == 22u64 {
+        return .Some(("dsb hsb", "nplurals=4; plural=(n%100==1 ? 0 : n%100==2 ? 1 : n%100>=3 && n%100<=4 ? 2 : 3);"))
+    }
+    if index == 23u64 {
+        return .Some(("gv", "nplurals=4; plural=(n%10==1 ? 0 : n%10==2 ? 1 : n%100==0 || n%100==20 || n%100==40 || n%100==60 || n%100==80 ? 2 : 3);"))
+    }
+    if index == 24u64 {
+        return .Some(("gd", "nplurals=4; plural=(n==1 || n==11 ? 0 : n==2 || n==12 ? 1 : (n>=3 && n<=10) || (n>=13 && n<=19) ? 2 : 3);"))
+    }
+    if index == 25u64 {
+        return .Some(("br", "nplurals=5; plural=(n%10==1 && n%100!=11 && n%100!=71 && n%100!=91 ? 0 : n%10==2 && n%100!=12 && n%100!=72 && n%100!=92 ? 1 : ((n%10>=3 && n%10<=4) || n%10==9) && (n%100<10 || n%100>19) && (n%100<70 || n%100>79) && (n%100<90 || n%100>99) ? 2 : n!=0 && n%1000000==0 ? 3 : 4);"))
+    }
+    if index == 26u64 {
+        return .Some(("mt", "nplurals=5; plural=(n==1 ? 0 : n==2 ? 1 : n==0 || (n%100>=3 && n%100<=10) ? 2 : n%100>=11 && n%100<=19 ? 3 : 4);"))
+    }
+    if index == 27u64 {
+        return .Some(("kw", "nplurals=5; plural=(n==0 ? 0 : n==1 ? 1 : n%100==2 || n%100==22 || n%100==42 || n%100==62 || n%100==82 || (n%1000==0 && ((n%100000>=1000 && n%100000<=20000) || n%100000==40000 || n%100000==60000 || n%100000==80000)) || (n!=0 && n%1000000==100000) ? 2 : n%100==3 || n%100==23 || n%100==43 || n%100==63 || n%100==83 ? 3 : n!=1 && (n%100==1 || n%100==21 || n%100==41 || n%100==61 || n%100==81) ? 4 : 5);"))
+    }
+    if index == 28u64 {
+        return .Some(("ar ars", "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 && n%100<=99 ? 4 : 5);"))
+    }
+    if index == 29u64 {
+        return .Some(("cy", "nplurals=6; plural=(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n==3 ? 3 : n==6 ? 4 : 5);"))
+    }
+    .None
+}
+
+fn plural_rule_lookup_exact(key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < 30u64 {
+        let .Some((codes, rule)) = plural_rule_row(i) else {
+            break
+        }
+        if str_in_list(codes.split(" "), key) {
+            return .Some(rule)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the declared plural-rules string for a locale (exact, language_country, language).
+pub fn locale_plural_rule(locale: str) -> str {
+    if locale.len() == 0u64 {
+        return ""
+    }
+    match plural_rule_lookup_exact(locale) {
+        .Some(rule) => return rule,
+        .None => (),
+    }
+    let parts: LocaleParts = locale_parts(locale, false)
+    if parts.country.len() > 0u64 {
+        match plural_rule_lookup_exact("${parts.language}_${parts.country}") {
+            .Some(rule) => return rule,
+            .None => (),
+        }
+    }
+    match plural_rule_lookup_exact(parts.language) {
+        .Some(rule) => rule,
+        .None => "",
+    }
+}
+
+fn plural_rules_empty() -> PluralRules {
+    let instructions: Vec<PluralInstr> = Vec.new()
+    PluralRules { nplurals: 1i64, instructions }
+}
+
+priv struct PluralParser {
+    pub text: str,
+    pub pos: u64,
+    pub instructions: Vec<PluralInstr>,
+    pub failed: bool,
+}
+
+fn plural_fail(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("translation.plural_unsupported", message, .Unsupported)
+}
+
+fn plural_parser_skip_space(mut p: PluralParser) {
+    while p.pos < p.text.len() {
+        let b: u8 = p.text.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn plural_parser_emit(mut p: PluralParser, instr: PluralInstr) fails { bloodot.core.Fault } {
+    if p.instructions.len() >= TRANSLATION_MAX_PLURAL_INSTRUCTIONS {
+        fail bloodot.core.Fault.new(
+            "translation.limit_exceeded",
+            "plural rule exceeds the deterministic instruction limit ${TRANSLATION_MAX_PLURAL_INSTRUCTIONS}",
+            .Unsupported,
+        )
+    }
+    p.instructions.push(instr)
+}
+
+fn plural_parser_accept(mut p: PluralParser, token: str) -> bool {
+    plural_parser_skip_space(mut p)
+    if p.pos + token.len() > p.text.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < token.len() {
+        if p.text.byte(p.pos + i) != token.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    p.pos += token.len()
+    true
+}
+
+fn plural_parser_peek_char(p: view PluralParser) -> Option<u8> {
+    if p.pos < p.text.len() {
+        return .Some(p.text.byte(p.pos))
+    }
+    .None
+}
+
+fn plural_parser_primary(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_skip_space(mut p)
+    let .Some(b) = plural_parser_peek_char(p) else {
+        fail plural_fail("plural expression ended unexpectedly")
+    }
+    if b == 110u8 {
+        p.pos += 1u64
+        let next_ident: bool = p.pos < p.text.len() && ascii_alnum(p.text.byte(p.pos))
+        if next_ident {
+            fail plural_fail("unsupported identifier in plural expression; only 'n' is supported")
+        }
+        plural_parser_emit(mut p, .PushN)?
+        return
+    }
+    if b >= 48u8 && b <= 57u8 {
+        let start: u64 = p.pos
+        let value: i64 = 0i64
+        while p.pos < p.text.len() && ascii_digit(p.text.byte(p.pos)) {
+            let digit: i64 = (p.text.byte(p.pos) - 48u8).to_i64()
+            if value > 922337203685477580i64 {
+                fail plural_fail("plural constant overflows 64-bit integer")
+            }
+            value = value * 10i64 + digit
+            p.pos += 1u64
+        }
+        if p.pos == start {
+            fail plural_fail("invalid plural constant")
+        }
+        plural_parser_emit(mut p, .PushConst { value })?
+        return
+    }
+    if b == 40u8 {
+        p.pos += 1u64
+        plural_parser_ternary(mut p)?
+        if !plural_parser_accept(mut p, ")") {
+            fail plural_fail("expected ')' in plural expression")
+        }
+        return
+    }
+    fail plural_fail("unsupported token in plural expression")
+}
+
+fn plural_parser_unary(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_skip_space(mut p)
+    if plural_parser_accept(mut p, "!") {
+        plural_parser_unary(mut p)?
+        plural_parser_emit(mut p, .Not)?
+        return
+    }
+    if plural_parser_accept(mut p, "-") {
+        plural_parser_unary(mut p)?
+        plural_parser_emit(mut p, .Neg)?
+        return
+    }
+    plural_parser_primary(mut p)?
+}
+
+fn plural_parser_mul(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_unary(mut p)?
+    while true {
+        if plural_parser_accept(mut p, "*") {
+            plural_parser_unary(mut p)?
+            plural_parser_emit(mut p, .Mul)?
+        } else if plural_parser_accept(mut p, "/") {
+            plural_parser_unary(mut p)?
+            plural_parser_emit(mut p, .Div)?
+        } else if plural_parser_accept(mut p, "%") {
+            plural_parser_unary(mut p)?
+            plural_parser_emit(mut p, .Mod)?
+        } else {
+            break
+        }
+    }
+}
+
+fn plural_parser_add(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_mul(mut p)?
+    while true {
+        if plural_parser_accept(mut p, "+") {
+            plural_parser_mul(mut p)?
+            plural_parser_emit(mut p, .Add)?
+        } else if plural_parser_accept(mut p, "-") {
+            plural_parser_mul(mut p)?
+            plural_parser_emit(mut p, .Sub)?
+        } else {
+            break
+        }
+    }
+}
+
+fn plural_parser_rel(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_add(mut p)?
+    while true {
+        if plural_parser_accept(mut p, "<=") {
+            plural_parser_add(mut p)?
+            plural_parser_emit(mut p, .Le)?
+        } else if plural_parser_accept(mut p, ">=") {
+            plural_parser_add(mut p)?
+            plural_parser_emit(mut p, .Ge)?
+        } else if plural_parser_accept(mut p, "<") {
+            plural_parser_add(mut p)?
+            plural_parser_emit(mut p, .Lt)?
+        } else if plural_parser_accept(mut p, ">") {
+            plural_parser_add(mut p)?
+            plural_parser_emit(mut p, .Gt)?
+        } else {
+            break
+        }
+    }
+}
+
+fn plural_parser_eq(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_rel(mut p)?
+    while true {
+        if plural_parser_accept(mut p, "==") {
+            plural_parser_rel(mut p)?
+            plural_parser_emit(mut p, .Eq)?
+        } else if plural_parser_accept(mut p, "!=") {
+            plural_parser_rel(mut p)?
+            plural_parser_emit(mut p, .Ne)?
+        } else {
+            break
+        }
+    }
+}
+
+fn plural_parser_and(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_eq(mut p)?
+    while plural_parser_accept(mut p, "&&") {
+        plural_parser_eq(mut p)?
+        plural_parser_emit(mut p, .And)?
+    }
+}
+
+fn plural_parser_or(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_and(mut p)?
+    while plural_parser_accept(mut p, "||") {
+        plural_parser_and(mut p)?
+        plural_parser_emit(mut p, .Or)?
+    }
+}
+
+fn plural_parser_ternary(mut p: PluralParser) fails { bloodot.core.Fault } {
+    plural_parser_or(mut p)?
+    if plural_parser_accept(mut p, "?") {
+        plural_parser_ternary(mut p)?
+        if !plural_parser_accept(mut p, ":") {
+            fail plural_fail("expected ':' in plural ternary expression")
+        }
+        plural_parser_ternary(mut p)?
+        plural_parser_emit(mut p, .Select)?
+    }
+}
+
+fn parse_plural_rules_inner(text: str) -> PluralRules fails { bloodot.core.Fault } {
+    let nplurals_eq: u64 = match str_find_byte(text, 61u8) {
+        .Some(index) => index,
+        .None => fail plural_fail("invalid plural rules format: missing '=' for nplurals"),
+    }
+    let nplurals_semi: u64 = match str_find_byte_from(text, 59u8, nplurals_eq + 1u64) {
+        .Some(index) => index,
+        .None => fail plural_fail("invalid plural rules format: missing ';' after nplurals"),
+    }
+    let nplurals_text: str = text[nplurals_eq + 1u64..nplurals_semi].trim()
+    let nplurals: i64 = parse_i64(nplurals_text)?
+    if nplurals < 1i64 {
+        fail plural_fail("invalid plural rules format: nplurals must be at least 1")
+    }
+    if nplurals > TRANSLATION_MAX_PLURALS.to_i64() {
+        fail plural_fail("nplurals exceeds the declared limit ${TRANSLATION_MAX_PLURALS}")
+    }
+    let expression_eq: Option<u64> = str_find_byte_from(text, 61u8, nplurals_semi + 1u64)
+    let .Some(eq_pos) = expression_eq else {
+        fail plural_fail("invalid plural rules format: missing '=' for plural")
+    }
+    let expression_start: u64 = eq_pos + 1u64
+    let expression_end: u64 = match str_rfind_byte(text, 59u8) {
+        .Some(index) => if index < expression_start {
+            fail plural_fail("invalid plural rules format: plural expression is empty")
+        } else {
+            index
+        },
+        .None => text.len(),
+    }
+    if expression_end <= expression_start {
+        fail plural_fail("invalid plural rules format: plural expression is empty")
+    }
+    let expression_text: str = text[expression_start..expression_end].trim()
+    if expression_text.len() == 0u64 {
+        fail plural_fail("invalid plural rules format: plural expression is empty")
+    }
+    let instructions: Vec<PluralInstr> = Vec.new()
+    let parser: PluralParser = PluralParser {
+        text: expression_text,
+        pos: 0u64,
+        instructions,
+        failed: false,
+    }
+    plural_parser_ternary(mut parser)?
+    plural_parser_skip_space(mut parser)
+    if parser.pos != parser.text.len() {
+        fail plural_fail("unexpected trailing text in plural expression")
+    }
+    if parser.instructions.len() == 0u64 {
+        fail plural_fail("plural expression is empty")
+    }
+    PluralRules { nplurals, instructions: parser.instructions }
+}
+
+fn parse_i64(text: str) -> i64 fails { bloodot.core.Fault } {
+    if text.len() == 0u64 {
+        fail plural_fail("invalid integer in plural rules")
+    }
+    let negative: bool = text.byte(0u64) == 45u8
+    let start: u64 = if negative { 1u64 } else { 0u64 }
+    if start >= text.len() {
+        fail plural_fail("invalid integer in plural rules")
+    }
+    let value: i64 = 0i64
+    let i: u64 = start
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if !ascii_digit(b) {
+            fail plural_fail("invalid integer in plural rules")
+        }
+        let digit: i64 = (b - 48u8).to_i64()
+        if value > 922337203685477580i64 {
+            fail plural_fail("integer overflow in plural rules")
+        }
+        value = value * 10i64 + digit
+        i += 1u64
+    }
+    if negative {
+        -value
+    } else {
+        value
+    }
+}
+
+/// Parses a `Plural-Forms` / `nplurals=...; plural=...;` rule. Unsupported syntax returns an
+/// explicit error code in `PluralRulesParse.error`.
+pub fn plural_rules_parse(text: str) -> PluralRulesParse {
+    try {
+        let rules: PluralRules = parse_plural_rules_inner(text)?
+        PluralRulesParse { rules, error: "" }
+    } catch {
+        bloodot.core.Fault { code, .. } => PluralRulesParse {
+            rules: plural_rules_empty(),
+            error: code,
+        },
+    }
+}
+
+/// Evaluates a plural rule for `n`, returning the translation index.
+pub fn PluralRules.evaluate(rules: view PluralRules, n: i64) -> i64 {
+    let stack: Vec<i64> = Vec.new()
+    let i: u64 = 0u64
+    while i < rules.instructions.len() {
+        match rules.instructions[i] {
+            .PushN => stack.push(n),
+            .PushConst { value } => stack.push(value),
+            .Neg => if stack.len() >= 1u64 {
+                let a: i64 = stack[stack.len() - 1u64]
+                stack[stack.len() - 1u64] = -a
+            },
+            .Not => if stack.len() >= 1u64 {
+                let a: i64 = stack[stack.len() - 1u64]
+                stack[stack.len() - 1u64] = if a == 0i64 { 1i64 } else { 0i64 }
+            },
+            .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Le | .Gt | .Ge
+                | .And | .Or => if stack.len() >= 2u64 {
+                let b: i64 = stack[stack.len() - 1u64]
+                let a: i64 = stack[stack.len() - 2u64]
+                stack.truncate(stack.len() - 2u64)
+                let mut_result: i64 = 0i64
+                match rules.instructions[i] {
+                    .Add => mut_result = a + b,
+                    .Sub => mut_result = a - b,
+                    .Mul => mut_result = a * b,
+                    .Div => if b != 0i64 { mut_result = a / b } else { mut_result = 0i64 },
+                    .Mod => if b != 0i64 { mut_result = a % b } else { mut_result = 0i64 },
+                    .Eq => mut_result = if a == b { 1i64 } else { 0i64 },
+                    .Ne => mut_result = if a != b { 1i64 } else { 0i64 },
+                    .Lt => mut_result = if a < b { 1i64 } else { 0i64 },
+                    .Le => mut_result = if a <= b { 1i64 } else { 0i64 },
+                    .Gt => mut_result = if a > b { 1i64 } else { 0i64 },
+                    .Ge => mut_result = if a >= b { 1i64 } else { 0i64 },
+                    .And => mut_result = if a != 0i64 && b != 0i64 { 1i64 } else { 0i64 },
+                    .Or => mut_result = if a != 0i64 || b != 0i64 { 1i64 } else { 0i64 },
+                    _ => (),
+                }
+                stack.push(mut_result)
+            },
+            .Select => if stack.len() >= 3u64 {
+                let else_value: i64 = stack[stack.len() - 1u64]
+                let then_value: i64 = stack[stack.len() - 2u64]
+                let condition: i64 = stack[stack.len() - 3u64]
+                stack.truncate(stack.len() - 3u64)
+                if condition != 0i64 {
+                    stack.push(then_value)
+                } else {
+                    stack.push(else_value)
+                }
+            },
+        }
+        i += 1u64
+    }
+    if stack.len() == 0u64 {
+        0i64
+    } else {
+        stack[stack.len() - 1u64]
+    }
+}
+
+fn translation_check_text(value: str, what: str) fails { bloodot.core.Fault } {
+    if value.len() > TRANSLATION_MAX_MESSAGE_LENGTH {
+        fail bloodot.core.Fault.new(
+            "translation.limit_exceeded",
+            "$what exceeds the deterministic limit ${TRANSLATION_MAX_MESSAGE_LENGTH} bytes",
+            .Unsupported,
+        )
+    }
+}
+
+pub fn TranslationData.new() -> TranslationData {
+    let entries: Vec<TranslationEntry> = Vec.new()
+    TranslationData {
+        locale: "en",
+        plural_rules_override: "",
+        entries,
+    }
+}
+
+pub fn TranslationData.entry_index(data: view TranslationData, context: str, message: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < data.entries.len() {
+        if data.entries[i].context == context && data.entries[i].message == message {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn TranslationData.set_locale(mut data: TranslationData, locale: str) {
+    data.locale = locale_standardize(locale, false)
+}
+
+pub fn TranslationData.set_plural_rules_override(
+    mut data: TranslationData,
+    rules: str,
+) fails { bloodot.core.Fault } {
+    if rules.len() > 0u64 {
+        let parsed: PluralRulesParse = plural_rules_parse(rules)
+        if parsed.error.len() > 0u64 {
+            fail bloodot.core.Fault.new(
+                parsed.error,
+                "unsupported plural rules '$rules'",
+                .Unsupported,
+            )
+        }
+    }
+    data.plural_rules_override = rules.clone()
+}
+
+pub fn TranslationData.add_message(
+    mut data: TranslationData,
+    context: str,
+    src_message: str,
+    translated: str,
+) fails { bloodot.core.Fault } {
+    translation_check_text(context, "translation context")?
+    translation_check_text(src_message, "translation source message")?
+    translation_check_text(translated, "translated message")?
+    let single: Vec<str> = Vec.new()
+    single.push(translated.clone())
+    match data.entry_index(context, src_message) {
+        .Some(index) => {
+            data.entries[index].translations = single
+        },
+        .None => {
+            if data.entries.len() >= TRANSLATION_MAX_MESSAGES {
+                fail bloodot.core.Fault.new(
+                    "translation.limit_exceeded",
+                    "message count exceeds the deterministic limit ${TRANSLATION_MAX_MESSAGES}",
+                    .Unsupported,
+                )
+            }
+            data.entries.push(TranslationEntry {
+                context: context.clone(),
+                message: src_message.clone(),
+                translations: single,
+            })
+        },
+    }
+}
+
+pub fn TranslationData.add_plural_message(
+    mut data: TranslationData,
+    context: str,
+    src_message: str,
+    translations: Vec<str>,
+) fails { bloodot.core.Fault } {
+    translation_check_text(context, "translation context")?
+    translation_check_text(src_message, "translation source message")?
+    if translations.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "translation.plural_invalid",
+            "plural translation must contain at least one form",
+            .Project,
+        )
+    }
+    if translations.len() > TRANSLATION_MAX_PLURALS {
+        fail bloodot.core.Fault.new(
+            "translation.limit_exceeded",
+            "plural form count exceeds the deterministic limit ${TRANSLATION_MAX_PLURALS}",
+            .Unsupported,
+        )
+    }
+    let i: u64 = 0u64
+    while i < translations.len() {
+        translation_check_text(translations[i], "plural translated message")?
+        i += 1u64
+    }
+    match data.entry_index(context, src_message) {
+        .Some(index) => {
+            data.entries[index].translations = translations.clone()
+        },
+        .None => {
+            if data.entries.len() >= TRANSLATION_MAX_MESSAGES {
+                fail bloodot.core.Fault.new(
+                    "translation.limit_exceeded",
+                    "message count exceeds the deterministic limit ${TRANSLATION_MAX_MESSAGES}",
+                    .Unsupported,
+                )
+            }
+            data.entries.push(TranslationEntry {
+                context: context.clone(),
+                message: src_message.clone(),
+                translations: translations.clone(),
+            })
+        },
+    }
+}
+
+pub fn TranslationData.erase_message(
+    mut data: TranslationData,
+    context: str,
+    src_message: str,
+) -> bool {
+    match data.entry_index(context, src_message) {
+        .Some(index) => {
+            let kept: Vec<TranslationEntry> = Vec.new()
+            let i: u64 = 0u64
+            while i < data.entries.len() {
+                if i != index {
+                    kept.push(data.entries[i].clone())
+                }
+                i += 1u64
+            }
+            data.entries = kept
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn TranslationData.get_message(
+    data: view TranslationData,
+    context: str,
+    src_message: str,
+) -> Option<str> {
+    match data.entry_index(context, src_message) {
+        .Some(index) => {
+            if data.entries[index].translations.len() == 0u64 {
+                return .None
+            }
+            .Some(data.entries[index].translations[0u64].clone())
+        },
+        .None => .None,
+    }
+}
+
+fn translation_default_plural_rules() -> PluralRules {
+    let parsed: PluralRulesParse = plural_rules_parse("nplurals=2; plural=(n != 1);")
+    parsed.rules
+}
+
+pub fn TranslationData.plural_rules(data: view TranslationData) -> PluralRules {
+    if data.plural_rules_override.len() > 0u64 {
+        let parsed: PluralRulesParse = plural_rules_parse(data.plural_rules_override)
+        if parsed.error.len() == 0u64 {
+            return parsed.rules
+        }
+    }
+    let locale_rule: str = locale_plural_rule(data.locale)
+    if locale_rule.len() > 0u64 {
+        let parsed: PluralRulesParse = plural_rules_parse(locale_rule)
+        if parsed.error.len() == 0u64 {
+            return parsed.rules
+        }
+    }
+    translation_default_plural_rules()
+}
+
+pub fn TranslationData.get_plural_message(
+    data: view TranslationData,
+    context: str,
+    src_message: str,
+    n: i64,
+) -> Option<str> {
+    if n < 0i64 {
+        return .None
+    }
+    let .Some(index) = data.entry_index(context, src_message) else {
+        return .None
+    }
+    let rules: PluralRules = data.plural_rules()
+    let plural_index: i64 = rules.evaluate(n)
+    if plural_index < 0i64 || plural_index.to_u64() >= data.entries[index].translations.len() {
+        return .None
+    }
+    .Some(data.entries[index].translations[plural_index.to_u64()].clone())
+}
+
+pub fn TranslationData.get_message_list(data: view TranslationData) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < data.entries.len() {
+        if data.entries[i].context.len() == 0u64 {
+            out.push(data.entries[i].message.clone())
+        } else {
+            let entry: str = data.entries[i].context.clone()
+            entry.push_byte(4u8)
+            entry.push(data.entries[i].message)
+            out.push(entry)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn TranslationData.get_translated_message_list(data: view TranslationData) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < data.entries.len() {
+        let j: u64 = 0u64
+        while j < data.entries[i].translations.len() {
+            out.push(data.entries[i].translations[j].clone())
+            j += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn TranslationData.message_count(data: view TranslationData) -> u64 {
+    data.entries.len()
+}
+
+pub fn TranslationStore.new() -> TranslationStore {
+    let domains: Vec<TranslationDomainData> = Vec.new()
+    let main_ids: Vec<u64> = Vec.new()
+    domains.push(TranslationDomainData {
+        id: 0u64,
+        name: "",
+        enabled: true,
+        locale_override: "",
+        translation_ids: main_ids,
+    })
+    let translations: Vec<TranslationRecord> = Vec.new()
+    TranslationStore {
+        locale: "en",
+        fallback: "en",
+        main_domain_id: 0u64,
+        next_domain_id: 1u64,
+        domains,
+        translations,
+    }
+}
+
+pub fn TranslationStore.initialize(mut store: TranslationStore, locale: str, fallback: str) {
+    store.locale = locale_standardize(locale, false)
+    store.fallback = fallback.clone()
+}
+
+pub fn TranslationStore.record_index(store: view TranslationStore, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < store.translations.len() {
+        if store.translations[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn TranslationStore.put_record(
+    mut store: TranslationStore,
+    id: u64,
+    data: TranslationData,
+) {
+    match store.record_index(id) {
+        .Some(index) => {
+            store.translations[index].data = data.clone()
+        },
+        .None => {
+            store.translations.push(TranslationRecord { id, data: data.clone() })
+        },
+    }
+}
+
+pub fn TranslationStore.record_data(
+    store: view TranslationStore,
+    id: u64,
+) -> Option<TranslationData> {
+    match store.record_index(id) {
+        .Some(index) => .Some(store.translations[index].data.clone()),
+        .None => .None,
+    }
+}
+
+fn domain_index(store: view TranslationStore, domain_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < store.domains.len() {
+        if store.domains[i].id == domain_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn TranslationStore.domain_ids(store: view TranslationStore) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for domain in store.domains {
+        out.push(domain.id)
+    }
+    out
+}
+
+pub fn TranslationStore.has_domain(store: view TranslationStore, name: str) -> bool {
+    if name.len() == 0u64 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < store.domains.len() {
+        if store.domains[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn translation_store_push_detached_domain(mut store: TranslationStore) -> u64 fails { bloodot.core.Fault } {
+    if store.domains.len() >= TRANSLATION_MAX_DOMAINS {
+        fail bloodot.core.Fault.new(
+            "translation.limit_exceeded",
+            "translation domain count exceeds the deterministic limit ${TRANSLATION_MAX_DOMAINS}",
+            .Unsupported,
+        )
+    }
+    let id: u64 = store.next_domain_id
+    store.next_domain_id += 1u64
+    let ids: Vec<u64> = Vec.new()
+    store.domains.push(TranslationDomainData {
+        id,
+        name: "",
+        enabled: true,
+        locale_override: "",
+        translation_ids: ids,
+    })
+    id
+}
+
+/// Creates a detached TranslationDomain (not addressable by name via TranslationServer).
+pub fn TranslationStore.new_detached_domain(mut store: TranslationStore) -> u64 fails { bloodot.core.Fault } {
+    translation_store_push_detached_domain(mut store)?
+}
+
+/// Sets the active server locale after validating and standardizing it.
+pub fn TranslationStore.set_locale(
+    mut store: TranslationStore,
+    locale: str,
+) fails { bloodot.core.Fault } {
+    if locale.len() == 0u64 || !locale_syntax_valid(locale) {
+        fail bloodot.core.Fault.new(
+            "translation.locale_unsupported",
+            "locale '$locale' is not supported",
+            .Project,
+        )
+    }
+    store.locale = locale_standardize(locale, false)
+}
+
+pub fn TranslationStore.get_or_add_domain(
+    mut store: TranslationStore,
+    name: str,
+) -> u64 fails { bloodot.core.Fault } {
+    if name.len() == 0u64 {
+        return store.main_domain_id
+    }
+    let i: u64 = 0u64
+    while i < store.domains.len() {
+        if store.domains[i].name == name {
+            return store.domains[i].id
+        }
+        i += 1u64
+    }
+    if store.domains.len() >= TRANSLATION_MAX_DOMAINS {
+        fail bloodot.core.Fault.new(
+            "translation.limit_exceeded",
+            "translation domain count exceeds the deterministic limit ${TRANSLATION_MAX_DOMAINS}",
+            .Unsupported,
+        )
+    }
+    let id: u64 = store.next_domain_id
+    store.next_domain_id += 1u64
+    let ids: Vec<u64> = Vec.new()
+    store.domains.push(TranslationDomainData {
+        id,
+        name: name.clone(),
+        enabled: true,
+        locale_override: "",
+        translation_ids: ids,
+    })
+    id
+}
+
+pub fn TranslationStore.remove_domain(
+    mut store: TranslationStore,
+    name: str,
+) fails { bloodot.core.Fault } {
+    if name.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "translation.domain_invalid",
+            "cannot remove the main translation domain",
+            .Project,
+        )
+    }
+    let kept: Vec<TranslationDomainData> = Vec.new()
+    let i: u64 = 0u64
+    while i < store.domains.len() {
+        if store.domains[i].name != name {
+            kept.push(store.domains[i].clone())
+        }
+        i += 1u64
+    }
+    store.domains = kept
+}
+
+pub fn TranslationStore.domain_enabled(store: view TranslationStore, domain_id: u64) -> bool {
+    match domain_index(store, domain_id) {
+        .Some(index) => store.domains[index].enabled,
+        .None => true,
+    }
+}
+
+pub fn TranslationStore.set_domain_enabled(
+    mut store: TranslationStore,
+    domain_id: u64,
+    enabled: bool,
+) {
+    match domain_index(store, domain_id) {
+        .Some(index) => store.domains[index].enabled = enabled,
+        .None => (),
+    }
+}
+
+pub fn TranslationStore.domain_locale_override(store: view TranslationStore, domain_id: u64) -> str {
+    match domain_index(store, domain_id) {
+        .Some(index) => store.domains[index].locale_override.clone(),
+        .None => "",
+    }
+}
+
+pub fn TranslationStore.set_domain_locale_override(
+    mut store: TranslationStore,
+    domain_id: u64,
+    locale: str,
+) {
+    let value: str = if locale.len() == 0u64 {
+        ""
+    } else {
+        locale_standardize(locale, false)
+    }
+    match domain_index(store, domain_id) {
+        .Some(index) => store.domains[index].locale_override = value,
+        .None => (),
+    }
+}
+
+pub fn TranslationStore.add_translation_to_domain(
+    mut store: TranslationStore,
+    domain_id: u64,
+    translation_id: u64,
+) {
+    let .Some(index) = domain_index(store, domain_id) else {
+        return
+    }
+    let existing: Vec<u64> = store.domains[index].translation_ids.clone()
+    if existing.len() > 0u64 && contains_u64(existing, translation_id) {
+        return
+    }
+    store.domains[index].translation_ids.push(translation_id)
+}
+
+fn contains_u64(values: view Vec<u64>, wanted: u64) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == wanted {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn TranslationStore.remove_translation_from_domain(
+    mut store: TranslationStore,
+    domain_id: u64,
+    translation_id: u64,
+) {
+    let .Some(index) = domain_index(store, domain_id) else {
+        return
+    }
+    let ids: Vec<u64> = store.domains[index].translation_ids.clone()
+    let kept: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] != translation_id {
+            kept.push(ids[i])
+        }
+        i += 1u64
+    }
+    store.domains[index].translation_ids = kept
+}
+
+pub fn TranslationStore.clear_domain(mut store: TranslationStore, domain_id: u64) {
+    match domain_index(store, domain_id) {
+        .Some(index) => {
+            let empty: Vec<u64> = Vec.new()
+            store.domains[index].translation_ids = empty
+        },
+        .None => (),
+    }
+}
+
+pub fn TranslationStore.domain_translations(
+    store: view TranslationStore,
+    domain_id: u64,
+) -> Vec<u64> {
+    match domain_index(store, domain_id) {
+        .Some(index) => store.domains[index].translation_ids.clone(),
+        .None => Vec.new(),
+    }
+}
+
+pub fn TranslationStore.domain_has_translation(
+    store: view TranslationStore,
+    domain_id: u64,
+    translation_id: u64,
+) -> bool {
+    let ids: Vec<u64> = store.domain_translations(domain_id)
+    contains_u64(ids, translation_id)
+}
+
+pub fn TranslationStore.domain_find_translations(
+    store: view TranslationStore,
+    domain_id: u64,
+    locale: str,
+    exact: bool,
+) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let ids: Vec<u64> = store.domain_translations(domain_id)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        match store.record_data(ids[i]) {
+            .Some(data) => {
+                let matched: bool = if exact {
+                    data.locale == locale
+                } else {
+                    locale_compare(locale, data.locale) > 0i64
+                }
+                if matched {
+                    out.push(ids[i])
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn TranslationStore.domain_has_translation_for_locale(
+    store: view TranslationStore,
+    domain_id: u64,
+    locale: str,
+    exact: bool,
+) -> bool {
+    let found: Vec<u64> = store.domain_find_translations(domain_id, locale, exact)
+    found.len() > 0u64
+}
+
+pub fn TranslationStore.domain_get_translation_object(
+    store: view TranslationStore,
+    domain_id: u64,
+    locale: str,
+) -> Option<u64> {
+    let ids: Vec<u64> = store.domain_translations(domain_id)
+    let result: Option<u64> = .None
+    let best_score: i64 = 0i64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        match store.record_data(ids[i]) {
+            .Some(data) => {
+                let score: i64 = locale_compare(locale, data.locale)
+                if score > 0i64 && score >= best_score {
+                    result = .Some(ids[i])
+                    best_score = score
+                    if score == 10i64 {
+                        break
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    result
+}
+
+pub fn TranslationStore.domain_loaded_locales(
+    store: view TranslationStore,
+    domain_id: u64,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let ids: Vec<u64> = store.domain_translations(domain_id)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        match store.record_data(ids[i]) {
+            .Some(data) => {
+                if !str_in_list(out, data.locale) {
+                    out.push(data.locale)
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn message_from_translations(
+    store: view TranslationStore,
+    domain_id: u64,
+    locale: str,
+    message: str,
+    context: str,
+) -> Option<str> {
+    let ids: Vec<u64> = store.domain_translations(domain_id)
+    let result: Option<str> = .None
+    let best_score: i64 = 0i64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        match store.record_data(ids[i]) {
+            .Some(data) => {
+                let score: i64 = locale_compare(locale, data.locale)
+                if score > 0i64 && score >= best_score {
+                    match data.get_message(context, message) {
+                        .Some(value) => if value.len() > 0u64 {
+                            result = .Some(value)
+                            best_score = score
+                            if score == 10i64 {
+                                break
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    result
+}
+
+fn plural_message_from_translations(
+    store: view TranslationStore,
+    domain_id: u64,
+    locale: str,
+    message: str,
+    plural_message: str,
+    n: i64,
+    context: str,
+) -> Option<str> {
+    let ids: Vec<u64> = store.domain_translations(domain_id)
+    let result: Option<str> = .None
+    let best_score: i64 = 0i64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        match store.record_data(ids[i]) {
+            .Some(data) => {
+                let score: i64 = locale_compare(locale, data.locale)
+                if score > 0i64 && score >= best_score {
+                    match data.get_plural_message(context, message, n) {
+                        .Some(value) => if value.len() > 0u64 {
+                            result = .Some(value)
+                            best_score = score
+                            if score == 10i64 {
+                                break
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    result
+}
+
+pub fn TranslationStore.domain_translate(
+    store: view TranslationStore,
+    domain_id: u64,
+    message: str,
+    context: str,
+) -> str {
+    let .Some(index) = domain_index(store, domain_id) else {
+        return message.clone()
+    }
+    if !store.domains[index].enabled {
+        return message.clone()
+    }
+    let locale: str = if store.domains[index].locale_override.len() > 0u64 {
+        store.domains[index].locale_override.clone()
+    } else {
+        store.locale.clone()
+    }
+    match message_from_translations(store, domain_id, locale, message, context) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    if store.fallback.len() >= 2u64 {
+        match message_from_translations(store, domain_id, store.fallback, message, context) {
+            .Some(value) => return value,
+            .None => (),
+        }
+    }
+    message.clone()
+}
+
+pub fn TranslationStore.domain_translate_plural(
+    store: view TranslationStore,
+    domain_id: u64,
+    message: str,
+    plural_message: str,
+    n: i64,
+    context: str,
+) -> str {
+    let .Some(index) = domain_index(store, domain_id) else {
+        return if n == 1i64 { message.clone() } else { plural_message.clone() }
+    }
+    if !store.domains[index].enabled {
+        return if n == 1i64 { message.clone() } else { plural_message.clone() }
+    }
+    let locale: str = if store.domains[index].locale_override.len() > 0u64 {
+        store.domains[index].locale_override.clone()
+    } else {
+        store.locale.clone()
+    }
+    match plural_message_from_translations(
+        store,
+        domain_id,
+        locale,
+        message,
+        plural_message,
+        n,
+        context,
+    ) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    if store.fallback.len() >= 2u64 {
+        match plural_message_from_translations(
+            store,
+            domain_id,
+            store.fallback,
+            message,
+            plural_message,
+            n,
+            context,
+        ) {
+            .Some(value) => return value,
+            .None => (),
+        }
+    }
+    if n == 1i64 {
+        message.clone()
+    } else {
+        plural_message.clone()
+    }
+}
+
+pub fn TranslationStore.tool_locale(store: view TranslationStore) -> str {
+    let ids: Vec<u64> = store.domain_translations(store.main_domain_id)
+    let result_locale: Option<str> = .None
+    let best_score: i64 = 0i64
+    let i: u64 = 0u64
+    while i < ids.len() {
+        match store.record_data(ids[i]) {
+            .Some(data) => {
+                let score: i64 = locale_compare(store.locale, data.locale)
+                if score > 0i64 && score >= best_score {
+                    result_locale = .Some(data.locale.clone())
+                    best_score = score
+                    if score == 10i64 {
+                        return store.locale.clone()
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    match result_locale {
+        .Some(locale) => locale,
+        .None => store.fallback.clone(),
+    }
+}
+
+/// Sorts `items` in stable ascending order using `compare_item`.
+pub fn translation_sort_strings(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = values.clone()
+    out.sort()
+    out
+}
+
+/// Compares two PO sort keys using byte order.
+pub fn translation_compare_keys(a: str, b: str) -> i64 {
+    let len_a: u64 = a.len()
+    let len_b: u64 = b.len()
+    let count: u64 = if len_a < len_b { len_a } else { len_b }
+    let i: u64 = 0u64
+    while i < count {
+        let left: u8 = a.byte(i)
+        let right: u8 = b.byte(i)
+        if left != right {
+            if left < right {
+                return -1i64
+            }
+            return 1i64
+        }
+        i += 1u64
+    }
+    if len_a < len_b {
+        -1i64
+    } else if len_a > len_b {
+        1i64
+    } else {
+        0i64
+    }
+}

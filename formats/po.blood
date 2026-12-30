@@ -1,0 +1,893 @@
+namespace bloodot.formats
+
+/// Maximum byte size of a PO input document.
+pub const PO_MAX_BYTES: u64 = 4_194_304u64
+
+/// Maximum number of message entries in one PO document.
+pub const PO_MAX_ENTRIES: u64 = 10_000u64
+
+/// Maximum number of plural forms per plural entry.
+pub const PO_MAX_PLURALS: u64 = 16u64
+
+/// One PO message entry.
+pub struct PoEntry {
+    pub comments: Vec<str>,
+    pub context: str,
+    pub msgid: str,
+    pub msgid_plural: str,
+    pub msgstr: Vec<str>,
+}
+
+/// Complete PO document: header metadata plus entries in file order.
+pub struct PoDocument {
+    pub comments: Vec<str>,
+    pub language: str,
+    pub plural_forms: str,
+    pub content_type: str,
+    pub extra_headers: Vec<str>,
+    pub entries: Vec<PoEntry>,
+}
+
+@derive(Copy)
+priv enum PoParseStatus {
+    None,
+    ReadingId,
+    ReadingString,
+    ReadingContext,
+    ReadingPlural,
+}
+
+priv struct PoHeaderInfo {
+    pub language: str,
+    pub plural_forms: str,
+    pub nplurals: i64,
+    pub content_type: str,
+    pub extra_headers: Vec<str>,
+}
+
+fn po_fail(code: str, message: str, line: u64) -> bloodot.core.Fault {
+    bloodot.core.Fault.at(code, message, line, .Project)
+}
+
+fn po_trim_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
+fn po_line_trimmed(line: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = line.len()
+    while start < end && po_trim_byte(line.byte(start)) {
+        start += 1u64
+    }
+    while end > start && po_trim_byte(line.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    line[start..end].clone()
+}
+
+fn po_starts_with(line: str, prefix: str) -> bool {
+    if line.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if line.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn po_find_substr(text: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 || needle.len() > text.len() {
+        return .None
+    }
+    let i: u64 = 0u64
+    let limit: u64 = text.len() - needle.len()
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < needle.len() {
+            if text.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn po_find_byte_from(text: str, needle: u8, from: u64) -> Option<u64> {
+    let i: u64 = from
+    while i < text.len() {
+        if text.byte(i) == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn po_has_plural_forms_substr(text: str) -> bool {
+    match po_find_substr(text, "Plural-Forms") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn po_push_code(mut out: str, code: u32) {
+    if code < 128u32 {
+        out.push_byte(code.to_u8())
+    } else {
+        out.push(std.text.from_scalar(code))
+    }
+}
+
+fn po_unescape(raw: str) -> str {
+    let out: str = ""
+    let escaping: bool = false
+    for code in raw.chars() {
+        if escaping {
+            if code == 97u32 {
+                out.push_byte(7u8)
+            } else if code == 98u32 {
+                out.push_byte(8u8)
+            } else if code == 102u32 {
+                out.push_byte(12u8)
+            } else if code == 110u32 {
+                out.push_byte(10u8)
+            } else if code == 114u32 {
+                out.push_byte(13u8)
+            } else if code == 116u32 {
+                out.push_byte(9u8)
+            } else if code == 118u32 {
+                out.push_byte(11u8)
+            } else if code == 39u32 {
+                out.push_byte(39u8)
+            } else if code == 34u32 {
+                out.push_byte(34u8)
+            } else if code == 92u32 {
+                out.push_byte(92u8)
+            } else {
+                out.push_byte(92u8)
+                po_push_code(mut out, code)
+            }
+            escaping = false
+        } else if code == 92u32 {
+            escaping = true
+        } else {
+            po_push_code(mut out, code)
+        }
+    }
+    if escaping {
+        out.push_byte(92u8)
+    }
+    out
+}
+
+fn po_escape(raw: str) -> str {
+    let out: str = ""
+    for code in raw.chars() {
+        if code == 34u32 {
+            out.push("\\\"")
+        } else if code == 92u32 {
+            out.push("\\\\")
+        } else if code == 10u32 {
+            out.push("\\n")
+        } else if code == 13u32 {
+            out.push("\\r")
+        } else if code == 9u32 {
+            out.push("\\t")
+        } else if code == 8u32 {
+            out.push("\\b")
+        } else if code == 12u32 {
+            out.push("\\f")
+        } else if code == 7u32 {
+            out.push("\\a")
+        } else if code == 11u32 {
+            out.push("\\v")
+        } else {
+            po_push_code(mut out, code)
+        }
+    }
+    out
+}
+
+fn po_quoted_line_value(line: str, line_no: u64) -> str fails { bloodot.core.Fault } {
+    if line.len() < 2u64 || line.byte(0u64) != 34u8 {
+        fail po_fail("translation.po_malformed", "expected quoted PO string", line_no)
+    }
+    let escape_next: bool = false
+    let end_pos: Option<u64> = .None
+    let i: u64 = 1u64
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if b == 92u8 && !escape_next {
+            escape_next = true
+        } else if b == 34u8 && !escape_next {
+            end_pos = .Some(i)
+            break
+        } else {
+            escape_next = false
+        }
+        i += 1u64
+    }
+    let .Some(end_index) = end_pos else {
+        fail po_fail("translation.po_malformed", "missing closing quote in PO string", line_no)
+    }
+    if end_index + 1u64 != line.len() {
+        fail po_fail("translation.po_malformed", "unexpected trailing text after PO string", line_no)
+    }
+    po_unescape(line[1u64..end_index])
+}
+
+fn po_parse_header_info(config: str) -> PoHeaderInfo fails { bloodot.core.Fault } {
+    let language: str = ""
+    let plural_forms: str = ""
+    let nplurals: i64 = 0i64
+    let content_type: str = ""
+    let extra_headers: Vec<str> = Vec.new()
+    let lines: Vec<str> = config.split("\n")
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = po_line_trimmed(lines[i])
+        if line.len() > 0u64 {
+            let colon: Option<u64> = po_find_byte_from(line, 58u8, 0u64)
+            match colon {
+                .Some(colon_pos) => {
+                    let key: str = po_line_trimmed(line[..colon_pos])
+                    let value: str = po_line_trimmed(line[colon_pos + 1u64..])
+                    if key == "Content-Type" {
+                        content_type = value
+                    } else if key == "Language" || key == "X-Language" {
+                        language = locale_standardize(value, false)
+                    } else if !po_has_plural_forms_substr(line) {
+                        extra_headers.push(line.clone())
+                    }
+                },
+                .None => {
+                    if !po_has_plural_forms_substr(line) {
+                        extra_headers.push(line.clone())
+                    }
+                },
+            }
+        }
+        i += 1u64
+    }
+    match po_find_substr(config, "Plural-Forms") {
+        .Some(start) => {
+            let end: u64 = match po_find_byte_from(config, 10u8, start) {
+                .Some(newline) => newline,
+                .None => config.len(),
+            }
+            plural_forms = config[start..end].clone()
+            let parsed: PluralRulesParse = plural_rules_parse(plural_forms)
+            if parsed.error.len() > 0u64 {
+                fail bloodot.core.Fault.new(
+                    parsed.error,
+                    "unsupported Plural-Forms header",
+                    .Unsupported,
+                )
+            }
+            nplurals = parsed.rules.nplurals
+        },
+        .None => (),
+    }
+    PoHeaderInfo { language, plural_forms, nplurals, content_type, extra_headers }
+}
+
+fn po_empty_forms(count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < count {
+        out.push("")
+        i += 1u64
+    }
+    out
+}
+
+/// Parses PO text into a document. Malformed or truncated inputs fail with stable `translation.*`
+/// diagnostics.
+pub fn parse_po(text: str) -> PoDocument fails { bloodot.core.Fault } {
+    if text.len() > PO_MAX_BYTES {
+        fail po_fail(
+            "translation.po_limit_exceeded",
+            "PO document exceeds the deterministic limit ${PO_MAX_BYTES} bytes",
+            0u64,
+        )
+    }
+    let entries: Vec<PoEntry> = Vec.new()
+    let header_comments: Vec<str> = Vec.new()
+    let pending_comments: Vec<str> = Vec.new()
+    let current_comments: Vec<str> = Vec.new()
+    let config: str = ""
+    let header_info: PoHeaderInfo = PoHeaderInfo {
+        language: "",
+        plural_forms: "",
+        nplurals: 0i64,
+        content_type: "",
+        extra_headers: Vec.new(),
+    }
+    let plural_forms_count: i64 = 0i64
+    let status: PoParseStatus = .None
+    let msgid: str = ""
+    let msgstr: str = ""
+    let msgctx: str = ""
+    let msgid_plural: str = ""
+    let forms: Vec<str> = Vec.new()
+    let skip_this: bool = false
+    let skip_next: bool = false
+    let plural_index: i64 = -1i64
+    let lines: Vec<str> = text.split("\n")
+    let line_index: u64 = 0u64
+    while line_index < lines.len() {
+        let line_no: u64 = line_index + 1u64
+        let line: str = po_line_trimmed(lines[line_index])
+        line_index += 1u64
+        if line.len() == 0u64 {
+            continue
+        }
+        if line.byte(0u64) == 35u8 {
+            if line.contains("fuzzy") {
+                skip_next = true
+            }
+            pending_comments.push(line.clone())
+            continue
+        }
+        if po_starts_with(line, "msgctxt") {
+            if !(status is .ReadingString) && !(status is .ReadingPlural) {
+                fail po_fail("translation.po_malformed", "unexpected msgctxt", line_no)
+            }
+            if msgid.len() > 0u64 {
+                if !skip_this {
+                    if status is .ReadingPlural {
+                        if plural_forms_count <= 0i64 || plural_index != plural_forms_count - 1i64
+                            || forms.len().to_i64() != plural_forms_count {
+                            fail po_fail(
+                                "translation.po_malformed",
+                                "plural msgstr count does not match Plural-Forms nplurals",
+                                line_no,
+                            )
+                        }
+                        entries.push(PoEntry {
+                            comments: current_comments.clone(),
+                            context: msgctx.clone(),
+                            msgid: msgid.clone(),
+                            msgid_plural: msgid_plural.clone(),
+                            msgstr: forms.clone(),
+                        })
+                    } else {
+                        let single: Vec<str> = Vec.new()
+                        single.push(msgstr.clone())
+                        entries.push(PoEntry {
+                            comments: current_comments.clone(),
+                            context: msgctx.clone(),
+                            msgid: msgid.clone(),
+                            msgid_plural: "",
+                            msgstr: single,
+                        })
+                    }
+                }
+            } else if config.len() == 0u64 {
+                config = msgstr.clone()
+                header_info = po_parse_header_info(config)?
+                plural_forms_count = header_info.nplurals
+                header_comments = Vec.new()
+                for comment in current_comments {
+                    header_comments.push(comment.clone())
+                }
+            }
+            if entries.len() >= PO_MAX_ENTRIES {
+                fail po_fail(
+                    "translation.po_limit_exceeded",
+                    "PO entry count exceeds the deterministic limit ${PO_MAX_ENTRIES}",
+                    line_no,
+                )
+            }
+            current_comments.clear()
+            for comment in pending_comments {
+                current_comments.push(comment.clone())
+            }
+            pending_comments.clear()
+            skip_this = skip_next
+            skip_next = false
+            msgctx = ""
+            msgid = ""
+            msgstr = ""
+            msgid_plural = ""
+            forms = po_empty_forms(0u64)
+            plural_index = -1i64
+            status = .ReadingContext
+            let rest: str = po_line_trimmed(line[7u64..])
+            if rest.len() > 0u64 {
+                let value: str = po_quoted_line_value(rest, line_no)?
+                msgctx.push(value)
+            }
+            continue
+        }
+        if po_starts_with(line, "msgid_plural") {
+            if !(status is .ReadingId) {
+                fail po_fail("translation.po_malformed", "unexpected msgid_plural", line_no)
+            }
+            if plural_forms_count <= 0i64 {
+                fail po_fail(
+                    "translation.po_malformed",
+                    "msgid_plural requires a valid Plural-Forms header",
+                    line_no,
+                )
+            }
+            if plural_forms_count > PO_MAX_PLURALS.to_i64() {
+                fail po_fail(
+                    "translation.po_limit_exceeded",
+                    "plural count exceeds the deterministic limit ${PO_MAX_PLURALS}",
+                    line_no,
+                )
+            }
+            status = .ReadingPlural
+            plural_index = -1i64
+            msgid_plural = ""
+            forms = po_empty_forms(plural_forms_count.to_u64())
+            let rest: str = po_line_trimmed(line[12u64..])
+            if rest.len() > 0u64 {
+                let value: str = po_quoted_line_value(rest, line_no)?
+                msgid_plural.push(value)
+            }
+            continue
+        }
+        if po_starts_with(line, "msgid") {
+            if status is .ReadingId {
+                fail po_fail("translation.po_malformed", "unexpected msgid", line_no)
+            }
+            if (status is .ReadingString) || (status is .ReadingPlural) {
+                if msgid.len() > 0u64 {
+                    if !skip_this {
+                        if status is .ReadingPlural {
+                            if plural_forms_count <= 0i64
+                                || plural_index != plural_forms_count - 1i64
+                                || forms.len().to_i64() != plural_forms_count {
+                                fail po_fail(
+                                    "translation.po_malformed",
+                                    "plural msgstr count does not match Plural-Forms nplurals",
+                                    line_no,
+                                )
+                            }
+                            entries.push(PoEntry {
+                                comments: current_comments.clone(),
+                                context: msgctx.clone(),
+                                msgid: msgid.clone(),
+                                msgid_plural: msgid_plural.clone(),
+                                msgstr: forms.clone(),
+                            })
+                        } else {
+                            let single: Vec<str> = Vec.new()
+                            single.push(msgstr.clone())
+                            entries.push(PoEntry {
+                                comments: current_comments.clone(),
+                                context: msgctx.clone(),
+                                msgid: msgid.clone(),
+                                msgid_plural: "",
+                                msgstr: single,
+                            })
+                        }
+                    }
+                } else if config.len() == 0u64 {
+                    config = msgstr.clone()
+                    header_info = po_parse_header_info(config)?
+                    plural_forms_count = header_info.nplurals
+                    header_comments = Vec.new()
+                    for comment in current_comments {
+                        header_comments.push(comment.clone())
+                    }
+                }
+            } else if status is .ReadingContext {
+                // Continue the entry started by msgctxt.
+            }
+            if !(status is .ReadingContext) {
+                current_comments.clear()
+                for comment in pending_comments {
+                    current_comments.push(comment.clone())
+                }
+                pending_comments.clear()
+                msgctx = ""
+                skip_this = skip_next
+                skip_next = false
+            }
+            if entries.len() >= PO_MAX_ENTRIES {
+                fail po_fail(
+                    "translation.po_limit_exceeded",
+                    "PO entry count exceeds the deterministic limit ${PO_MAX_ENTRIES}",
+                    line_no,
+                )
+            }
+            status = .ReadingId
+            msgid = ""
+            msgstr = ""
+            msgid_plural = ""
+            forms = po_empty_forms(0u64)
+            plural_index = -1i64
+            let rest: str = po_line_trimmed(line[5u64..])
+            if rest.len() > 0u64 {
+                let value: str = po_quoted_line_value(rest, line_no)?
+                msgid.push(value)
+            }
+            continue
+        }
+        if po_starts_with(line, "msgstr[") {
+            if !(status is .ReadingPlural) {
+                fail po_fail("translation.po_malformed", "unexpected msgstr[] directive", line_no)
+            }
+            let close: Option<u64> = po_find_byte_from(line, 93u8, 7u64)
+            let .Some(close_index) = close else {
+                fail po_fail("translation.po_malformed", "missing ']' in msgstr[] directive", line_no)
+            }
+            let index_text: str = po_line_trimmed(line[7u64..close_index])
+            let parsed_index: i64 = po_parse_index(index_text)?
+            let expected_index: i64 = plural_index + 1i64
+            if parsed_index != expected_index {
+                fail po_fail(
+                    "translation.po_malformed",
+                    "msgstr[] indices must be sequential starting at 0",
+                    line_no,
+                )
+            }
+            plural_index = parsed_index
+            if plural_index >= plural_forms_count {
+                fail po_fail(
+                    "translation.po_malformed",
+                    "msgstr[] index exceeds Plural-Forms nplurals",
+                    line_no,
+                )
+            }
+            let rest: str = po_line_trimmed(line[close_index + 1u64..])
+            if rest.len() > 0u64 {
+                let value: str = po_quoted_line_value(rest, line_no)?
+                let current: str = forms[plural_index.to_u64()].clone()
+                current.push(value)
+                forms[plural_index.to_u64()] = current
+            }
+            continue
+        }
+        if po_starts_with(line, "msgstr") {
+            if !(status is .ReadingId) {
+                fail po_fail("translation.po_malformed", "unexpected msgstr directive", line_no)
+            }
+            status = .ReadingString
+            let rest: str = po_line_trimmed(line[6u64..])
+            if rest.len() > 0u64 {
+                let value: str = po_quoted_line_value(rest, line_no)?
+                msgstr.push(value)
+            }
+            continue
+        }
+        // Quoted continuation line.
+        let value: str = po_quoted_line_value(line, line_no)?
+        if status is .ReadingId {
+            msgid.push(value)
+        } else if status is .ReadingString {
+            msgstr.push(value)
+        } else if status is .ReadingContext {
+            msgctx.push(value)
+        } else if status is .ReadingPlural {
+            if plural_index >= 0i64 {
+                let current: str = forms[plural_index.to_u64()].clone()
+                current.push(value)
+                forms[plural_index.to_u64()] = current
+            } else {
+                msgid_plural.push(value)
+            }
+        } else {
+            fail po_fail("translation.po_malformed", "unexpected quoted string", line_no)
+        }
+    }
+    if status is .ReadingId || status is .ReadingContext {
+        fail po_fail(
+            "translation.po_truncated",
+            "unexpected end of PO input while reading a message",
+            line_index,
+        )
+    }
+    if status is .ReadingString || status is .ReadingPlural {
+        if status is .ReadingPlural
+            && (plural_forms_count <= 0i64 || plural_index != plural_forms_count - 1i64
+                || forms.len().to_i64() != plural_forms_count) {
+            fail po_fail(
+                "translation.po_truncated",
+                "unexpected end of PO input while reading plural msgstr forms",
+                line_index,
+            )
+        }
+        if msgid.len() > 0u64 {
+            if !skip_this {
+                if status is .ReadingPlural {
+                    entries.push(PoEntry {
+                        comments: current_comments.clone(),
+                        context: msgctx.clone(),
+                        msgid: msgid.clone(),
+                        msgid_plural: msgid_plural.clone(),
+                        msgstr: forms.clone(),
+                    })
+                } else {
+                    let single: Vec<str> = Vec.new()
+                    single.push(msgstr.clone())
+                    entries.push(PoEntry {
+                        comments: current_comments.clone(),
+                        context: msgctx.clone(),
+                        msgid: msgid.clone(),
+                        msgid_plural: "",
+                        msgstr: single,
+                    })
+                }
+            }
+        } else if config.len() == 0u64 {
+            config = msgstr.clone()
+            header_info = po_parse_header_info(config)?
+            plural_forms_count = header_info.nplurals
+            header_comments = Vec.new()
+            for comment in current_comments {
+                header_comments.push(comment.clone())
+            }
+        }
+    }
+    if config.len() == 0u64 {
+        fail po_fail(
+            "translation.po_missing_header",
+            "PO document is missing its header msgid/msgstr entry",
+            line_index,
+        )
+    }
+    PoDocument {
+        comments: header_comments,
+        language: header_info.language.clone(),
+        plural_forms: header_info.plural_forms.clone(),
+        content_type: header_info.content_type.clone(),
+        extra_headers: header_info.extra_headers.clone(),
+        entries,
+    }
+}
+
+fn po_parse_index(text: str) -> i64 fails { bloodot.core.Fault } {
+    if text.len() == 0u64 {
+        fail po_fail("translation.po_malformed", "missing msgstr[] index", 0u64)
+    }
+    let value: i64 = 0i64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail po_fail("translation.po_malformed", "invalid msgstr[] index", 0u64)
+        }
+        value = value * 10i64 + (b - 48u8).to_i64()
+        if value > PO_MAX_PLURALS.to_i64() {
+            fail po_fail("translation.po_limit_exceeded", "msgstr[] index is too large", 0u64)
+        }
+        i += 1u64
+    }
+    value
+}
+
+/// Builds a PO document with canonical header metadata for tests and callers.
+pub fn po_document_new(
+    language: str,
+    plural_forms: str,
+    entries: Vec<PoEntry>,
+) -> PoDocument {
+    let normalized_plural: str = if plural_forms.len() == 0u64 {
+        ""
+    } else if po_starts_with(plural_forms, "Plural-Forms") {
+        plural_forms.clone()
+    } else {
+        let prefixed: str = "Plural-Forms: "
+        prefixed.push(plural_forms)
+        prefixed
+    }
+    let comments: Vec<str> = Vec.new()
+    let extra: Vec<str> = Vec.new()
+    PoDocument {
+        comments,
+        language: locale_standardize(language, false),
+        plural_forms: normalized_plural,
+        content_type: "text/plain; charset=UTF-8",
+        extra_headers: extra,
+        entries: entries.clone(),
+    }
+}
+
+/// Builds one PO entry with sensible defaults.
+pub fn po_entry_new(
+    context: str,
+    msgid: str,
+    msgid_plural: str,
+    msgstr: Vec<str>,
+) -> PoEntry {
+    let comments: Vec<str> = Vec.new()
+    PoEntry {
+        comments,
+        context: context.clone(),
+        msgid: msgid.clone(),
+        msgid_plural: msgid_plural.clone(),
+        msgstr: msgstr.clone(),
+    }
+}
+
+fn po_write_line(mut out: str, label: str, value: str) {
+    out.push(label)
+    out.push(" \"")
+    out.push(po_escape(value))
+    out.push("\"\n")
+}
+
+fn po_write_header_line(mut out: str, value: str) {
+    out.push("\"")
+    out.push(po_escape(value))
+    out.push("\\n\"\n")
+}
+
+fn po_compare_entries(a: view PoEntry, b: view PoEntry) -> i64 {
+    let context_cmp: i64 = translation_compare_keys(a.context, b.context)
+    if context_cmp != 0i64 {
+        return context_cmp
+    }
+    translation_compare_keys(a.msgid, b.msgid)
+}
+
+fn po_sort_entries(entries: Vec<PoEntry>) -> Vec<PoEntry> {
+    let sorted: Vec<PoEntry> = entries.clone()
+    let i: u64 = 1u64
+    while i < sorted.len() {
+        let key: PoEntry = sorted[i].clone()
+        let j: u64 = i
+        while j > 0u64 && po_compare_entries(sorted[j - 1u64], key) > 0i64 {
+            sorted[j] = sorted[j - 1u64].clone()
+            j -= 1u64
+        }
+        sorted[j] = key
+        i += 1u64
+    }
+    sorted
+}
+
+/// Writes a canonical deterministic PO document. Header metadata is fixed-order and entries are
+/// sorted by `(context, msgid)`.
+pub fn write_po(document: view PoDocument) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < document.comments.len() {
+        out.push(document.comments[i].clone())
+        out.push("\n")
+        i += 1u64
+    }
+    out.push("msgid \"\"\n")
+    out.push("msgstr \"\"\n")
+    let content_type: str = if document.content_type.len() > 0u64 {
+        document.content_type.clone()
+    } else {
+        "text/plain; charset=UTF-8"
+    }
+    let content_line: str = "Content-Type: "
+    content_line.push(content_type)
+    po_write_header_line(mut out, content_line)
+    if document.language.len() > 0u64 {
+        let language_line: str = "Language: "
+        language_line.push(locale_standardize(document.language, false))
+        po_write_header_line(mut out, language_line)
+    }
+    let h: u64 = 0u64
+    while h < document.extra_headers.len() {
+        po_write_header_line(mut out, document.extra_headers[h])
+        h += 1u64
+    }
+    if document.plural_forms.len() > 0u64 {
+        let plural_line: str = if po_starts_with(document.plural_forms, "Plural-Forms") {
+            document.plural_forms.clone()
+        } else {
+            let prefixed: str = "Plural-Forms: "
+            prefixed.push(document.plural_forms.clone())
+            prefixed
+        }
+        po_write_header_line(mut out, plural_line)
+    }
+    out.push("\n")
+    let sorted: Vec<PoEntry> = po_sort_entries(document.entries)
+    let e: u64 = 0u64
+    while e < sorted.len() {
+        let entry: PoEntry = sorted[e].clone()
+        if e > 0u64 {
+            out.push("\n")
+        }
+        let c: u64 = 0u64
+        while c < entry.comments.len() {
+            out.push(entry.comments[c].clone())
+            out.push("\n")
+            c += 1u64
+        }
+        if entry.context.len() > 0u64 {
+            po_write_line(mut out, "msgctxt", entry.context)
+        }
+        po_write_line(mut out, "msgid", entry.msgid)
+        if entry.msgid_plural.len() > 0u64 {
+            po_write_line(mut out, "msgid_plural", entry.msgid_plural)
+            let f: u64 = 0u64
+            while f < entry.msgstr.len() {
+                let label: str = "msgstr["
+                let index_text: str = entry_index_string(f)
+                label.push(index_text)
+                label.push("]")
+                po_write_line(mut out, label, entry.msgstr[f])
+                f += 1u64
+            }
+        } else {
+            let first: str = if entry.msgstr.len() > 0u64 {
+                entry.msgstr[0u64].clone()
+            } else {
+                ""
+            }
+            po_write_line(mut out, "msgstr", first)
+        }
+        e += 1u64
+    }
+    out
+}
+
+fn entry_index_string(index: u64) -> str {
+    if index == 0u64 {
+        return "0"
+    }
+    let out: str = ""
+    let digits: Vec<str> = Vec.new()
+    let value: u64 = index
+    while value > 0u64 {
+        let piece: str = match value % 10u64 {
+            0u64 => "0",
+            1u64 => "1",
+            2u64 => "2",
+            3u64 => "3",
+            4u64 => "4",
+            5u64 => "5",
+            6u64 => "6",
+            7u64 => "7",
+            8u64 => "8",
+            _ => "9",
+        }
+        digits.push(piece)
+        value = value / 10u64
+    }
+    let i: u64 = digits.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(digits[i])
+    }
+    out
+}
+
+/// Converts a parsed PO document into Translation data, enforcing Translation limits.
+pub fn po_to_translation_data(document: view PoDocument) -> TranslationData fails { bloodot.core.Fault } {
+    let data: TranslationData = TranslationData.new()
+    if document.language.len() > 0u64 {
+        data.set_locale(document.language)
+    }
+    if document.plural_forms.len() > 0u64 {
+        data.set_plural_rules_override(document.plural_forms)?
+    }
+    let i: u64 = 0u64
+    while i < document.entries.len() {
+        let entry: PoEntry = document.entries[i].clone()
+        if entry.msgid_plural.len() > 0u64 || entry.msgstr.len() > 1u64 {
+            data.add_plural_message(entry.context, entry.msgid, entry.msgstr)?
+        } else {
+            let translated: str = if entry.msgstr.len() > 0u64 {
+                entry.msgstr[0u64].clone()
+            } else {
+                ""
+            }
+            data.add_message(entry.context, entry.msgid, translated)?
+        }
+        i += 1u64
+    }
+    data
+}
