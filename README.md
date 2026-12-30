@@ -1089,12 +1089,12 @@ the fixture tree is byte-for-byte unchanged.
 | `alias` | `from`, `into` | Copies a variable handle; aliased containers share storage, with no trace event |
 | `set_var` | `name`, `value` or `value_var` | Stores a literal or variable value locally, with no trace event |
 | `snapshot` | `name`, `from_var` or `target` | Emits `snapshot` with the normalized value or node reference |
-| `particle_sample` | `label`, `target` or `target_var` (a `CPUParticles2D`/`GPUParticles2D` node), optional `limit` (integer `1..512`, default `16`) | Emits `particle_sample` with the resolved node path, class, `amount`, active count, `emitted_total`, `cycle`, simulated `time`, and up to `limit` active particles in deterministic draw order (`slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`) without mutating simulation state |
+| `particle_sample` | `label`, `target` or `target_var` (a `CPUParticles2D`/`GPUParticles2D`/`CPUParticles3D`/`GPUParticles3D` node), optional `limit` (integer `1..512`, default `16`) | Emits `particle_sample` with the resolved node path, class, `amount`, active count, `emitted_total`, `cycle`, simulated `time`, and up to `limit` active particles in deterministic draw order (`slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`; 3D entries use three components) without mutating simulation state |
 | `expect_diagnostic` | `code` | Must immediately follow a failing step; matching code emits `diagnostic` and succeeds |
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"CPUParticles3D"`, `"GPUParticles3D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -1458,7 +1458,7 @@ generation counters never appear.
 | `property_read` | `target`, `property`, `value` (normalized value) |
 | `property_written` | `target`, `property`, `value` (normalized value) |
 | `method_called` | `target`, `method`, `args` (normalized array), `value` (normalized result) |
-| `particle_sample` | `label`, `path`, `class`, `amount`, `active`, `emitted_total`, `cycle`, `time`, `particles` (deterministic active-order entries with `slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`) |
+| `particle_sample` | `label`, `path`, `class`, `amount`, `active`, `emitted_total`, `cycle`, `time`, `particles` (deterministic active-order entries with `slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`; 2D entries use two components for position/velocity/scale, 3D entries use three) |
 | `snapshot` | `name`, `value` (normalized value or node reference) |
 | `signal_emitted` | `name` (label passed to `watch_signal`) |
 | `probe` | `frame`, `label`, `phase` (`parented`, `enter_tree`, `post_enter_tree`, `ready`, `exit_tree`, `process`, `physics_process`, `unparented`, `predelete`) |
@@ -1990,6 +1990,19 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `render3d.unsupported`. Frustum projection, `ShaderMaterial`, ArrayMesh text `.tres`
   authoring, sky shaders, and advanced renderer features remain explicit unsupported
   diagnostics or later-stage work.
+- Stage 4 3D particles: supports deterministic seeded fixed-step simulation for
+  `CPUParticles3D` and `GPUParticles3D` with shared `ParticleProcessMaterial` parameters,
+  point/sphere/box/ring emission shapes, 3D curves/color ramps/split scale, local/world
+  emitter transforms, particle flags, draw ordering, one-shot finished signals, and bounded
+  limits. 3D particles render through the deterministic reference 3D renderer using each
+  emitter's mesh/draw pass, emitter visibility/layers/cull masks, and particle colors, with
+  `fixtures/stage4-particles3d`, `fixtures/stage4-particles3d-render`, and explicit
+  Bloodot-only (`generator: "bloodot-runtime"`) goldens/captures for
+  `stage4-particles3d-surface`, `stage4-particles3d-sim`, `stage4-particles3d-render`,
+  `stage4-particles3d-capture`, and `stage4-particles3d-diagnostics`. GPU point emission
+  shapes, trails, sub-emitters, additional draw passes, rotation-3D/scale-3D process modes,
+  and advanced material features report stable `particles.unsupported_feature` or
+  `particles.limit_exceeded` diagnostics without mutating simulation state.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
   `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
   `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
