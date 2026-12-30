@@ -47,6 +47,9 @@ priv enum Step {
     WaitSignal { signal: str },
     WaitTimer { seconds: f64 },
     Instantiate { class_name: str, into: Option<str> },
+    TranslationLocale { locale: str },
+    TranslationTranslate { message: str, context: Option<str>, domain: Option<str>, into: Option<str> },
+    TranslationTranslatePlural { message: str, plural: str, count: i64, context: Option<str>, domain: Option<str>, into: Option<str> },
     ReadText { path: str, into: Option<str> },
     ParseVariant { text: Expr, into: Option<str> },
     Compare { left: Expr, right: Expr, op: str, into: Option<str> },
@@ -616,6 +619,32 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
             )
         }
         .WaitTimer { seconds }
+    } else if action == "translation_locale" {
+        .TranslationLocale { locale: required_str(step, "locale", action)? }
+    } else if action == "translation_translate" {
+        .TranslationTranslate {
+            message: required_str(step, "message", action)?,
+            context: optional_str(step, "context", action)?,
+            domain: optional_str(step, "domain", action)?,
+            into: optional_str(step, "into", action)?,
+        }
+    } else if action == "translation_translate_plural" {
+        let count: i64 = match optional_i64(step, "count", action)? {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "translation_translate_plural requires field 'count'",
+                .Cli,
+            ),
+        }
+        .TranslationTranslatePlural {
+            message: required_str(step, "message", action)?,
+            plural: required_str(step, "plural", action)?,
+            count,
+            context: optional_str(step, "context", action)?,
+            domain: optional_str(step, "domain", action)?,
+            into: optional_str(step, "into", action)?,
+        }
     } else if action == "instantiate" {
         .Instantiate {
             class_name: required_str(step, "class", action)?,
@@ -4971,6 +5000,123 @@ priv fn emit_import_reports(mut state: Execution) {
     }
 }
 
+priv fn translation_result_variant(mut state: Execution, text: str) -> bloodot.core.Variant {
+    let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(text)
+    bloodot.core.Variant.from_string_name(state.native.store.intern_name(gs))
+}
+
+priv fn translation_active_locale(state: view Execution, domain_id: u64) -> str {
+    let override: str = state.native.translations.domain_locale_override(domain_id)
+    if override.len() > 0u64 {
+        override
+    } else {
+        state.native.translations.locale.clone()
+    }
+}
+
+priv fn exec_translation_locale(
+    locale: str,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    state.native.translations.set_locale(locale)?
+    state.loader.set_translation_environment(
+        state.native.translations.locale.clone(),
+        state.native.translation_remaps.clone(),
+    )
+    state.native.trace.push(bloodot.runtime.translation_locale_event(
+        state.native.translations.locale,
+    ))
+    state.native.trace.push("\n")
+}
+
+priv fn exec_translation_translate(
+    message: str,
+    context: Option<str>,
+    domain: Option<str>,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let domain_name: str = match domain {
+        .Some(text) => text,
+        .None => "",
+    }
+    let context_text: str = match context {
+        .Some(text) => text,
+        .None => "",
+    }
+    let domain_id: u64 = if domain_name.len() == 0u64 {
+        state.native.translations.main_domain_id
+    } else {
+        state.native.translations.get_or_add_domain(domain_name)?
+    }
+    let result: str = state.native.translations.domain_translate(domain_id, message, context_text)
+    let locale: str = translation_active_locale(state, domain_id)
+    let event: bloodot.runtime.TranslationTraceEvent = bloodot.runtime.TranslationTraceEvent {
+        domain: domain_name.clone(),
+        locale: locale.clone(),
+        message: message.clone(),
+        plural: "",
+        context: context_text.clone(),
+        result: result.clone(),
+        n: 0i64,
+    }
+    state.native.trace.push(bloodot.runtime.translation_event(event))
+    state.native.trace.push("\n")
+    store_into(
+        mut state,
+        into,
+        translation_result_variant(mut state, result),
+    )
+}
+
+priv fn exec_translation_translate_plural(
+    message: str,
+    plural: str,
+    count: i64,
+    context: Option<str>,
+    domain: Option<str>,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let domain_name: str = match domain {
+        .Some(text) => text,
+        .None => "",
+    }
+    let context_text: str = match context {
+        .Some(text) => text,
+        .None => "",
+    }
+    let domain_id: u64 = if domain_name.len() == 0u64 {
+        state.native.translations.main_domain_id
+    } else {
+        state.native.translations.get_or_add_domain(domain_name)?
+    }
+    let result: str = state.native.translations.domain_translate_plural(
+        domain_id,
+        message,
+        plural,
+        count,
+        context_text,
+    )
+    let locale: str = translation_active_locale(state, domain_id)
+    let event: bloodot.runtime.TranslationTraceEvent = bloodot.runtime.TranslationTraceEvent {
+        domain: domain_name.clone(),
+        locale: locale.clone(),
+        message: message.clone(),
+        plural: plural.clone(),
+        context: context_text.clone(),
+        result: result.clone(),
+        n: count,
+    }
+    state.native.trace.push(bloodot.runtime.translation_plural_event(event))
+    state.native.trace.push("\n")
+    store_into(
+        mut state,
+        into,
+        translation_result_variant(mut state, result),
+    )
+}
+
 priv fn exec_load_resource(
     path: str,
     into: Option<str>,
@@ -6042,6 +6188,25 @@ priv fn execute_step(
             exec_advance_frames(frames, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?
         },
         .Instantiate { class_name, into } => exec_instantiate(class_name, into, mut state)?,
+        .TranslationLocale { locale } => exec_translation_locale(locale, mut state)?,
+        .TranslationTranslate { message, context, domain, into } => exec_translation_translate(
+            message,
+            context,
+            domain,
+            into,
+            mut state,
+        )?,
+        .TranslationTranslatePlural { message, plural, count, context, domain, into } => {
+            exec_translation_translate_plural(
+                message,
+                plural,
+                count,
+                context,
+                domain,
+                into,
+                mut state,
+            )?
+        },
         .ReadText { path, into } => exec_read_text(path, into, mut state)?,
         .ParseVariant { text, into } => exec_parse_variant(text, into, mut state)?,
         .Compare { left, right, op, into } => exec_compare(left, right, op, into, mut state)?,
@@ -6278,7 +6443,10 @@ priv fn execute_steps(
                                 | .SetProperty { .. } | .Call { .. } | .Alias { .. }
                                 | .SetVar { .. } | .Snapshot { .. }
                                 | .WaitSignal { .. } | .WaitTimer { .. }
-                                | .Instantiate { .. } | .ReadText { .. }
+                                | .Instantiate { .. } | .TranslationLocale { .. }
+                                | .TranslationTranslate { .. }
+                                | .TranslationTranslatePlural { .. }
+                                | .ReadText { .. }
                                 | .ParseVariant { .. } | .Compare { .. }
                                 | .Convert { .. } | .LoadMainScene
                                 | .ProjectSetting { .. } | .ResolvePath { .. }
