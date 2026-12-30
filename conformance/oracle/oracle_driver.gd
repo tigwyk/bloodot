@@ -590,7 +590,7 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = WeakRef.new()
 			return null
-		if cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "BoxMesh", "SphereMesh", "PlaneMesh", "QuadMesh", "CapsuleMesh", "CylinderMesh", "ArrayMesh", "StandardMaterial3D"]:
+		if cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "WorldEnvironment", "BoxMesh", "SphereMesh", "PlaneMesh", "QuadMesh", "CapsuleMesh", "CylinderMesh", "ArrayMesh", "StandardMaterial3D", "Environment", "Sky", "ProceduralSkyMaterial"]:
 			if into != null:
 				_vars[str(into)] = ClassDB.instantiate(cls_name)
 			return null
@@ -2485,7 +2485,7 @@ func _is_node2d_cls(cls_name: String) -> bool:
 
 
 func _is_node3d_cls(cls_name: String) -> bool:
-	return cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]
+	return cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]
 
 
 func _node3d_property_kind(cls_name: String, prop: String) -> String:
@@ -2515,6 +2515,21 @@ func _node3d_property_kind(cls_name: String, prop: String) -> String:
 			return "int"
 		if prop == "material_override" or prop == "mesh":
 			return "object"
+	if cls_name in ["DirectionalLight3D", "OmniLight3D", "SpotLight3D"]:
+		if prop == "light_color":
+			return "color"
+		if prop in ["light_energy", "shadow_opacity"]:
+			return "float"
+		if prop == "light_cull_mask":
+			return "int"
+		if prop == "shadow_enabled":
+			return "bool"
+		if cls_name == "OmniLight3D":
+			if prop in ["omni_range", "omni_attenuation"]:
+				return "float"
+		if cls_name == "SpotLight3D":
+			if prop in ["spot_range", "spot_attenuation", "spot_angle", "spot_angle_attenuation"]:
+				return "float"
 	return ""
 
 
@@ -2737,6 +2752,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "TileMapLayer" and _tilemap_layer_property_kind(prop) != "":
 		return {"value": node.get(prop)}
+	if cls_name == "WorldEnvironment" and prop == "environment":
+		return {"value": node.get(prop)}
 	if _nav_node_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
 	if _is_node3d_cls(cls_name) and _node3d_property_kind(cls_name, prop) != "":
@@ -2806,6 +2823,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _node3d_property_kind(cls_name, prop)
 	elif kind == "" and cls_name == "TileMapLayer":
 		kind = _tilemap_layer_property_kind(prop)
+	elif kind == "" and cls_name == "WorldEnvironment" and prop == "environment":
+		kind = "object"
 	if kind == "":
 		kind = _particle_property_kind(cls_name, prop)
 	if kind == "":
@@ -2902,6 +2921,8 @@ func _node_property_write(node, prop: String, raw):
 			if cls_name == "MeshInstance3D" and prop == "material_override" and raw is Material:
 				object_ok = true
 			if cls_name == "MeshInstance3D" and prop == "mesh" and raw is Mesh:
+				object_ok = true
+			if cls_name == "WorldEnvironment" and prop == "environment" and (raw == null or raw is Environment):
 				object_ok = true
 			if raw is Shape2D and cls_name == "CollisionShape2D":
 				object_ok = true
@@ -3129,7 +3150,13 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 	if cls_name == "Material":
 		return prop == "render_priority"
 	if cls_name == "StandardMaterial3D" or cls_name == "BaseMaterial3D":
-		return prop in ["render_priority", "albedo_color", "albedo_texture", "transparency", "cull_mode", "shading_mode", "no_depth_test"]
+		return prop in ["render_priority", "albedo_color", "albedo_texture", "transparency", "cull_mode", "shading_mode", "no_depth_test", "metallic", "roughness", "metallic_texture", "roughness_texture", "emission_enabled", "emission", "emission_energy_multiplier", "emission_texture"]
+	if cls_name == "Environment":
+		return prop in ["background_mode", "background_color", "background_energy_multiplier", "sky", "ambient_light_source", "ambient_light_color", "ambient_light_sky_contribution", "ambient_light_energy", "tonemap_mode", "tonemap_exposure", "tonemap_white", "fog_enabled", "fog_mode", "fog_light_color", "fog_light_energy", "fog_density", "fog_depth_curve", "fog_depth_begin", "fog_depth_end"]
+	if cls_name == "Sky":
+		return prop == "sky_material"
+	if cls_name == "ProceduralSkyMaterial":
+		return prop in ["render_priority", "sky_top_color", "sky_horizon_color", "sky_curve", "sky_energy_multiplier", "ground_bottom_color", "ground_horizon_color", "ground_curve", "ground_energy_multiplier", "energy_multiplier"]
 	if cls_name == "BoxMesh":
 		return prop in ["material", "custom_aabb", "flip_faces", "size", "subdivide_width", "subdivide_height", "subdivide_depth"]
 	if cls_name == "SphereMesh":
@@ -3270,6 +3297,8 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "StandardMaterial3D" or cls_name == "BoxMesh" \
 		or cls_name == "SphereMesh" or cls_name == "PlaneMesh" or cls_name == "QuadMesh" \
 		or cls_name == "CapsuleMesh" or cls_name == "CylinderMesh" or cls_name == "ArrayMesh" \
+		or cls_name == "Environment" or cls_name == "Sky" \
+		or cls_name == "ProceduralSkyMaterial" \
 		or cls_name == "TileSet" or cls_name == "TileSetAtlasSource" \
 		or cls_name == "TileSetSource" or cls_name == "TileData"
 
@@ -3773,6 +3802,14 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		return null
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_error(cls_name, method, args)
+	if cls_name == "WorldEnvironment":
+		if method == "get_environment":
+			if args.size() != 0:
+				return _err("scenario.argument_invalid", "get_environment takes no arguments")
+			return null
+		if args.size() != 1 or (args[0] != null and not (args[0] is Environment)):
+			return _err("scenario.argument_invalid", "set_environment requires an Environment or null")
+		return null
 	if _particle_node_method_supported(cls_name, method):
 		return _particle_node_method_error(cls_name, method, args)
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
@@ -4292,6 +4329,11 @@ func _node3d_method_supported(cls_name: String, method: String) -> bool:
 			"get_layer_mask_value", "set_material_override",
 			"get_material_override", "set_mesh", "get_mesh",
 		]
+	if cls_name in ["DirectionalLight3D", "OmniLight3D", "SpotLight3D"]:
+		return _node3d_method_supported("Node3D", method) or method in [
+			"set_color", "get_color", "set_shadow", "has_shadow",
+			"set_cull_mask", "get_cull_mask", "set_param", "get_param",
+		]
 	if cls_name in ["StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]:
 		if _node3d_method_supported("Node3D", method):
 			return true
@@ -4384,6 +4426,7 @@ func _node3d_method_error(cls_name: String, method: String, args: Array):
 		"get_far", "get_near", "get_projection", "get_h_offset", "get_v_offset",
 		"get_cull_mask", "get_keep_aspect_mode",
 		"get_layer_mask", "get_material_override", "get_mesh",
+		"get_color", "has_shadow", "get_cull_mask",
 	]
 	if method in zero_args:
 		if args.size() != 0:
@@ -4392,6 +4435,22 @@ func _node3d_method_error(cls_name: String, method: String, args: Array):
 	if method == "set_as_top_level" or method == "set_current":
 		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
 			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method == "set_shadow":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method 'set_shadow' requires one bool argument")
+		return null
+	if method == "set_color":
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", "method 'set_color' requires one Color argument")
+		return null
+	if method == "get_param":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method 'get_param' requires one integer argument")
+		return null
+	if method == "set_param":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method 'set_param' requires an integer parameter and a number")
 		return null
 	if method in ["set_rotation_order", "set_projection", "set_cull_mask", "set_keep_aspect_mode", "set_layer_mask", "get_layer_mask_value"]:
 		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
@@ -4533,6 +4592,8 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 			"is_stopped", "get_time_left", "get_timer_process_callback",
 			"set_timer_process_callback",
 		]
+	if cls_name == "WorldEnvironment":
+		return method in ["get_environment", "set_environment"]
 	return false
 
 
@@ -4557,6 +4618,13 @@ func _node_class_call(node, method: String, args: Array):
 			call_args[1] = float(args[1])
 			call_args[2] = float(args[2])
 		elif method == "project_position" or method == "rotate" or method == "rotate_object_local":
+			call_args[1] = float(args[1])
+		elif method == "set_shadow":
+			call_args[0] = bool(args[0])
+		elif method == "set_cull_mask" or method == "get_param":
+			call_args[0] = int(args[0])
+		elif method == "set_param":
+			call_args[0] = int(args[0])
 			call_args[1] = float(args[1])
 		return {"value": node.callv(method, call_args)}
 	if method in [
@@ -5061,6 +5129,12 @@ func _object_var_call(name: String, method: String, args: Array):
 		result = target.call("duplicate")
 	elif target is ParticleProcessMaterial or target is GradientTexture1D:
 		result = target.callv(method, _particle_resource_call_args(target, method, args))
+	elif target is BaseMaterial3D:
+		result = target.callv(method, _material3d_call_args(method, args))
+	elif target is Environment:
+		result = target.callv(method, _environment_call_args(method, args))
+	elif target is ProceduralSkyMaterial:
+		result = target.callv(method, _procedural_sky_call_args(method, args))
 	else:
 		result = target.callv(method, args)
 	_vars[name] = target
@@ -5665,6 +5739,160 @@ func _mesh3d_method_args_error(cls_name: String, method: String, args: Array):
 	return null
 
 
+func _material3d_method_allowed(method: String) -> bool:
+	return method in [
+		"get_albedo", "set_albedo", "get_transparency", "set_transparency",
+		"get_shading_mode", "set_shading_mode", "get_cull_mode", "set_cull_mode",
+		"get_metallic", "set_metallic", "get_roughness", "set_roughness",
+		"get_emission", "set_emission", "get_emission_energy_multiplier",
+		"set_emission_energy_multiplier", "get_emission_intensity",
+		"set_emission_intensity", "get_texture", "set_texture",
+		"get_feature", "set_feature",
+	]
+
+
+func _is_number_arg(value) -> bool:
+	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
+
+
+func _material3d_method_args_error(method: String, args: Array):
+	if method in ["get_albedo", "get_transparency", "get_shading_mode", "get_cull_mode", "get_metallic", "get_roughness", "get_emission", "get_emission_energy_multiplier", "get_emission_intensity"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", method + " takes no arguments")
+		return null
+	if method in ["get_texture", "get_feature"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", method + " requires one integer argument")
+		return null
+	if method == "set_texture":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (args[1] != null and not (args[1] is Texture2D)):
+			return _err("scenario.argument_invalid", "set_texture requires an integer parameter and a Texture2D or null")
+		return null
+	if method == "set_feature":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_feature requires an integer feature and a bool")
+		return null
+	if method in ["set_albedo", "set_emission"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", method + " requires one Color argument")
+		return null
+	if method in ["set_transparency", "set_shading_mode", "set_cull_mode"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", method + " requires one integer argument")
+		return null
+	if method in ["set_metallic", "set_roughness", "set_emission_energy_multiplier", "set_emission_intensity"]:
+		if args.size() != 1 or not _is_number_arg(args[0]):
+			return _err("scenario.argument_invalid", method + " requires one number argument")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on BaseMaterial3D")
+
+
+func _material3d_call_args(method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method in ["set_metallic", "set_roughness", "set_emission_energy_multiplier", "set_emission_intensity"]:
+		call_args[0] = float(args[0])
+	elif method in ["set_transparency", "set_shading_mode", "set_cull_mode", "get_texture", "get_feature"]:
+		call_args[0] = int(args[0])
+	elif method == "set_texture":
+		call_args[0] = int(args[0])
+	elif method == "set_feature":
+		call_args[0] = int(args[0])
+		call_args[1] = bool(args[1])
+	return call_args
+
+
+func _environment_method_allowed(method: String) -> bool:
+	return method in [
+		"set_background", "get_background", "set_sky", "get_sky",
+		"set_bg_color", "get_bg_color", "set_bg_energy_multiplier",
+		"get_bg_energy_multiplier", "set_ambient_light_color",
+		"get_ambient_light_color", "set_ambient_source", "get_ambient_source",
+		"set_ambient_light_energy", "get_ambient_light_energy",
+		"set_ambient_light_sky_contribution",
+		"get_ambient_light_sky_contribution", "set_tonemapper",
+		"get_tonemapper", "set_tonemap_exposure", "get_tonemap_exposure",
+		"set_tonemap_white", "get_tonemap_white", "set_fog_enabled",
+		"is_fog_enabled", "set_fog_mode", "get_fog_mode",
+		"set_fog_light_color", "get_fog_light_color", "set_fog_light_energy",
+		"get_fog_light_energy", "set_fog_density", "get_fog_density",
+		"set_fog_depth_curve", "get_fog_depth_curve", "set_fog_depth_begin",
+		"get_fog_depth_begin", "set_fog_depth_end", "get_fog_depth_end",
+	]
+
+
+func _environment_method_args_error(method: String, args: Array):
+	if method in ["get_background", "get_sky", "get_bg_color", "get_bg_energy_multiplier", "get_ambient_light_color", "get_ambient_source", "get_ambient_light_energy", "get_ambient_light_sky_contribution", "get_tonemapper", "get_tonemap_exposure", "get_tonemap_white", "is_fog_enabled", "get_fog_mode", "get_fog_light_color", "get_fog_light_energy", "get_fog_density", "get_fog_depth_curve", "get_fog_depth_begin", "get_fog_depth_end"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", method + " takes no arguments")
+		return null
+	if method == "set_sky":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Sky)):
+			return _err("scenario.argument_invalid", "set_sky requires a Sky or null")
+		return null
+	if method in ["set_bg_color", "set_ambient_light_color", "set_fog_light_color"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", method + " requires one Color argument")
+		return null
+	if method in ["set_background", "set_ambient_source", "set_tonemapper", "set_fog_mode"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", method + " requires one integer argument")
+		return null
+	if method == "set_fog_enabled":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_fog_enabled requires one bool argument")
+		return null
+	if method in ["set_bg_energy_multiplier", "set_ambient_light_energy", "set_ambient_light_sky_contribution", "set_tonemap_exposure", "set_tonemap_white", "set_fog_light_energy", "set_fog_density", "set_fog_depth_curve", "set_fog_depth_begin", "set_fog_depth_end"]:
+		if args.size() != 1 or not _is_number_arg(args[0]):
+			return _err("scenario.argument_invalid", method + " requires one number argument")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Environment")
+
+
+func _environment_call_args(method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method in ["set_background", "set_ambient_source", "set_tonemapper", "set_fog_mode"]:
+		call_args[0] = int(args[0])
+	elif method == "set_fog_enabled":
+		call_args[0] = bool(args[0])
+	elif method in ["set_bg_energy_multiplier", "set_ambient_light_energy", "set_ambient_light_sky_contribution", "set_tonemap_exposure", "set_tonemap_white", "set_fog_light_energy", "set_fog_density", "set_fog_depth_curve", "set_fog_depth_begin", "set_fog_depth_end"]:
+		call_args[0] = float(args[0])
+	return call_args
+
+
+func _procedural_sky_method_allowed(method: String) -> bool:
+	return method in [
+		"get_sky_top_color", "set_sky_top_color", "get_sky_horizon_color",
+		"set_sky_horizon_color", "get_sky_curve", "set_sky_curve",
+		"get_sky_energy_multiplier", "set_sky_energy_multiplier",
+		"get_ground_bottom_color", "set_ground_bottom_color",
+		"get_ground_horizon_color", "set_ground_horizon_color",
+		"get_ground_curve", "set_ground_curve",
+		"get_ground_energy_multiplier", "set_ground_energy_multiplier",
+		"get_energy_multiplier", "set_energy_multiplier",
+	]
+
+
+func _procedural_sky_method_args_error(method: String, args: Array):
+	if method in ["get_sky_top_color", "get_sky_horizon_color", "get_sky_curve", "get_sky_energy_multiplier", "get_ground_bottom_color", "get_ground_horizon_color", "get_ground_curve", "get_ground_energy_multiplier", "get_energy_multiplier"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", method + " takes no arguments")
+		return null
+	if method in ["set_sky_top_color", "set_sky_horizon_color", "set_ground_bottom_color", "set_ground_horizon_color"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", method + " requires one Color argument")
+		return null
+	if args.size() != 1 or not _is_number_arg(args[0]):
+		return _err("scenario.argument_invalid", method + " requires one number argument")
+	return null
+
+
+func _procedural_sky_call_args(method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method in ["set_sky_curve", "set_sky_energy_multiplier", "set_ground_curve", "set_ground_energy_multiplier", "set_energy_multiplier"]:
+		call_args[0] = float(args[0])
+	return call_args
+
+
 func _object_method_args_ok(target, method: String, args: Array):
 	var generic := _object_generic_method(method)
 	var resource_only := method == "get_path" or method == "get_name" \
@@ -5764,6 +5992,24 @@ func _object_method_args_ok(target, method: String, args: Array):
 		var gradient_error = _gradient_texture_method_error(method, args)
 		if gradient_error != null:
 			return {"error": gradient_error}
+	elif target is BaseMaterial3D and _material3d_method_allowed(method):
+		var material_error = _material3d_method_args_error(method, args)
+		if material_error != null:
+			return {"error": material_error}
+	elif target is Environment and _environment_method_allowed(method):
+		var environment_error = _environment_method_args_error(method, args)
+		if environment_error != null:
+			return {"error": environment_error}
+	elif target is Sky and method in ["get_material", "set_material"]:
+		if method == "get_material":
+			if args.size() != 0:
+				return {"error": _err("scenario.argument_invalid", "Sky.get_material takes no arguments")}
+		elif args.size() != 1 or (args[0] != null and not (args[0] is Material)):
+			return {"error": _err("scenario.argument_invalid", "Sky.set_material requires a Material or null")}
+	elif target is ProceduralSkyMaterial and _procedural_sky_method_allowed(method):
+		var sky_error = _procedural_sky_method_args_error(method, args)
+		if sky_error != null:
+			return {"error": sky_error}
 	elif target is Material and method == "get_render_priority":
 		if args.size() != 0:
 			return {"error": _err("scenario.argument_invalid", "Material.get_render_priority takes no arguments")}
