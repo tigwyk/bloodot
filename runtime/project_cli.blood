@@ -1,0 +1,814 @@
+namespace bloodot.runtime
+
+/// Runs `bloodot project create|info|validate`.
+pub fn run_project_command(
+    command: ProjectCommand,
+) needs { std.sys.Fs, std.sys.Stdio } fails { bloodot.core.Fault } {
+    match command {
+        ProjectCommand.Create { target_path, project_name, template, script } => {
+            create_project_command(target_path, project_name, template, script)?
+        },
+        ProjectCommand.Info { project_path } => info_project_command(project_path)?,
+        ProjectCommand.Validate { project_path } => validate_project_command(project_path)?,
+    }
+}
+
+priv struct LoadedProject {
+    settings: bloodot.formats.ProjectSettings,
+    files: Vec<bloodot.formats.ProjectFile>,
+}
+
+priv fn project_path_parent(path: str) -> str {
+    let cleaned: str = trim_trailing_slash(path)
+    if cleaned == "/" {
+        return "/"
+    }
+    let i: u64 = cleaned.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cleaned.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/"
+            }
+            return cleaned[..i].clone()
+        }
+    }
+    "."
+}
+
+priv fn project_path_leaf(path: str) -> str {
+    let cleaned: str = trim_trailing_slash(path)
+    if cleaned == "/" {
+        return ""
+    }
+    let i: u64 = cleaned.len()
+    while i > 0u64 {
+        i -= 1u64
+        if cleaned.byte(i) == 47u8 {
+            return cleaned[i + 1u64..].clone()
+        }
+    }
+    cleaned
+}
+
+priv fn cleanup_project_path(path: str) needs { std.sys.Fs } {
+    let done: bool = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = done
+}
+
+priv fn create_project_command(
+    target_path: str,
+    project_name: Option<str>,
+    template: bloodot.formats.ProjectTemplate,
+    script: bool,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let name: str = match project_name {
+        .Some(value) => value.clone(),
+        .None => bloodot.formats.PROJECT_DEFAULT_NAME.clone(),
+    }
+    let scaffold: bloodot.formats.ProjectScaffold = bloodot.formats.build_project_scaffold(
+        bloodot.formats.ProjectScaffoldOptions {
+            project_name: name,
+            template,
+            script,
+        },
+    )?
+    if target_path.contains("://") {
+        fail bloodot.core.Fault.new(
+            "author.path_unsafe",
+            "project path must be a filesystem path",
+            .Cli,
+        )
+    }
+    let target_absolute: str = lexical_absolute_path(target_path)
+    if target_absolute == "/" {
+        fail bloodot.core.Fault.new(
+            "author.path_unsafe",
+            "project path must not be the filesystem root",
+            .Cli,
+        )
+    }
+    let inspected: Result<bool, bloodot.core.Fault> = try {
+        .Ok(std.sys.Fs.exists(target_absolute)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(bloodot.core.Fault.new(
+            "author.path_unsafe",
+            "could not inspect target path '$target_path'",
+            .Project,
+        )),
+    }
+    let target_exists: bool = match inspected {
+        .Ok(found) => found,
+        .Err(fault) => fail fault,
+    }
+    let was_empty_dir: bool = false
+    if target_exists {
+        let stat: std.sys.Stat = try {
+            std.sys.Fs.stat(target_absolute)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "author.path_unsafe",
+                "could not inspect target path '$target_path'",
+                .Project,
+            ),
+        }
+        match stat.kind {
+            .Dir => {
+                let entries: Vec<std.sys.DirEntry> = try {
+                    std.sys.Fs.list(target_absolute)?
+                } catch {
+                    std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                        "author.path_unsafe",
+                        "could not inspect target directory '$target_path'",
+                        .Project,
+                    ),
+                }
+                if entries.len() > 0u64 {
+                    fail bloodot.core.Fault.new(
+                        "author.target_not_empty",
+                        "target directory '$target_path' is not empty",
+                        .Project,
+                    )
+                }
+                was_empty_dir = true
+            },
+            .File | .Symlink | .Other => fail bloodot.core.Fault.new(
+                "author.target_conflict",
+                "target path '$target_path' already exists and is not a directory",
+                .Project,
+            ),
+        }
+    }
+    let parent: str = project_path_parent(target_absolute)
+    let leaf: str = project_path_leaf(target_absolute)
+    let created_parent: bool = try {
+        std.sys.Fs.make_dir_all(parent)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !created_parent {
+        fail bloodot.core.Fault.new(
+            "author.write_failed",
+            "could not create parent directory for '$target_path'",
+            .Project,
+        )
+    }
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    let token: str = "${seed.0}-${seed.1}"
+    let stage: str = join_path(parent, ".bloodot-project-stage-${token}")
+    let backup: str = join_path(parent, ".bloodot-project-backup-${token}")
+    cleanup_project_path(stage)
+    cleanup_project_path(backup)
+    let staged: bool = try {
+        std.sys.Fs.make_dir_all(stage)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !staged {
+        fail bloodot.core.Fault.new(
+            "author.write_failed",
+            "could not create project staging directory for '$target_path'",
+            .Project,
+        )
+    }
+    let file_count: u64 = scaffold.files.len()
+    let i: u64 = 0u64
+    while i < file_count {
+        let file: bloodot.formats.ProjectScaffoldFile = scaffold.files[i].clone()
+        let full: str = join_path(stage, file.path)
+        let wrote: bool = try {
+            std.sys.Fs.write_atomic(full, std.bytes.of_str(file.content))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            cleanup_project_path(stage)
+            fail bloodot.core.Fault.new(
+                "author.write_failed",
+                "could not write project file '${file.path}' for '$target_path'",
+                .Project,
+            )
+        }
+        i += 1u64
+    }
+    if was_empty_dir {
+        let backed_up: bool = try {
+            std.sys.Fs.rename(target_absolute, backup)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !backed_up {
+            cleanup_project_path(stage)
+            fail bloodot.core.Fault.new(
+                "author.write_failed",
+                "could not stage target directory '$target_path' for replacement",
+                .Project,
+            )
+        }
+        let committed: bool = try {
+            std.sys.Fs.rename(stage, target_absolute)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !committed {
+            let restored: bool = try {
+                std.sys.Fs.rename(backup, target_absolute)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = restored
+            cleanup_project_path(stage)
+            fail bloodot.core.Fault.new(
+                "author.write_failed",
+                "could not create project at '$target_path'",
+                .Project,
+            )
+        }
+        cleanup_project_path(backup)
+    } else {
+        let committed: bool = try {
+            std.sys.Fs.rename(stage, target_absolute)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !committed {
+            cleanup_project_path(stage)
+            fail bloodot.core.Fault.new(
+                "author.write_failed",
+                "could not create project at '$target_path'",
+                .Project,
+            )
+        }
+    }
+}
+
+priv fn scan_project_files(
+    project_path: str,
+    relative_dir: str,
+    depth: u64,
+    mut files: Vec<bloodot.formats.ProjectFile>,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if depth > bloodot.formats.PROJECT_MAX_SCAN_DEPTH {
+        fail bloodot.core.Fault.new(
+            "project.limit_exceeded",
+            "project directory depth exceeds ${bloodot.formats.PROJECT_MAX_SCAN_DEPTH}",
+            .Project,
+        )
+    }
+    let full_dir: str = if relative_dir.len() == 0u64 {
+        project_path.clone()
+    } else {
+        join_path(project_path, relative_dir)
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(full_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "project.read_failed",
+            "could not list project directory '$full_dir'",
+            .Project,
+        ),
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        a.name.cmp(b.name)
+    })
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: std.sys.DirEntry = entries[i].clone()
+        let relative: str = if relative_dir.len() == 0u64 {
+            entry.name.clone()
+        } else {
+            "${relative_dir}/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => {
+                let contained: Option<str> = contained_project_path(project_path, relative)
+                match contained {
+                    .Some(_) => (),
+                    .None => fail bloodot.core.Fault.new(
+                        "project.path_unsafe",
+                        "project entry 'res://${relative}' resolves outside the project directory",
+                        .Project,
+                    ),
+                }
+                scan_project_files(project_path, relative, depth + 1u64, mut files)?
+            },
+            .File => {
+                if files.len() >= bloodot.formats.PROJECT_MAX_SCAN_FILES {
+                    fail bloodot.core.Fault.new(
+                        "project.limit_exceeded",
+                        "project file count exceeds ${bloodot.formats.PROJECT_MAX_SCAN_FILES}",
+                        .Project,
+                    )
+                }
+                let .Some(full) = contained_project_path(project_path, relative) else {
+                    fail bloodot.core.Fault.new(
+                        "project.path_unsafe",
+                        "project entry 'res://${relative}' resolves outside the project directory",
+                        .Project,
+                    )
+                }
+                let text_content: str = ""
+                let bytes: Vec<u8> = Vec.new()
+                if bloodot.formats.project_file_is_text(relative) {
+                    let loaded: Result<str, bloodot.core.Fault> = try {
+                        .Ok(std.sys.Fs.read_text(full)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(bloodot.core.Fault.new(
+                            "project.read_failed",
+                            "could not read project file 'res://${relative}'",
+                            .Project,
+                        )),
+                        std.Malformed { .. } => .Err(bloodot.core.Fault.new(
+                            "project.document_malformed",
+                            "project file 'res://${relative}' is not valid UTF-8",
+                            .Project,
+                        )),
+                    }
+                    match loaded {
+                        .Ok(value) => {
+                            if value.len() > bloodot.formats.PROJECT_MAX_TEXT_FILE_BYTES {
+                                fail bloodot.core.Fault.new(
+                                    "project.limit_exceeded",
+                                    "project file 'res://${relative}' exceeds ${bloodot.formats.PROJECT_MAX_TEXT_FILE_BYTES} bytes",
+                                    .Project,
+                                )
+                            }
+                            text_content = value
+                        },
+                        .Err(fault) => fail fault,
+                    }
+                } else if bloodot.formats.project_file_is_binary_document(relative) {
+                    let loaded: Result<Vec<u8>, bloodot.core.Fault> = try {
+                        .Ok(std.sys.Fs.read(full)?)
+                    } catch {
+                        std.sys.IoError { .. } => .Err(bloodot.core.Fault.new(
+                            "project.read_failed",
+                            "could not read project file 'res://${relative}'",
+                            .Project,
+                        )),
+                    }
+                    let data: Vec<u8> = match loaded {
+                        .Ok(value) => value,
+                        .Err(fault) => fail fault,
+                    }
+                    if data.len() > bloodot.formats.PROJECT_MAX_TEXT_FILE_BYTES {
+                        fail bloodot.core.Fault.new(
+                            "project.limit_exceeded",
+                            "project file 'res://${relative}' exceeds ${bloodot.formats.PROJECT_MAX_TEXT_FILE_BYTES} bytes",
+                            .Project,
+                        )
+                    }
+                    bytes = data
+                }
+                files.push(bloodot.formats.ProjectFile {
+                    path: relative,
+                    text: text_content,
+                    bytes,
+                })
+            },
+            .Symlink => fail bloodot.core.Fault.new(
+                "project.path_unsafe",
+                "project entry 'res://${relative}' is a symbolic link",
+                .Project,
+            ),
+            .Other => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn load_project(
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+) -> LoadedProject needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if project_path.len() == 0u64 || project_path.contains("://") {
+        fail bloodot.core.Fault.new(
+            "project.path_unsafe",
+            "project path must be a filesystem path",
+            .Cli,
+        )
+    }
+    let settings_path: Option<str> = contained_project_path(project_path, "project.godot")
+    let .Some(settings_full) = settings_path else {
+        fail bloodot.core.Fault.new(
+            "project.path_unsafe",
+            "project.godot resolves outside the project directory",
+            .Project,
+        )
+    }
+    let settings_text: str = try {
+        std.sys.Fs.read_text(settings_full)?
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            fail bloodot.core.Fault.new(
+                "project.settings_missing",
+                "project.godot not found in '$project_path'",
+                .Project,
+            )
+        } else {
+            fail bloodot.core.Fault.new(
+                "project.read_failed",
+                "could not read project settings in '$project_path'",
+                .Project,
+            )
+        },
+        std.Malformed { .. } => fail bloodot.core.Fault.new(
+            "project.document_malformed",
+            "project.godot is not valid UTF-8",
+            .Project,
+        ),
+    }
+    let settings: bloodot.formats.ProjectSettings = bloodot.formats.parse_project(
+        mut store,
+        settings_text,
+    )?
+    let files: Vec<bloodot.formats.ProjectFile> = Vec.new()
+    scan_project_files(project_path, "", 0u64, mut files)?
+    LoadedProject { settings, files }
+}
+
+priv fn project_file_text(
+    files: view Vec<bloodot.formats.ProjectFile>,
+    res_path: str,
+) -> Option<str> {
+    let .Some(relative) = bloodot.formats.res_file_path(res_path) else {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i].path == relative {
+            return .Some(files[i].text.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn info_project_command(project_path: str) needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { bloodot.core.Fault } {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let loaded: LoadedProject = load_project(mut store, project_path)?
+    let report: str = bloodot.formats.project_info_json(
+        mut store,
+        loaded.settings,
+        loaded.files,
+    )?
+    write_out("${report}\n")?
+}
+
+// --- Script validation ---
+
+priv struct CompiledGlobalEntry {
+    entry: bloodot.scripting.GlobalClassEntry,
+    module: bloodot.scripting.ScriptModule,
+    source_hash: str,
+}
+
+priv fn script_validation_fault(
+    res_path: str,
+    diagnostics: Vec<bloodot.scripting.ScriptDiagnostic>,
+) -> bloodot.core.Fault {
+    if diagnostics.len() == 0u64 {
+        return bloodot.core.Fault.new(
+            "project.script_invalid",
+            "script '$res_path' failed validation",
+            .Project,
+        )
+    }
+    let diagnostic: bloodot.scripting.ScriptDiagnostic = diagnostics[0u64].clone()
+    let unsupported: bool = diagnostic.class is .Unsupported
+    let code: str = if unsupported { "project.script_unsupported" } else { "project.script_invalid" }
+    let class: bloodot.core.ExitClass = if unsupported { .Unsupported } else { .Project }
+    bloodot.core.Fault.at(
+        code,
+        "script '$res_path' failed validation: ${diagnostic.message}",
+        diagnostic.span.line,
+        class,
+    )
+}
+
+priv fn scripting_global_entry(
+    cls: view bloodot.formats.ProjectGlobalClass,
+) -> bloodot.scripting.GlobalClassEntry {
+    bloodot.scripting.GlobalClassEntry {
+        name: cls.name.clone(),
+        path: cls.path.clone(),
+        base: cls.base.clone(),
+        language: cls.language.clone(),
+        icon: cls.icon.clone(),
+        is_abstract: cls.is_abstract,
+        is_tool: cls.is_tool,
+    }
+}
+
+priv fn global_bindings_from_compiled(
+    compiled: view Vec<CompiledGlobalEntry>,
+) -> Vec<bloodot.scripting.GlobalClassBinding> {
+    let out: Vec<bloodot.scripting.GlobalClassBinding> = Vec.new()
+    let i: u64 = 0u64
+    while i < compiled.len() {
+        let item: CompiledGlobalEntry = compiled[i].clone()
+        out.push(bloodot.scripting.GlobalClassBinding {
+            entry: item.entry.clone(),
+            state: .Resolved,
+            module: .Some(item.module.clone()),
+            source_hash: item.source_hash.clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn compiled_global_index(compiled: view Vec<CompiledGlobalEntry>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < compiled.len() {
+        if compiled[i].entry.name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn resolve_validation_base(from_res_path: str, base: str) -> Option<str> {
+    if base.starts_with("res://") {
+        return if bloodot.formats.res_file_path(base) is .Some(_) {
+            .Some(base.clone())
+        } else {
+            .None
+        }
+    }
+    if base.contains("://") {
+        return .None
+    }
+    let .Some(from_rel) = bloodot.formats.res_file_path(from_res_path) else {
+        return .None
+    }
+    let dir_end: u64 = 0u64
+    let found_slash: bool = false
+    let di: u64 = 0u64
+    while di < from_rel.len() {
+        if from_rel.byte(di) == 47u8 {
+            dir_end = di
+            found_slash = true
+        }
+        di += 1u64
+    }
+    let joined: str = if found_slash {
+        "${from_rel[..dir_end]}/${base}"
+    } else {
+        base.clone()
+    }
+    let parts: Vec<str> = Vec.new()
+    for part in joined.split("/") {
+        if part.len() == 0u64 || part == "." {
+            continue
+        }
+        if part == ".." {
+            if parts.len() == 0u64 {
+                return .None
+            }
+            let _ = parts.try_pop()
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    if parts.len() == 0u64 {
+        return .None
+    }
+    let out: str = "res://"
+    let pi: u64 = 0u64
+    while pi < parts.len() {
+        if pi > 0u64 {
+            out.push("/")
+        }
+        out.push(parts[pi].clone())
+        pi += 1u64
+    }
+    if bloodot.formats.res_file_path(out) is .None {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn compile_script_validated(
+    res_path: str,
+    source: str,
+    files: view Vec<bloodot.formats.ProjectFile>,
+    globals: Vec<bloodot.scripting.GlobalClassBinding>,
+    autoloads: Vec<bloodot.scripting.AutoloadBinding>,
+    mut stack: Vec<str>,
+) -> bloodot.scripting.ScriptModule fails { bloodot.core.Fault } {
+    if stack.contains(res_path.clone()) {
+        fail bloodot.core.Fault.new(
+            "project.script_invalid",
+            "script '$res_path' has an inheritance cycle",
+            .Project,
+        )
+    }
+    let base_module: Option<bloodot.scripting.ScriptModule> = match bloodot.scripting.script_base_path(
+        source,
+    ) {
+        .Some(base) => {
+            let base_path: Option<str> = resolve_validation_base(res_path, base)
+            let .Some(base_res) = base_path else {
+                fail bloodot.core.Fault.new(
+                    "project.script_invalid",
+                    "script '$res_path': base script '$base' must name a file under res://",
+                    .Project,
+                )
+            }
+            let .Some(base_source) = project_file_text(files, base_res) else {
+                fail bloodot.core.Fault.new(
+                    "project.script_missing",
+                    "script '$res_path': base script '$base_res' not found",
+                    .Project,
+                )
+            }
+            stack.push(res_path.clone())
+            let base_compiled: bloodot.scripting.ScriptModule = compile_script_validated(
+                base_res,
+                base_source,
+                files,
+                globals,
+                autoloads,
+                mut stack,
+            )?
+            let _ = stack.try_pop()
+            .Some(base_compiled)
+        },
+        .None => .None,
+    }
+    let outcome: bloodot.scripting.CompileOutcome =
+        bloodot.scripting.compile_script_with_globals_and_autoloads(
+            res_path,
+            source,
+            script_supported_bases(),
+            base_module,
+            globals,
+            autoloads,
+        )
+    match outcome {
+        .Ok { module } => module,
+        .Err { diagnostics } => fail script_validation_fault(res_path, diagnostics),
+    }
+}
+
+priv fn build_compiled_globals(
+    mut store: bloodot.core.ValueStore,
+    files: view Vec<bloodot.formats.ProjectFile>,
+    autoloads: Vec<bloodot.scripting.AutoloadBinding>,
+) -> Vec<CompiledGlobalEntry> fails { bloodot.core.Fault } {
+    let classes: Vec<bloodot.formats.ProjectGlobalClass> = bloodot.formats.project_global_classes(
+        mut store,
+        files,
+    )?
+    let compiled: Vec<CompiledGlobalEntry> = Vec.new()
+    let passes: u64 = classes.len() + 1u64
+    let pass: u64 = 0u64
+    while pass < passes && compiled.len() < classes.len() {
+        let added: bool = false
+        let ci: u64 = 0u64
+        while ci < classes.len() {
+            let cls: bloodot.formats.ProjectGlobalClass = classes[ci].clone()
+            if compiled_global_index(compiled, cls.name) is .Some(_) {
+                ci += 1u64
+                continue
+            }
+            if cls.base == cls.name {
+                fail bloodot.core.Fault.new(
+                    "project.global_class_invalid",
+                    "global class '${cls.name}' has a cyclic base class chain",
+                    .Project,
+                )
+            }
+            let base_is_global: bool = false
+            let b: u64 = 0u64
+            while b < classes.len() {
+                if classes[b].name == cls.base {
+                    base_is_global = true
+                }
+                b += 1u64
+            }
+            if base_is_global && compiled_global_index(compiled, cls.base) is .None {
+                ci += 1u64
+                continue
+            }
+            let .Some(source) = project_file_text(files, cls.path) else {
+                fail bloodot.core.Fault.new(
+                    "project.global_class_missing",
+                    "global class '${cls.name}' target '${cls.path}' not found",
+                    .Project,
+                )
+            }
+            let bindings: Vec<bloodot.scripting.GlobalClassBinding> =
+                global_bindings_from_compiled(compiled)
+            let stack: Vec<str> = Vec.new()
+            let module: bloodot.scripting.ScriptModule = compile_script_validated(
+                cls.path,
+                source,
+                files,
+                bindings,
+                autoloads,
+                mut stack,
+            )?
+            compiled.push(CompiledGlobalEntry {
+                entry: scripting_global_entry(cls),
+                module,
+                source_hash: script_source_hash(cls.path, source),
+            })
+            added = true
+            ci += 1u64
+        }
+        if !added {
+            break
+        }
+        pass += 1u64
+    }
+    if compiled.len() < classes.len() {
+        let ci: u64 = 0u64
+        while ci < classes.len() {
+            if compiled_global_index(compiled, classes[ci].name.clone()) is .None {
+                fail bloodot.core.Fault.new(
+                    "project.global_class_invalid",
+                    "global class '${classes[ci].name}' has an unresolved or cyclic base class '${classes[ci].base}'",
+                    .Project,
+                )
+            }
+            ci += 1u64
+        }
+    }
+    compiled
+}
+
+priv fn validate_project_scripts(
+    mut store: bloodot.core.ValueStore,
+    settings: view bloodot.formats.ProjectSettings,
+    files: view Vec<bloodot.formats.ProjectFile>,
+) fails { bloodot.core.Fault } {
+    let autoloads: Vec<bloodot.scripting.AutoloadBinding> = Vec.new()
+    let a: u64 = 0u64
+    while a < settings.autoloads.len() {
+        let decl: bloodot.formats.ProjectAutoload = settings.autoloads[a].clone()
+        autoloads.push(bloodot.scripting.AutoloadBinding {
+            name: decl.name.clone(),
+            path: decl.path.clone(),
+            is_scene: decl.kind is .Scene,
+            singleton: decl.singleton,
+            base_class: "",
+            module: .None,
+            source_hash: "",
+        })
+        a += 1u64
+    }
+    let globals: Vec<CompiledGlobalEntry> = build_compiled_globals(
+        mut store,
+        files,
+        autoloads,
+    )?
+    let global_bindings: Vec<bloodot.scripting.GlobalClassBinding> =
+        global_bindings_from_compiled(globals)
+    let i: u64 = 0u64
+    while i < files.len() {
+        let file: bloodot.formats.ProjectFile = files[i].clone()
+        if file.path.ends_with(".gd") && !file.path.starts_with(".godot/") {
+            let res_path: str = "res://${file.path}"
+            let stack: Vec<str> = Vec.new()
+            let _module: bloodot.scripting.ScriptModule = compile_script_validated(
+                res_path,
+                file.text,
+                files,
+                global_bindings,
+                autoloads,
+                mut stack,
+            )?
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_project_command(project_path: str) needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+} fails { bloodot.core.Fault } {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let loaded: LoadedProject = load_project(mut store, project_path)?
+    bloodot.formats.validate_project(mut store, loaded.settings, loaded.files)?
+    validate_project_scripts(mut store, loaded.settings, loaded.files)?
+    write_out("{\"schema\":1,\"valid\":true,\"diagnostics\":[]}\n")?
+}

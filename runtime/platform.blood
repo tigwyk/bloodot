@@ -1,0 +1,265 @@
+namespace bloodot.runtime
+
+/// Execution requirement for platform target queries and CLI flags.
+@derive(Copy)
+pub enum PlatformRequirement {
+    /// Metadata-only query; every modeled target succeeds.
+    None,
+    /// Target must provide a runnable executable (rejects metadata-only targets).
+    Executable,
+    /// Target must be verified executable (also rejects unverified native targets).
+    Verified,
+}
+
+/// True when the requirement asks for an executable-capable target.
+priv fn platform_requirement_enforces_execution(requirement: PlatformRequirement) -> bool {
+    requirement is .Executable || requirement is .Verified
+}
+
+/// True when the requirement demands host verification of the executable target.
+priv fn platform_requirement_requires_verified(requirement: PlatformRequirement) -> bool {
+    requirement is .Verified
+}
+
+/// Resolves `--require-executable`/`--require-verified` flags into one execution requirement.
+priv fn platform_requirement_from_flags(
+    require_executable: bool,
+    require_verified: bool,
+) -> PlatformRequirement {
+    if require_verified {
+        .Verified
+    } else if require_executable {
+        .Executable
+    } else {
+        .None
+    }
+}
+
+/// Detects the running host's modeled target ID from the compiled target OS and host CPU.
+priv fn host_target_id() -> Option<str> {
+    let arch: std.os.CpuArch = std.os.host_cpu()
+    match std.os.target() {
+        .MacOs => if arch is .Aarch64 { .Some("macos-arm64") } else { .Some("macos-x86_64") },
+        .Linux => if arch is .Aarch64 { .Some("linux-arm64") } else { .Some("linux-x86_64") },
+        .Windows => if arch is .Aarch64 { .None } else { .Some("windows-x86_64") },
+        .Wasm => .Some("web-wasm32"),
+    }
+}
+
+/// Resolves the running host to its modeled target profile when one exists.
+pub fn host_target_profile() -> Option<bloodot.platform.TargetProfile> {
+    match host_target_id() {
+        .Some(id) => try {
+            .Some(bloodot.platform.resolve_target(id)?)
+        } catch {
+            bloodot.core.Fault { .. } => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Host metadata for the running target using intrinsic feature tags and honest support status.
+pub fn host_target_info() -> Option<bloodot.platform.HostTargetInfo> {
+    match host_target_profile() {
+        .Some(profile) => .Some(bloodot.platform.host_target_info(profile)),
+        .None => .None,
+    }
+}
+
+/// Active intrinsic feature tags of the running host target.
+pub fn host_feature_tag_set() -> bloodot.platform.FeatureTagSet {
+    match host_target_info() {
+        .Some(info) => bloodot.platform.feature_tag_set_new(info.feature_tags),
+        .None => bloodot.platform.feature_tag_set_empty(),
+    }
+}
+
+/// Deterministic output for `bloodot platform ...`, validating target/feature queries and
+/// refusing `.MetadataOnly`/unverified targets when execution is required.
+pub fn platform_command_output(
+    target: Option<str>,
+    feature: Option<str>,
+    requirement: PlatformRequirement,
+) -> str fails { bloodot.core.Fault } {
+    match (target, feature) {
+        (.Some(id), .None) => {
+            let profile: bloodot.platform.TargetProfile = bloodot.platform.resolve_target(id)?
+            if platform_requirement_enforces_execution(requirement) {
+                bloodot.platform.require_executable_target(
+                    profile,
+                    platform_requirement_requires_verified(requirement),
+                )?
+            }
+            bloodot.platform.target_profile_json(profile)
+        },
+        (.None, .Some(tag)) => bloodot.platform.feature_tag_report_json(
+            tag,
+            host_target_info(),
+        )?,
+        (.None, .None) => bloodot.platform.platform_report_json(host_target_info()),
+        (.Some(_), .Some(_)) => fail bloodot.core.Fault.new(
+            "cli.invalid_value",
+            "platform accepts only one of --target or --feature",
+            .Cli,
+        ),
+    }
+}
+
+priv fn platform_build_from_options(
+    build: Option<str>,
+    template: Option<bool>,
+    threads: Option<bool>,
+    extensions: Option<bool>,
+    double_precision: Option<bool>,
+) -> bloodot.platform.TargetBuild fails { bloodot.core.Fault } {
+    let kind: bloodot.platform.BuildKind = match build {
+        .Some("debug") => .Debug,
+        .Some("release") => .Release,
+        .Some(other) => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "platform build must be 'debug' or 'release', got '${other}'",
+            .Cli,
+        ),
+        .None => .Debug,
+    }
+    bloodot.platform.TargetBuild {
+        kind,
+        template: template ?? true,
+        threads: threads ?? true,
+        extensions: extensions ?? false,
+        double_precision: double_precision ?? false,
+    }
+}
+
+priv fn store_platform_string(mut state: Execution, into: Option<str>, text: str) {
+    let value: bloodot.core.Variant = bloodot.core.Variant.from_string(
+        bloodot.core.GodotString.from_str(text),
+    )
+    store_into(mut state, into, value)
+}
+
+priv fn store_platform_bool(mut state: Execution, into: Option<str>, flag: bool) {
+    store_into(mut state, into, bloodot.core.Variant.from_bool(flag))
+}
+
+/// `platform_targets`: stores the deterministic JSON array of modeled target profiles.
+pub fn exec_platform_targets(into: Option<str>, mut state: Execution) {
+    store_platform_string(mut state, into, bloodot.platform.target_profiles_json())
+}
+
+/// `platform_target`: stores one target profile JSON document; when execution is required,
+/// metadata-only and unverified targets fail with their platform diagnostics.
+pub fn exec_platform_target(
+    target: str,
+    requirement: PlatformRequirement,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let profile: bloodot.platform.TargetProfile = bloodot.platform.resolve_target(target)?
+    if platform_requirement_enforces_execution(requirement) {
+        bloodot.platform.require_executable_target(
+            profile,
+            platform_requirement_requires_verified(requirement),
+        )?
+    }
+    store_platform_string(mut state, into, bloodot.platform.target_profile_json(profile))
+}
+
+/// `platform_feature`: answers whether a valid feature tag is active for a target's intrinsic
+/// set (or the running host when `target` is absent), matching `OS.has_feature` semantics.
+pub fn exec_platform_feature(
+    tag: str,
+    target: Option<str>,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    bloodot.platform.require_valid_tag(tag, "platform_feature")?
+    let active: bloodot.platform.FeatureTagSet = match target {
+        .Some(id) => {
+            let profile: bloodot.platform.TargetProfile = bloodot.platform.resolve_target(id)?
+            bloodot.platform.feature_tag_set_new(
+                bloodot.platform.target_intrinsic_feature_tags(profile),
+            )
+        },
+        .None => host_feature_tag_set(),
+    }
+    let matched: bool = bloodot.platform.feature_tag_set_contains(active, tag)
+    store_platform_bool(mut state, into, matched)
+}
+
+/// `platform_tags`: composes the Godot export feature tags for a target/build/custom features.
+pub fn exec_platform_tags(
+    target: str,
+    build: Option<str>,
+    template: Option<bool>,
+    threads: Option<bool>,
+    extensions: Option<bool>,
+    double_precision: Option<bool>,
+    features: Option<str>,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let profile: bloodot.platform.TargetProfile = bloodot.platform.resolve_target(target)?
+    let target_build: bloodot.platform.TargetBuild = platform_build_from_options(
+        build,
+        template,
+        threads,
+        extensions,
+        double_precision,
+    )?
+    let custom: Vec<str> = match features {
+        .Some(csv) => bloodot.platform.parse_custom_features(csv)?,
+        .None => Vec.new(),
+    }
+    let tags: Vec<str> = bloodot.platform.target_export_feature_tags(profile, target_build, custom)?
+    store_platform_string(mut state, into, bloodot.platform.feature_tags_text(tags))
+}
+
+/// `platform_match`: evaluates a Godot dot-separated tag group against a target's composed
+/// export feature set (or the running host target when `target` is absent).
+pub fn exec_platform_match(
+    group: str,
+    target: Option<str>,
+    build: Option<str>,
+    template: Option<bool>,
+    threads: Option<bool>,
+    extensions: Option<bool>,
+    double_precision: Option<bool>,
+    features: Option<str>,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let profile: bloodot.platform.TargetProfile = match target {
+        .Some(id) => bloodot.platform.resolve_target(id)?,
+        .None => match host_target_profile() {
+            .Some(host) => host,
+            .None => fail bloodot.core.Fault.new(
+                "platform.unknown_target",
+                "the running host target is not modeled",
+                .Cli,
+            ),
+        },
+    }
+    let target_build: bloodot.platform.TargetBuild = platform_build_from_options(
+        build,
+        template,
+        threads,
+        extensions,
+        double_precision,
+    )?
+    let custom: Vec<str> = match features {
+        .Some(csv) => bloodot.platform.parse_custom_features(csv)?,
+        .None => Vec.new(),
+    }
+    let tags: Vec<str> = bloodot.platform.target_export_feature_tags(profile, target_build, custom)?
+    let active: bloodot.platform.FeatureTagSet = bloodot.platform.feature_tag_set_new(tags)
+    let matched: bool = bloodot.platform.tag_group_matches(group, active)?
+    store_platform_bool(mut state, into, matched)
+}
+
+/// `platform_report`: stores the full machine-readable platform capability report including the
+/// running host's honest support/verification status.
+pub fn exec_platform_report(into: Option<str>, mut state: Execution) {
+    let report: str = bloodot.platform.platform_report_json(host_target_info())
+    store_platform_string(mut state, into, report)
+}

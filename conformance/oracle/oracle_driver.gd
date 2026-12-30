@@ -511,6 +511,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = ConfigFile.new()
 			return null
+		if cls_name == "PCKPacker":
+			if into != null:
+				_vars[str(into)] = ClassDB.instantiate("PCKPacker")
+			return null
+		if cls_name == "StreamPeerBuffer":
+			if into != null:
+				_vars[str(into)] = StreamPeerBuffer.new()
+			return null
 		if cls_name == "Gradient":
 			if into != null:
 				_vars[str(into)] = Gradient.new()
@@ -992,6 +1000,16 @@ func _execute_step(step: Dictionary, action: String):
 		var valid := is_instance_valid(evaluated["value"])
 		if into != null:
 			_vars[str(into)] = valid
+		return null
+	if action == "platform_feature":
+		var tag_value = step.get("tag")
+		if typeof(tag_value) != TYPE_STRING or str(tag_value) == "":
+			return _err("scenario.malformed", "platform_feature requires field 'tag'")
+		var into = _optional_string(step.get("into"))
+		if into == null and step.has("into"):
+			return _err("scenario.malformed", "platform_feature field 'into' must be a string")
+		if into != null:
+			_vars[str(into)] = OS.has_feature(str(tag_value))
 		return null
 	if action == "class_exists":
 		var class_value = step.get("class")
@@ -6262,6 +6280,71 @@ func _procedural_sky_call_args(method: String, args: Array) -> Array:
 	return call_args
 
 
+func _stream_peer_buffer_method_allowed(method: String) -> bool:
+	return method in [
+		"seek", "get_size", "get_position", "resize", "set_data_array",
+		"get_data_array", "clear", "duplicate", "put_data", "put_partial_data",
+		"get_data", "get_partial_data", "get_available_bytes", "set_big_endian",
+		"is_big_endian_enabled", "put_8", "put_u8", "put_16", "put_u16",
+		"put_32", "put_u32", "put_64", "put_u64", "put_half", "put_float",
+		"put_double", "put_string", "put_utf8_string", "put_var", "get_8",
+		"get_u8", "get_16", "get_u16", "get_32", "get_u32", "get_64",
+		"get_u64", "get_half", "get_float", "get_double", "get_string",
+		"get_utf8_string", "get_var",
+	]
+
+
+func _stream_peer_buffer_args_error(method: String, args: Array):
+	if not _stream_peer_buffer_method_allowed(method):
+		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on StreamPeerBuffer")
+	if method in [
+		"get_size", "get_position", "get_data_array", "clear", "duplicate",
+		"get_available_bytes", "is_big_endian_enabled", "get_8", "get_u8",
+		"get_16", "get_u16", "get_32", "get_u32", "get_64", "get_u64",
+		"get_half", "get_float", "get_double",
+	]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "StreamPeerBuffer." + method + " takes no arguments")
+		return null
+	if method in ["put_8", "put_u8", "put_16", "put_u16", "put_32", "put_u32", "put_64", "put_u64"]:
+		if args.size() != 1 or not _is_number_arg(args[0]):
+			return _err("scenario.argument_invalid", "StreamPeerBuffer." + method + " requires one numeric argument")
+		return null
+	if method in ["put_half", "put_float", "put_double"]:
+		if args.size() != 1 or not _is_number_arg(args[0]):
+			return _err("scenario.argument_invalid", "StreamPeerBuffer." + method + " requires one numeric argument")
+		return null
+	if method in ["seek", "resize", "get_data", "get_partial_data"]:
+		if args.size() != 1 or not _is_number_arg(args[0]):
+			return _err("scenario.argument_invalid", "StreamPeerBuffer." + method + " requires one integer argument")
+		return null
+	if method == "set_big_endian":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "StreamPeerBuffer.set_big_endian requires one bool argument")
+		return null
+	if method in ["put_data", "put_partial_data", "set_data_array"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_PACKED_BYTE_ARRAY:
+			return _err("scenario.argument_invalid", "StreamPeerBuffer." + method + " requires one PackedByteArray argument")
+		return null
+	if method in ["put_string", "put_utf8_string"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_STRING:
+			return _err("scenario.argument_invalid", "StreamPeerBuffer." + method + " requires one string argument")
+		return null
+	if method in ["get_string", "get_utf8_string"]:
+		if args.size() > 1 or (args.size() == 1 and not _is_number_arg(args[0])):
+			return _err("scenario.argument_invalid", "StreamPeerBuffer." + method + " accepts at most one integer argument")
+		return null
+	if method == "put_var":
+		if args.size() < 1 or args.size() > 2 or (args.size() == 2 and typeof(args[1]) != TYPE_BOOL):
+			return _err("scenario.argument_invalid", "StreamPeerBuffer.put_var requires a value and optional bool")
+		return null
+	if method == "get_var":
+		if args.size() > 1 or (args.size() == 1 and typeof(args[0]) != TYPE_BOOL):
+			return _err("scenario.argument_invalid", "StreamPeerBuffer.get_var accepts at most one bool argument")
+		return null
+	return null
+
+
 func _object_method_args_ok(target, method: String, args: Array):
 	var generic := _object_generic_method(method)
 	var resource_only := method == "get_path" or method == "get_name" \
@@ -6284,6 +6367,11 @@ func _object_method_args_ok(target, method: String, args: Array):
 			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
 	elif target is ConfigFile:
 		pass
+	elif str(target.get_class()) == "PCKPacker":
+		if method in ["pck_start", "add_file", "add_file_from_buffer", "add_file_removal", "flush"]:
+			pass
+		else:
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on PCKPacker")}
 	elif target is WeakRef and weak_only:
 		pass
 	elif target is Window and _window_method_allowed(method):
@@ -6433,6 +6521,10 @@ func _object_method_args_ok(target, method: String, args: Array):
 		pass
 	elif target is StyleBox and _ui_class_method_supported(str(target.get_class()), method):
 		pass
+	elif target is StreamPeerBuffer:
+		var stream_error = _stream_peer_buffer_args_error(method, args)
+		if stream_error != null:
+			return {"error": stream_error}
 	else:
 		return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
 	if generic and method == "get":

@@ -45,6 +45,61 @@ deterministic limits fail with stable `physics.*`, `navigation.*`, `ui.*`, `font
 `animation.*`, `tilemap.*`, `particles.*`, `render3d.*`, `shader.*`, `gltf.*`, `helpers.*`, and
 `viewport.*` diagnostics instead of silently approximating.
 
+Stage 5 begins with the pure `bloodot.platform` package and its runtime/CLI/scenario query
+surface: canonical Godot target profiles (`macos-arm64`, `macos-x86_64`, `macos-universal`,
+`linux-x86_64`, `linux-arm64`, `windows-x86_64`, `web-wasm32`), Godot-style intrinsic/runtime/
+export feature-tag composition (dot-separated group matching, include/exclude/config selection,
+most-specific tagged entry selection), executable/library/template naming and extension rules,
+target/template compatibility validation, and honest support metadata separating the verified
+`macos-arm64` executable target, the unverified native `linux-x86_64` target, and metadata-only
+targets that never claim executable support. Platform query output is exposed through
+`bloodot platform`, scenario actions, and `metadata/supported_surface.json`; export/template and
+GDExtension consumers (Stage 5 follow-up tickets) use this single shared API instead of
+duplicating feature matching.
+
+Stage 5 adds deterministic networking: the pure `bloodot.net` package models packet/stream
+serialization, bounded fragmentation/reassembly, reliable acknowledgements/retransmission/
+ordering, unreliable and unreliable-ordered delivery, channels, and seeded virtual-link
+latency/loss/duplicate/reorder scheduling without host sockets. `PacketPeer`, `StreamPeer`,
+`StreamPeerBuffer`, and `MultiplayerPeer` expose Godot-compatible primitive get/put, variant
+encoding, buffer, channel, transfer-mode, connection, and packet metadata methods and
+properties through the shared binding layer and GDScript/scenario reflection. Real socket,
+ENet, TLS, HTTP, and WebSocket transport classes fail explicitly with
+`net.unsupported_transport`. Stage 5 metadata, `net.*` diagnostics, limits, formats, flags, and
+evidence are recorded in `metadata/supported_surface.json`; oracle-derived goldens carry pinned
+oracle provenance while Bloodot-only runtime/diagnostic cases are explicitly labeled
+`generator: "bloodot-runtime"`.
+
+Stage 5 adds deterministic writers in `bloodot.formats` for Godot 4.9 text formats: text
+Variants and property fields, `ConfigFile`/`project.godot`, text `.tres` resources, and text
+`.tscn` scenes (headers, UIDs, external/internal resources, nodes, groups, instances,
+properties, and connections). Writers emit canonical syntax with bounded output and fail with
+stable `format.*` diagnostics/limits instead of approximating unsupported values. A pure
+`bloodot.editor` document core adds authoring documents, deterministic mutation commands,
+validation, dirty-state tracking, bounded exact undo/redo history, and atomic transactional
+save planning/commit over the format writers. It also adds
+the `bloodot project` manager commands: `create` scaffolds a canonical Godot 4.9 project
+transactionally into a new/empty directory, `info` prints deterministic machine-readable
+project/settings/inventory JSON, and `validate` checks settings, dependencies, UIDs, scripts,
+global classes, autoloads, and import/export metadata read-only with stable `project.*`
+diagnostics and bounded scanning limits (`project.max_scan_files`, `project.max_scan_depth`,
+`project.max_text_file_bytes`).
+
+Stage 5 export adds the pure `bloodot.export` package: `export_presets.cfg` parsing, validation,
+canonical writing, and preset/runnable resolution; a deterministic export manifest builder with
+include/exclude globs, dependency closure, UID/remap hooks, feature tags, and bounded limits;
+and a Godot PCK v4 writer/reader with MD5 digests, alignment, removal entries, and explicit
+unsupported diagnostics for encryption, delta, and sparse packs. The shared binding layer
+exposes a constructible `PCKPacker` class (`pck_start`, `add_file`, `add_file_from_buffer`,
+`add_file_removal`, `flush`) with Godot-compatible defaults and error returns, and
+`bloodot export --path <project> --pack <file> [--preset <name>]` writes validated packs
+transactionally outside the project tree. The writer output is byte-identical to the pinned
+Godot 4.9 oracle for the checked PCK fixture; the `stage5-pck-packer` scenario/golden is
+oracle-derived. Ticket 05 `.import` remap/dependency metadata is accepted through manifest
+inventory hooks but is not parsed by runtime export yet, and `PCKPacker.add_file` in script
+reflection resolves preloaded project (`res://`) sources; other source paths return Godot
+`ERR_FILE_CANT_OPEN` (12) until a capability-bearing scripting file resolver lands.
+
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -119,6 +174,7 @@ blood build bloodot.runtime.main -o ./bloodot
 ./bloodot scenario --headless --path fixtures/script-resources \
   --scenario conformance/scenarios/script-resources-preload-load.json
 ./bloodot capabilities
+./bloodot export --path fixtures/stage5-export --pack /tmp/stage5-export.pck --preset Linux
 ./bloodot run --headless --path fixtures/settings \
   --scene res://scenes/alt.tscn --cache-dir /tmp/bloodot-cache \
   --fixed-fps 30 --quit-after 4 --seed 42 --trace /tmp/trace.jsonl
@@ -146,6 +202,8 @@ blood build bloodot.runtime.main -o ./bloodot
   --scenario conformance/scenarios/fonts-text.json --capture-dir /tmp/font-captures
 ./bloodot scenario --headless --path fixtures/stage4-gltf \
   --scenario conformance/scenarios/stage4-gltf.json
+./bloodot scenario --headless --path fixtures/stage5-net \
+  --scenario conformance/scenarios/stage5-net-transport.json
 ```
 
 `fixtures/hello` is the minimal walking-skeleton fixture: a `project.godot` selecting
@@ -232,6 +290,10 @@ rendering, sampling, capture, and diagnostics. `fixtures/stage4-scene3d*`,
 binary loading, viewport composition, and rendering; `fixtures/stage4-spatial-shader*` and
 `fixtures/stage4-sky-shader*` cover shader resources; `fixtures/stage4-gltf*` cover static and
 skinned/animated glTF import; `fixtures/stage4-helpers` covers 2D/3D gameplay helper nodes.
+`fixtures/stage5-net` is the minimal networking project used by the StreamPeerBuffer,
+MultiplayerPeer/PacketPeer, transport, and diagnostics scenarios;
+`fixtures/stage5-net-script` attaches a GDScript that builds/reads a `StreamPeerBuffer`
+through the native binding layer.
 
 `blood test` is offline: it runs the checked-in golden comparison without a Godot binary or
 network access. For capture goldens it decodes checked-in sidecars and generated sidecars and
@@ -258,26 +320,27 @@ scripted capture, audio capture, and script diagnostic runs; Stage 4 repeated-ru
 physics, navigation, animation, tile-map, UI/font capture, 3D scene/lighting/viewport, shader,
 glTF, and helper scenarios; four concurrent scripted runs sharing one cache; deterministic
 repair of corrupted metadata and Stage 4 import cache entries; isolated cache comparison;
-Stage 4 unsupported/invalid/limit diagnostics and exit status probes; and a
-fixture/conformance tree immutability check. It requires no Godot binary, display server,
-audio device, or network access.
-Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 at tested commit `d7f4b03` (review
-remediation branch `d11fc89`): `./scripts/tier-one.sh` exited 0 with
-`tier-one: ok (Darwin arm64)`, covering `blood check`, `blood lint` (0 findings), full
-`BLOOD_NO_VERDICT_CACHE=1 blood test` (484 passed), release builds, generated
-ClassDB/extension-API/surface/provenance freshness, pure-package capability/FFI boundaries,
-`--verify-release` against all 252 registered cases, repeated Stage 4 trace/capture
-determinism and fixture immutability, shared-cache/import-cache concurrency and corruption
-recovery, isolated caches, and CLI/diagnostic exit-status probes. Full pinned oracle
-verification (`--oracle /tmp/godot-pinned/bin/godot.macos.template_debug.arm64 --verify` with
-no case filter) passed on macOS arm64 across all 252 registered cases: 155 oracle-derived
-cases matched oracle `4.9.dev.custom_build.b729a56c8` and 97 Bloodot-only cases matched their
-runtime goldens. Regeneration of the runtime-only `stage4-physics-query-surface` golden was
-deterministic. Linux x64 was **not executed** in
-this environment and remains **unverified**; the same offline script is documented for Linux
-x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not bundled in the
-macOS development environment). Release binaries link only the platform C runtime (macOS
-`libSystem`, Linux `libc`); no upstream Godot C++ is linked.
+Stage 4 unsupported/invalid/limit diagnostics and exit status probes; Stage 5 repeated-run
+networking transport/script determinism checks; and a fixture/conformance tree immutability
+check. It requires no Godot binary, display server, audio device, or network access.
+Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 (Stage 5 integration branch):
+`blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
+(600/600 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
+pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 269
+registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
+shared-cache/import-cache concurrency and corruption recovery, isolated caches,
+CLI/diagnostic exit-status probes, and `scripts/tier-one.sh` passed (`tier-one: ok
+(Darwin arm64)`). Pinned-oracle verification on the same tip verified 160 oracle-derived
+cases against Godot `4.9.dev.custom_build.b729a56c8` and 109 Bloodot-only runtime goldens
+against the release runtime (`160 oracle`, `109 bloodot-only`). Known Partial slices: ticket 04
+editor CLI/scenario actions, ticket 07 PCK mount/templates, and ticket 11 multiplayer/RPC/
+replication have compile-clean implementations but no registered conformance fixtures/goldens/
+cases or supported-surface manifest evidence yet; their oracle-vs-runtime evidence remains
+absent until that work lands. Linux x64 was **not executed** in this environment and remains
+**unverified**; the same offline script is documented for Linux x64 with Blood `0.0.23` and
+Clang 16 or newer (the Linux toolchain is not bundled in the macOS development environment).
+Release binaries link only the platform C runtime (macOS `libSystem`, Linux `libc`); no
+upstream Godot C++ is linked.
 
 `blood test` is the offline conformance gate: it verifies every supported-surface manifest
 class/member/builtin/format/flag/diagnostic/limit has existing linked evidence, every supported
@@ -349,18 +412,32 @@ explicit oracle jobs below.
 - `bloodot.binding` — pure shared native property/method binding layer used by both scenario
   actions and the GDScript VM: supported-surface checks, Godot value conversion, property and
   method dispatch, lifecycle/process/input callbacks, physics/navigation/UI/animation/font/text/
-  particle/3D/shader/glTF helper dispatch, and stable diagnostics. No capabilities, no FFI;
-  depends on `bloodot.core`, `bloodot.formats`, `bloodot.scene`, `bloodot.physics`,
-  `bloodot.shader`, and `bloodot.presentation`.
+  particle/3D/shader/glTF helper dispatch, deterministic network peer/stream dispatch, and
+  stable diagnostics. No capabilities, no FFI; depends on `bloodot.core`, `bloodot.formats`,
+  `bloodot.scene`, `bloodot.physics`, `bloodot.shader`, `bloodot.presentation`,
+  `bloodot.export`, and `bloodot.net`.
+- `bloodot.export` — pure export preset parsing/writing/resolution, deterministic export manifest
+  selection, RFC 1321 MD5, and Godot PCK v4 encoding/decoding. No capabilities, no FFI; depends on
+  `bloodot.core` and `bloodot.formats`.
 - `bloodot.presentation` — pure deterministic 2D/3D software reference rendering, canonical
   RGBA8 PNG encoding/decoding (via the pinned Blood `image` package), and frame diff reporting.
   No capabilities, no FFI; depends on `bloodot.core`, `bloodot.shader`, and `image`.
-- `bloodot.formats` — pure readers and codecs for `project.godot`, text `.tscn`/`.tres`
-  documents, Godot text Variant syntax with `ExtResource`/`SubResource` references, UID
-  canonicalization, `ConfigFile` (`parse`, `get_value`, `get_sections`, `has_section`,
-  `has_section_key`, `get_section_keys`), `ProjectSettings` parsing/lookup and validation
-  (including physics and UI settings), WAV/FLAC/BMFont/glTF 2.0 source readers, and PNG/atlas
-  helpers. No capabilities, no FFI; depends on `bloodot.core`, `image`, and `flac`.
+- `bloodot.formats` — pure readers and deterministic Godot 4.9 text writers for
+  `project.godot`, text `.tscn`/`.tres` documents, Godot text Variant syntax with
+  `ExtResource`/`SubResource` references, UID canonicalization, `ConfigFile` (`parse`,
+  `set_value`, `get_value`, `get_sections`, `has_section`, `has_section_key`,
+  `get_section_keys`), `ProjectSettings` parsing/lookup and validation (including physics and
+  UI settings), project scaffold/info/validation models, WAV/FLAC/BMFont/glTF 2.0 source
+  readers, and PNG/atlas helpers. No capabilities, no FFI; depends on `bloodot.core`, `image`,
+  and `flac`.
+- `bloodot.editor` — pure headless authoring document core: in-memory project/scene/text
+  resource documents loaded/saved through `bloodot.formats` writers, node tree structure with
+  types/owners/unique names/groups/instances, ext/subresources, connections, property
+  conversion, attached scripts, deterministic mutation commands with exact bounded undo/redo,
+  per-document dirty tracking and deterministic snapshots/validation results, and
+  atomic/transactional save plans (temporary files + rename with rollback) over the injected
+  `EditorFileHost` interface. No capabilities, no FFI; depends on `bloodot.core` and
+  `bloodot.formats`.
 - `bloodot.scene` — pure node model with ids, owners, groups, unique-name flags, scene file
   paths, stored connections, recursion/path lookup and mutation helpers, a minimal `SceneTree`,
   `Node` state, `Timer` processing helpers, `CanvasItem`/`Node2D`/`Node3D`/`Control` state and
@@ -370,9 +447,20 @@ explicit oracle jobs below.
   3D scene/lighting/environment/skinning, and the supported resource/node classes, properties,
   defaults, reflection conversions, packed copy-on-get/copy-on-set boundaries, and shallow
   duplication. No capabilities, no FFI; depends on `bloodot.core` and `bloodot.shader`.
+- `bloodot.platform` — pure modeled Godot target profiles, honest support/verification metadata,
+  intrinsic/runtime/export feature-tag composition, tag validation and matching, include/exclude/
+  config library selection, executable/library/template naming and extension rules, and
+  target/architecture/template compatibility validation. No capabilities, no FFI; depends only
+  on `bloodot.core`.
 - `bloodot.physics` — pure deterministic fixed-step 2D/3D physics geometry and world model:
   convex shapes, broadphase/collision contacts, sweeps, rigid/character/static/area bodies,
   ray/point/shape queries, signals, and 3D joint anchor correction. No capabilities, no FFI;
+  depends only on `bloodot.core`.
+- `bloodot.net` — pure deterministic network model: `StreamPeerBuffer` primitive/half/string/
+  UTF-8/variant codecs, 16-byte packet framing and fragmentation, virtual peer/channel state,
+  bounded outgoing queues and in-flight windows, reliable acknowledgements/retransmission and
+  ordered reassembly, unreliable/unreliable-ordered delivery, seeded link latency/loss/duplicate/
+  reorder scheduling, reassembly timeouts, and stable `net.*` faults. No capabilities, no FFI;
   depends only on `bloodot.core`.
 - `bloodot.shader` — pure Godot Shading Language lexer/parser/evaluator and deterministic
   evaluator limits/built-ins for `canvas_item`, `spatial`, and `sky` shaders. No capabilities,
@@ -389,13 +477,14 @@ explicit oracle jobs below.
   services, capability output, and trace output.
   Filesystem, environment, and standard-stream access are confined here; it has no process
   capability. Its `caps` are `.Fs`, `.Env`, and `.Stdio`; dependencies are `bloodot.core`,
-  `bloodot.binding`, `bloodot.scripting`, `bloodot.formats`, `bloodot.presentation`,
-  `bloodot.scene`, `bloodot.physics`, `bloodot.shader`, `ui`, and `audio`. It uses the
+  `bloodot.binding`, `bloodot.scripting`, `bloodot.formats`, `bloodot.platform`,
+  `bloodot.presentation`, `bloodot.scene`, `bloodot.physics`, `bloodot.shader`, `bloodot.net`,
+  `ui`, and `audio`. It uses the
   `ui` package's host FFI (`blood_ui_*`) for the live window layer and the `audio_device.c`
   C shim (`bloodot_audio_*`) for live audio output.
 - `bloodot.conformance` — test-only golden harness and the explicit oracle verification,
   regeneration, release verification, provenance, and metadata generation commands. Its `caps`
-  include `.Process`; it depends on `bloodot.runtime`, `bloodot.formats`,
+  include `.Process`; it depends on `bloodot.runtime`, `bloodot.formats`, `bloodot.platform`,
   `bloodot.presentation`, `bloodot.scene`, `bloodot.physics`, and `bloodot.shader` (the latter
   pure dependencies support manifest limit/constant verification). Oracle-only driving code
   (`conformance/oracle/oracle_driver.gd`) and checked-in metadata generators live here, outside
@@ -409,11 +498,30 @@ bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [
   [--rendering-driver software] [--audio-driver dummy|system]
   [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
+bloodot import --path <project> [--check|--dry-run|--rebuild-cache] [--write-metadata] [--cache-dir <dir>]
+bloodot export --path <project> --pack <file> [--preset <name>]
+bloodot project create --path <dir> [--name <name>] [--template 2d|3d] [--script]
+bloodot project info --path <project>
+bloodot project validate --path <project>
+bloodot gdextension list --path <project> [--write]
+bloodot gdextension validate --path <project>
 bloodot capabilities
+bloodot platform [--target <id>] [--feature <tag>] [--require-executable|--require-verified]
 ```
 
-- `--path <project>` or `--path=<project>` is required by `run` and `scenario` and names the
-  directory containing `project.godot`.
+- `--path <project>` or `--path=<project>` is required by `run`, `scenario`, `export`, and
+  `gdextension` and names the directory containing `project.godot`.
+- `--pack <file>` or `--pack=<file>` is required by `export` and names a PCK output path outside
+  the project tree; project-contained or VFS output paths fail with `cli.pack_invalid` and no
+  partial output is written.
+- `--preset <name>` or `--preset=<name>` selects a named `export_presets.cfg` preset; omission
+  selects the unique runnable preset, and missing/ambiguous selections fail with
+  `export.preset_required`/`export.preset_ambiguous`.
+- `gdextension list` prints a deterministic JSON discovery report and is read-only unless
+  `--write` atomically rewrites `.godot/extension_list.cfg` with sorted unique discovered
+  `res://...gdextension` paths (removing the file when empty). `gdextension validate` prints a
+  JSON manifest report and exits `1` for invalid manifests/lists or `3` when a valid native
+  library selection is rejected as unsupported ABI.
 - `--scenario <file>` or `--scenario=<file>` is required by the `scenario` command and rejected
   by `run`.
 - `--scene <path>` or `--scene=<path>` overrides the effective main scene accepted by
@@ -499,7 +607,34 @@ bloodot capabilities
   invalid names, duplicate names, unsupported targets, and unsafe paths fail with
   `capture.name_invalid`/`capture.name_duplicate`/`capture.target_unsupported`/
   `capture.path_invalid` without leaving a trace.
+- `platform` prints the machine-readable platform report: modeled target profiles, built-in
+  feature tags, honest host target/status, verified-executable, unverified-executable, and
+  metadata-only target lists. `--target <id>` (or `--target=<id>`) prints one target profile
+  JSON document (aliases such as `linux-x64` and `macos-aarch64` resolve; unknown or malformed
+  ids fail with `platform.unknown_target`/`platform.invalid_target`, exit 2).
+  `--feature <tag>` (or `--feature=<tag>`) prints a feature-tag report listing modeled targets
+  that support the tag and whether the running host supports it; malformed or unknown catalog
+  tags fail with `platform.invalid_tag`/`platform.unknown_tag` (exit 2). `--require-executable`
+  with `--target` rejects metadata-only targets (`platform.unsupported_target`, exit 3);
+  `--require-verified` also rejects unverified native targets (`platform.unverified_target`,
+  exit 3). Conflicting `--target`/`--feature` or requirement flags without `--target` fail with
+  `cli.invalid_value` (exit 2). Platform queries need no project flags.
 - `-h` / `--help` prints usage and exits 0.
+- `project create` scaffolds `project.godot`, `main.tscn`, and optional `main.gd` in a new or
+  empty target directory using deterministic canonical writer output and a staged transactional
+  rename/rollback; `--name` defaults to `Bloodot Project`, `--template` accepts `2d` (default,
+  `Node2D`) or `3d` (`Node3D`), and `--script` generates and attaches `main.gd`. Existing
+  non-empty targets, conflicting files, root/VFS paths, and unsupported templates are refused
+  without residue (`author.target_not_empty`, `author.target_conflict`,
+  `author.path_unsafe`, `author.template_unsupported`, `author.option_invalid`,
+  `author.write_failed`).
+- `project info` prints deterministic compact JSON (schema 1) describing project name/main
+  scene, normalized settings, main scene root/nodes/ext-resources/connections, sorted
+  inventory, import/export metadata, global classes, and UIDs without writing project files.
+- `project validate` is read-only and fails with the first stable diagnostic from project
+  settings, main scene, text/binary documents, UID/reference checks, autoloads, global class
+  cache, `.import`/`export_presets.cfg` metadata, or GDScript compilation; success prints
+  `{"schema":1,"valid":true,"diagnostics":[]}`.
 - `capabilities` prints the self-contained machine-readable supported-surface JSON report
   (supported classes/members, built-ins with verified methods, utilities, global enums and
   constants, diagnostics, formats, flags, and deterministic `limits` with evidence; unsupported
@@ -512,10 +647,10 @@ bloodot capabilities
 
 | Status | Meaning | Examples |
 | --- | --- | --- |
-| `0` | Success or help | Fixture run, scenario run (including nonfatal runtime script errors recorded as diagnostics/trace events), `capabilities`, `--help`, trace file write |
+| `0` | Success or help | Fixture run, scenario run (including nonfatal runtime script errors recorded as diagnostics/trace events), `project create`/`info`/`validate`, `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting (including physics ticks/steps/gravity/damping and malformed UI theme/font projects); malformed project, scene, resource, ConfigFile, or text Variant; malformed BMFont/glTF/shader/theme inputs; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure (`cache.*`, `import.cache_failed`); trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); script load/parse/analyze/compile failure, missing script/preload, inheritance cycle, warning escalated to error, or script limit breach (`script.*`, `autoload.*`); I/O failure |
-| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), unsupported physics engine/interpolation or UI project setting, unsupported font/glTF/shader/particles/animation/tilemap/navigation/render3d feature or mode, exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`), unsupported GDScript syntax/annotation/language feature, unsupported script base/native class/member/built-in/utility (`script.unsupported_feature`, `script.base_unsupported`, `script.native_class_unsupported`, `script.native_member_unsupported`, `script.builtin_unsupported`, `script.utility_unsupported`), and unsupported autoload/input-event resource type |
+| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, unsafe `project create` path/name (`author.path_unsafe`/`author.option_invalid`), invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument, malformed/unknown platform target or feature tag (`platform.invalid_target`, `platform.unknown_target`, `platform.invalid_tag`, `platform.unknown_tag`, `platform.invalid_architecture`, `platform.architecture_mismatch`, `platform.limit_exceeded`) |
+| `3` | Unsupported feature request | Unsupported `project create --template` (`author.template_unsupported`), unsupported project/script/document classes or features (`project.main_scene_unsupported`, `project.document_unsupported`, `project.script_unsupported`, `project.global_class_unsupported`, `project.feature_unsupported`), unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), unsupported physics engine/interpolation or UI project setting, unsupported font/glTF/shader/particles/animation/tilemap/navigation/render3d feature or mode, exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`), unsupported GDScript syntax/annotation/language feature, unsupported script base/native class/member/built-in/utility (`script.unsupported_feature`, `script.base_unsupported`, `script.native_class_unsupported`, `script.native_member_unsupported`, `script.builtin_unsupported`, `script.utility_unsupported`), and unsupported autoload/input-event resource type, metadata-only or unverified platform target when execution is required (`platform.unsupported_target`, `platform.unverified_target`), and incompatible target/template target, architecture, build, or feature tags (`platform.template_target_mismatch`, `platform.template_arch_mismatch`, `platform.template_build_mismatch`, `platform.template_feature_mismatch`) |
 
 ## Diagnostics
 
@@ -531,6 +666,17 @@ runtime, CLI, capture, and resource codes:
 - `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
   `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
   `project.setting_unsupported`, `project.input_event_unsupported`
+- `project.main_scene_unsupported`, `project.document_malformed`,
+  `project.document_unsupported`, `project.reference_missing`, `project.reference_invalid`,
+  `project.script_missing`, `project.script_invalid`, `project.script_unsupported`,
+  `project.uid_invalid`, `project.uid_duplicate`, `project.uid_missing`,
+  `project.uid_mismatch`, `project.autoload_missing`, `project.global_class_malformed`,
+  `project.global_class_missing`, `project.global_class_unsupported`,
+  `project.global_class_invalid`, `project.import_malformed`, `project.import_source_missing`,
+  `project.export_malformed`, `project.path_unsafe`, `project.read_failed`,
+  `project.limit_exceeded`
+- `author.path_unsafe`, `author.target_conflict`, `author.target_not_empty`,
+  `author.template_unsupported`, `author.option_invalid`, `author.write_failed`
 - `window.open_failed`, `window.present_failed`, `window.render_failed`,
   `window.setting_unsupported`, `window.mode_unsupported`, `window.size_invalid`
 - `path.invalid`, `path.unsupported`
@@ -558,6 +704,24 @@ runtime, CLI, capture, and resource codes:
 - `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
 - `viewport.limit_exceeded` (more than 32 SubViewports or more than 64,000,000 total
   SubViewport render-target pixels)
+- Platform diagnostics: `platform.invalid_tag`, `platform.unknown_tag`, `platform.invalid_target`,
+  `platform.unknown_target`, `platform.invalid_architecture`, `platform.architecture_mismatch`,
+  `platform.unsupported_target`, `platform.unverified_target`,
+  `platform.template_target_mismatch`, `platform.template_arch_mismatch`,
+  `platform.template_build_mismatch`, `platform.template_feature_mismatch`, and
+  `platform.limit_exceeded` (all listed in `metadata/supported_surface.json` with source/scenario
+  evidence)
+- Stage 5 export/PCK diagnostics: `export.presets_malformed`, `export.presets_missing`,
+  `export.preset_invalid`, `export.preset_duplicate`, `export.preset_not_found`,
+  `export.preset_required`, `export.preset_ambiguous`, `export.filter_unsupported`,
+  `export.filter_invalid`, `export.option_unsupported`, `export.option_invalid`,
+  `export.feature_invalid`, `export.limit_exceeded`, `export.inventory_invalid`,
+  `export.inventory_duplicate`, `export.uid_invalid`, `export.uid_duplicate`,
+  `export.missing_file`, `export.missing_dependency`, `export.missing_uid`,
+  `export.dependency_invalid`, `export.manifest_conflict`, `export.write_failed`;
+  `pck.malformed`, `pck.version_unsupported`, `pck.feature_unsupported`,
+  `pck.invalid_parameter`, `pck.not_started`, `pck.path_invalid`, `pck.limit_exceeded`,
+  `pck.file_not_found`, `pck.checksum_mismatch`, `pck.write_forbidden`, `pck.write_failed`.
 - Stage 4 diagnostics (all 121 listed in `metadata/supported_surface.json` with linked
   scenario/golden or source evidence; deterministic limit violations use `*.limit_exceeded`
   except `render3d.mesh_limit_exceeded`, and unsupported modes/members use `*.unsupported*` or
@@ -599,6 +763,13 @@ runtime, CLI, capture, and resource codes:
   - `tilemap`: `invalid_layer`, `invalid_tileset`, `limit_exceeded`, `unsupported`
   - `ui`: `font_missing`, `layout_limit_exceeded`, `theme_limit_exceeded`, `theme_malformed`
   - `viewport`: `composition_cycle`, `limit_exceeded`
+- Stage 5 networking diagnostics: `net.invalid_peer`, `net.invalid_channel`,
+  `net.invalid_mode`, `net.packet_oversized`, `net.packet_malformed`, `net.queue_full`,
+  `net.window_exhausted`, `net.buffer_limit`, `net.disconnected`, `net.packet_unavailable`,
+  `net.unsupported_transport`, `net.unsupported_feature`, `net.connection_refused`, and
+  `net.limit_exceeded`. Unsupported real socket/ENet/TLS/HTTP/WebSocket classes report
+  `net.unsupported_transport` (exit 3); deterministic limits report `net.*` codes with
+  scenario-local context.
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
   `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
   `import.sidecar_malformed`, `import.cache_failed` (no import cache directory or an atomic
@@ -1456,6 +1627,141 @@ classes/members and limit violations report the stable codes listed under Diagno
   64 lights/occluders per scene, 4096 remote path bytes. Evidence: oracle-derived
   `stage4-helpers` and Bloodot-only `stage4-helpers-runtime`; violations/diagnostics use
   `helpers.*` codes and the detailed helper paragraph below.
+- **GDExtension manifests and lifecycle:** `.gdextension` ConfigFile manifests are parsed,
+  validated, tag-gated, and selected in the pure `bloodot.gdextension` package: Godot 4.1–4.9
+  compatibility bounds, `include_tags`/`exclude_tags`, explicit `[libraries]` specificity,
+  `autodetect_library_prefix` file-tag matching, `[dependencies]` first-matching group, `[icons]`
+  resolution, and preserved unknown keys/sections for canonical round-trip writing. `.godot/extension_list.cfg`
+  is parsed, validated, discovered, and written transactionally. `GDExtensionManager` and
+  `GDExtension` are supported for reflection, constants, startup load attempts, status queries,
+  and signals (`extensions_reloaded`, `extension_loaded`, `extension_unloading`); native shared
+  libraries are never opened, so load/reload/unload return failed/not-loaded statuses with
+  `gdextension.native_abi_unsupported` and no load/unload signals fire. Evidence: Bloodot-only
+  `stage5-gdextension`, `stage5-gdextension-diagnostics`, and
+  `stage5-gdextension-malformed-list`; diagnostics use `gdextension.*` codes and limits cover
+  manifest bytes, libraries/dependency groups/dependencies/icons/tags, value depth, and
+  extension-list entries.
+
+### Platform targets, feature tags, and honest support
+
+`bloodot.platform` is the shared pure target/feature model consumed by runtime queries and the
+follow-up Stage 5 export, template, and GDExtension consumers. Target IDs and aliases are
+lowercase and exact (`linuxbsd` aliases `linux`, `osx`/`darwin` alias `macos`, `webassembly`
+aliases `web`; `x64`/`amd64` alias the `x86_64` architecture, `aarch64` aliases `arm64`, and
+`wasm` aliases `wasm32`; `x64` is an architecture alias only and is not a built-in Godot feature
+tag). Canonical modeled targets and support statuses:
+
+| Target | Export platform | Support status | Intrinsic Godot feature tags | Library name | Executable name | Debug template |
+| --- | --- | --- | --- | --- | --- | --- |
+| `macos-arm64` | `macOS` | `verified_executable` | `pc`, `macos`, `arm64`, `64`, `universal` | `lib<name>.dylib` | `<name>.app` | `macos.zip` |
+| `macos-x86_64` | `macOS` | `metadata_only` | `pc`, `macos`, `x86_64`, `x86`, `64`, `universal` | `lib<name>.dylib` | `<name>.app` | `macos.zip` |
+| `macos-universal` | `macOS` | `metadata_only` | `pc`, `macos`, `universal`, `x86_64`, `x86`, `arm64`, `64` | `lib<name>.dylib` | `<name>.app` | `macos.zip` |
+| `linux-x86_64` | `Linux` | `unverified_executable` | `pc`, `linux`, `linuxbsd`, `x86_64`, `x86`, `64` | `lib<name>.so` | `<name>.x86_64` | `linux_debug.x86_64` |
+| `linux-arm64` | `Linux` | `metadata_only` | `pc`, `linux`, `linuxbsd`, `arm64`, `64` | `lib<name>.so` | `<name>.arm64` | `linux_debug.arm64` |
+| `windows-x86_64` | `Windows Desktop` | `metadata_only` | `pc`, `windows`, `x86_64`, `x86`, `64` | `<name>.dll` | `<name>.exe` | `windows_debug_x86_64.exe` |
+| `web-wasm32` | `Web` | `metadata_only` | `web`, `wasm32`, `wasm`, `32` | `lib<name>.wasm` | `<name>.html` | `web_debug.zip` |
+
+Honest support contract: only `macos-arm64` is marked verified executable from this evidence
+set; `linux-x86_64` is a native tier-one target whose executable is modeled but recorded as
+`unverified_executable` until a Linux gate actually runs; every other profile is metadata/
+validation-only and `require_executable_target` rejects it with `platform.unsupported_target`
+(`platform.unverified_target` when verification is required for an unverified native target).
+Library names use `lib<name>.dylib` (macOS), `lib<name>.so` (Linux), `<name>.dll` (Windows), and
+`lib<name>.wasm` (Web); executable extensions/defaults are macOS `app,zip,dmg,pkg`/`app`, Linux
+`<arch>,zip`/`<arch>`, Windows `exe,zip`/`exe`, and Web `html`/`html`. Release templates use
+`macos.zip`, `linux_release.<arch>`, `windows_release_<arch>.exe`, and
+`web[_dlink][_nothreads]_<debug|release>.zip`.
+
+Feature tags follow Godot `.gdextension`/export matching: tags are case-sensitive
+`[A-Za-z0-9_-]` values of 1-64 bytes (`platform.invalid_tag`, `platform.limit_exceeded`); dot
+groups (`linux.x86_64.template_debug`) are ANDed, include/exclude lists OR across groups,
+best-tagged library selection picks the entry with the most dot tags (first occurrence wins
+ties), and `.none`/unknown catalog validation reports `platform.unknown_tag` where a built-in
+tag is required. Export feature composition orders platform intrinsic tags, preset tags
+(including dynamic Web `s3tc`/`bptc`, `threads`/`nothreads`, `web_extensions`/
+`web_noextensions`, `wasm32`), `template`, `debug`/`release` with `template_debug`/
+`template_release`, `single`/`double`, then validated custom features, dropping duplicates while
+preserving first occurrence. Runtime feature tags add `threads`, optional `template`/build tags,
+and single/double precision. Template compatibility validation checks target OS match,
+architecture match (a macOS universal template is accepted for macOS arm64/x86_64),
+debug/release template build, and every required template feature tag
+(`platform.template_target_mismatch`, `platform.template_arch_mismatch`,
+`platform.template_build_mismatch`, `platform.template_feature_mismatch`). Limits:
+`platform.max_tags` 256, `platform.max_tag_length` 64, `platform.max_tag_group_segments` 16.
+
+Queries: `bloodot platform` prints the full report; `--target <id>` prints one profile JSON;
+`--feature <tag>` prints tag-target/host support JSON. Scenario actions are `platform_targets`
+(JSON array of profiles), `platform_target` (`target`, optional `require_executable`/
+`require_verified`, `into`), `platform_feature` (`tag`, optional `target`, `into`; intrinsic
+`OS.has_feature`-style membership), `platform_tags` (`target`, optional `build`, `template`,
+`threads`, `extensions`, `double_precision`, `features`, `into`; composed export tags CSV),
+`platform_match` (`group`, optional `target`/build fields, `into`; dot-group match bool), and
+`platform_report` (`into`; host-dependent full report). Evidence: oracle-derived
+`platform-host-features` compares intrinsic macOS arm64 tag queries against the pinned oracle
+(`OS.has_feature`), while Bloodot-only `platform-targets` (`generator: "bloodot-runtime"`) covers
+profile metadata, composition, matching, and stable diagnostics. Export/template/GDExtension
+integration (Stage 5 tickets 06/07/09) is the declared follow-up hook: those packages consume
+`bloodot.platform` directly, and this ticket does not modify `bloodot.export` or export CLI/
+template code.
+
+## Stage 5 networking
+
+Stage 5 behavior is deterministic, bounded, and host-socket-free. `metadata/supported_surface.json`
+lists the supported networking classes/direct members, formats, flags, `net.*` diagnostic codes,
+and limits with linked evidence; `bloodot capabilities` embeds the same report.
+
+- Supported classes: `PacketPeer`, `StreamPeer`, `StreamPeerBuffer`, and `MultiplayerPeer`.
+  `StreamPeerBuffer` is constructible through `instantiate` and GDScript `StreamPeerBuffer.new()`;
+  virtual `MultiplayerPeer` objects are created by the `net_create_peer` scenario action and expose
+  the MultiplayerPeer and PacketPeer methods/properties through the shared binding layer.
+  `MultiplayerPeer` connection signals (`peer_connected`/`peer_disconnected`) remain listed as
+  unsupported members until the multiplayer API/RPC/spawner ticket integrates them.
+- `StreamPeer`/`StreamPeerBuffer`: little- and big-endian 8/16/32/64-bit signed and unsigned
+  integers, half/float/double bit patterns, Godot-compatible `put_string` (non-ASCII code units
+  become ASCII spaces) and UTF-8 strings, raw/partial byte reads and writes, seek/resize/clear/
+  duplicate, `data_array`/`big_endian` properties, and the supported Godot binary variant subset
+  (Nil, Bool, Int with 32/64-bit flag, Float with f32/f64 flag, String, Vector2, Color, Array,
+  Dictionary, PackedByteArray, PackedInt32Array, PackedFloat32Array) with four-byte padding and
+  depth/item limits. `get_data` on an underflow returns error `31` with zero-padded bytes, and
+  `get_var`/`put_var` reject object modes with `net.unsupported_feature`.
+- `PacketPeer`/`MultiplayerPeer`: `put_packet`/`get_packet`/`put_var`/`get_var`, packet error and
+  available count, `encode_buffer_max_size`, transfer mode (`unreliable`,
+  `unreliable_ordered`, `reliable`), transition channel, target peer (broadcast `0`/server `1`/
+  specific), packet peer/channel/mode metadata, connection status, unique ID (with deterministic
+  `generate_unique_id`), refusal flags, `poll`, `close`, and `disconnect_peer`.
+- Virtual transport: application packets enter a bounded per-peer outgoing queue (16 packets)
+  and are fragmented into at most 64 payload fragments of 1024 bytes. Reliable fragments use a
+  64-fragment in-flight window per sender, sequence numbers per target/channel, acknowledgements,
+  and retransmission after 10 virtual ticks; reliable delivery is in-order and duplicate-safe.
+  Unreliable packets deliver on completion (duplicates and reordering allowed);
+  unreliable-ordered packets drop stale sequences (`net.packet_dropped` reason `stale`).
+  Reassembly entries expire after 60 ticks. Channels are `0..31`, packet payloads are capped at
+  65,536 bytes, and latency is capped at 60,000 ticks. Seeded SplitMix64 link RNG draws fixed
+  loss/duplicate/reorder/delay rolls for each scheduled fragment, so identical worlds, seeds,
+  and action sequences produce byte-identical traces.
+- Normalized `net.*` trace events: `net.peer_created`, `net.peer_connected`,
+  `net.peer_disconnected`, `net.link_configured`, `net.packet_sent`, `net.packet_dropped`
+  (reasons `loss`, `stale`, `timeout`, `disconnected`), `net.packet_duplicated`,
+  `net.packet_reordered`, `net.packet_delivered`, `net.packet_acknowledged`,
+  `net.packet_retransmitted`, `net.packet_received`, and `net.state`. Events contain only
+  normalized peer IDs, channels, modes, sequences, fragment identities, byte counts, queue/
+  window/reassembly counts, and virtual clock values; no host addresses or wall-clock times.
+- Diagnostics: `net.invalid_peer`, `net.invalid_channel`, `net.invalid_mode`,
+  `net.packet_oversized`, `net.packet_malformed`, `net.queue_full`, `net.window_exhausted`,
+  `net.buffer_limit`, `net.disconnected`, `net.packet_unavailable`,
+  `net.unsupported_transport`, `net.unsupported_feature`, `net.connection_refused`, and
+  `net.limit_exceeded`.
+- Evidence: oracle-derived `stage5-net-stream-oracle` compares `StreamPeerBuffer` serialization
+  and variant bytes against the pinned oracle; Bloodot-only goldens (`stage5-net-stream-buffer`,
+  `stage5-net-peers`, `stage5-net-transport`, `stage5-net-diagnostics`, `stage5-net-script`) are
+  labeled `generator: "bloodot-runtime"` with runtime-only provenance. `stage5-net-transport`
+  exercises all transfer modes, fragmentation, channels, seeded loss/duplication/reordering,
+  stale drops, acknowledgements, and retransmission; `stage5-net-diagnostics` covers every
+  `net.*` code; `stage5-net-script` proves GDScript access to `StreamPeerBuffer`. Known
+  divergences: this is a deterministic virtual transport rather than real ENet/UDP/TCP/TLS/HTTP/
+  WebSocket networking, `generate_unique_id` is deterministic, and object-bearing variant modes
+  and `MultiplayerPeer` connection signals are deferred to the multiplayer API/RPC/spawner
+  ticket.
 
 ## Scenario schema v1
 
@@ -1471,6 +1777,11 @@ the fixture tree is byte-for-byte unchanged.
 
 | Action | Fields | Behavior |
 | --- | --- | --- |
+| `gdextension_manifest` | `path` (`res://...`), optional `into` | Parses, tag-gates, validates, and selects one preloaded manifest, storing its metadata/selection/outcome dictionary; faults use `gdextension.*` diagnostics |
+| `gdextension_discover` | optional `into` | Stores `{discovered, extension_list, extension_list_present}` from the project catalog |
+| `gdextension_manager` | optional `into` | Stores the `GDExtensionManager` singleton object handle |
+| `gdextension_load` / `gdextension_unload` / `gdextension_reload` | `path`, optional `into` | Runs one lifecycle attempt through the manager and stores its integer `LoadStatus` (never loading native code) |
+| `gdextension_status` | optional `path`, optional `into` | Stores the last attempt dictionary for `path` or an array of all recorded attempts |
 | `load_scene` | `scene` (`res://...`) | Loads a composed text or binary scene, attaches stored connections, emits enter/ready lifecycle signals for the subtree, emits `node_added` for each node in the new tree, and starts it |
 | `load_main_scene` | none | Loads the effective main scene (project setting or `--scene` override) with the same stored-connection/lifecycle/node_added ordering as `load_scene`; missing selection fails with `project.main_scene_missing` |
 | `load_resource` | `path` (`res://...`), optional `into` | Loads a supported `.tres`/`.tscn`/`.res`/`.scn` resource, `.wav`/`.flac` audio source, `.fnt` text BMFont (with `.fnt.import` sidecar and PNG atlas pages), image source, or `.gltf`/`.glb` glTF 2.0 source through the transactional/import-cache loader, stores an object handle, and emits any `asset_imported`/`font_imported`/`gltf_imported` import trace events |
@@ -1482,6 +1793,12 @@ the fixture tree is byte-for-byte unchanged.
 | `class_exists` | `class`, optional `into` | Queries the generated `ClassDB` descriptors and stores a `bool`, with no trace event |
 | `class_parent` | `class`, optional `into` | Stores the direct parent class as a `StringName` (empty for `Object`), with no trace event; unknown classes fail with `scenario.class_unsupported` |
 | `class_property_default` | `class`, `property`, optional `into` | Stores the generated ClassDB property default (`null` when absent), with no trace event; unknown classes fail with `scenario.class_unsupported` |
+| `platform_targets` | optional `into` | Stores the deterministic JSON array of modeled target profiles, with no trace event |
+| `platform_target` | `target`, optional `require_executable`/`require_verified` bools (default `false`), optional `into` | Stores one target profile JSON document; unknown/malformed targets fail `platform.unknown_target`/`platform.invalid_target`, and execution requirements reject metadata-only/unverified targets with `platform.unsupported_target`/`platform.unverified_target` |
+| `platform_feature` | `tag`, optional `target` (default running host), optional `into` | Validates the tag syntax (`platform.invalid_tag`) and stores whether the target's intrinsic feature-tag set (or host intrinsic set) contains the tag, matching `OS.has_feature` semantics, with no trace event |
+| `platform_tags` | `target`, optional `build` (`debug`/`release`, default `debug`), optional `template`/`threads` (default `true`), `extensions`/`double_precision` (default `false`), optional `features` CSV, optional `into` | Stores the composed export feature tags as a comma-joined string, with no trace event; invalid build strings fail `scenario.argument_invalid` and invalid custom tags fail `platform.invalid_tag` |
+| `platform_match` | `group` (dot-separated tags), optional `target` (default running host), same optional build fields, optional `into` | Stores whether every tag in the group is active in the target's composed export feature set, with no trace event; malformed groups fail `platform.invalid_tag`/`platform.limit_exceeded` |
+| `platform_report` | optional `into` | Stores the full platform report JSON including the running host's target and honest support status, with no trace event |
 | `callable` | `target_var`, `method`, optional `into` | Creates a `Callable` bound to an object variable and method `StringName`, with no trace event; non-object targets fail with `scenario.argument_invalid` |
 | `probe` | `parent`, `name`, optional `label`, optional `into`, optional `process`/`physics_process` bools (default `true`), optional `process_mode`/`process_priority`/`physics_priority` ints | Creates an instrumented child Node and emits `probe` events for `parented`, `enter_tree`, `post_enter_tree`, `ready`, `exit_tree`, `process`, `physics_process`, `unparented`, and `predelete` in Godot order |
 | `watch_signal` | `target` or `target_var`, `signal`, `name` | Connects an internal trace recorder to a signal; each emission emits `signal_emitted` with `name` as its label and satisfies `wait_signal` for that label; missing targets/signals fail with `scenario.target_not_found`/`scenario.argument_invalid` |
@@ -1510,13 +1827,22 @@ the fixture tree is byte-for-byte unchanged.
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AnimationNode*"`/`"AnimationNodeStateMachineTransition"`/`"AnimationNodeStateMachinePlayback"` animation-tree resources, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"CPUParticles3D"`, `"GPUParticles3D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AnimationNode*"`/`"AnimationNodeStateMachineTransition"`/`"AnimationNodeStateMachinePlayback"` animation-tree resources, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"CPUParticles3D"`, `"GPUParticles3D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), `"StreamPeerBuffer"`, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
 | `capture_frame` | `name` (safe file stem), optional `target` (`/root`, a scene-root-relative node name/path, or an absolute `/root/...` path), or optional `target_var` (scenario variable holding a root `Window` or `SubViewport` object) | Renders the selected viewport (root or `SubViewport` render target) and emits `frame_captured` with the resolved target path, actual render-target `width` and `height`, `name`, `frame`, `format: "png"`, and `pixel_format: "rgba8"`; with `--capture-dir`, writes a canonical PNG sidecar `<name>.png` atomically after success. Missing paths/non-Viewport targets fail `capture.target_unsupported`; freed/non-Viewport object targets fail `capture.target_invalid` |
 | `capture_audio` | `name` (safe file stem) | Emits `audio_captured` with `name`, `frame`, `sample_rate`, `channels: 2`, `sample_count`, and `format: "wav_pcm_s32le"` (no sample payload); with `--capture-dir`, writes the cumulative stereo 32-bit PCM WAV prefix `<name>.wav` atomically after success |
 | `inject_input` | `kind` plus kind fields (see Input contract) | Queues one deterministic input event in the same host queue as window events; events are applied in order at the input point at the start of the next advanced frame, with no trace event until applied |
+| `net_create_peer` | optional `id` (default `0` auto-assigns an unused positive ID), optional `server` bool (defaults to `true` when `id == 1`), optional `into` | Creates a virtual peer and a reflective `MultiplayerPeer` object variable when `into` is present; emits `net.peer_created`; duplicate/negative IDs fail `net.invalid_peer` and the 32-peer cap fails `net.limit_exceeded` |
+| `net_connect` | `from`, `to` peer IDs | Connects two existing peers symmetrically (status becomes `CONNECTED`) and emits `net.peer_connected`; refusal flags fail `net.connection_refused`, unknown/self peers fail `net.invalid_peer` |
+| `net_disconnect` | `from`, `to` peer IDs | Removes the connection and emits `net.peer_disconnected`; a non-server peer with no remaining connections becomes `DISCONNECTED` and drops its queue/in-flight fragments |
+| `net_configure_link` | `from`, `to`, optional `latency` (ticks, default `0`), `loss_permille`, `duplicate_permille`, `reorder_permille` (each `0..1000`, default `0`), `seed` (default `0`) | Replaces/creates a directed deterministic link and emits `net.link_configured`; limits report `net.limit_exceeded` |
+| `net_send` | `from`, optional `to` (default `0` broadcast), optional `channel` (default `0`), optional `mode` (`"unreliable"`, `"unreliable_ordered"`, `"reliable"`, or `0..2`; default `2`), one of `payload_hex` / `payload_text` / `payload_size`, optional `repeat` (default `1`, max `1024`) | Validates peer/channel/mode/payload/target and queues `repeat` application packets on the peer's bounded outgoing queue; invalid inputs report `net.invalid_peer`/`net.invalid_channel`/`net.invalid_mode`/`net.packet_oversized`/`net.queue_full`/`net.disconnected` |
+| `net_inject` | `from`, `to`, `hex` | Schedules raw bytes at the current virtual clock for the next `net_step`/poll delivery, used to exercise malformed/invalid wire frames |
+| `net_step` | optional `ticks` (default `1`, non-negative) | Each tick flushes outgoing queues, delivers due frames and same-tick acks, retransmits unacknowledged reliable fragments, expires incomplete reassembly entries, and advances the virtual clock; emits `net.*` events into the trace |
+| `net_receive` | `peer`, optional `into` | Pops one received packet for the peer into a `PackedByteArray` variable and emits `net.packet_received`; an empty queue fails `net.packet_unavailable` |
+| `net_state` | `peer` | Emits a normalized `net.state` snapshot (status, queue/in-flight/reassembly counts, transfer settings, last-packet metadata, virtual clock, pending frames) |
 
 Value conventions:
 
@@ -1949,6 +2275,7 @@ generation counters never appear.
 | `physics_query` | `label`, `kind` (`"ray"`, `"point"`, `"shape"`, `"ray3d"`, `"point3d"`, or `"shape3d"`), `hits` (ray entries: `{path, shape, point, normal}`; overlap entries: `{path, shape}`; 2D/3D point/normal array dimensions match the kind) |
 | `physics_signal` | `name` (label passed to `watch_physics_signal`), `other` (other collider node path) |
 | `ui_state` | `name`, `focus` (focus-owner path or `""`), `hover` (hovered Control path or `""`) |
+| `net.*` | normalized networking events `net.peer_created`, `net.peer_connected`, `net.peer_disconnected`, `net.link_configured`, `net.packet_sent`, `net.packet_dropped`, `net.packet_duplicated`, `net.packet_reordered`, `net.packet_delivered`, `net.packet_acknowledged`, `net.packet_retransmitted`, `net.packet_received`, and `net.state`; fields are peer IDs, channel/mode/sequence/fragment identity, byte/fragment/queue/window/reassembly counts, reason, and virtual clock/time values only |
 | `text_laid_out` | `font` (scenario font variable label), `text`, `font_size`, `width`, `height`, `line_count`, `visible_lines`, `glyph_count`, `truncated`, `lines` (entries `start`, `end`, `width`, `ascent`, `descent`, `baseline`, `x`, `trimmed`, `ellipsis`) |
 | `font_imported` | `path`, `cache` (cache kind/dir token), `key` (content/options hash), `base_size`, `glyphs`, `pages`, `width`, `height` |
 | `gltf_imported` | `path`, `cache`, `key`, `nodes`, `meshes`, `surfaces`, `materials`, `textures`, `cameras`, `lights`, `triangles` |
@@ -2208,7 +2535,7 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   script creates a `Node`, attaches a script, connects its signal before insertion, adds it to
   the tree, awaits a signal emitted after a frame from the child coroutine, observes lifecycle
   exit, and queues the node free.
-- Stage 4 conformance coverage: oracle-derived `physics-queries`/`physics-properties`/
+- Stage 5 networking coverage is listed below; Stage 4 conformance coverage: oracle-derived `physics-queries`/`physics-properties`/
   `physics-signals`/`physics-freefall`/`physics-character`/`physics-timing`/`physics-script`
   and `physics3d-*` structural traces, `navigation-2d`/`navigation-3d`, `ui-layout`/
   `ui-captures`/`ui-input`/`ui-project-theme`, `stage4-animation`, `tilemap-cells`/
@@ -2231,6 +2558,17 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   `fixtures/stage4-physics-query-surface` (`stage4-physics-query-surface`) additionally covers
   the query-parameter/direct-space/KinematicCollision script surface with Bloodot-runtime
   provenance.
+- Stage 5 networking coverage: oracle-derived `stage5-net-stream-oracle` matches the pinned
+  oracle on `StreamPeerBuffer` primitives, strings, variant encoding/decoding, buffer
+  operations, and underflow behavior; Bloodot-only runtime goldens are
+  `stage5-net-stream-buffer` (supplemental stream/buffer property coverage),
+  `stage5-net-peers` (PacketPeer/MultiplayerPeer methods, properties, packet metadata,
+  disconnect/close, and unique-ID generation), `stage5-net-transport` (all transfer modes,
+  channels, fragmentation, seeded loss/duplicate/reorder/latency, stale drops, acks, and
+  retransmission), `stage5-net-diagnostics` (every `net.*` diagnostic and underflow results),
+  and `stage5-net-script` (GDScript `StreamPeerBuffer` construction/serialization via the shared
+  binding layer). All runtime cases carry `generator: "bloodot-runtime"` and runtime-only
+  provenance.
 - Script conformance cases use the same scenario seam and case registry as Stage 1/2. The
   fixtures under `fixtures/script-*` cover language parsing/analysis/runtime, functions,
   classes/inheritance/static/abstract members, built-ins/utilities/global enums, callables/
@@ -2243,7 +2581,7 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   internals. Goldens with oracle parity carry the Godot oracle provenance block; Bloodot-only
   diagnostic/warning/backtrace/limit goldens are explicitly marked `"generator":
   "bloodot-runtime"` and `runtime_only: true` with per-case reasons in provenance. Normal
-  `blood test` never launches Godot; `--verify-release` verifies all 250 registered cases
+  `blood test` never launches Godot; `--verify-release` verifies all 259 registered cases
   through the release binary offline. The upstream GDScript corpus triage above records every
   included, adapted, and excluded upstream file and the known divergences; see "Out of scope"
   for excluded subsystems.
@@ -2350,7 +2688,7 @@ to match the checked-in golden, Bloodot's trace to match the oracle, capture sid
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
   `ok <case> (oracle)` or `ok <case> (bloodot-only)` line per case and separate counts such as
-  `verified 155 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 95
+  `verified 157 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 102
   Bloodot-only cases against runtime goldens`. Oracle-derived goldens record
   `"generator": "bloodot-conformance --oracle"` plus their Godot oracle provenance block;
   runtime-generated goldens (for Bloodot-only synthetic classes, import/diagnostic traces, and
@@ -2663,7 +3001,12 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   scenes and resources, and the physics/navigation/UI/animation/tilemap test projects; each
   file's origin, license, and BLAKE3 digest is recorded in `metadata/provenance_manifest.json`.
   Runtime-only Stage 4 goldens/captures are labeled `runtime_only: true` /
-  `generator: "bloodot-runtime"` and make no Godot pixel or solver-parity claim.
+  `generator: "bloodot-runtime"` and make no Godot pixel or solver-parity claim. The Stage 5
+  networking fixtures (`fixtures/stage5-net`, `fixtures/stage5-net-script`) are original
+  Bloodot projects; the oracle-derived `stage5-net-stream-oracle` golden carries pinned oracle
+  provenance, while `stage5-net-stream-buffer`, `stage5-net-peers`, `stage5-net-transport`,
+  `stage5-net-diagnostics`, and `stage5-net-script` are labeled `generator:
+  "bloodot-runtime"` and `runtime_only: true` with no claim of real network/socket parity.
 - `THIRD_PARTY_NOTICES.md` records the Godot Engine MIT attribution and distinguishes
   oracle-derived reference data/goldens/sidecars from original Bloodot fixtures and runtime-only
   goldens/captures.
@@ -2691,9 +3034,11 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   ```sh
   /path/to/pinned-godot --headless --path fixtures/hello --quit-after 1
   ```
-  Normal fixture runs only read `project.godot`, `.tscn`, `.tres`, `.res`, `.scn`, `.gd`, and
-  the read-only `.godot/global_script_class_cache.cfg` files, and write their isolated cache and
-  requested trace output outside the project tree.
+  Normal fixture runs only read `project.godot`, `.tscn`, `.tres`, `.res`, `.scn`, `.gd`,
+  `.gdextension` manifests, and the read-only `.godot/global_script_class_cache.cfg` and
+  `.godot/extension_list.cfg` files, and write their isolated cache and requested trace output
+  outside the project tree; only explicit `bloodot gdextension list --write` writes
+  `.godot/extension_list.cfg`.
 
 ## Formats accepted
 
@@ -2731,6 +3076,12 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
 - `ConfigFile` text (`ConfigFile.parse`): sections, quoted/escaped keys and sections, `=`
   assignments, trailing comments, top-level section `""`, insertion-ordered sections and keys,
   null value erasure, and atomic parse failure with `config.malformed`.
+- Deterministic network formats (`bloodot.net`): `net_stream_buffer` (positioned byte buffers
+  and `StreamPeerBuffer` primitive/string/UTF-8 encodings), `net_variant_binary` (u32 type/flag
+  header with little-endian variant payloads), and `net_packet_frame` (16-byte little-endian
+  header with kind/mode/channel/sequence/fragment metadata and bounded 1024-byte payload
+  fragments). Malformed frames/variants and limit violations report `net.packet_malformed`/
+  `net.packet_oversized`/`net.invalid_mode`/`net.invalid_channel`/`net.buffer_limit`.
 - GDScript source (`.gd`): read-only `GDScript`/`Script` resources with `.gd.uid` sidecar UIDs,
   content-addressed compilation cache entries, external/resource dependency tracking, and
   transactional load/compile diagnostics; `.gd` files are executable script fixtures and
@@ -2751,10 +3102,21 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   extensions/compression (Draco/KTX2/BasisU/meshopt), sparse accessors, morph targets, and
   unsupported animation forms are rejected with `gltf.*`/`import.*` diagnostics as documented in
   the Stage 4 glTF paragraph.
-- Global script class cache (`.godot/global_script_class_cache.cfg`): the single permitted
-  read-only `.godot` input, parsed into `class_name` globals; missing/malformed caches leave the
-  registry empty and stale entries are trusted/failed as Godot does. Bloodot never writes
-  `.godot` and never reads editor/import/UID caches.
+- Platform target/feature query JSON: deterministic target profile documents, feature-tag
+  reports, and the full platform report (`schema: 1`, target list, support status booleans,
+  naming/extension/template rules, intrinsic/runtime/export feature tags, feature-tag catalog,
+  platform limits, and honest host support) emitted by `bloodot platform` and the `platform_*`
+  scenario actions; consumed by follow-up export/template/GDExtension tickets.
+- GDExtension manifests (`.gdextension`) and `.godot/extension_list.cfg`: Godot ConfigFile
+  manifests with `[configuration]` (`entry_symbol`, `compatibility_minimum`,
+  `compatibility_maximum`, `reloadable`, `include_tags`, `exclude_tags`,
+  `autodetect_library_prefix`), `[libraries]` tag/path maps, `[dependencies]` tag dictionaries,
+  `[icons]` class/path maps, and preserved unknown keys/sections; extension lists with one
+  `res://...gdextension` path per line. Canonical writes are deterministic and sorted unique.
+- Global script class cache (`.godot/global_script_class_cache.cfg`): parsed into `class_name`
+  globals; missing/malformed caches leave the registry empty and stale entries are trusted/failed
+  as Godot does. `.godot/extension_list.cfg` is also read; Bloodot writes `.godot` only through
+  explicit `bloodot gdextension list --write` and never reads editor/import/UID caches.
 
 Compressed/encrypted binary resources, binary format versions or flags outside the documented
 set, additional native node or resource classes, presentation node/resource members outside the
@@ -2762,22 +3124,241 @@ supported surface, embedded/compiled script payloads in binary resources, deep r
 duplication, editor/LSP/hot-reload features, and the other out-of-scope subsystems below are
 rejected with explicit diagnostics rather than silently succeeding.
 
+## Stage 5 text writers
+
+`bloodot.formats` exposes pure deterministic writers: `write_variant`,
+`write_property_name`, `write_property_field`, `write_config_file`,
+`write_project_file`, `write_project_settings`, `write_text_resource`,
+`write_text_tres`, and `write_text_scene`. They canonicalize escapes, numeric formatting,
+typed containers, packed arrays, object literals, headers, UIDs, ext/sub resources, node
+attributes, and connection fields while preserving semantic document order and dictionary key
+sorting. `project.godot` output emits the standard Godot header comment, `config_version=5`,
+top-level keys, and named sections; `ConfigFile.set_value` mirrors Godot replacement/erasure.
+
+Output and input are bounded by `format.max_text_bytes` (8388608),
+`format.max_value_depth` (128), `format.max_document_entries` (65536), and
+`format.max_variant_items` (65536). Invalid, malformed, or unsupported documents/values fail
+with `format.limit_exceeded`, `format.unsupported_value` (`ExitClass.Unsupported`),
+`format.malformed_value`, `format.invalid_identifier`, `format.invalid_uid`, or
+`format.invalid_document`.
+
+`formats/text_writer_tests.blood` covers canonical output, diagnostics, limits, typed
+containers, and references. `conformance/text_writer_tests.blood` proves every parseable
+existing fixture round-trips deterministically and that `fixtures/stage5-text-roundtrip/`
+(`project.godot`, `main.tscn`, `sub.tscn`, `gradient.tres`) is byte-identical to writer
+output. The registered oracle-derived `stage5-text-roundtrip` case loads that fixture in both
+the pinned Godot oracle and Bloodot runtime and verifies project settings, resources, scene
+references, node overrides, groups, and bound connection delivery.
+
+## Stage 5 editor document core
+
+`bloodot.editor` owns deterministic authoring state without host capabilities or FFI.
+`EditorDocument` models project settings (`EditorConfigSection`/`EditorConfigEntry`), scenes
+and text resources (UIDs, ext/subresources, resource/node/subresource properties, node trees
+with parent/owner/children links and sibling order, groups, instances, connections, and
+script properties) and loads/saves them through the canonical `bloodot.formats` writers.
+`EditorSession` holds documents with per-document dirty tracking, validation results, and a
+bounded deterministic command history (`EDITOR_MAX_HISTORY`). `EditorCommand` covers scene
+creation, node add/remove/rename/reparent/reorder/type/owner/unique-name/groups, property
+set/clear with Godot-compatible Variant conversion, ext/subresource add/remove/update,
+connection add/remove, script attach/clear, and project setting set/clear. Commands validate
+before applying; invalid commands fail with `editor.*`/`author.*` diagnostics and leave the
+document, session, dirty flags, and history unchanged. Undo/redo stores exact before/after
+document states, truncates redo on new edits, and drops the oldest entries at the configured
+limit.
+
+`EditorSession.plan_save`/`plan_save_documents` validate and serialize every document before
+any host operation. `commit_save` stages temporary files, atomically renames them into place,
+and on failure removes staged temporaries and restores previous file contents from backups
+(`editor.save_io_failed`, `editor.save_commit_failed`, `editor.save_rollback_failed`).
+Successful saves preserve UIDs and unrelated settings/content, and mark documents clean only
+after every rename succeeds. Validation is bounded by `EDITOR_MAX_NODES` (1024),
+`EDITOR_MAX_RESOURCES` (1024), `EDITOR_MAX_DOCUMENTS` (64), and
+`EDITOR_MAX_VALIDATION_DIAGNOSTICS` (64) with `author.limit_exceeded`/`editor.limit_exceeded`.
+
+`editor/editor_tests.blood` covers round-trips, node/property/resource/script/connection/
+project-setting mutations, value conversion, invalid-mutation state preservation, exact
+undo/redo and history bounds, dirty tracking and snapshots, validation diagnostics and limits,
+malformed/unsupported loads, and transactional save success/rollback including injected host
+failures. `metadata/editor_surface.json` records the editor surface, diagnostics, and limits.
+
+`bloodot editor --path <project> --commands <file> [--out <dir>]` runs headless authoring
+commands parsed from newline-delimited command text (`runtime/editor_cli.blood`), and scenario
+actions named `editor_*` apply the same operations and emit normalized `authoring.*`/`editor.*`
+trace events. `--authoring-dir <dir>` validates an explicit writable authoring output directory
+for scenario runs; non-writing operations never modify project files. The editor CLI/scenario
+integration is currently a Partial implementation: conformance fixtures/goldens and manifest
+entries for this ticket are not yet registered.
+
+## Stage 5 project manager
+
+`bloodot project create|info|validate` is split between the pure `bloodot.formats` project
+model (`build_project_scaffold`, `parse_global_class_cache`, `project_global_classes`,
+`validate_project`, `project_info_json`) and the host-capability runtime command implementation
+(`runtime/project_cli.blood`). Create builds all scaffold content through the text writers before
+touching the filesystem, writes staged files atomically in a sibling staging directory, and
+commits by rename (replacing an empty existing directory via backup with rollback on failure).
+Create success is silent; failures use `author.*` codes with CLI/usage errors exiting 2 and
+unsupported templates exiting 3.
+
+`info` and `validate` scan the project deterministically in sorted path order, reject symlink
+escapes and unsafe paths, enforce `project.max_scan_files` (4096), `project.max_scan_depth`
+(64), and `project.max_text_file_bytes` (8388608), and never write files or caches. `info` is
+lenient for malformed metadata/global-class caches (reporting empty sections) while failing on
+missing/malformed project settings or malformed main scenes; `validate` reports the first
+`project.*` diagnostic for settings, main scene, text/binary documents, external references,
+UID index/reference consistency, autoload targets/conflicts, global class cache entries and base
+cycles, `.import` metadata, `export_presets.cfg`, and compiled project scripts (including
+path-based `extends "res://..."` chains and autoload bindings). Validation limits are static
+scanning/parsing checks only: it does not execute scripts, import assets, export presets,
+resolve editor UID sidecar conflicts beyond first-seen deterministic indexing, or validate
+engine behavior beyond the supported surface.
+
+`fixtures/stage5-project-scaffold/` is byte-identical to `bloodot project create --name
+"Bloodot Stage5 Scaffold" --script`; `formats/project_manager_tests.blood`,
+`runtime/project_cli_tests.blood`, and `conformance/project_tests.blood` cover scaffold
+determinism/templates, transactional target refusals, info/validate read-only behavior, script
+and metadata diagnostics, and created-project runs. The registered oracle-derived
+`stage5-project-scaffold` case loads the scaffold fixture in both the pinned Godot oracle and
+Bloodot runtime, verifying script attachment and scene startup.
+
+## Stage 5 localization
+
+`bloodot.formats` parses and writes Godot-compatible `.po` catalogs (headers including
+`Content-Type`, `Language`/`X-Language`, and `Plural-Forms`, contexts, `msgid_plural` and
+`msgstr[n]` forms, multiline strings, escapes, comments, shuffled entry order) and provides the
+deterministic locale metadata, standard locale comparison/standardization, and 30-row
+plural-rule evaluator used by the runtime. Unsupported or invalid catalogs fail with
+`translation.po_malformed`, `translation.po_truncated`, `translation.po_missing_header`,
+`translation.po_limit_exceeded`, `translation.plural_invalid`, or
+`translation.plural_unsupported`; missing files and unsupported `.mo` inputs fail with
+`translation.file_missing` and `translation.format_unsupported`.
+
+The `Translation` resource loads from `res://` `.po` sources (and text `.tres` resources) through
+the standard resource transaction/cache, invalidating on source changes and staging canonical
+`locale`, `plural_rules_override`, and `messages` properties. Project settings
+`internationalization/locale/test`, `internationalization/locale/fallback`,
+`internationalization/locale/translations`, and `internationalization/locale/translation_remaps`
+initialize the translation server at startup; locale-specific remap paths are applied before
+loading and cached per resolved path. Malformed settings emit `translation.locale_unsupported`,
+`translation.remap_invalid`, or `translation.domain_invalid`; invalid resources emit
+`translation.resource_invalid`.
+
+The supported runtime subset includes the `Translation` message and plural methods/properties,
+`TranslationServer` locale queries, domain management, translation lookup/plural lookup, locale
+comparison/standardization and language/script/country names, `TranslationDomain` detached and
+named domain behavior with locale overrides, and `Object`/`Node` `tr`, `tr_n`,
+`can_translate_messages`, and translation-domain accessors. Scenario actions
+`translation_locale`, `translation_translate`, and `translation_translate_plural` emit normalized
+`translation` trace events. Limits are `translation.max_messages` (10000),
+`translation.max_message_length` (65536), `translation.max_plurals` (16), `translation.max_domains`
+(64), `translation.max_plural_instructions` (512), `translation.max_po_bytes` (4194304), and
+`translation.max_po_entries` (10000), enforced with `translation.limit_exceeded`.
+
+`fixtures/translation/` and the registered `translation-project` case exercise startup catalog
+loading, `tr`/`tr_n`, the `Translation` resource, and `TranslationDomain` lookup. That golden is
+honestly labeled `generator: "bloodot-runtime"` (`runtime_only: true`); the pinned oracle driver
+does not yet execute translation scenario actions. `.mo` binary catalogs, pseudolocalization,
+number/date/currency formatting, project/editor localization tools, and `Translation` virtual
+method overrides (`_get_message`, `_get_plural_message`, `_translate`) remain unsupported or
+partial.
+
+## Stage 5 import pipeline
+
+`formats/import_metadata.blood` owns the pure `.import` metadata model used by the import
+pipeline. It resolves the supported importer presets (`texture`, `wav`, `flac`,
+`font_data_bmfont`, `gltf`/`glb`) from source paths, validates canonical sidecars through the
+existing importer sidecar parsers, derives deterministic `uid://` and `res://.godot/imported/`
+remap defaults when a sidecar is absent, and round-trips metadata with
+`write_config_file`. Unsupported formats/importers, malformed sidecars, unsupported options,
+invalid UIDs, unsafe paths, dependency counts, and metadata size/entry limits fail with
+`import.sidecar_malformed`, `import.option_unsupported`, `import.unsupported_importer`,
+`import.unsupported_format`, `import.invalid_uid`, `import.path_unsafe`, or
+`import.limit_exceeded`. Limits are `import.max_project_files` (16384),
+`import.max_sidecar_bytes` (1048576), `import.max_dependencies` (4096), and
+`import.max_metadata_entries` (4096).
+
+`runtime/import_pipeline.blood` inventories supported project assets deterministically (sorted
+`res://` paths, skipping `.godot`, `.git`, and symlinks), pairs sources with `.import` sidecars,
+resolves font page and glTF external dependencies (including missing dependency and cycle
+diagnostics), and computes each importer's content-addressed cache key without duplicating the
+existing image, audio, font, or glTF importers. Cache entries live only in an explicit isolated
+cache directory outside the project; metadata writes are never implicit. `bloodot import
+--path <project> [--check|--dry-run|--rebuild-cache] [--write-metadata] [--cache-dir <dir>]`
+prints a deterministic JSON report to stdout:
+
+- `--check` (default) reports sidecar diagnostics, dependencies, UID duplicates, cache keys,
+  and intact-cache hits/misses without writing the project or cache.
+- `--dry-run` reports which entries would be rebuilt without writing.
+- `--rebuild-cache` rebuilds missing, corrupt, or key-mismatched entries through the existing
+  importers and leaves the project untouched.
+- `--write-metadata` is the only mode that writes `.import` files; it creates implicit sidecars
+  or canonicalizes existing ones atomically and rolls back the whole batch on failure
+  (`import.write_failed`/`import.path_unsafe`).
+
+Exit status is 0 for a clean report, 2 for CLI/cache argument errors, 3 when all reported
+asset errors are unsupported-only, and 1 otherwise (`import.validation_failed` after the
+report is printed). Scenario actions `import_check`, `import_dry_run`, and `import_rebuild`
+emit `import_asset` and `import_completed` trace events without mutating the project.
+
+`formats/import_metadata_tests.blood` and `runtime/import_pipeline_tests.blood` cover preset
+metadata round-trips, diagnostics, dependency cycles, cache hit/miss/rebuild/corruption and
+isolation, transactional canonical writes, CLI modes/exit statuses, and scenario determinism.
+The registered `stage5-import-pipeline` and `stage5-import-diagnostics` cases use the
+`bloodot-runtime` generator (Bloodot-only golden labels, not oracle outputs) over
+`fixtures/stage5-import/` and `fixtures/stage5-import-bad/`.
+
+## Stage 5 export PCK mount, templates, and bundles (Partial)
+
+`runtime/pack_mount.blood` implements read-only PCK v4 mounting through `bloodot run --main-pack
+<pck>` and `bloodot scenario --main-pack <pck>` with isolated cache/capture/trace paths and
+pack/project immutability checks. `export/templates.blood` adds template descriptor/archive
+validation and deterministic bundle assembly through
+`bloodot export --path <project> --template <template> --bundle <file> [--build debug|release]`,
+including manifest/pack verification and transactional output. The CLI parser and runtime wiring
+are compile/lint clean, but the ticket is **Partial**: conformance fixtures/goldens/cases,
+`schema` metadata entries for template/bundle formats and `template.*` diagnostics, and focused
+runtime tests for pack mounting and template validation are not yet registered.
+
+## Stage 5 multiplayer, RPC, and replication (Partial)
+
+`net/multiplayer.blood`, `binding/multiplayer.blood`, and `runtime/multiplayer.blood` add
+deterministic peer/authority/RPC state, `MultiplayerAPI`/`SceneMultiplayer`/
+`OfflineMultiplayerPeer` binding and reflection, `@rpc` metadata and `rpc`/`rpc_id` dispatch,
+`MultiplayerSpawner`/`MultiplayerSynchronizer` replication, fixed-frame polling hooks, and
+additive scenario actions (`multiplayer_set_peer`, `multiplayer_poll`, `multiplayer_step`,
+`multiplayer_rpc`, `multiplayer_state`, `multiplayer_replica_state`, `multiplayer_spawn`,
+`multiplayer_despawn`, `multiplayer_sync`, `multiplayer_visibility`). The ticket is **Partial**:
+the implementation compiles and lints cleanly, but multiplayer conformance fixtures, goldens,
+registered cases, focused tests, and `metadata/supported_surface.json` entries/evidence for the
+new classes and `multiplayer.*` diagnostics are not yet registered. All oracle-vs-runtime labels
+for this slice remain honest Bloodot-only until those fixtures land.
+
 ## Out of scope
 
-- Editor, project manager, debugger, profiler, remote inspector, script editor, language
-  server, autocomplete/completion, syntax highlighting, documentation generation, script
-  templates, and editor-only resource tools.
+- Full interactive GUI editor shell (docks, 2D/3D viewport editing and gizmos, script
+  editor/LSP, debugger/profiler UI, interactive project manager UI, asset library, editor
+  themes/shortcuts, autocomplete/completion, syntax highlighting, remote inspector,
+  documentation generation, and editor-only resource tools); stage 5 provides the headless
+  deterministic project/editor authoring core and `bloodot project create|info|validate` CLI
+  instead.
 - Live script hot reload/file watchers, editor `@tool` execution, and editor-side scene
   editing; `@tool` metadata is parsed/reflected only and runtime editor hint is false.
-- C#/.NET, GDExtension, other scripting languages, binary compiled script formats, embedded
-  scripts in binary resources, script encryption, and export pipelines.
+- C#/.NET, native GDExtension shared-library ABI loading/execution (`.dylib`/`.so`/`.dll`/
+  `.wasm` code is never opened; manifest/list/reflection/lifecycle/status support is in scope and
+  returns honest `gdextension.native_abi_unsupported` diagnostics), other scripting languages,
+  binary compiled script formats, embedded scripts in binary resources, script encryption, and
+  advanced export features (AES/encryption key management, delta/sparse packs, code signing,
+  notarization, installers, and platform SDK packaging).
 - GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler
   output, Godot C++ test harness internals, and requiring a tests/editor-capable oracle build
   or `gdscript_test_runner`.
 - Script-facing OS/Logger/FileAccess/DirAccess APIs, source scanning to synthesize global class
   names, and host I/O/process/environment APIs from scripts.
-- Multiplayer/RPC transport and networking (`rpc`/`rpc_id` execution; `@rpc` metadata is
-  parsed/validated and reflected only), threads/workers, audio effects, and networking.
+- Real network sockets/ENet/WebSocket/TCP/UDP/TLS/HTTP transports and live cross-machine
+  networking; deterministic virtual transport and the Stage 5 multiplayer/RPC/spawner surface
+  are implemented as a Partial slice described above. Threads/workers and audio effects remain
+  out of scope.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
 - Native classes/members outside the supported surface and Stage 4 subsets explicitly excluded

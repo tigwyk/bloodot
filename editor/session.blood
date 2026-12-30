@@ -1,0 +1,826 @@
+namespace bloodot.editor
+
+/// One applied history entry returned by undo/redo.
+pub struct EditorHistoryEntry {
+    pub command: EditorCommand,
+    pub document_path: str,
+}
+
+/// Deterministic snapshot of one document held by an editor session.
+pub struct EditorDocumentSnapshot {
+    pub path: str,
+    pub kind: EditorDocumentKind,
+    pub dirty: bool,
+    pub format_version: u64,
+    pub uid: Option<str>,
+    pub resource_type: str,
+    pub config_section_count: u64,
+    pub node_count: u64,
+    pub node_paths: Vec<str>,
+    pub ext_resource_ids: Vec<str>,
+    pub sub_resource_ids: Vec<str>,
+    pub connection_count: u64,
+    pub property_count: u64,
+}
+
+/// Deterministic snapshot of editor session documents, history state, and dirty flags.
+pub struct EditorSessionSnapshot {
+    pub documents: Vec<EditorDocumentSnapshot>,
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_depth: u64,
+    pub redo_depth: u64,
+}
+
+/// One file write staged by a transactional save plan.
+pub struct SaveWrite {
+    pub target_path: str,
+    pub temp_path: str,
+    pub content: str,
+}
+
+/// Deterministic set of staged writes for one atomic/transactional save.
+pub struct SavePlan {
+    pub writes: Vec<SaveWrite>,
+}
+
+/// One path/document pair offered to a transactional save plan.
+pub struct EditorSaveDocument {
+    pub path: str,
+    pub document: EditorDocument,
+}
+
+/// Files successfully committed by a transactional save.
+pub struct SaveCommit {
+    pub written: Vec<str>,
+}
+
+/// Host file operations injected into the pure editor core. The runtime supplies the real
+/// filesystem adapter; pure tests supply an in-memory implementation.
+pub trait EditorFileHost {
+    /// Reads the current text at `path`, or none when the file does not exist.
+    fn read_text(mut host: Self, path: str) -> Option<str> fails { bloodot.core.Fault };
+    /// Writes `text` to `path` (used for staged temporary files and rollback restoration).
+    fn write_text(mut host: Self, path: str, text: str) -> () fails { bloodot.core.Fault };
+    /// Atomically renames `from` to `to` (used to commit staged temporary files).
+    fn rename_file(mut host: Self, from: str, to: str) -> () fails { bloodot.core.Fault };
+    /// Removes `path` when present.
+    fn remove_file(mut host: Self, path: str) -> () fails { bloodot.core.Fault };
+}
+
+priv struct SessionDocument {
+    path: str,
+    doc: Option<EditorDocument>,
+    saved_text: Option<str>,
+    dirty: bool,
+}
+
+priv struct HistoryRecord {
+    command: EditorCommand,
+    document_path: str,
+    before: Option<EditorDocument>,
+    after: Option<EditorDocument>,
+}
+
+/// A deterministic authoring session: documents, bounded undo/redo history, dirty tracking,
+/// snapshots/validation, and transactional save planning/commit.
+pub struct EditorSession {
+    documents: Vec<SessionDocument>,
+    history: Vec<HistoryRecord>,
+    cursor: u64,
+    history_limit: u64,
+}
+
+pub fn EditorSession.new() -> EditorSession {
+    EditorSession.with_history_limit(EDITOR_MAX_HISTORY)
+}
+
+pub fn EditorSession.with_history_limit(limit: u64) -> EditorSession {
+    let effective: u64 = if limit == 0u64 {
+        1u64
+    } else if limit > EDITOR_MAX_HISTORY {
+        EDITOR_MAX_HISTORY
+    } else {
+        limit
+    }
+    EditorSession {
+        documents: Vec.new(),
+        history: Vec.new(),
+        cursor: 0u64,
+        history_limit: effective,
+    }
+}
+
+priv fn session_doc_index(session: view EditorSession, path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < session.documents.len() {
+        if session.documents[i].path == path {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn session_present_count(session: view EditorSession) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < session.documents.len() {
+        if session.documents[i].doc is .Some(_) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn dirty_against(
+    doc: view EditorDocument,
+    saved_text: Option<str>,
+) -> bool fails { bloodot.core.Fault } {
+    match saved_text {
+        .None => true,
+        .Some(saved) => serialize_document(doc)? != saved,
+    }
+}
+
+/// Loads one project, scene, or resource document into the session. The loaded document is
+/// validated and starts clean.
+pub fn EditorSession.load(
+    mut session: EditorSession,
+    path: str,
+    kind: EditorDocumentKind,
+    text: str,
+) -> () fails { bloodot.core.Fault } {
+    if path.len() == 0u64 || text_has_control(path) {
+        fail bloodot.core.Fault.new("editor.path_invalid", "document path must be non-empty plain text", .Project)
+    }
+    if session_doc_index(session, path) is .Some(_) {
+        fail bloodot.core.Fault.new(
+            "editor.document_exists",
+            "document '$path' is already open in the session",
+            .Project,
+        )
+    }
+    if session_present_count(session) >= EDITOR_MAX_DOCUMENTS {
+        fail bloodot.core.Fault.new(
+            "editor.limit_exceeded",
+            "session document count exceeds ${EDITOR_MAX_DOCUMENTS}",
+            .Project,
+        )
+    }
+    let doc: EditorDocument = match kind {
+        .Project => load_project_document(text)?,
+        .Scene => load_scene_document(text)?,
+        .Resource => load_resource_document(text)?,
+    }
+    validate_editor_document(doc)?
+    let canonical: str = serialize_document(doc)?
+    session.documents.push(SessionDocument {
+        path: path.clone(),
+        doc: .Some(doc),
+        saved_text: .Some(canonical),
+        dirty: false,
+    })
+}
+
+/// Loads an existing project/ scene/resource document with its kind inferred from the path
+/// suffix when `kind` is not provided.
+pub fn EditorSession.document_paths(session: view EditorSession) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < session.documents.len() {
+        if session.documents[i].doc is .Some(_) {
+            out.push(session.documents[i].path.clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns a copy of the currently open document at `path`, if present.
+pub fn EditorSession.document(session: view EditorSession, path: str) -> Option<EditorDocument> {
+    match session_doc_index(session, path) {
+        .Some(index) => match session.documents[index].doc {
+            .Some(doc) => .Some(doc.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Reports whether one present document has unsaved changes.
+pub fn EditorSession.is_dirty(session: view EditorSession, path: str) -> bool {
+    match session_doc_index(session, path) {
+        .Some(index) => session.documents[index].dirty,
+        .None => false,
+    }
+}
+
+/// Reports whether any present document has unsaved changes.
+pub fn EditorSession.any_dirty(session: view EditorSession) -> bool {
+    let i: u64 = 0u64
+    while i < session.documents.len() {
+        if session.documents[i].doc is .Some(_) && session.documents[i].dirty {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Number of history entries that can be undone.
+pub fn EditorSession.undo_depth(session: view EditorSession) -> u64 {
+    session.cursor
+}
+
+/// Number of history entries that can be redone.
+pub fn EditorSession.redo_depth(session: view EditorSession) -> u64 {
+    session.history.len() - session.cursor
+}
+
+/// Validates one present document, returning its bounded diagnostics.
+pub fn EditorSession.validate(
+    session: view EditorSession,
+    path: str,
+) -> Option<EditorValidationResult> {
+    match session_doc_index(session, path) {
+        .Some(index) => match session.documents[index].doc {
+            .Some(doc) => .Some(editor_validate_document(doc)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn push_history(mut session: EditorSession, record: HistoryRecord) {
+    let kept: Vec<HistoryRecord> = Vec.new()
+    let i: u64 = 0u64
+    while i < session.cursor && i < session.history.len() {
+        kept.push(session.history[i].clone())
+        i += 1u64
+    }
+    kept.push(record.clone())
+    let start: u64 = if kept.len() > session.history_limit {
+        kept.len() - session.history_limit
+    } else {
+        0u64
+    }
+    let bounded: Vec<HistoryRecord> = Vec.new()
+    let j: u64 = start
+    while j < kept.len() {
+        bounded.push(kept[j].clone())
+        j += 1u64
+    }
+    session.history = bounded
+    session.cursor = session.history.len()
+}
+
+/// Applies a deterministic mutation command to one document, records exact undo/redo state,
+/// and updates dirty tracking. Invalid commands fail without changing any session state.
+pub fn EditorSession.apply(
+    mut session: EditorSession,
+    doc_path: str,
+    move command: EditorCommand,
+) -> () fails { bloodot.core.Fault } {
+    match move command {
+        .CreateScene { path, root_name, root_class, uid } => {
+            if path != doc_path {
+                fail bloodot.core.Fault.new(
+                    "editor.command_invalid",
+                    "create_scene path '$path' does not match document path '$doc_path'",
+                    .Project,
+                )
+            }
+            let record_command: EditorCommand = EditorCommand.CreateScene {
+                path: path.clone(),
+                root_name: root_name.clone(),
+                root_class: root_class.clone(),
+                uid: uid.clone(),
+            }
+            let existing_index: Option<u64> = session_doc_index(session, doc_path)
+            match existing_index {
+                .Some(index) => if session.documents[index].doc is .Some(_) {
+                    fail bloodot.core.Fault.new(
+                        "editor.document_exists",
+                        "document '$doc_path' is already open in the session",
+                        .Project,
+                    )
+                },
+                .None => {
+                    if session_present_count(session) >= EDITOR_MAX_DOCUMENTS {
+                        fail bloodot.core.Fault.new(
+                            "editor.limit_exceeded",
+                            "session document count exceeds ${EDITOR_MAX_DOCUMENTS}",
+                            .Project,
+                        )
+                    }
+                },
+            }
+            let doc: EditorDocument = EditorDocument.new_scene(root_name, root_class, uid)?
+            validate_editor_document(doc)?
+            let canonical: str = serialize_document(doc)?
+            let before_doc: Option<EditorDocument> = match existing_index {
+                .Some(index) => session.documents[index].doc.clone(),
+                .None => .None,
+            }
+            let saved_text: Option<str> = match existing_index {
+                .Some(index) => session.documents[index].saved_text.clone(),
+                .None => .None,
+            }
+            let dirty: bool = saved_text is .None || match saved_text {
+                .Some(saved) => saved != canonical,
+                .None => true,
+            }
+            match existing_index {
+                .Some(index) => {
+                    session.documents[index].doc = .Some(doc.clone())
+                    session.documents[index].dirty = dirty
+                },
+                .None => session.documents.push(SessionDocument {
+                    path: doc_path.clone(),
+                    doc: .Some(doc.clone()),
+                    saved_text: .None,
+                    dirty: true,
+                }),
+            }
+            push_history(mut session, HistoryRecord {
+                command: record_command,
+                document_path: doc_path.clone(),
+                before: before_doc,
+                after: .Some(doc),
+            })
+        },
+        other => {
+            let record_command: EditorCommand = other.clone()
+            let index: u64 = match session_doc_index(session, doc_path) {
+                .Some(value) => value,
+                .None => fail bloodot.core.Fault.new(
+                    "editor.document_not_found",
+                    "document '$doc_path' is not open in the session",
+                    .Project,
+                ),
+            }
+            let current: EditorDocument = match session.documents[index].doc {
+                .Some(doc) => doc.clone(),
+                .None => fail bloodot.core.Fault.new(
+                    "editor.document_not_found",
+                    "document '$doc_path' is not open in the session",
+                    .Project,
+                ),
+            }
+            let next_doc: EditorDocument = apply_editor_command(current, move other)?
+            let dirty: bool = dirty_against(next_doc, session.documents[index].saved_text.clone())?
+            session.documents[index].doc = .Some(next_doc.clone())
+            session.documents[index].dirty = dirty
+            push_history(mut session, HistoryRecord {
+                command: record_command,
+                document_path: doc_path.clone(),
+                before: .Some(current),
+                after: .Some(next_doc),
+            })
+        },
+    }
+}
+
+/// Convenience command that creates a new scene document in the session.
+pub fn EditorSession.create_scene(
+    mut session: EditorSession,
+    path: str,
+    root_name: str,
+    root_class: str,
+    uid: Option<str>,
+) -> () fails { bloodot.core.Fault } {
+    session.apply(path, .CreateScene {
+        path: path.clone(),
+        root_name: root_name.clone(),
+        root_class: root_class.clone(),
+        uid: uid.clone(),
+    })?
+}
+
+priv fn restore_document_state(
+    mut session: EditorSession,
+    record: view HistoryRecord,
+    use_after: bool,
+) fails { bloodot.core.Fault } {
+    let index: u64 = match session_doc_index(session, record.document_path) {
+        .Some(value) => value,
+        .None => fail bloodot.core.Fault.new(
+            "editor.document_not_found",
+            "history document '${record.document_path}' is not open in the session",
+            .Project,
+        ),
+    }
+    let target: Option<EditorDocument> = if use_after {
+        record.after.clone()
+    } else {
+        record.before.clone()
+    }
+    match target {
+        .Some(doc) => {
+            let dirty: bool = dirty_against(doc, session.documents[index].saved_text.clone())?
+            session.documents[index].doc = .Some(doc.clone())
+            session.documents[index].dirty = dirty
+        },
+        .None => {
+            session.documents[index].doc = .None
+            session.documents[index].dirty = false
+        },
+    }
+}
+
+/// Undoes the most recent applied command. Returns none when the undo stack is empty.
+pub fn EditorSession.undo(
+    mut session: EditorSession,
+) -> Option<EditorHistoryEntry> fails { bloodot.core.Fault } {
+    if session.cursor == 0u64 {
+        return .None
+    }
+    session.cursor -= 1u64
+    let record: HistoryRecord = session.history[session.cursor].clone()
+    restore_document_state(mut session, record, false)?
+    .Some(EditorHistoryEntry {
+        command: record.command.clone(),
+        document_path: record.document_path.clone(),
+    })
+}
+
+/// Redoes the most recently undone command. Returns none when the redo stack is empty.
+pub fn EditorSession.redo(
+    mut session: EditorSession,
+) -> Option<EditorHistoryEntry> fails { bloodot.core.Fault } {
+    if session.cursor >= session.history.len() {
+        return .None
+    }
+    let record: HistoryRecord = session.history[session.cursor].clone()
+    restore_document_state(mut session, record, true)?
+    session.cursor += 1u64
+    .Some(EditorHistoryEntry {
+        command: record.command.clone(),
+        document_path: record.document_path.clone(),
+    })
+}
+
+priv fn ordered_node_ids(doc: view EditorDocument) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let root_id: u64 = match node_root_id(doc) {
+        .Some(value) => value,
+        .None => return out,
+    }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(root_id)
+    let guard: u64 = 0u64
+    while stack.len() > 0u64 && guard <= doc.nodes.len() {
+        let current: u64 = stack[stack.len() - 1u64]
+        let _ = stack.pop() ?? current
+        out.push(current)
+        match node_index_by_id(doc, current) {
+            .Some(index) => {
+                let children: Vec<u64> = doc.nodes[index].children.clone()
+                let c: u64 = children.len()
+                while c > 0u64 {
+                    c -= 1u64
+                    stack.push(children[c])
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn document_snapshot(
+    path: str,
+    entry: view SessionDocument,
+    doc: view EditorDocument,
+) -> EditorDocumentSnapshot {
+    let node_paths: Vec<str> = Vec.new()
+    for id in ordered_node_ids(doc) {
+        match node_path(doc, id) {
+            .Some(text) => node_paths.push(text),
+            .None => (),
+        }
+    }
+    let ext_ids: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < doc.ext_resources.len() {
+        ext_ids.push(doc.ext_resources[i].id.clone())
+        i += 1u64
+    }
+    let sub_ids: Vec<str> = Vec.new()
+    let j: u64 = 0u64
+    while j < doc.sub_resources.len() {
+        sub_ids.push(doc.sub_resources[j].id.clone())
+        j += 1u64
+    }
+    let property_count: u64 = doc.resource_properties.len()
+    let s: u64 = 0u64
+    let mut_sub_props: u64 = 0u64
+    while s < doc.sub_resources.len() {
+        mut_sub_props += doc.sub_resources[s].properties.len()
+        s += 1u64
+    }
+    let mut_node_props: u64 = 0u64
+    let n: u64 = 0u64
+    while n < doc.nodes.len() {
+        mut_node_props += doc.nodes[n].properties.len()
+        n += 1u64
+    }
+    EditorDocumentSnapshot {
+        path: path.clone(),
+        kind: doc.kind,
+        dirty: entry.dirty,
+        format_version: doc.format_version,
+        uid: doc.uid.clone(),
+        resource_type: doc.resource_type.clone(),
+        config_section_count: doc.config.len(),
+        node_count: doc.nodes.len(),
+        node_paths,
+        ext_resource_ids: ext_ids,
+        sub_resource_ids: sub_ids,
+        connection_count: doc.connections.len(),
+        property_count: property_count + mut_sub_props + mut_node_props,
+    }
+}
+
+/// Returns a deterministic snapshot of every present document, dirty state, and history state.
+pub fn EditorSession.snapshot(session: view EditorSession) -> EditorSessionSnapshot {
+    let documents: Vec<EditorDocumentSnapshot> = Vec.new()
+    let i: u64 = 0u64
+    while i < session.documents.len() {
+        match session.documents[i].doc {
+            .Some(doc) => documents.push(document_snapshot(
+                session.documents[i].path.clone(),
+                session.documents[i],
+                doc,
+            )),
+            .None => (),
+        }
+        i += 1u64
+    }
+    EditorSessionSnapshot {
+        documents,
+        dirty: session.any_dirty(),
+        can_undo: session.cursor > 0u64,
+        can_redo: session.cursor < session.history.len(),
+        undo_depth: session.cursor,
+        redo_depth: session.history.len() - session.cursor,
+    }
+}
+
+priv fn temp_path_for(target: str, index: u64, staging_dir: Option<str>) -> str {
+    match staging_dir {
+        .None => "${target}.bloodot.tmp",
+        .Some(dir) => if dir.ends_with("/") {
+            "${dir}${index}.bloodot.tmp"
+        } else {
+            "${dir}/${index}.bloodot.tmp"
+        },
+    }
+}
+
+/// Validates and serializes path/document pairs into a deterministic staged write plan.
+/// Validation/serialization fails before any host operation, with stable `author.*`/`editor.*`
+/// diagnostics.
+pub fn plan_save_documents(
+    documents: view Vec<EditorSaveDocument>,
+    staging_dir: Option<str>,
+) -> SavePlan fails { bloodot.core.Fault } {
+    if documents.len() > EDITOR_MAX_SAVE_FILES {
+        fail bloodot.core.Fault.new(
+            "editor.limit_exceeded",
+            "save file count exceeds ${EDITOR_MAX_SAVE_FILES}",
+            .Project,
+        )
+    }
+    let writes: Vec<SaveWrite> = Vec.new()
+    let i: u64 = 0u64
+    while i < documents.len() {
+        let path: str = documents[i].path.clone()
+        if path.len() == 0u64 || text_has_control(path) {
+            fail bloodot.core.Fault.new(
+                "editor.path_invalid",
+                "document path must be non-empty plain text",
+                .Project,
+            )
+        }
+        let doc: EditorDocument = documents[i].document.clone()
+        validate_editor_document(doc)?
+        let content: str = serialize_document(doc)?
+        writes.push(SaveWrite {
+            target_path: path.clone(),
+            temp_path: temp_path_for(path, i, staging_dir),
+            content,
+        })
+        i += 1u64
+    }
+    SavePlan { writes }
+}
+
+/// Validates and serializes every present document into a deterministic staged write plan.
+/// No host file operation happens here; validation/serialization failures leave files intact.
+pub fn EditorSession.plan_save(
+    session: view EditorSession,
+    staging_dir: Option<str>,
+) -> SavePlan fails { bloodot.core.Fault } {
+    let inputs: Vec<EditorSaveDocument> = Vec.new()
+    let i: u64 = 0u64
+    while i < session.documents.len() {
+        match session.documents[i].doc {
+            .Some(doc) => inputs.push(EditorSaveDocument {
+                path: session.documents[i].path.clone(),
+                document: doc.clone(),
+            }),
+            .None => (),
+        }
+        i += 1u64
+    }
+    plan_save_documents(inputs, staging_dir)?
+}
+
+priv fn cleanup_temp_files<H: EditorFileHost>(mut host: H, temps: view Vec<str>) -> bool {
+    let ok: bool = true
+    let i: u64 = 0u64
+    while i < temps.len() {
+        match try host.remove_file(temps[i]) {
+            .Ok(_) => (),
+            .Err(_) => ok = false,
+        }
+        i += 1u64
+    }
+    ok
+}
+
+/// Commits a staged save plan through a host adapter: write temp files, atomically rename them
+/// into place, and restore previous contents on any failure. Failed serialization/validation
+/// happens before this call and touches no files.
+pub fn commit_save<H: EditorFileHost>(
+    plan: view SavePlan,
+    mut host: H,
+) -> SaveCommit fails { bloodot.core.Fault } {
+    let writes: Vec<SaveWrite> = plan.writes.clone()
+    if writes.len() > EDITOR_MAX_SAVE_FILES {
+        fail bloodot.core.Fault.new(
+            "editor.limit_exceeded",
+            "save file count exceeds ${EDITOR_MAX_SAVE_FILES}",
+            .Project,
+        )
+    }
+    let targets: Vec<str> = Vec.new()
+    let temps: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < writes.len() {
+        if targets.contains(writes[i].target_path) {
+            fail bloodot.core.Fault.new(
+                "editor.save_failed",
+                "save plan contains duplicate target '${writes[i].target_path}'",
+                .Project,
+            )
+        }
+        targets.push(writes[i].target_path.clone())
+        temps.push(writes[i].temp_path.clone())
+        i += 1u64
+    }
+    let backups: Vec<Option<str>> = Vec.new()
+    let staged: Vec<str> = Vec.new()
+    let s: u64 = 0u64
+    while s < writes.len() {
+        let write: SaveWrite = writes[s].clone()
+        let existing: Option<str> = match try host.read_text(write.target_path) {
+            .Ok(value) => value,
+            .Err(bloodot.core.Fault { message, .. }) => {
+                let cleaned: bool = cleanup_temp_files(mut host, staged)
+                if !cleaned {
+                    fail bloodot.core.Fault.new(
+                        "editor.save_rollback_failed",
+                        "could not read '${write.target_path}' and cleanup of temporary files failed: ${message}",
+                        .Project,
+                    )
+                }
+                fail bloodot.core.Fault.new(
+                    "editor.save_io_failed",
+                    "could not read '${write.target_path}': ${message}",
+                    .Project,
+                )
+            },
+        }
+        backups.push(existing)
+        match try host.write_text(write.temp_path, write.content.clone()) {
+            .Ok(_) => staged.push(write.temp_path.clone()),
+            .Err(bloodot.core.Fault { message, .. }) => {
+                let cleaned: bool = cleanup_temp_files(mut host, staged)
+                if !cleaned {
+                    fail bloodot.core.Fault.new(
+                        "editor.save_rollback_failed",
+                        "could not write temporary file '${write.temp_path}' and cleanup failed: ${message}",
+                        .Project,
+                    )
+                }
+                fail bloodot.core.Fault.new(
+                    "editor.save_io_failed",
+                    "could not write temporary file '${write.temp_path}': ${message}",
+                    .Project,
+                )
+            },
+        }
+        s += 1u64
+    }
+    let renamed: Vec<u64> = Vec.new()
+    let c: u64 = 0u64
+    while c < writes.len() {
+        let write: SaveWrite = writes[c].clone()
+        match try host.rename_file(write.temp_path, write.target_path) {
+            .Ok(_) => renamed.push(c),
+            .Err(bloodot.core.Fault { message, .. }) => {
+                let rollback_ok: bool = true
+                let r: u64 = renamed.len()
+                while r > 0u64 {
+                    r -= 1u64
+                    let index: u64 = renamed[r]
+                    let target: str = writes[index].target_path.clone()
+                    match backups[index] {
+                        .Some(old_text) => {
+                            match try host.write_text(target, old_text) {
+                                .Ok(_) => (),
+                                .Err(_) => rollback_ok = false,
+                            }
+                        },
+                        .None => {
+                            match try host.remove_file(target) {
+                                .Ok(_) => (),
+                                .Err(_) => rollback_ok = false,
+                            }
+                        },
+                    }
+                }
+                let remaining_temps: Vec<str> = Vec.new()
+                let t: u64 = c
+                while t < temps.len() {
+                    remaining_temps.push(temps[t].clone())
+                    t += 1u64
+                }
+                if !cleanup_temp_files(mut host, remaining_temps) {
+                    rollback_ok = false
+                }
+                if !rollback_ok {
+                    fail bloodot.core.Fault.new(
+                        "editor.save_rollback_failed",
+                        "could not commit '${write.target_path}' and rollback failed: ${message}",
+                        .Project,
+                    )
+                }
+                fail bloodot.core.Fault.new(
+                    "editor.save_commit_failed",
+                    "could not commit '${write.target_path}': ${message}",
+                    .Project,
+                )
+            },
+        }
+        c += 1u64
+    }
+    SaveCommit { written: targets }
+}
+
+/// Plans and commits an atomic transactional save of every present session document. Documents
+/// are marked clean with their committed text only after every rename succeeds.
+pub fn EditorSession.save<H: EditorFileHost>(
+    mut session: EditorSession,
+    staging_dir: Option<str>,
+    mut host: H,
+) -> SaveCommit fails { bloodot.core.Fault } {
+    let plan: SavePlan = session.plan_save(staging_dir)?
+    let commit: SaveCommit = commit_save(plan, mut host)?
+    let i: u64 = 0u64
+    while i < plan.writes.len() {
+        let write: SaveWrite = plan.writes[i].clone()
+        match session_doc_index(session, write.target_path) {
+            .Some(index) => {
+                session.documents[index].saved_text = .Some(write.content.clone())
+                session.documents[index].dirty = false
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    commit
+}
+
+/// Marks session documents clean with the committed content from an external transactional
+/// save plan produced by `plan_save`/`plan_save_documents` (runtime host adapters). Unknown
+/// target paths are ignored.
+pub fn EditorSession.mark_saved(mut session: EditorSession, plan: view SavePlan) {
+    let i: u64 = 0u64
+    while i < plan.writes.len() {
+        let write: SaveWrite = plan.writes[i].clone()
+        match session_doc_index(session, write.target_path) {
+            .Some(index) => {
+                session.documents[index].saved_text = .Some(write.content.clone())
+                session.documents[index].dirty = false
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}

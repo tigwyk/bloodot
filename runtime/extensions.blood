@@ -1,0 +1,851 @@
+namespace bloodot.runtime
+
+/// Outcome of `bloodot gdextension validate`: a JSON report always produced for parsed manifests,
+/// plus the process exit fault (invalid project manifest/list or unsupported native selection).
+pub struct GdextensionValidationOutcome {
+    pub report: str,
+    pub fault: Option<bloodot.core.Fault>,
+}
+
+priv fn extension_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn extension_list_dir(path: str) -> Option<Vec<std.sys.DirEntry>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.list(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn read_extension_text(path: str) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "gdextension.manifest_missing",
+            "could not read GDExtension manifest '$path'",
+            .Project,
+        ),
+        std.Malformed { .. } => fail bloodot.core.Fault.new(
+            "gdextension.manifest_malformed",
+            "GDExtension manifest '$path' is not valid UTF-8",
+            .Project,
+        ),
+    }
+}
+
+priv fn extension_autodetect_listing(
+    project_path: str,
+    manifest_path: str,
+    text: str,
+) -> bloodot.gdextension.AutodetectListing needs { std.sys.Fs } {
+    let manifest_opt: Option<bloodot.gdextension.ExtensionManifest> = try {
+        .Some(bloodot.gdextension.parse_manifest(text, manifest_path)?)
+    } catch {
+        bloodot.core.Fault { .. } => .None,
+    }
+    let .Some(manifest) = manifest_opt else {
+        return bloodot.gdextension.AutodetectListing.empty()
+    }
+    let prefix_opt: Option<str> = manifest.autodetect_library_prefix
+    let .Some(prefix) = prefix_opt else {
+        return bloodot.gdextension.AutodetectListing.empty()
+    }
+    if prefix.len() == 0u64 {
+        return bloodot.gdextension.AutodetectListing.empty()
+    }
+    let resolved_opt: Option<str> = try {
+        .Some(bloodot.gdextension.resolved_manifest_reference(manifest_path, prefix)?)
+    } catch {
+        bloodot.core.Fault { .. } => .None,
+    }
+    let .Some(resolved) = resolved_opt else {
+        return bloodot.gdextension.AutodetectListing.empty()
+    }
+    let rel: str = if resolved.starts_with("res://") {
+        resolved[6u64..].clone()
+    } else {
+        resolved.clone()
+    }
+    let full_opt: Option<str> = contained_project_path(project_path, rel)
+    let .Some(full) = full_opt else {
+        return bloodot.gdextension.AutodetectListing.empty()
+    }
+    let direct_listing: Option<Vec<std.sys.DirEntry>> = extension_list_dir(full)
+    let prefix_is_dir: bool = direct_listing.is_some()
+    let folder: str = if prefix_is_dir {
+        resolved.clone()
+    } else {
+        let i: u64 = resolved.len()
+        let cut: Option<u64> = .None
+        while i > 0u64 {
+            i -= 1u64
+            if resolved.byte(i) == 47u8 {
+                cut = .Some(i)
+                break
+            }
+        }
+        match cut {
+            .Some(index) => if index == 5u64 && resolved.starts_with("res://") {
+                "res://"
+            } else if index == 0u64 {
+                "/"
+            } else {
+                resolved[0u64..index].clone()
+            },
+            .None => ".",
+        }
+    }
+    let folder_rel: str = if folder.starts_with("res://") {
+        folder[6u64..].clone()
+    } else {
+        folder.clone()
+    }
+    let folder_full_opt: Option<str> = contained_project_path(project_path, folder_rel)
+    let .Some(folder_full) = folder_full_opt else {
+        return bloodot.gdextension.AutodetectListing.empty()
+    }
+    let listing_opt: Option<Vec<std.sys.DirEntry>> = if prefix_is_dir {
+        direct_listing
+    } else {
+        extension_list_dir(folder_full)
+    }
+    let .Some(listing) = listing_opt else {
+        return bloodot.gdextension.AutodetectListing.empty()
+    }
+    let files: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < listing.len() {
+        match listing[i].kind {
+            .File => files.push(listing[i].name.clone()),
+            .Dir | .Symlink | .Other => (),
+        }
+        i += 1u64
+    }
+    files.sort()
+    bloodot.gdextension.AutodetectListing {
+        prefix_is_dir,
+        folder_exists: true,
+        files,
+    }
+}
+
+/// Builds the deterministic preloaded GDExtension catalog for a project: discovered `.gdextension`
+/// files, their texts, host autodetect listings, and `.godot/extension_list.cfg` entries.
+pub fn build_extension_catalog(
+    project_path: str,
+) -> bloodot.gdextension.ExtensionCatalog needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let profile: bloodot.gdextension.FeatureProfile = bloodot.gdextension.host_feature_profile()
+    let files: Vec<str> = Vec.new()
+    collect_project_files(project_path, "", mut files)
+    files.sort()
+    let discovered: Vec<str> = bloodot.gdextension.discover_extension_paths(files)
+    let sources: Vec<bloodot.gdextension.ExtensionSource> = Vec.new()
+    let i: u64 = 0u64
+    while i < discovered.len() {
+        let path: str = discovered[i].clone()
+        let relative: str = path[6u64..].clone()
+        let .Some(full) = contained_project_path(project_path, relative) else {
+            fail bloodot.core.Fault.new(
+                "gdextension.library_path_invalid",
+                "GDExtension manifest '$path' resolves outside the project directory",
+                .Project,
+            )
+        }
+        let text: str = read_extension_text(full)?
+        let autodetect: bloodot.gdextension.AutodetectListing = extension_autodetect_listing(
+            project_path,
+            path,
+            text,
+        )
+        sources.push(bloodot.gdextension.ExtensionSource { path, text, autodetect })
+        i += 1u64
+    }
+    let extension_list: Vec<str> = Vec.new()
+    let extension_list_present: bool = false
+    let .Some(list_full) = contained_project_path(project_path, ".godot/extension_list.cfg") else {
+        fail bloodot.core.Fault.new(
+            "path.invalid",
+            ".godot/extension_list.cfg resolves outside the project directory",
+            .Project,
+        )
+    }
+    if extension_file_exists(list_full) {
+        let list_text: str = try {
+            std.sys.Fs.read_text(list_full)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "gdextension.extension_list_malformed",
+                "could not read .godot/extension_list.cfg",
+                .Project,
+            ),
+            std.Malformed { .. } => fail bloodot.core.Fault.new(
+                "gdextension.extension_list_malformed",
+                ".godot/extension_list.cfg is not valid UTF-8",
+                .Project,
+            ),
+        }
+        extension_list = bloodot.gdextension.parse_extension_list(list_text)?
+        extension_list_present = true
+    }
+    bloodot.gdextension.ExtensionCatalog {
+        profile,
+        sources,
+        discovered,
+        extension_list,
+        extension_list_present,
+    }
+}
+
+/// Loads extension-list entries at project startup through the honest manifest lifecycle path.
+/// Native shared libraries are never executed; each attempt records one deterministic trace event.
+pub fn startup_load_extensions(mut state: bloodot.binding.NativeState) {
+    let list: Vec<str> = state.extension_catalog.extension_list.clone()
+    let i: u64 = 0u64
+    while i < list.len() {
+        let _ = bloodot.binding.gdextension_attempt_manifest(mut state, list[i].clone(), "load")
+        i += 1u64
+    }
+}
+
+priv fn extension_v_string(text: str) -> bloodot.core.Variant {
+    bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(text))
+}
+
+priv fn extension_v_string_array(
+    mut state: bloodot.binding.NativeState,
+    items: Vec<str>,
+) -> bloodot.core.Variant {
+    let values: Vec<bloodot.core.Variant> = Vec.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        values.push(extension_v_string(items[i].clone()))
+        i += 1u64
+    }
+    state.store.array_new(move values)
+}
+
+priv fn extension_dependencies_variant(
+    mut state: bloodot.binding.NativeState,
+    items: Vec<bloodot.gdextension.ExtensionDependency>,
+) -> bloodot.core.Variant {
+    let values: Vec<bloodot.core.Variant> = Vec.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+        entries.push(bloodot.core.DictEntry.new(
+            extension_v_string("path"),
+            extension_v_string(items[i].path.clone()),
+        ))
+        entries.push(bloodot.core.DictEntry.new(
+            extension_v_string("target"),
+            extension_v_string(items[i].target.clone()),
+        ))
+        values.push(state.store.dict_new(move entries))
+        i += 1u64
+    }
+    state.store.array_new(move values)
+}
+
+priv fn extension_icons_variant(
+    mut state: bloodot.binding.NativeState,
+    items: Vec<bloodot.gdextension.ExtensionIcon>,
+) -> bloodot.core.Variant {
+    let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        entries.push(bloodot.core.DictEntry.new(
+            extension_v_string(items[i].class_name.clone()),
+            extension_v_string(items[i].path.clone()),
+        ))
+        i += 1u64
+    }
+    state.store.dict_new(move entries)
+}
+
+/// Builds the scenario-visible metadata dictionary for one GDExtension manifest, including its
+/// tag gate, library selection, dependencies, icons, and stable lifecycle outcome.
+pub fn extension_manifest_report(
+    mut state: bloodot.binding.NativeState,
+    path: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let source_opt: Option<bloodot.gdextension.ExtensionSource> = bloodot.gdextension.ExtensionCatalog.find(
+        state.extension_catalog,
+        path,
+    )
+    let .Some(source) = source_opt else {
+        fail bloodot.core.Fault.new(
+            "gdextension.manifest_missing",
+            "GDExtension manifest '$path' was not found in the project extension catalog",
+            .Project,
+        )
+    }
+    let profile: bloodot.gdextension.FeatureProfile = state.extension_catalog.profile.clone()
+    let prepared: bloodot.gdextension.PreparedExtension = bloodot.gdextension.prepare_extension(
+        source,
+        profile,
+    )?
+    let manifest: bloodot.gdextension.ExtensionManifest = prepared.manifest
+    let skipped: bool = prepared.skipped
+    let library: str = ""
+    let library_tags: Vec<str> = Vec.new()
+    let dependencies: Vec<bloodot.gdextension.ExtensionDependency> = Vec.new()
+    let icons: Vec<bloodot.gdextension.ExtensionIcon> = Vec.new()
+    let selection_opt: Option<bloodot.gdextension.ExtensionSelection> = prepared.selection
+    match selection_opt {
+        .Some(selection) => {
+            library = selection.library_path.clone()
+            library_tags = selection.library_tags.clone()
+            let deps: Vec<bloodot.gdextension.ExtensionDependency> = selection.dependencies.clone()
+            let icon_list: Vec<bloodot.gdextension.ExtensionIcon> = selection.icons.clone()
+            let d: u64 = 0u64
+            while d < deps.len() {
+                dependencies.push(deps[d].clone())
+                d += 1u64
+            }
+            let ic: u64 = 0u64
+            while ic < icon_list.len() {
+                icons.push(icon_list[ic].clone())
+                ic += 1u64
+            }
+        },
+        .None => (),
+    }
+    let entry_symbol: str = match manifest.entry_symbol {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let compat_min: str = match manifest.compatibility_minimum {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let compat_max: str = match manifest.compatibility_maximum {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let autodetect: str = match manifest.autodetect_library_prefix {
+        .Some(value) => value.clone(),
+        .None => "",
+    }
+    let load_status: str = if skipped { "not_loaded" } else { "failed" }.clone()
+    let diagnostic: str = if skipped {
+        ""
+    } else {
+        "gdextension.native_abi_unsupported"
+    }
+    let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("path"), extension_v_string(path)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("entry_symbol"), extension_v_string(entry_symbol)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("compatibility_minimum"), extension_v_string(compat_min)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("compatibility_maximum"), extension_v_string(compat_max)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("reloadable"), bloodot.core.Variant.from_bool(manifest.reloadable)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("autodetect_library_prefix"), extension_v_string(autodetect)))
+    let include_tags: Vec<str> = manifest.include_tags.clone()
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("include_tags"), extension_v_string_array(mut state, include_tags)))
+    let exclude_tags: Vec<str> = manifest.exclude_tags.clone()
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("exclude_tags"), extension_v_string_array(mut state, exclude_tags)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("skipped"), bloodot.core.Variant.from_bool(skipped)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("load_status"), extension_v_string(load_status)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("diagnostic"), extension_v_string(diagnostic)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("library"), extension_v_string(library)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("library_tags"), extension_v_string_array(mut state, library_tags)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("dependencies"), extension_dependencies_variant(mut state, dependencies)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("icons"), extension_icons_variant(mut state, icons)))
+    state.store.dict_new(move entries)
+}
+
+/// Builds the scenario-visible discovery dictionary: discovered manifests, extension-list entries,
+/// and whether `.godot/extension_list.cfg` was present.
+pub fn extension_discover_variant(mut state: bloodot.binding.NativeState) -> bloodot.core.Variant {
+    let discovered: Vec<str> = state.extension_catalog.discovered.clone()
+    let listed: Vec<str> = state.extension_catalog.extension_list.clone()
+    let present: bool = state.extension_catalog.extension_list_present
+    let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+    entries.push(bloodot.core.DictEntry.new(
+        extension_v_string("discovered"),
+        extension_v_string_array(mut state, discovered),
+    ))
+    entries.push(bloodot.core.DictEntry.new(
+        extension_v_string("extension_list"),
+        extension_v_string_array(mut state, listed),
+    ))
+    entries.push(bloodot.core.DictEntry.new(
+        extension_v_string("extension_list_present"),
+        bloodot.core.Variant.from_bool(present),
+    ))
+    state.store.dict_new(move entries)
+}
+
+priv fn extension_attempt_variant(
+    mut state: bloodot.binding.NativeState,
+    path: str,
+    entry: Option<bloodot.gdextension.ExtensionStatusEntry>,
+) -> bloodot.core.Variant {
+    let status_text: str = match entry {
+        .Some(value) => bloodot.gdextension.LoadStatus.name(value.status),
+        .None => "not_attempted",
+    }
+    let code: str = match entry {
+        .Some(value) => value.code.clone(),
+        .None => "",
+    }
+    let message: str = match entry {
+        .Some(value) => value.message.clone(),
+        .None => "",
+    }
+    let library: str = match entry {
+        .Some(value) => value.library.clone(),
+        .None => "",
+    }
+    let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("path"), extension_v_string(path)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("status"), extension_v_string(status_text)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("code"), extension_v_string(code)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("message"), extension_v_string(message)))
+    entries.push(bloodot.core.DictEntry.new(extension_v_string("library"), extension_v_string(library)))
+    state.store.dict_new(move entries)
+}
+
+/// Builds the scenario-visible last-attempt status dictionary for `path`, or an array of all
+/// recorded attempts when no path is supplied.
+pub fn extension_status_variant(
+    mut state: bloodot.binding.NativeState,
+    path_opt: Option<str>,
+) -> bloodot.core.Variant {
+    match path_opt {
+        .Some(path) => {
+            let attempt: Option<bloodot.gdextension.ExtensionStatusEntry> = state.extension_manager.last_attempt(path)
+            extension_attempt_variant(mut state, path, attempt)
+        },
+        .None => {
+            let attempts: Vec<bloodot.gdextension.ExtensionStatusEntry> = state.extension_manager.attempts()
+            let values: Vec<bloodot.core.Variant> = Vec.new()
+            let i: u64 = 0u64
+            while i < attempts.len() {
+                values.push(extension_attempt_entry_variant(mut state, attempts[i].clone()))
+                i += 1u64
+            }
+            state.store.array_new(move values)
+        },
+    }
+}
+
+priv fn extension_attempt_entry_variant(
+    mut state: bloodot.binding.NativeState,
+    entry: bloodot.gdextension.ExtensionStatusEntry,
+) -> bloodot.core.Variant {
+    let owned: bloodot.gdextension.ExtensionStatusEntry = bloodot.gdextension.ExtensionStatusEntry {
+        path: entry.path.clone(),
+        status: entry.status,
+        code: entry.code.clone(),
+        message: entry.message.clone(),
+        library: entry.library.clone(),
+    }
+    extension_attempt_variant(mut state, entry.path, .Some(owned))
+}
+
+priv fn extension_json_bool(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn extension_json_string_array(items: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(escape_json(items[i].clone()))
+        out.push("\"")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn extension_json_dependencies(items: Vec<bloodot.gdextension.ExtensionDependency>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"path\":\"")
+        out.push(escape_json(items[i].path.clone()))
+        out.push("\",\"target\":\"")
+        out.push(escape_json(items[i].target.clone()))
+        out.push("\"}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn extension_json_icons(items: Vec<bloodot.gdextension.ExtensionIcon>) -> str {
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"")
+        out.push(escape_json(items[i].class_name.clone()))
+        out.push("\":\"")
+        out.push(escape_json(items[i].path.clone()))
+        out.push("\"")
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+priv struct ExtensionJsonStatus {
+    status: str,
+    code: str,
+    message: str,
+    library: str,
+}
+
+priv fn extension_json_entry(
+    manifest_opt: Option<bloodot.gdextension.ExtensionManifest>,
+    outcome: ExtensionJsonStatus,
+    dependencies: Vec<bloodot.gdextension.ExtensionDependency>,
+    icons: Vec<bloodot.gdextension.ExtensionIcon>,
+) -> str {
+    let status: str = outcome.status.clone()
+    let code: str = outcome.code.clone()
+    let message: str = outcome.message.clone()
+    let library: str = outcome.library.clone()
+    let path: str = ""
+    let entry_symbol: str = ""
+    let compat_min: str = ""
+    let compat_max: str = ""
+    let reloadable: bool = false
+    let include_tags: Vec<str> = Vec.new()
+    let exclude_tags: Vec<str> = Vec.new()
+    let skipped: bool = status == "not_loaded"
+    match manifest_opt {
+        .Some(manifest) => {
+            path = manifest.path.clone()
+            entry_symbol = match manifest.entry_symbol {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            compat_min = match manifest.compatibility_minimum {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            compat_max = match manifest.compatibility_maximum {
+                .Some(value) => value.clone(),
+                .None => "",
+            }
+            reloadable = manifest.reloadable
+            include_tags = manifest.include_tags.clone()
+            exclude_tags = manifest.exclude_tags.clone()
+        },
+        .None => (),
+    }
+    let out: str = "{\"path\":\""
+    out.push(escape_json(path))
+    out.push("\",\"status\":\"")
+    out.push(escape_json(status))
+    out.push("\",\"code\":\"")
+    out.push(escape_json(code))
+    out.push("\",\"message\":\"")
+    out.push(escape_json(message))
+    out.push("\",\"library\":\"")
+    out.push(escape_json(library))
+    out.push("\",\"entry_symbol\":\"")
+    out.push(escape_json(entry_symbol))
+    out.push("\",\"compatibility_minimum\":\"")
+    out.push(escape_json(compat_min))
+    out.push("\",\"compatibility_maximum\":\"")
+    out.push(escape_json(compat_max))
+    out.push("\",\"reloadable\":")
+    out.push(extension_json_bool(reloadable))
+    out.push(",\"include_tags\":")
+    out.push(extension_json_string_array(include_tags))
+    out.push(",\"exclude_tags\":")
+    out.push(extension_json_string_array(exclude_tags))
+    out.push(",\"skipped\":")
+    out.push(extension_json_bool(skipped))
+    out.push(",\"dependencies\":")
+    out.push(extension_json_dependencies(dependencies))
+    out.push(",\"icons\":")
+    out.push(extension_json_icons(icons))
+    out.push("}")
+    out
+}
+
+priv fn require_extension_project(project_path: str) -> () needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let .Some(settings_path) = contained_project_path(project_path, "project.godot") else {
+        fail bloodot.core.Fault.new(
+            "path.invalid",
+            "project.godot resolves outside the project directory",
+            .Project,
+        )
+    }
+    if !extension_file_exists(settings_path) {
+        fail bloodot.core.Fault.new(
+            "project.settings_missing",
+            "project.godot not found in '$project_path'",
+            .Project,
+        )
+    }
+}
+
+/// Runs `bloodot gdextension list`: reports discovered manifests and extension-list state, and
+/// with `write=true` atomically writes sorted unique discovered paths to `.godot/extension_list.cfg`.
+pub fn gdextension_list_report(
+    project_path: str,
+    write: bool,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    require_extension_project(project_path)?
+    let catalog: bloodot.gdextension.ExtensionCatalog = build_extension_catalog(project_path)?
+    let discovered: Vec<str> = catalog.discovered.clone()
+    let listed_before: Vec<str> = catalog.extension_list.clone()
+    let final_list: Vec<str> = if write {
+        bloodot.gdextension.sorted_unique_extension_list(discovered)
+    } else {
+        listed_before
+    }
+    let written: bool = false
+    if write {
+        let .Some(list_full) = contained_project_path(project_path, ".godot/extension_list.cfg") else {
+            fail bloodot.core.Fault.new(
+                "path.invalid",
+                ".godot/extension_list.cfg resolves outside the project directory",
+                .Project,
+            )
+        }
+        let .Some(godot_dir) = contained_project_path(project_path, ".godot") else {
+            fail bloodot.core.Fault.new(
+                "path.invalid",
+                ".godot resolves outside the project directory",
+                .Project,
+            )
+        }
+        let canonical: str = bloodot.gdextension.format_extension_list(final_list)
+        let exists: bool = extension_file_exists(list_full)
+        if canonical.len() == 0u64 {
+            if exists {
+                try {
+                    std.sys.Fs.remove(list_full)?
+                } catch {
+                    std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                        "io.write_failed",
+                        "could not remove '.godot/extension_list.cfg'",
+                        .Project,
+                    ),
+                }
+                written = true
+            }
+        } else {
+            let current: str = if exists {
+                try {
+                    std.sys.Fs.read_text(list_full)?
+                } catch {
+                    std.sys.IoError { .. } | std.Malformed { .. } => fail bloodot.core.Fault.new(
+                        "io.write_failed",
+                        "could not read existing '.godot/extension_list.cfg'",
+                        .Project,
+                    ),
+                }
+            } else {
+                ""
+            }
+            if !exists || current != canonical {
+                try {
+                    std.sys.Fs.make_dir_all(godot_dir)?
+                } catch {
+                    std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                        "io.write_failed",
+                        "could not create '.godot' directory",
+                        .Project,
+                    ),
+                }
+                try {
+                    std.sys.Fs.write_atomic(list_full, std.bytes.of_str(canonical))?
+                } catch {
+                    std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                        "io.write_failed",
+                        "could not write '.godot/extension_list.cfg'",
+                        .Project,
+                    ),
+                }
+                written = true
+            }
+        }
+    }
+    let present: bool = if write {
+        final_list.len() > 0u64
+    } else {
+        catalog.extension_list_present
+    }
+    let out: str = "{\"schema\":1,\"written\":"
+    out.push(extension_json_bool(written))
+    out.push(",\"discovered\":")
+    out.push(extension_json_string_array(discovered))
+    out.push(",\"extension_list\":")
+    out.push(extension_json_string_array(final_list))
+    out.push(",\"extension_list_present\":")
+    out.push(extension_json_bool(present))
+    out.push("}")
+    out
+}
+
+/// Runs `bloodot gdextension validate`: reports every manifest with its tag gate, validation, and
+/// selected native-library outcome, and returns the exit fault after the report is emitted.
+pub fn gdextension_validate_command(
+    project_path: str,
+) -> GdextensionValidationOutcome needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    require_extension_project(project_path)?
+    let catalog: bloodot.gdextension.ExtensionCatalog = build_extension_catalog(project_path)?
+    let profile: bloodot.gdextension.FeatureProfile = catalog.profile
+    let entries: Vec<str> = Vec.new()
+    let first_invalid: Option<bloodot.core.Fault> = .None
+    let first_native: Option<bloodot.core.Fault> = .None
+    let i: u64 = 0u64
+    while i < catalog.sources.len() {
+        let source: bloodot.gdextension.ExtensionSource = catalog.sources[i].clone()
+        let prepared_result: Result<bloodot.gdextension.PreparedExtension, bloodot.core.Fault> = try {
+            .Ok(bloodot.gdextension.prepare_extension(source, profile)?)
+        } catch {
+            bloodot.core.Fault { code, message, class, .. } => .Err(
+                bloodot.core.Fault.new(code, message, class),
+            ),
+        }
+        match prepared_result {
+            .Err(fault) => {
+                if first_invalid.is_none() {
+                    first_invalid = .Some(fault.clone())
+                }
+                entries.push(extension_json_entry(
+                    .None,
+                    ExtensionJsonStatus {
+                        status: "invalid",
+                        code: fault.code.clone(),
+                        message: fault.message.clone(),
+                        library: "",
+                    },
+                    Vec.new(),
+                    Vec.new(),
+                ))
+            },
+            .Ok(prepared) => if prepared.skipped {
+                entries.push(extension_json_entry(
+                    .Some(prepared.manifest.clone()),
+                    ExtensionJsonStatus {
+                        status: "not_loaded",
+                        code: "",
+                        message: "",
+                        library: "",
+                    },
+                    Vec.new(),
+                    Vec.new(),
+                ))
+            } else {
+                let library: str = ""
+                let dependencies: Vec<bloodot.gdextension.ExtensionDependency> = Vec.new()
+                let icons: Vec<bloodot.gdextension.ExtensionIcon> = Vec.new()
+                let selection_opt: Option<bloodot.gdextension.ExtensionSelection> = prepared.selection.clone()
+                match selection_opt {
+                    .Some(selection) => {
+                        library = selection.library_path.clone()
+                        let deps: Vec<bloodot.gdextension.ExtensionDependency> = selection.dependencies.clone()
+                        let icon_list: Vec<bloodot.gdextension.ExtensionIcon> = selection.icons.clone()
+                        let d: u64 = 0u64
+                        while d < deps.len() {
+                            dependencies.push(deps[d].clone())
+                            d += 1u64
+                        }
+                        let ic: u64 = 0u64
+                        while ic < icon_list.len() {
+                            icons.push(icon_list[ic].clone())
+                            ic += 1u64
+                        }
+                    },
+                    .None => (),
+                }
+                if first_native.is_none() {
+                    first_native = .Some(bloodot.core.Fault.new(
+                        "gdextension.native_abi_unsupported",
+                        "native GDExtension shared-library ABI execution is not supported (library '$library')",
+                        .Unsupported,
+                    ))
+                }
+                entries.push(extension_json_entry(
+                    .Some(prepared.manifest.clone()),
+                    ExtensionJsonStatus {
+                        status: "failed",
+                        code: "gdextension.native_abi_unsupported",
+                        message: "native GDExtension shared-library ABI execution is not supported",
+                        library: library.clone(),
+                    },
+                    dependencies,
+                    icons,
+                ))
+            },
+        }
+        i += 1u64
+    }
+    let l: u64 = 0u64
+    let listed: Vec<str> = catalog.extension_list.clone()
+    while l < listed.len() {
+        let listed_path: str = listed[l].clone()
+        let source_opt: Option<bloodot.gdextension.ExtensionSource> = bloodot.gdextension.ExtensionCatalog.find(
+            catalog,
+            listed_path,
+        )
+        if source_opt.is_none() {
+            let message: str = "GDExtension manifest '$listed_path' listed in .godot/extension_list.cfg was not found"
+            let fault: bloodot.core.Fault = bloodot.core.Fault.new(
+                "gdextension.manifest_missing",
+                message,
+                .Project,
+            )
+            if first_invalid.is_none() {
+                first_invalid = .Some(fault.clone())
+            }
+            entries.push(extension_json_entry(
+                .None,
+                ExtensionJsonStatus {
+                    status: "invalid",
+                    code: "gdextension.manifest_missing",
+                    message: message.clone(),
+                    library: "",
+                },
+                Vec.new(),
+                Vec.new(),
+            ))
+        }
+        l += 1u64
+    }
+    let report: str = "{\"schema\":1,\"profile\":"
+    report.push(extension_json_string_array(profile.tags))
+    report.push(",\"extensions\":[")
+    let e: u64 = 0u64
+    while e < entries.len() {
+        if e > 0u64 {
+            report.push(",")
+        }
+        report.push(entries[e].clone())
+        e += 1u64
+    }
+    report.push("]}")
+    let fault_opt: Option<bloodot.core.Fault> = match first_invalid {
+        .Some(fault) => .Some(fault),
+        .None => match first_native {
+            .Some(fault) => .Some(fault),
+            .None => .None,
+        },
+    }
+    GdextensionValidationOutcome { report, fault: fault_opt }
+}

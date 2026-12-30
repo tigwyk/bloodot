@@ -828,6 +828,8 @@ pub struct ResourceLoaderState {
     priv autoloads: Vec<bloodot.scripting.AutoloadBinding>,
     priv gdscript_warnings: bloodot.core.GdscriptWarningSettings,
     priv seen_warning_keys: Vec<str>,
+    priv translation_locale: str,
+    priv translation_remaps: Vec<bloodot.formats.TranslationRemap>,
 }
 
 pub fn ResourceLoaderState.new() -> ResourceLoaderState {
@@ -844,7 +846,19 @@ pub fn ResourceLoaderState.new() -> ResourceLoaderState {
         autoloads: Vec.new(),
         gdscript_warnings: bloodot.core.GdscriptWarningSettings.default(),
         seen_warning_keys: Vec.new(),
+        translation_locale: "en",
+        translation_remaps: Vec.new(),
     }
+}
+
+/// Configures the loader's active translation locale and remap table for subsequent loads.
+pub fn ResourceLoaderState.set_translation_environment(
+    mut loader: ResourceLoaderState,
+    locale: str,
+    remaps: Vec<bloodot.formats.TranslationRemap>,
+) {
+    loader.translation_locale = locale.clone()
+    loader.translation_remaps = remaps.clone()
 }
 
 pub fn ResourceLoaderState.new_with_cache(cache_dir: str) -> ResourceLoaderState {
@@ -5885,6 +5899,141 @@ priv fn load_audio_document(
     LoadedDocument { handle }
 }
 
+priv fn resolve_translation_remap(
+    loader: view ResourceLoaderState,
+    project_path: str,
+    res_path: str,
+) -> str needs { std.sys.Fs } {
+    if loader.translation_locale.len() < 2u64 || loader.translation_locale.len() == 0u64 {
+        return res_path.clone()
+    }
+    let i: u64 = 0u64
+    while i < loader.translation_remaps.len() {
+        let remap: view bloodot.formats.TranslationRemap = loader.translation_remaps[i]
+        if remap.source_path == res_path {
+            let winner: str = res_path.clone()
+            let best_score: i64 = 0i64
+            for variant in remap.variants {
+                let score: i64 = bloodot.formats.locale_compare(
+                    loader.translation_locale,
+                    variant.locale,
+                )
+                if score > 0i64 && score >= best_score {
+                    winner = variant.path.clone()
+                    best_score = score
+                    if score == 10i64 {
+                        break
+                    }
+                }
+            }
+            if winner != res_path {
+                let .Some(relative) = bloodot.formats.res_file_path(winner) else {
+                    return res_path.clone()
+                }
+                let .Some(full) = contained_project_path(project_path, relative) else {
+                    return res_path.clone()
+                }
+                let exists: bool = try {
+                    std.sys.Fs.exists(full)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if exists {
+                    return winner
+                }
+            }
+        }
+        i += 1u64
+    }
+    res_path.clone()
+}
+
+priv fn read_translation_source(
+    project_path: str,
+    res_path: str,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(relative) => relative,
+        .None => fail bloodot.core.Fault.new(
+            "translation.file_missing",
+            "translation '$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "translation.file_missing",
+            "translation '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "translation.file_missing",
+            "translation '$res_path' was not found or could not be read",
+            .Project,
+        ),
+        std.Malformed { .. } => fail bloodot.core.Fault.new(
+            "translation.po_malformed",
+            "translation '$res_path' is not valid UTF-8",
+            .Project,
+        ),
+    }
+}
+
+priv fn load_po_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let _ = loader
+    let text: str = read_translation_source(project_path, res_path)?
+    let document: bloodot.formats.PoDocument = bloodot.formats.parse_po(text)?
+    let data: bloodot.formats.TranslationData = bloodot.formats.po_to_translation_data(document)?
+    let .Some(handle) = bloodot.scene.resource_create(mut store, "Translation") else {
+        fail bloodot.core.Fault.new(
+            "translation.resource_invalid",
+            "translation resource '$res_path' could not be created",
+            .Project,
+        )
+    }
+    let messages: bloodot.core.Variant = bloodot.binding.translation_messages_variant(
+        mut store,
+        data,
+    )
+    let properties: Vec<StagedProperty> = Vec.new()
+    properties.push(StagedProperty {
+        name: "locale",
+        value: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(data.locale)),
+        is_script_override: false,
+    })
+    properties.push(StagedProperty {
+        name: "plural_rules_override",
+        value: bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(data.plural_rules_override),
+        ),
+        is_script_override: false,
+    })
+    properties.push(StagedProperty {
+        name: "messages",
+        value: messages,
+        is_script_override: false,
+    })
+    tx.entries.push(StagedEntry {
+        handle,
+        cache_key: res_path.clone(),
+        properties,
+        held: Vec.new(),
+    })
+    check_expected_type(store, handle, expected_type)?
+    LoadedDocument { handle }
+}
+
 priv fn load_document(
     mut loader: ResourceLoaderState,
     mut store: bloodot.core.ValueStore,
@@ -5962,6 +6111,23 @@ priv fn load_document(
         fail bloodot.core.Fault.new(
             "font.format_unsupported",
             "font '$res_path' uses an unsupported font format; Bloodot supports text BMFont .fnt/.font sources",
+            .Unsupported,
+        )
+    }
+    if res_path.ends_with(".po") {
+        return load_po_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            mut tx,
+        )?
+    }
+    if res_path.ends_with(".mo") {
+        fail bloodot.core.Fault.new(
+            "translation.format_unsupported",
+            "translation '$res_path' uses binary .mo, which is not supported in this stage; use text .po",
             .Unsupported,
         )
     }
@@ -6364,6 +6530,7 @@ pub fn ResourceLoaderState.load_resource(
     res_path: str,
 ) -> u64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
     ensure_uid_index(mut loader, project_path)
+    let effective_path: str = resolve_translation_remap(loader, project_path, res_path)
     loader.import_reports.clear()
     loader.font_import_reports.clear()
     loader.gltf_import_reports.clear()
@@ -6377,7 +6544,7 @@ pub fn ResourceLoaderState.load_resource(
             mut loader,
             mut store,
             project_path,
-            res_path,
+            effective_path,
             .None,
             mut tx,
             true,
