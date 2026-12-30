@@ -803,6 +803,8 @@ runtime, CLI, capture, and resource codes:
 - `config.malformed`, `variant.malformed`, `container.type_mismatch`,
   `container.index_out_of_range`, `variant.type_unsupported`
 - `io.read_failed`, `io.write_failed`
+- Core script-global diagnostics: `resource.path_invalid`, `resource.malformed`, `path.invalid`,
+  `path.unsupported`, and `os.action_unsupported`
 - GDScript and scripting codes: `script.abstract_instantiation`, `script.analyze_error`,
   `script.annotation_inapplicable`, `script.annotation_invalid`, `script.annotation_unknown`,
   `script.base_unsupported`, `script.builtin_unsupported`, `script.compile_error`,
@@ -861,9 +863,11 @@ runtime, CLI, capture, and resource codes:
 - Lookup uses full slash-separated keys (`ProjectSettings.get_setting` and
   `has_setting`). Top-level `config_version` is excluded, so looking it up returns the caller's
   default. Built-in defaults are returned when a setting is absent: name `""`, features an empty
-  `PackedStringArray`, custom-user flags false and `""`, and main scene `""`. A missing main scene
-  setting is allowed at parse time; selection fails later with `project.main_scene_missing`
-  unless `--scene` is supplied.
+  `PackedStringArray`, custom-user flags false and `""`, main scene `""`, viewport size `1152x648`,
+  physics ticks `60` and max steps `8`, audio mix rate `44100`, clear color
+  `Color(0.3, 0.3, 0.3, 1.0)`, renderer `"forward_plus"`, and the documented display/normalization
+  defaults. A missing main scene setting is allowed at parse time; selection fails later with
+  `project.main_scene_missing` unless `--scene` is supplied.
 - `res://` maps to a read-only view of the project root. Valid relative paths contain no empty,
   `.` or `..` segments and no backslashes.
 - `user://` maps to the Godot-compatible per-project user directory. On macOS the data root is
@@ -1101,6 +1105,22 @@ runtime, CLI, capture, and resource codes:
   cache, returns `null` and emits a nonfatal `script.load_failed` runtime diagnostic on
   missing/failed resources, and shares resource identity with preloads and scene references.
   Relative paths, `res://`, UIDs, and path fallback follow the existing resource rules.
+- **Core global singletons.** `ResourceLoader`, `ProjectSettings`, and `OS` resolve as
+  non-constructible engine singletons in scripts. `ResourceLoader.load(path, type_hint, cache_mode)`
+  and `ResourceLoader.exists(path, type_hint)` validate `res://`/UID paths inside the project and
+  use the transactional resource loader/cache; cache modes `0..4` are supported (`IGNORE`/
+  `IGNORE_DEEP` bypass cache reads/writes, `REUSE` shares cached identity, `REPLACE`/
+  `REPLACE_DEEP` reload and replace cache entries), missing resources and type-hint mismatches
+  return `null`, malformed resources and unsafe paths report stable `resource.*` diagnostics,
+  and loaded scenes register templates for `PackedScene.instantiate()`. `res://` remains
+  read-only and no host paths enter traces. `ProjectSettings.get_setting(name, default)` returns
+  configured or Godot-compatible default values (including typed colors, vectors, and packed
+  arrays); `ProjectSettings.globalize_path(path)` maps `res://` and `user://` paths to
+  trace-safe `<project>/...` and `<data>/...` tokens and rejects traversal (`path.invalid`) or
+  other schemes (`path.unsupported`). The minimal `OS` surface exposes read-only
+  `has_feature`, `get_name`, `has_environment`, and `get_environment`; `OS.shell_open` compiles
+  and reflects but always fails with `os.action_unsupported` (exit 3) without launching a host
+  process. Scripts cannot mutate environment or host state.
 - **Lifecycle, process, and input callbacks.** Node-attached scripts receive `_init`,
   `_static_init` (once deterministically before first static/instance use), `_enter_tree`,
   `_ready`, `_exit_tree`, `_notification`, `_process`, `_physics_process`, `_input`,
@@ -2833,8 +2853,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `gdscript-compiler-vm`, `gdscript-builtins`, `gdscript-callables`, `gdscript-signals`,
   `gdscript-await-coroutines`, `gdscript-script-resources`, `gdscript-script-attachment`,
   `gdscript-lifecycle`, `gdscript-input-callbacks`, `gdscript-native-surface`,
-  `global-script-class-cache`, `gdscript-warning-config`, `gdscript-warning-as-error`, and
-  `script-runtime-backtrace`, alongside the earlier Stage 1/2 flags (`headless`, `timers`,
+  `global-script-class-cache`, `gdscript-warning-config`, `gdscript-warning-as-error`,
+  `script-runtime-backtrace`, and `script-core-globals`, alongside the earlier Stage 1/2 flags (`headless`, `timers`,
   `node2d-state`, `deterministic-runs`, `canvasitem-*`, `camera2d-framing`,
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-*`, `write-movie`,
   `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
@@ -2842,7 +2862,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `scene-node-unique-id`, `typed-for-loop-variables`, upstream corpus flags, and the remaining
   presentation/binary flags).
   Supported classes include
-  `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
+  `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`,
+  `ResourceLoader`, `ProjectSettings`, `OS`, `Node`,
   `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
   `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
   `AudioServer`, `AudioBusLayout`,
@@ -3211,7 +3232,10 @@ existing fixture round-trips deterministically and that `fixtures/stage5-text-ro
  references, node overrides, groups, and bound connection delivery.
  `fixtures/stage6-scene-unique-id/main.tscn` is canonical writer output with `unique_id` node
  headers, and the oracle-derived `stage6-scene-unique-id` case loads it in both the pinned Godot
- oracle and Bloodot runtime.
+ oracle and Bloodot runtime. `fixtures/stage6-script-globals/` exercises `ResourceLoader`,
+ `ProjectSettings`, and `OS` script singletons; its oracle-derived `stage6-script-globals` case
+ compares deterministic settings defaults, sandboxed `globalize_path` shapes, resource existence,
+ caching, scene instantiation, and read-only OS queries against the pinned oracle.
 
 ## Stage 5 editor document core
 
@@ -3446,8 +3470,9 @@ members (raw `send_bytes`, auth handshake, and some lifecycle signals).
 - GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler
   output, Godot C++ test harness internals, and requiring a tests/editor-capable oracle build
   or `gdscript_test_runner`.
-- Script-facing OS/Logger/FileAccess/DirAccess APIs, source scanning to synthesize global class
-  names, and host I/O/process/environment APIs from scripts.
+- Script-facing FileAccess/DirAccess/Logger host I/O, OS environment mutation and process launch
+  (`OS.shell_open` is bound but always fails `os.action_unsupported`), source scanning to
+  synthesize global class names, and host process/environment mutation APIs from scripts.
 - Real network sockets/ENet/WebSocket/TCP/UDP/TLS/HTTP transports and live cross-machine
   networking; deterministic virtual transport and the Stage 5 multiplayer/RPC/spawner surface
   are implemented as a Partial slice described above. Threads/workers and audio effects remain
