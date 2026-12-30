@@ -524,6 +524,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = CurveXYZTexture.new()
 			return null
+		if cls_name == "GradientTexture1D":
+			if into != null:
+				_vars[str(into)] = GradientTexture1D.new()
+			return null
+		if cls_name == "ParticleProcessMaterial":
+			if into != null:
+				_vars[str(into)] = ParticleProcessMaterial.new()
+			return null
 		if cls_name == "CircleShape2D":
 			if into != null:
 				_vars[str(into)] = CircleShape2D.new()
@@ -2066,11 +2074,69 @@ func _node2d_property_kind(prop: String) -> String:
 	return ""
 
 
+func _particle_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name != "CPUParticles2D" and cls_name != "GPUParticles2D":
+		return ""
+	var cpu := cls_name == "CPUParticles2D"
+	var gpu := cls_name == "GPUParticles2D"
+	if prop in ["emitting", "one_shot", "use_fixed_seed", "fract_delta", "local_coords"]:
+		return "bool"
+	if gpu and prop == "interpolate":
+		return "bool"
+	if cpu and prop in ["split_scale", "particle_flag_align_y"]:
+		return "bool"
+	if prop in ["amount", "seed", "fixed_fps", "draw_order"]:
+		return "int"
+	if cpu and prop == "emission_shape":
+		return "int"
+	if prop in ["lifetime", "preprocess", "speed_scale", "explosiveness", "randomness"]:
+		return "float"
+	if cpu and prop == "lifetime_randomness":
+		return "float"
+	if gpu and prop == "amount_ratio":
+		return "float"
+	if gpu and prop == "visibility_rect":
+		return "rect2"
+	if prop == "texture":
+		return "object"
+	if gpu and prop == "process_material":
+		return "object"
+	if cpu and prop in [
+		"direction", "gravity", "emission_rect_extents",
+	]:
+		return "vector2"
+	if cpu and prop in ["emission_points", "emission_normals"]:
+		return "packed_vector2"
+	if cpu and prop == "emission_colors":
+		return "packed_color"
+	if cpu and prop == "color":
+		return "color"
+	if cpu and prop in ["color_ramp", "color_initial_ramp"]:
+		return "object"
+	if cpu and (prop in [
+		"emission_sphere_radius", "emission_ring_inner_radius", "emission_ring_radius",
+		"spread", "initial_velocity_min", "initial_velocity_max",
+		"angular_velocity_min", "angular_velocity_max", "orbit_velocity_min",
+		"orbit_velocity_max", "linear_accel_min", "linear_accel_max",
+		"radial_accel_min", "radial_accel_max", "tangential_accel_min",
+		"tangential_accel_max", "damping_min", "damping_max",
+		"angle_min", "angle_max", "scale_amount_min", "scale_amount_max",
+		"hue_variation_min", "hue_variation_max",
+	]):
+		return "float"
+	if cpu and prop.ends_with("_curve"):
+		return "object"
+	if cpu and prop in ["scale_curve_x", "scale_curve_y"]:
+		return "object"
+	return ""
+
+
 func _is_node2d_cls(cls_name: String) -> bool:
 	return cls_name == "Node2D" or cls_name == "Sprite2D" or cls_name == "Camera2D" \
 		or cls_name == "StaticBody2D" or cls_name == "RigidBody2D" \
 		or cls_name == "CharacterBody2D" or cls_name == "Area2D" \
-		or cls_name == "CollisionShape2D"
+		or cls_name == "CollisionShape2D" or cls_name == "CPUParticles2D" \
+		or cls_name == "GPUParticles2D"
 
 
 func _is_node3d_cls(cls_name: String) -> bool:
@@ -2258,6 +2324,8 @@ func _node_property_read(node, prop: String):
 	var cls_name := str(node.get_class())
 	if _is_node2d_cls(cls_name) and _node2d_property_kind(prop) != "":
 		return {"value": node.get(prop)}
+	if _particle_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
 	if cls_name == "Sprite2D" and _sprite2d_property_kind(prop) != "":
 		return {"value": node.get(prop)}
 	if cls_name == "Camera2D" and _camera2d_property_kind(prop) != "":
@@ -2340,6 +2408,8 @@ func _node_property_write(node, prop: String, raw):
 	elif kind == "" and cls_name == "TileMapLayer":
 		kind = _tilemap_layer_property_kind(prop)
 	if kind == "":
+		kind = _particle_property_kind(cls_name, prop)
+	if kind == "":
 		kind = _physics_property_kind(cls_name, prop)
 	if kind == "" and node is AnimationMixer:
 		kind = _animation_property_kind(cls_name, prop)
@@ -2390,6 +2460,14 @@ func _node_property_write(node, prop: String, raw):
 			if typeof(raw) != TYPE_RECT2:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
+		elif kind == "packed_vector2":
+			if typeof(raw) != TYPE_PACKED_VECTOR2_ARRAY:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "packed_color":
+			if typeof(raw) != TYPE_PACKED_COLOR_ARRAY:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
 		elif kind == "transform2d":
 			if typeof(raw) != TYPE_TRANSFORM2D:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
@@ -2423,6 +2501,14 @@ func _node_property_write(node, prop: String, raw):
 			if cls_name == "MeshInstance3D" and prop == "mesh" and raw is Mesh:
 				object_ok = true
 			if raw is Shape2D and cls_name == "CollisionShape2D":
+				object_ok = true
+			if raw is Texture2D and prop == "texture" and cls_name in ["CPUParticles2D", "GPUParticles2D"]:
+				object_ok = true
+			if raw is Material and prop == "process_material":
+				object_ok = true
+			if raw is Gradient and cls_name == "CPUParticles2D" and prop in ["color_ramp", "color_initial_ramp"]:
+				object_ok = true
+			if raw is Curve and cls_name == "CPUParticles2D" and (prop.ends_with("_curve") or prop in ["scale_curve_x", "scale_curve_y"]):
 				object_ok = true
 			if not object_ok:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
@@ -2599,6 +2685,32 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "width" or prop == "texture_mode" or prop == "curve"
 	if cls_name == "CurveXYZTexture":
 		return prop == "width" or prop == "curve_x" or prop == "curve_y" or prop == "curve_z"
+	if cls_name == "GradientTexture1D":
+		return prop == "gradient" or prop == "width" or prop == "use_hdr"
+	if cls_name == "ParticleProcessMaterial":
+		return prop == "render_priority" or prop in [
+			"lifetime_randomness", "particle_flag_align_y",
+			"particle_flag_damping_as_friction",
+			"particle_flag_inherit_emitter_scale", "particle_flag_preserve_color",
+			"emission_shape_offset", "emission_shape_scale", "emission_shape",
+			"emission_sphere_radius", "emission_box_extents",
+			"emission_ring_radius", "emission_ring_inner_radius",
+			"angle", "angle_min", "angle_max", "angle_curve",
+			"direction", "spread", "flatness",
+			"initial_velocity", "initial_velocity_min", "initial_velocity_max",
+			"angular_velocity", "angular_velocity_min", "angular_velocity_max",
+			"angular_velocity_curve", "orbit_velocity",
+			"orbit_velocity_min", "orbit_velocity_max", "orbit_velocity_curve",
+			"gravity", "linear_accel", "linear_accel_min", "linear_accel_max",
+			"linear_accel_curve", "radial_accel", "radial_accel_min",
+			"radial_accel_max", "radial_accel_curve", "tangential_accel",
+			"tangential_accel_min", "tangential_accel_max",
+			"tangential_accel_curve", "damping", "damping_min", "damping_max",
+			"damping_curve", "scale", "scale_min", "scale_max", "scale_curve",
+			"color", "color_ramp", "color_initial_ramp", "alpha_curve",
+			"emission_curve", "hue_variation", "hue_variation_min",
+			"hue_variation_max", "hue_variation_curve",
+		]
 	if cls_name == "Material":
 		return prop == "render_priority"
 	if cls_name == "StandardMaterial3D" or cls_name == "BaseMaterial3D":
@@ -2704,6 +2816,7 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "NavigationPathQueryResult3D" \
 		or cls_name == "Curve" or cls_name == "Curve2D" or cls_name == "Curve3D" \
 		or cls_name == "CurveTexture" or cls_name == "CurveXYZTexture" \
+		or cls_name == "GradientTexture1D" or cls_name == "ParticleProcessMaterial" \
 		or cls_name == "CircleShape2D" or cls_name == "RectangleShape2D" \
 		or cls_name == "CapsuleShape2D" or cls_name == "SegmentShape2D" \
 		or cls_name == "WorldBoundaryShape2D" \
@@ -2923,6 +3036,182 @@ func _step_call(target: Dictionary, method: String, exprs: Array, into):
 	return null
 
 
+func _particle_node_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name != "CPUParticles2D" and cls_name != "GPUParticles2D":
+		return false
+	var cpu := cls_name == "CPUParticles2D"
+	var gpu := cls_name == "GPUParticles2D"
+	var common := [
+		"is_emitting", "set_emitting", "get_amount", "set_amount",
+		"get_lifetime", "set_lifetime", "get_one_shot", "set_one_shot",
+		"get_pre_process_time", "set_pre_process_time",
+		"get_explosiveness_ratio", "set_explosiveness_ratio",
+		"get_randomness_ratio", "set_randomness_ratio",
+		"get_use_local_coordinates", "set_use_local_coordinates",
+		"get_fixed_fps", "set_fixed_fps", "get_fractional_delta",
+		"set_fractional_delta", "get_speed_scale", "set_speed_scale",
+		"get_use_fixed_seed", "set_use_fixed_seed", "get_seed", "set_seed",
+		"get_draw_order", "set_draw_order", "get_texture", "set_texture",
+		"restart",
+	]
+	if method in common:
+		return true
+	if cpu and method in [
+		"get_lifetime_randomness", "set_lifetime_randomness",
+		"get_direction", "set_direction", "get_spread", "set_spread",
+		"get_param_min", "set_param_min", "get_param_max", "set_param_max",
+		"get_param_curve", "set_param_curve", "get_color", "set_color",
+		"get_color_ramp", "set_color_ramp", "get_color_initial_ramp",
+		"set_color_initial_ramp", "get_particle_flag", "set_particle_flag",
+		"get_emission_shape", "set_emission_shape",
+		"get_emission_sphere_radius", "set_emission_sphere_radius",
+		"get_emission_rect_extents", "set_emission_rect_extents",
+		"get_emission_points", "set_emission_points",
+		"get_emission_normals", "set_emission_normals",
+		"get_emission_colors", "set_emission_colors",
+		"get_emission_ring_inner_radius", "set_emission_ring_inner_radius",
+		"get_emission_ring_radius", "set_emission_ring_radius",
+		"get_gravity", "set_gravity", "get_split_scale", "set_split_scale",
+		"get_scale_curve_x", "set_scale_curve_x", "get_scale_curve_y",
+		"set_scale_curve_y",
+	]:
+		return true
+	if gpu and method in [
+		"get_amount_ratio", "set_amount_ratio", "get_visibility_rect",
+		"set_visibility_rect", "get_interpolate", "set_interpolate",
+		"get_process_material", "set_process_material",
+	]:
+		return true
+	return false
+
+
+func _particle_node_method_error(cls_name: String, method: String, args: Array):
+	var no_args := [
+		"is_emitting", "get_amount", "get_lifetime", "get_one_shot",
+		"get_pre_process_time", "get_explosiveness_ratio", "get_randomness_ratio",
+		"get_lifetime_randomness", "get_use_local_coordinates", "get_fixed_fps",
+		"get_fractional_delta", "get_speed_scale", "get_use_fixed_seed",
+		"get_seed", "get_draw_order", "get_texture", "get_direction",
+		"get_spread", "get_color", "get_color_ramp", "get_color_initial_ramp",
+		"get_emission_shape", "get_emission_sphere_radius",
+		"get_emission_rect_extents", "get_emission_points",
+		"get_emission_normals", "get_emission_colors",
+		"get_emission_ring_inner_radius", "get_emission_ring_radius",
+		"get_gravity", "get_split_scale", "get_scale_curve_x",
+		"get_scale_curve_y", "get_amount_ratio", "get_visibility_rect",
+		"get_interpolate", "get_process_material",
+	]
+	if method in no_args:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "restart":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "restart requires one bool argument")
+		return null
+	if method in ["set_emitting", "set_one_shot", "set_use_fixed_seed",
+			"set_fractional_delta", "set_use_local_coordinates", "set_interpolate",
+			"set_split_scale"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method in ["set_amount", "set_fixed_fps", "set_seed", "set_draw_order",
+			"set_emission_shape"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_lifetime", "set_pre_process_time",
+			"set_explosiveness_ratio", "set_randomness_ratio",
+			"set_lifetime_randomness", "set_speed_scale", "set_spread",
+			"set_emission_sphere_radius", "set_emission_ring_inner_radius",
+			"set_emission_ring_radius", "set_amount_ratio"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_direction", "set_gravity", "set_emission_rect_extents"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector2 argument")
+		return null
+	if method == "set_color":
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", "set_color requires one Color argument")
+		return null
+	if method == "set_visibility_rect":
+		if args.size() != 1 or typeof(args[0]) != TYPE_RECT2:
+			return _err("scenario.argument_invalid", "set_visibility_rect requires one Rect2 argument")
+		return null
+	if method in ["set_texture", "set_process_material", "set_color_ramp",
+			"set_color_initial_ramp", "set_scale_curve_x", "set_scale_curve_y"]:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if method == "set_texture" and args[0] != null and not (args[0] is Texture2D):
+			return _err("scenario.argument_invalid", "set_texture requires a Texture2D or null")
+		if method == "set_process_material" and args[0] != null and not (args[0] is Material):
+			return _err("scenario.argument_invalid", "set_process_material requires a Material or null")
+		if method in ["set_color_ramp", "set_color_initial_ramp"] and args[0] != null and not (args[0] is Gradient):
+			return _err("scenario.argument_invalid", method + " requires a Gradient or null")
+		if method in ["set_scale_curve_x", "set_scale_curve_y"] and args[0] != null and not (args[0] is Curve):
+			return _err("scenario.argument_invalid", method + " requires a Curve or null")
+		return null
+	if method in ["set_emission_points", "set_emission_normals"]:
+		if args.size() != 1 or (args[0] != null and typeof(args[0]) != TYPE_PACKED_VECTOR2_ARRAY):
+			return _err("scenario.argument_invalid", method + " requires a PackedVector2Array or null")
+		return null
+	if method == "set_emission_colors":
+		if args.size() != 1 or (args[0] != null and typeof(args[0]) != TYPE_PACKED_COLOR_ARRAY):
+			return _err("scenario.argument_invalid", "set_emission_colors requires a PackedColorArray or null")
+		return null
+	if method in ["get_param_min", "get_param_max", "get_param_curve",
+			"get_particle_flag"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_param_min", "set_param_max"]:
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires an integer parameter and a number")
+		return null
+	if method == "set_param_curve":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_param_curve requires an integer parameter and a Curve")
+		if args[1] != null and not (args[1] is Curve):
+			return _err("scenario.argument_invalid", "set_param_curve argument 1 must be a Curve or null")
+		return null
+	if method == "set_particle_flag":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_particle_flag requires an integer flag and a bool")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on " + cls_name)
+
+
+func _particle_node_call_args(cls_name: String, method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method == "restart" and call_args.size() == 1:
+		call_args[0] = bool(args[0])
+	elif method in ["set_emitting", "set_one_shot", "set_use_fixed_seed",
+			"set_fractional_delta", "set_use_local_coordinates", "set_interpolate",
+			"set_split_scale"] and call_args.size() == 1:
+		call_args[0] = bool(args[0])
+	elif method in ["set_amount", "set_fixed_fps", "set_seed", "set_draw_order",
+			"set_emission_shape", "get_param_min", "get_param_max",
+			"get_param_curve", "get_particle_flag"] and call_args.size() == 1:
+		call_args[0] = int(args[0])
+	elif method in ["set_lifetime", "set_pre_process_time",
+			"set_explosiveness_ratio", "set_randomness_ratio",
+			"set_lifetime_randomness", "set_speed_scale", "set_spread",
+			"set_emission_sphere_radius", "set_emission_ring_inner_radius",
+			"set_emission_ring_radius", "set_amount_ratio"] and call_args.size() == 1:
+		call_args[0] = float(args[0])
+	elif method in ["set_param_min", "set_param_max"] and call_args.size() == 2:
+		call_args[0] = int(args[0])
+		call_args[1] = float(args[1])
+	elif method == "set_param_curve" and call_args.size() == 2:
+		call_args[0] = int(args[0])
+	elif method == "set_particle_flag" and call_args.size() == 2:
+		call_args[0] = int(args[0])
+		call_args[1] = bool(args[1])
+	return call_args
+
+
 func _animation_property_kind(cls_name: String, prop: String) -> String:
 	if cls_name == "AnimationPlayer":
 		if prop in ["current_animation", "assigned_animation", "autoplay"]:
@@ -3037,6 +3326,8 @@ func _animation_node_call(node, method: String, args: Array):
 func _node_class_method_error(cls_name: String, method: String, args: Array):
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_error(cls_name, method, args)
+	if _particle_node_method_supported(cls_name, method):
+		return _particle_node_method_error(cls_name, method, args)
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return null
 	var no_args := [
@@ -3550,6 +3841,8 @@ func _node3d_method_error(cls_name: String, method: String, args: Array):
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_supported(cls_name, method)
+	if _particle_node_method_supported(cls_name, method):
+		return true
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return _animation_method_supported(method)
 	if _nav_class_method_supported(cls_name, method):
@@ -3631,6 +3924,9 @@ func _node_class_call(node, method: String, args: Array):
 	var arg_error = _node_class_method_error(cls_name, method, args)
 	if arg_error != null:
 		return {"error": arg_error}
+	if _particle_node_method_supported(cls_name, method):
+		var particle_args := _particle_node_call_args(cls_name, method, args)
+		return {"value": node.callv(method, particle_args)}
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return _animation_node_call(node, method, args)
 	var call_args := args.duplicate()
@@ -4129,6 +4425,8 @@ func _object_var_call(name: String, method: String, args: Array):
 		return {"error": _err("scenario.method_unsupported", "deep duplicate is not supported in this stage")}
 	if method == "duplicate" and args.size() == 0:
 		result = target.call("duplicate")
+	elif target is ParticleProcessMaterial or target is GradientTexture1D:
+		result = target.callv(method, _particle_resource_call_args(target, method, args))
 	else:
 		result = target.callv(method, args)
 	_vars[name] = target
@@ -4372,6 +4670,135 @@ func _gradient_only_method(method: String) -> bool:
 		or method == "get_colors" or method == "set_colors" \
 		or method == "get_interpolation_mode" or method == "set_interpolation_mode" \
 		or method == "get_interpolation_color_space" or method == "set_interpolation_color_space"
+
+
+func _particle_material_method_supported(method: String) -> bool:
+	return method in [
+		"get_direction", "set_direction", "get_spread", "set_spread",
+		"get_flatness", "set_flatness", "get_param_min", "set_param_min",
+		"get_param_max", "set_param_max", "get_param_texture",
+		"set_param_texture", "get_color", "set_color", "get_color_ramp",
+		"set_color_ramp", "get_color_initial_ramp", "set_color_initial_ramp",
+		"get_alpha_curve", "set_alpha_curve", "get_emission_curve",
+		"set_emission_curve", "get_particle_flag", "set_particle_flag",
+		"get_lifetime_randomness", "set_lifetime_randomness", "get_gravity",
+		"set_gravity", "get_emission_shape", "set_emission_shape",
+		"get_emission_sphere_radius", "set_emission_sphere_radius",
+		"get_emission_box_extents", "set_emission_box_extents",
+		"get_emission_shape_offset", "set_emission_shape_offset",
+		"get_emission_shape_scale", "set_emission_shape_scale",
+		"get_emission_ring_radius", "set_emission_ring_radius",
+		"get_emission_ring_inner_radius", "set_emission_ring_inner_radius",
+	]
+
+
+func _particle_material_method_error(method: String, args: Array):
+	var no_args := [
+		"get_direction", "get_spread", "get_flatness", "get_color",
+		"get_color_ramp", "get_color_initial_ramp", "get_alpha_curve",
+		"get_emission_curve", "get_lifetime_randomness", "get_gravity",
+		"get_emission_shape", "get_emission_sphere_radius",
+		"get_emission_box_extents", "get_emission_shape_offset",
+		"get_emission_shape_scale", "get_emission_ring_radius",
+		"get_emission_ring_inner_radius",
+	]
+	if method in no_args:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method in ["get_param_min", "get_param_max", "get_param_texture",
+			"get_particle_flag"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_direction", "set_gravity", "set_emission_box_extents",
+			"set_emission_shape_offset", "set_emission_shape_scale"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector3 argument")
+		return null
+	if method in ["set_spread", "set_flatness", "set_lifetime_randomness",
+			"set_emission_sphere_radius", "set_emission_ring_radius",
+			"set_emission_ring_inner_radius"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_param_min", "set_param_max"]:
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires an integer parameter and a number")
+		return null
+	if method == "set_param_texture":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_param_texture requires an integer parameter and a Texture2D")
+		if args[1] != null and not (args[1] is Texture2D):
+			return _err("scenario.argument_invalid", "set_param_texture argument 1 must be a Texture2D or null")
+		return null
+	if method == "set_color":
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", "set_color requires one Color argument")
+		return null
+	if method in ["set_color_ramp", "set_color_initial_ramp", "set_alpha_curve",
+			"set_emission_curve"]:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if args[0] != null and not (args[0] is Texture2D):
+			return _err("scenario.argument_invalid", method + " requires a Texture2D or null")
+		return null
+	if method == "set_emission_shape":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_emission_shape requires one integer argument")
+		return null
+	if method == "set_particle_flag":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_particle_flag requires an integer flag and a bool")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on ParticleProcessMaterial")
+
+
+func _gradient_texture_method_supported(method: String) -> bool:
+	return method in ["get_gradient", "set_gradient", "set_width", "set_use_hdr", "is_using_hdr"]
+
+
+func _gradient_texture_method_error(method: String, args: Array):
+	if method == "get_gradient" or method == "is_using_hdr":
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "set_gradient":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Gradient)):
+			return _err("scenario.argument_invalid", "set_gradient requires a Gradient or null")
+		return null
+	if method == "set_width":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_width requires one integer argument")
+		return null
+	if method == "set_use_hdr":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_use_hdr requires one bool argument")
+		return null
+	return null
+
+
+func _particle_resource_call_args(target, method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if target is ParticleProcessMaterial:
+		if method in ["get_param_min", "get_param_max", "get_param_texture",
+				"get_particle_flag", "set_emission_shape"] and call_args.size() >= 1:
+			call_args[0] = int(args[0])
+		elif method in ["set_param_min", "set_param_max"] and call_args.size() == 2:
+			call_args[0] = int(args[0])
+			call_args[1] = float(args[1])
+		elif method == "set_param_texture" and call_args.size() == 2:
+			call_args[0] = int(args[0])
+		elif method in ["set_spread", "set_flatness", "set_lifetime_randomness",
+				"set_emission_sphere_radius", "set_emission_ring_radius",
+				"set_emission_ring_inner_radius"] and call_args.size() == 1:
+			call_args[0] = float(args[0])
+		elif method == "set_particle_flag" and call_args.size() == 2:
+			call_args[0] = int(args[0])
+			call_args[1] = bool(args[1])
+	elif target is GradientTexture1D and method == "set_width" and call_args.size() == 1:
+		call_args[0] = int(args[0])
+	return call_args
 
 
 func _curve_method_supported(cls_name: String, method: String) -> bool:
@@ -4675,6 +5102,14 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is ShaderMaterial and method == "get_shader_parameter":
 		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
 			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.get_shader_parameter requires one name argument")}
+	elif target is ParticleProcessMaterial and _particle_material_method_supported(method):
+		var particle_error = _particle_material_method_error(method, args)
+		if particle_error != null:
+			return {"error": particle_error}
+	elif target is GradientTexture1D and _gradient_texture_method_supported(method):
+		var gradient_error = _gradient_texture_method_error(method, args)
+		if gradient_error != null:
+			return {"error": gradient_error}
 	elif target is Material and method == "get_render_priority":
 		if args.size() != 0:
 			return {"error": _err("scenario.argument_invalid", "Material.get_render_priority takes no arguments")}
@@ -4897,6 +5332,8 @@ func _invoke_callable(target: Callable, args: Array):
 		return arg_error
 	if underlying == "emit_signal":
 		return _emit_signal_dynamic(obj, combined)
+	if obj is ParticleProcessMaterial or obj is GradientTexture1D:
+		return {"value": target.callv(_particle_resource_call_args(obj, underlying, combined))}
 	return {"value": target.callv(combined)}
 
 

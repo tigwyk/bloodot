@@ -102,6 +102,17 @@ run_scenario fixtures/script-builtins conformance/scenarios/script-builtins-diag
 run_scenario fixtures/script-builtins conformance/scenarios/script-builtins-diagnostics.json "$TMP/det-diag-2"
 cmp -s "$TMP/det-diag-1/trace.jsonl" "$TMP/det-diag-2/trace.jsonl" || fail "script diagnostics trace is not deterministic"
 
+particle_fixtures_before="$(find fixtures/stage4-particles fixtures/stage4-particles-render -type f -exec cksum {} + | sort)"
+run_scenario fixtures/stage4-particles conformance/scenarios/stage4-particles-sim.json "$TMP/det-particle-sim-1"
+run_scenario fixtures/stage4-particles conformance/scenarios/stage4-particles-sim.json "$TMP/det-particle-sim-2"
+cmp -s "$TMP/det-particle-sim-1/trace.jsonl" "$TMP/det-particle-sim-2/trace.jsonl" || fail "particle simulation trace is not deterministic"
+run_scenario fixtures/stage4-particles-render conformance/scenarios/stage4-particles-capture.json "$TMP/det-particle-cap-1"
+run_scenario fixtures/stage4-particles-render conformance/scenarios/stage4-particles-capture.json "$TMP/det-particle-cap-2"
+cmp -s "$TMP/det-particle-cap-1/trace.jsonl" "$TMP/det-particle-cap-2/trace.jsonl" || fail "particle capture trace is not deterministic"
+diff -r "$TMP/det-particle-cap-1/captures" "$TMP/det-particle-cap-2/captures" >/dev/null || fail "particle captures are not deterministic"
+particle_fixtures_after="$(find fixtures/stage4-particles fixtures/stage4-particles-render -type f -exec cksum {} + | sort)"
+[ "$particle_fixtures_before" = "$particle_fixtures_after" ] || fail "particle fixtures changed during determinism runs"
+
 # Shared-cache concurrent scripted runs must stay isolated and deterministic.
 shared_cache="$TMP/shared-cache"
 mkdir -p "$shared_cache"
