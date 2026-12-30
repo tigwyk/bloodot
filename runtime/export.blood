@@ -1,0 +1,318 @@
+namespace bloodot.runtime
+
+priv fn export_kind_for(path: str) -> bloodot.export.ExportFileKind {
+    if path == "res://project.godot" {
+        return .ProjectSettings
+    }
+    if path.ends_with(".import") {
+        return .ImportMetadata
+    }
+    if path.ends_with(".tscn") || path.ends_with(".scn") {
+        return .Scene
+    }
+    if path.ends_with(".gd") || path.ends_with(".gdshader") || path.ends_with(".shader")
+        || path.ends_with(".cs")
+    {
+        return .Script
+    }
+    if path.ends_with(".tres") || path.ends_with(".res") || path.ends_with(".json") {
+        return .Resource
+    }
+    if path.ends_with(".gdextension") {
+        return .Extension
+    }
+    if path.ends_with(".uid") {
+        return .Uid
+    }
+    if path.ends_with(".png") || path.ends_with(".jpg") || path.ends_with(".jpeg")
+        || path.ends_with(".svg") || path.ends_with(".webp") || path.ends_with(".wav")
+        || path.ends_with(".ogg") || path.ends_with(".mp3") || path.ends_with(".glb")
+        || path.ends_with(".gltf") || path.ends_with(".ttf") || path.ends_with(".otf")
+        || path.ends_with(".woff2")
+    {
+        return .ImportedAsset
+    }
+    if path.ends_with(".txt") || path.ends_with(".md") {
+        return .Text
+    }
+    if path.ends_with(".cfg") {
+        return .Config
+    }
+    if path.ends_with(".bin") || path.ends_with(".dat") {
+        return .Binary
+    }
+    .Other
+}
+
+priv fn export_is_text_kind(kind: bloodot.export.ExportFileKind) -> bool {
+    match kind {
+        .Scene | .Script | .Resource | .Config | .Extension | .Text => true,
+        .ProjectSettings | .ImportedAsset | .Uid | .Binary | .ImportMetadata | .Other => false,
+    }
+}
+
+priv fn export_header_uid(content: str) -> Option<str> {
+    let limit: u64 = if content.len() < 4096u64 { content.len() } else { 4096u64 }
+    let marker: str = "uid=\"uid://"
+    let mut_i: u64 = 0u64
+    let found: Option<u64> = .None
+    while mut_i + marker.len() <= limit {
+        if content[mut_i..mut_i + marker.len()] == marker {
+            let f: u64 = mut_i
+            return export_scan_uid(content, f + 5u64)
+        }
+        mut_i += 1u64
+    }
+    .None
+}
+
+priv fn export_scan_uid(content: str, start: u64) -> Option<str> {
+    let mut_end: u64 = start
+    while mut_end < content.len() {
+        let b: u8 = content.byte(mut_end)
+        let valid: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+            || b == 34u8
+        if !valid {
+            break
+        }
+        if b == 34u8 {
+            break
+        }
+        mut_end += 1u64
+    }
+    if mut_end <= start {
+        return .None
+    }
+    let token: str = content[start..mut_end].clone()
+    bloodot.formats.canonical_uid("uid://${token}")
+}
+
+priv fn export_project_features(settings_text: str) -> Vec<str> fails { bloodot.core.Fault } {
+    let out: Vec<str> = Vec.new()
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let cfg: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    cfg.parse(mut store, bloodot.core.GodotString.from_str(settings_text))?
+    let value: bloodot.core.Variant = cfg.get_value(
+        bloodot.core.GodotString.from_str("application"),
+        bloodot.core.GodotString.from_str("config/features"),
+        bloodot.core.Variant.nil(),
+    )
+    match value {
+        .PackedStringArray { id } => for item in store.packed_string_items(id) {
+            out.push(bloodot.core.GodotString.to_str_lossy(item))
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn export_read_optional_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    text
+}
+
+priv fn export_read_entry_bytes(
+    project_path: str,
+    entry: view bloodot.export.ExportManifestEntry,
+) -> Vec<u8> needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let path: str = entry.source_path.clone()
+    let full: Option<str> = if path.starts_with("res://") {
+        match bloodot.formats.res_file_path(path.clone()) {
+            .Some(relative) => contained_project_path(project_path, relative),
+            .None => .None,
+        }
+    } else if path.starts_with("/") {
+        .Some(path.clone())
+    } else {
+        match bloodot.formats.res_file_path("res://${path}") {
+            .Some(relative) => contained_project_path(project_path, relative),
+            .None => .None,
+        }
+    }
+    let .Some(host_path) = full else {
+        fail bloodot.core.Fault.new(
+            "export.missing_file",
+            "export source '${path}' resolves outside the project",
+            .Project,
+        )
+    }
+    try {
+        std.sys.Fs.read(host_path)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "export.missing_file",
+            "export source '${path}' could not be read",
+            .Project,
+        ),
+    }
+}
+
+/// Runs `bloodot export --path <project> --pack <file> [--preset <name>]` transactionally.
+pub fn run_export_command(
+    project_path: str,
+    pack_path: str,
+    preset_name: Option<str>,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let validated_output: str = validate_output_path(pack_path, project_path, .Pack)?
+    let settings_path: str = match contained_project_path(project_path, "project.godot") {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "path.invalid",
+            "project.godot resolves outside the project directory",
+            .Project,
+        ),
+    }
+    let settings_text: str = export_read_optional_text(settings_path).unwrap_or("")
+    if settings_text.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "project.settings_missing",
+            "project.godot not found in '$project_path'",
+            .Project,
+        )
+    }
+    let settings_store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let settings: bloodot.formats.ProjectSettings = bloodot.formats.parse_project(
+        mut settings_store,
+        settings_text.clone(),
+    )?
+    let presets_path: str = match contained_project_path(project_path, "export_presets.cfg") {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "export.presets_missing",
+            "export_presets.cfg resolves outside the project directory",
+            .Project,
+        ),
+    }
+    let presets_text_opt: Option<str> = export_read_optional_text(presets_path)
+    let .Some(presets_text) = presets_text_opt else {
+        fail bloodot.core.Fault.new(
+            "export.presets_missing",
+            "export_presets.cfg was not found in '$project_path'",
+            .Project,
+        )
+    }
+    let presets_store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let presets: bloodot.export.ExportPresets = bloodot.export.parse_export_presets(
+        mut presets_store,
+        presets_text,
+    )?
+    let preset: bloodot.export.ExportPreset = bloodot.export.resolve_export_preset(
+        presets,
+        preset_name,
+    )?
+
+    let rel_files: Vec<str> = Vec.new()
+    collect_project_files(project_path, "", mut rel_files)
+    rel_files.sort()
+    if rel_files.len() > bloodot.export.EXPORT_MAX_INVENTORY_FILES {
+        fail bloodot.core.Fault.new(
+            "export.limit_exceeded",
+            "project inventory exceeds ${bloodot.export.EXPORT_MAX_INVENTORY_FILES} files",
+            .Project,
+        )
+    }
+    let uid_sidecars: Map<str, str> = Map.new()
+    for rel in rel_files {
+        if rel.ends_with(".uid") && rel.len() > 4u64 {
+            let full: str = join_path(project_path, rel.clone())
+            match export_read_optional_text(full) {
+                .Some(text) => {
+                    let trimmed: str = text.trim()
+                    match bloodot.formats.canonical_uid(trimmed) {
+                        .Some(uid) => {
+                            let target_rel: str = rel[0u64..rel.len() - 4u64].clone()
+                            let _ = uid_sidecars.put("res://${target_rel}", uid)
+                        },
+                        .None => fail bloodot.core.Fault.new(
+                            "export.uid_invalid",
+                            "UID sidecar 'res://${rel}' does not contain a valid uid:// identifier",
+                            .Project,
+                        ),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let inventory: Vec<bloodot.export.ExportInventoryFile> = Vec.new()
+    for rel in rel_files {
+        let path: str = "res://${rel}"
+        let kind: bloodot.export.ExportFileKind = export_kind_for(path.clone())
+        let full: str = join_path(project_path, rel.clone())
+        let content: Option<str> = if export_is_text_kind(kind) {
+            export_read_optional_text(full)
+        } else {
+            .None
+        }
+        let mut_uid: Option<str> = .None
+        if kind is .Scene || kind is .Resource {
+            match content {
+                .Some(text) => mut_uid = export_header_uid(text),
+                .None => (),
+            }
+        }
+        if mut_uid is .None {
+            match uid_sidecars.lookup(path.clone()) {
+                .Some(sidecar_uid) => mut_uid = .Some(sidecar_uid),
+                .None => (),
+            }
+        }
+        if kind is .Uid || kind is .ImportMetadata {
+            mut_uid = .None
+        }
+        inventory.push(bloodot.export.ExportInventoryFile {
+            path,
+            kind,
+            pack_path: .None,
+            source_path: .None,
+            content,
+            uid: mut_uid,
+            dependencies: Vec.new(),
+        })
+    }
+    let main_scene: Option<str> = if settings.main_scene.len() > 0u64 {
+        .Some(settings.main_scene.clone())
+    } else {
+        .None
+    }
+    let project_info: bloodot.export.ExportProjectInfo = bloodot.export.ExportProjectInfo {
+        main_scene,
+        project_features: export_project_features(settings_text)?,
+    }
+    let manifest: bloodot.export.ExportManifest = bloodot.export.build_export_manifest(
+        preset,
+        project_info,
+        inventory,
+    )?
+    let pck_files: Vec<bloodot.export.PckSourceFile> = Vec.new()
+    for entry in manifest.entries {
+        let bytes: Vec<u8> = export_read_entry_bytes(project_path, entry)?
+        pck_files.push(bloodot.export.PckSourceFile {
+            path: entry.path.clone(),
+            data: bytes,
+            removal: false,
+        })
+    }
+    let pack_bytes: Vec<u8> = bloodot.export.write_pck(
+        pck_files,
+        bloodot.export.PCK_DEFAULT_ALIGNMENT,
+    )?
+    let written: bool = try {
+        std.sys.Fs.write_atomic(validated_output.clone(), pack_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        fail bloodot.core.Fault.new(
+            "export.write_failed",
+            "could not write PCK output '${validated_output}'",
+            .Project,
+        )
+    }
+}
