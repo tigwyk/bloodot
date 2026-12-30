@@ -1155,9 +1155,9 @@ Value conventions:
   motion, and accumulates until at least `0.1` seconds have elapsed (capped at `3` seconds);
   oracle-compared goldens therefore avoid wall-clock velocity assertions and deterministic
   velocity behavior is covered by offline tests. `inject_input` payloads use `kind` `"key"`
-  (`pressed`, optional `keycode`/`physical_keycode`/`key_label`/`location`/`device`/`echo` and
-  modifier booleans `shift`/`ctrl`/`alt`/`meta`; at least one non-zero key identifier is
-  required), `"mouse_button"` (`pressed`, `button` `1..9`, `x`, `y`, optional
+  (`pressed`, optional `keycode`/`physical_keycode`/`key_label`/`location`/`device`/`echo`/
+  `unicode` and modifier booleans `shift`/`ctrl`/`alt`/`meta`; at least one non-zero key
+  identifier is required), `"mouse_button"` (`pressed`, `button` `1..9`, `x`, `y`, optional
   `double_click`/`device`/modifiers), `"mouse_motion"` (`x`, `y`, optional
   `relative_x`/`relative_y`/`device`/modifiers), or `"focus"` (`focused`). Missing or
   wrong-typed fields report `scenario.malformed`; unknown kinds or out-of-range/invalid values
@@ -1169,6 +1169,30 @@ Value conventions:
   (`0` VISIBLE, `1` HIDDEN, `2` CAPTURED, `3` CONFINED, `4` CONFINED_HIDDEN; `5` MAX is rejected
   as a value); the pinned `ui` package exposes only cursor shapes and no hide/confine API, so a
   live windowed run records the requested mode in `InputState` without changing the OS cursor.
+- Stage 4 UI input, focus, and hover: injected mouse and keyboard events run through Godot's
+  `_input` → GUI → shortcut/unhandled order without duplicate delivery; mouse motion updates
+  hover hierarchies and emits `mouse_entered`/`mouse_exited` plus enter/exit notifications,
+  left click focuses the first hovered focusable Control and bubbles `gui_input` through
+  Control ancestors with local event positions, and `accept_event()` stops further bubbling,
+  `_input`, and unhandled phases. Control exposes `focus_mode`, `mouse_filter`,
+  `focus_neighbor_left/top/right/bottom`, `focus_next/previous`, and
+  `accept_event`/`has_focus`/`grab_focus`/`release_focus`/`find_next_valid_focus`/
+  `find_prev_valid_focus`/focus-mode/mouse-filter/focus-path methods; Tab/Shift+Tab traversal
+  and directional arrows follow visible focusable controls, explicit paths, wrap-around, and
+  release focus when a focused Control is hidden or disabled. `BaseButton` supports hover,
+  press/release, keyboard `ui_accept`, `action_mode` press/release, toggle mode, disabled
+  buttons, `_pressed`/`_toggled` callbacks, and `pressed`/`toggled`/`button_down`/`button_up`
+  signals; `LineEdit` supports focus editing, click caret placement, unicode insertion
+  (respecting `max_length` and `text_change_rejected`), backspace/delete, caret movement,
+  submit/cancel, `text_changed`/`text_submitted`/`editing_toggled` signals, and
+  `edit`/`unedit`/`is_editing`. Viewport exposes `gui_get_focus_owner`,
+  `gui_get_hovered_control`, and `gui_release_focus`; scenarios can snapshot focus and hover
+  through the additive `ui_state` trace event. The oracle-derived `ui-input` golden covers
+  hover, focus, press/release, toggles, disabled/hidden controls, `accept_event`, text editing,
+  focus traversal, and hidden-control cleanup; the Bloodot-only `ui-input-diagnostics` golden
+  covers invalid property/method values and unsupported Control/BaseButton/LineEdit features.
+  Drag-and-drop, context menus, IME/virtual keyboards, selection/clipboard operations, button
+  groups, and joystick/touch focus navigation remain unsupported and report stable diagnostics.
 - Supported node properties: `name` (read returns `StringName`; writes require a non-empty
   `String` and rename the node and update paths), `unique_name_in_owner`, `scene_file_path`,
   `owner` (read returns the owner node or null), `process_mode` (0 inherit, 1 pausable, 2 when

@@ -5123,7 +5123,9 @@ func _window_method_allowed(method: String) -> bool:
 		or method == "show" or method == "hide" \
 		or method == "has_focus" or method == "grab_focus" \
 		or method == "move_to_center" or method == "request_attention" \
-		or method == "get_window_id" or method == "get_mouse_position"
+		or method == "get_window_id" or method == "get_mouse_position" \
+		or method == "gui_release_focus" or method == "gui_get_focus_owner" \
+		or method == "gui_get_hovered_control"
 
 
 func _input_method_allowed(method: String) -> bool:
