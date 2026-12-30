@@ -616,6 +616,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = NavigationPolygon.new()
 			return null
+		if cls_name == "TileSet":
+			if into != null:
+				_vars[str(into)] = TileSet.new()
+			return null
+		if cls_name == "TileSetAtlasSource":
+			if into != null:
+				_vars[str(into)] = TileSetAtlasSource.new()
+			return null
 		if cls_name == "NavigationPathQueryParameters2D":
 			if into != null:
 				_vars[str(into)] = NavigationPathQueryParameters2D.new()
@@ -2242,6 +2250,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "SubViewport" and _viewport_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
+	if cls_name == "TileMapLayer" and _tilemap_layer_property_kind(prop) != "":
+		return {"value": node.get(prop)}
 	if _nav_node_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
 	if _is_node3d_cls(cls_name) and _node3d_property_kind(cls_name, prop) != "":
@@ -2307,6 +2317,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _nav_node_property_kind(cls_name, prop)
 	elif kind == "" and _is_node3d_cls(cls_name):
 		kind = _node3d_property_kind(cls_name, prop)
+	elif kind == "" and cls_name == "TileMapLayer":
+		kind = _tilemap_layer_property_kind(prop)
 	if kind == "":
 		kind = _physics_property_kind(cls_name, prop)
 	if kind == "" and node is AnimationMixer:
@@ -2348,6 +2360,10 @@ func _node_property_write(node, prop: String, raw):
 			node.set(prop, raw)
 		elif kind == "vector2i":
 			if typeof(raw) != TYPE_VECTOR2I:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "packed_byte_array":
+			if typeof(raw) != TYPE_PACKED_BYTE_ARRAY:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
 		elif kind == "rect2":
@@ -2516,7 +2532,7 @@ func _step_get_property(target: Dictionary, prop: String, into):
 			+ "}"
 		)
 		return null
-	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D):
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D) and str(target_value.get_class()) != "TileData":
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
@@ -2596,6 +2612,18 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 	if cls_name == "NavigationPolygon":
 		return prop == "vertices" or prop == "polygons" or prop == "agent_radius" \
 			or prop == "cell_size" or prop == "cell_height"
+	if cls_name == "TileSet":
+		return prop == "tile_shape" or prop == "tile_layout" or prop == "tile_offset_axis" \
+			or prop == "tile_size" or prop == "uv_clipping" or prop.begins_with("sources/") \
+			or prop.begins_with("physics_layer_") or prop.begins_with("navigation_layer_")
+	if cls_name == "TileSetAtlasSource":
+		return prop == "texture" or prop == "margins" or prop == "separation" \
+			or prop == "texture_region_size" or prop == "use_texture_padding" \
+			or prop.contains(":")
+	if cls_name == "TileData":
+		return prop in ["flip_h", "flip_v", "transpose", "texture_origin", "material", \
+			"modulate", "z_index", "y_sort_origin", "probability"] \
+			or prop.begins_with("physics_layer_") or prop.begins_with("navigation_layer_")
 	if cls_name == "NavigationPathQueryParameters2D":
 		return prop in ["map", "start_position", "target_position", "navigation_layers", \
 			"pathfinding_algorithm", "path_postprocessing", "metadata_flags", \
@@ -2646,7 +2674,9 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "Mesh" or cls_name == "PrimitiveMesh" or cls_name == "BaseMaterial3D" \
 		or cls_name == "StandardMaterial3D" or cls_name == "BoxMesh" \
 		or cls_name == "SphereMesh" or cls_name == "PlaneMesh" or cls_name == "QuadMesh" \
-		or cls_name == "CapsuleMesh" or cls_name == "CylinderMesh" or cls_name == "ArrayMesh"
+		or cls_name == "CapsuleMesh" or cls_name == "CylinderMesh" or cls_name == "ArrayMesh" \
+		or cls_name == "TileSet" or cls_name == "TileSetAtlasSource" \
+		or cls_name == "TileSetSource" or cls_name == "TileData"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -2791,10 +2821,10 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 			+ _js(prop)
 			+ ',"value":'
 			+ _js(_norm(target_value.get(prop)))
-			+ "}"
+				+ "}"
 		)
 		return null
-	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D):
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D) and str(target_value.get_class()) != "TileData":
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
@@ -3980,6 +4010,9 @@ func _node_call(node, method: String, args: Array):
 	var class_call = _node_class_call(node, method, args)
 	if class_call != null:
 		return class_call
+	var tilemap_call = _tilemap_node_call(node, method, args)
+	if tilemap_call != null:
+		return tilemap_call
 	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")}
 
 
@@ -4037,6 +4070,10 @@ func _object_var_call(name: String, method: String, args: Array):
 		var node_call = _node_call(target, method, args)
 		_vars[name] = target
 		return node_call
+	var tilemap_object_call = _tilemap_object_call(target, method, args)
+	if tilemap_object_call != null:
+		_vars[name] = target
+		return tilemap_object_call
 	var arg_error = _object_method_args_ok(target, method, args)
 	if arg_error != null:
 		_vars[name] = target
@@ -6301,3 +6338,159 @@ func _finish_run() -> void:
 	file.close()
 	_finished = true
 	quit(0)
+
+
+func _tilemap_layer_property_kind(prop: String) -> String:
+	if prop == "tile_map_data":
+		return "packed_byte_array"
+	if prop == "tile_set":
+		return "object"
+	if prop in [
+		"enabled", "occlusion_enabled", "x_draw_order_reversed",
+		"collision_enabled", "use_kinematic_bodies", "navigation_enabled",
+	]:
+		return "bool"
+	if prop in [
+		"y_sort_origin", "rendering_quadrant_size", "physics_quadrant_size",
+		"collision_visibility_mode", "navigation_visibility_mode",
+	]:
+		return "int"
+	return ""
+
+
+func _tilemap_node_call(node, method: String, args: Array):
+	if str(node.get_class()) != "TileMapLayer":
+		return null
+	var no_args := [
+		"fix_invalid_tiles", "clear", "get_used_cells", "get_tile_map_data_as_array",
+		"update_internals", "notify_runtime_tile_data_update",
+		"is_enabled", "get_tile_set", "is_occlusion_enabled", "is_navigation_enabled",
+		"is_collision_enabled", "is_using_kinematic_bodies", "is_x_draw_order_reversed",
+		"get_y_sort_origin", "get_rendering_quadrant_size", "get_physics_quadrant_size",
+		"get_collision_visibility_mode", "get_navigation_visibility_mode",
+		"get_navigation_map",
+	]
+	var one_vec := [
+		"get_cell_source_id", "get_cell_atlas_coords", "get_cell_alternative_tile",
+		"get_cell_tile_data", "is_cell_flipped_h", "is_cell_flipped_v", "is_cell_transposed",
+		"erase_cell", "map_to_local", "get_surrounding_cells",
+	]
+	var one_bool := [
+		"set_enabled", "set_occlusion_enabled", "set_navigation_enabled",
+		"set_collision_enabled", "set_use_kinematic_bodies", "set_x_draw_order_reversed",
+	]
+	var one_int := [
+		"set_y_sort_origin", "set_rendering_quadrant_size", "set_physics_quadrant_size",
+		"set_collision_visibility_mode", "set_navigation_visibility_mode",
+	]
+	if method in no_args:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " takes no arguments")}
+	elif method == "local_to_map":
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.local_to_map requires one Vector2 argument")}
+	elif method in one_vec:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " requires one Vector2i argument")}
+	elif method == "get_used_cells_by_id":
+		if args.size() > 3:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id accepts at most three arguments")}
+		if args.size() >= 1 and typeof(args[0]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id source id must be an integer")}
+		if args.size() >= 2 and typeof(args[1]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id atlas coords must be a Vector2i")}
+		if args.size() >= 3 and typeof(args[2]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id alternative must be an integer")}
+	elif method == "get_neighbor_cell":
+		if args.size() != 2 or typeof(args[0]) != TYPE_VECTOR2I or typeof(args[1]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_neighbor_cell requires Vector2i and integer arguments")}
+	elif method == "set_cell":
+		if args.size() < 1 or args.size() > 4 or typeof(args[0]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell requires a Vector2i coordinate")}
+		if args.size() >= 2 and typeof(args[1]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell source id must be an integer")}
+		if args.size() >= 3 and typeof(args[2]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell atlas coords must be a Vector2i")}
+		if args.size() >= 4 and typeof(args[3]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell alternative must be an integer")}
+	elif method == "set_tile_map_data_from_array":
+		if args.size() != 1 or typeof(args[0]) != TYPE_PACKED_BYTE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_tile_map_data_from_array requires a PackedByteArray")}
+	elif method == "set_tile_set":
+		if args.size() != 1 or (args[0] != null and not (args[0] is TileSet)):
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_tile_set requires a TileSet or null")}
+	elif method == "set_navigation_map":
+		if args.size() != 1 or typeof(args[0]) != TYPE_RID:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_navigation_map requires a RID")}
+	elif method in one_bool:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " requires a boolean")}
+	elif method in one_int:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " requires an integer")}
+	else:
+		return null
+	return {"value": node.callv(method, args)}
+
+
+func _tilemap_object_call(target, method: String, args: Array):
+	var cls_name := str(target.get_class())
+	if cls_name == "TileSet":
+		var methods := [
+			"get_next_source_id", "add_source", "remove_source", "set_source_id",
+			"get_source_count", "get_source_id", "has_source", "get_source",
+			"set_tile_shape", "get_tile_shape", "set_tile_layout", "get_tile_layout",
+			"set_tile_offset_axis", "get_tile_offset_axis", "set_tile_size", "get_tile_size",
+			"set_uv_clipping", "is_uv_clipping",
+			"get_physics_layers_count", "add_physics_layer", "remove_physics_layer",
+			"set_physics_layer_collision_layer", "get_physics_layer_collision_layer",
+			"set_physics_layer_collision_mask", "get_physics_layer_collision_mask",
+			"set_physics_layer_collision_priority", "get_physics_layer_collision_priority",
+			"get_navigation_layers_count", "add_navigation_layer", "remove_navigation_layer",
+			"set_navigation_layer_layers", "get_navigation_layer_layers",
+			"set_navigation_layer_layer_value", "get_navigation_layer_layer_value",
+		]
+		if not (method in methods):
+			return null
+		return {"value": target.callv(method, args)}
+	if cls_name == "TileSetAtlasSource":
+		var methods := [
+			"set_texture", "get_texture", "set_margins", "get_margins",
+			"set_separation", "get_separation", "set_texture_region_size",
+			"get_texture_region_size", "set_use_texture_padding", "get_use_texture_padding",
+			"create_tile", "remove_tile", "get_tile_size_in_atlas", "get_tile_at_coords",
+			"get_tiles_count", "get_tile_id", "has_tile", "get_alternative_tiles_count",
+			"get_alternative_tile_id", "has_alternative_tile", "create_alternative_tile",
+			"remove_alternative_tile", "get_next_alternative_tile_id", "get_tile_data",
+			"get_atlas_grid_size",
+		]
+		if not (method in methods):
+			return null
+		return {"value": target.callv(method, args)}
+	if cls_name == "TileData":
+		var methods := [
+			"set_flip_h", "get_flip_h", "set_flip_v", "get_flip_v",
+			"set_transpose", "get_transpose", "set_texture_origin", "get_texture_origin",
+			"set_material", "get_material", "set_modulate", "get_modulate",
+			"set_z_index", "get_z_index", "set_y_sort_origin", "get_y_sort_origin",
+			"set_probability", "get_probability",
+			"get_collision_polygons_count", "set_collision_polygons_count",
+			"add_collision_polygon", "remove_collision_polygon",
+			"set_collision_polygon_points", "get_collision_polygon_points",
+			"set_collision_polygon_one_way", "is_collision_polygon_one_way",
+			"set_collision_polygon_one_way_margin", "get_collision_polygon_one_way_margin",
+			"set_constant_linear_velocity", "get_constant_linear_velocity",
+			"set_constant_angular_velocity", "get_constant_angular_velocity",
+			"set_navigation_polygon", "get_navigation_polygon",
+		]
+		if not (method in methods):
+			return null
+		var call_args := args.duplicate()
+		if method == "set_collision_polygon_one_way_margin" and call_args.size() == 3:
+			call_args[2] = float(args[2])
+		elif method == "set_constant_angular_velocity" and call_args.size() == 2:
+			call_args[1] = float(args[1])
+		elif method == "set_probability" and call_args.size() == 1:
+			call_args[0] = float(args[0])
+		return {"value": target.callv(method, call_args)}
+	return null
