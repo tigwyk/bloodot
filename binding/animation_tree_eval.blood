@@ -1,0 +1,2319 @@
+namespace bloodot.binding
+
+struct TreeBlendParent {
+    tree_id: u64,
+    tree_base: str,
+    child_name: str,
+}
+
+struct TreePlayback {
+    time: f64,
+    delta: f64,
+    seeked: bool,
+    external: bool,
+}
+
+struct TreeNti {
+    length: f64,
+    position: f64,
+    delta: f64,
+    loop_mode: i64,
+    will_end: bool,
+    is_infinity: bool,
+}
+
+struct TreeAnimInst {
+    anim_id: u64,
+    time: f64,
+    delta: f64,
+    start: f64,
+    end: f64,
+    weight: f64,
+    seeked: bool,
+    external: bool,
+    looped_flag: i64,
+}
+
+struct TreeEvalCtx {
+    state_handle: u64,
+    tree_id: u64,
+    steps: Vec<u64>,
+    instances: Vec<TreeAnimInst>,
+    method_calls: Vec<AnimationMethodCall>,
+    object_signals: Vec<AnimationObjectSignal>,
+    deferred_signals: Vec<AnimationSignalEvent>,
+}
+
+struct TreeBlendAccum {
+    target_path: str,
+    target_node: u64,
+    property: str,
+    value: bloodot.core.Variant,
+    initialized: bool,
+}
+
+struct TreeSmState {
+    current: str,
+    playing: bool,
+    fading_from: str,
+    fading_pos: f64,
+    fading_time: f64,
+    current_pos: f64,
+    current_len: f64,
+    fading_from_pos: f64,
+    fading_from_len: f64,
+    path: Vec<str>,
+    travel_request: str,
+    start_request: str,
+    next_request: bool,
+    stop_request: bool,
+    reset_request: bool,
+    reset_on_teleport: bool,
+    teleport_request: bool,
+    reset_fading: bool,
+    curve: Option<u64>,
+}
+
+struct TreeSmNext {
+    node: str,
+    xfade: f64,
+    switch_mode: i64,
+    is_reset: bool,
+    break_loop: bool,
+    curve: Option<u64>,
+}
+
+fn tree_nti_empty() -> TreeNti {
+    TreeNti {
+        length: 0.0,
+        position: 0.0,
+        delta: 0.0,
+        loop_mode: 0i64,
+        will_end: false,
+        is_infinity: false,
+    }
+}
+
+fn tree_nti_remain(nti: view TreeNti, break_loop: bool) -> f64 {
+    if (nti.loop_mode != 0i64 && !break_loop) || nti.is_infinity {
+        return 1.0e15
+    }
+    if nti.loop_mode != 0i64 && break_loop && nti.will_end {
+        return 0.0
+    }
+    let remain: f64 = nti.length - nti.position
+    if std.f64.abs(remain) <= TREE_EPS {
+        return 0.0
+    }
+    remain
+}
+
+fn tree_pget_float(store: view bloodot.core.ValueStore, handle: u64, key: str) -> f64 {
+    match store.object_get_property(handle, key) {
+        .Some(.Float { value }) => value,
+        .Some(.Int { value }) => value.to_f64(),
+        _ => 0.0,
+    }
+}
+
+fn tree_pget_int(store: view bloodot.core.ValueStore, handle: u64, key: str) -> i64 {
+    match store.object_get_property(handle, key) {
+        .Some(.Int { value }) => value,
+        _ => 0,
+    }
+}
+
+fn tree_pget_bool(store: view bloodot.core.ValueStore, handle: u64, key: str, fallback: bool) -> bool {
+    match store.object_get_property(handle, key) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+fn tree_pget_string(store: view bloodot.core.ValueStore, handle: u64, key: str, fallback: str) -> str {
+    match store.object_get_property(handle, key) {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        _ => fallback,
+    }
+}
+
+fn tree_pset(mut state: NativeState, handle: u64, key: str, value: bloodot.core.Variant) {
+    let _ = state.store.object_set_property(handle, key, value)
+}
+
+fn tree_pset_float(mut state: NativeState, handle: u64, key: str, value: f64) {
+    tree_pset(mut state, handle, key, bloodot.core.Variant.from_float(value))
+}
+
+fn tree_pset_int(mut state: NativeState, handle: u64, key: str, value: i64) {
+    tree_pset(mut state, handle, key, bloodot.core.Variant.from_int(value))
+}
+
+fn tree_pset_bool(mut state: NativeState, handle: u64, key: str, value: bool) {
+    tree_pset(mut state, handle, key, bloodot.core.Variant.from_bool(value))
+}
+
+fn tree_pset_string(mut state: NativeState, handle: u64, key: str, value: str) {
+    tree_pset(
+        mut state,
+        handle,
+        key,
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(value)),
+    )
+}
+
+fn tree_pnode_float(state: view NativeState, handle: u64, key: str) -> f64 {
+    tree_pget_float(state.store, handle, key)
+}
+
+fn tree_pnode_int(state: view NativeState, handle: u64, key: str) -> i64 {
+    tree_pget_int(state.store, handle, key)
+}
+
+fn tree_pnode_bool(state: view NativeState, handle: u64, key: str) -> bool {
+    tree_pget_bool(state.store, handle, key, false)
+}
+
+fn tree_cmp_weight(value: f64) -> bool {
+    std.f64.abs(value) > TREE_EPS
+}
+
+fn tree_blend_input(
+    mut state: NativeState,
+    mut ctx: TreeEvalCtx,
+    tree_node: view bloodot.scene.Node,
+    parent: Option<TreeBlendParent>,
+    input_index: u64,
+    edge_weight: f64,
+    sync: bool,
+    pi: TreePlayback,
+    depth: u64,
+    cumulative: f64,
+    test_only: bool,
+) -> TreeNti fails { bloodot.core.Fault } {
+    let .Some(blend_parent) = parent else {
+        fail bloodot.core.Fault.new(
+            "animation.tree_graph_invalid",
+            "AnimationTree node requires a parent blend tree connection",
+            .Project,
+        )
+    }
+    let .Some(target_name) = bloodot.scene.animation_tree_blendtree_connection_at(
+        state.store,
+        blend_parent.tree_id,
+        blend_parent.child_name.clone(),
+        input_index,
+    ) else {
+        fail bloodot.core.Fault.new(
+            "animation.tree_graph_invalid",
+            "AnimationTree input ${input_index} is not connected",
+            .Project,
+        )
+    }
+    let .Some(child_handle) = bloodot.scene.animation_tree_blendtree_node_handle(
+        state.store,
+        blend_parent.tree_id,
+        target_name.clone(),
+    ) else {
+        fail bloodot.core.Fault.new(
+            "animation.tree_graph_invalid",
+            "AnimationTree input ${input_index} references a missing node",
+            .Project,
+        )
+    }
+    let child_cumulative: f64 = cumulative * edge_weight
+    let child_pi: TreePlayback = pi.clone()
+    if !tree_cmp_weight(child_cumulative) && !sync && !pi.seeked {
+        child_pi.delta = 0.0
+    }
+    tree_eval_node(
+        mut state,
+        mut ctx,
+        tree_node,
+        child_handle,
+        "${blend_parent.tree_base}${target_name}/",
+        .Some(TreeBlendParent {
+            tree_id: blend_parent.tree_id,
+            tree_base: blend_parent.tree_base,
+            child_name: target_name,
+        }),
+        depth + 1u64,
+        child_cumulative,
+        child_pi,
+        test_only,
+    )?
+}
+
+fn tree_quat_identity() -> bloodot.core.Quaternion {
+    bloodot.core.Quaternion.new(0.0, 0.0, 0.0, 1.0)
+}
+
+fn tree_quat_slerp(
+    from: bloodot.core.Quaternion,
+    to: bloodot.core.Quaternion,
+    weight: f64,
+) -> bloodot.core.Quaternion {
+    let dot: f64 = from.x * to.x + from.y * to.y + from.z * to.z + from.w * to.w
+    if dot > 0.9995 {
+        let x: f64 = from.x + weight * (to.x - from.x)
+        let y: f64 = from.y + weight * (to.y - from.y)
+        let z: f64 = from.z + weight * (to.z - from.z)
+        let w: f64 = from.w + weight * (to.w - from.w)
+        let len: f64 = std.f64.sqrt(x * x + y * y + z * z + w * w)
+        if len <= 0.0 {
+            return from
+        }
+        return bloodot.core.Quaternion.new(x / len, y / len, z / len, w / len)
+    }
+    let clamped: f64 = std.f64.min(1.0, std.f64.max(-1.0, dot))
+    let theta: f64 = std.f64.acos(clamped)
+    let sin_theta: f64 = std.f64.sin(theta)
+    if sin_theta <= 0.0 {
+        return from
+    }
+    let wa: f64 = std.f64.sin((1.0 - weight) * theta) / sin_theta
+    let wb: f64 = std.f64.sin(weight * theta) / sin_theta
+    bloodot.core.Quaternion.new(
+        from.x * wa + to.x * wb,
+        from.y * wa + to.y * wb,
+        from.z * wa + to.z * wb,
+        from.w * wa + to.w * wb,
+    )
+}
+
+fn tree_quat_mul(
+    a: bloodot.core.Quaternion,
+    b: bloodot.core.Quaternion,
+) -> bloodot.core.Quaternion {
+    bloodot.core.Quaternion.new(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    )
+}
+
+fn tree_blend_value(
+    existing: bloodot.core.Variant,
+    sample: bloodot.core.Variant,
+    weight: f64,
+    property: str,
+) -> Option<bloodot.core.Variant> {
+    match existing {
+        .Float { value: base } => match sample {
+            .Float { value: number } => .Some(bloodot.core.Variant.from_float(base + number * weight)),
+            .Int { value: number } => .Some(bloodot.core.Variant.from_float(base + number.to_f64() * weight)),
+            _ => .None,
+        },
+        .Int { value: base } => match sample {
+            .Int { value: number } => .Some(bloodot.core.Variant.from_int((base.to_f64() + number.to_f64() * weight).round().to_i64())),
+            .Float { value: number } => .Some(bloodot.core.Variant.from_int((base.to_f64() + number * weight).round().to_i64())),
+            _ => .None,
+        },
+        .Vector2 { value: base } => match sample {
+            .Vector2 { value: number } => .Some(bloodot.core.Variant.Vector2 {
+                value: bloodot.core.Vector2.new(
+                    base.x + number.x * weight,
+                    base.y + number.y * weight,
+                ),
+            }),
+            _ => .None,
+        },
+        .Vector3 { value: base } => match sample {
+            .Vector3 { value: number } => .Some(bloodot.core.Variant.Vector3 {
+                value: bloodot.core.Vector3.new(
+                    base.x + number.x * weight,
+                    base.y + number.y * weight,
+                    base.z + number.z * weight,
+                ),
+            }),
+            _ => .None,
+        },
+        .Color { value: base } => match sample {
+            .Color { value: number } => .Some(bloodot.core.Variant.Color {
+                value: bloodot.core.Color.new(
+                    base.r + number.r * weight,
+                    base.g + number.g * weight,
+                    base.b + number.b * weight,
+                    base.a + number.a * weight,
+                ),
+            }),
+            _ => .None,
+        },
+        .Quaternion { value: base } => match sample {
+            .Quaternion { value: number } => .Some(bloodot.core.Variant.Quaternion {
+                value: tree_quat_slerp(base, number, weight),
+            }),
+            _ => .None,
+        },
+        _ => {
+            let _ = property
+            .None
+        },
+    }
+}
+
+fn tree_zero_for_sample(sample: view bloodot.core.Variant, property: str) -> Option<bloodot.core.Variant> {
+    if property == "scale" {
+        return .Some(bloodot.core.Variant.Vector3 {
+            value: bloodot.core.Vector3.new(1.0, 1.0, 1.0),
+        })
+    }
+    match sample {
+        .Float { .. } => .Some(bloodot.core.Variant.from_float(0.0)),
+        .Int { .. } => .Some(bloodot.core.Variant.from_int(0i64)),
+        .Bool { .. } => .Some(bloodot.core.Variant.from_bool(false)),
+        .Vector2 { .. } => .Some(bloodot.core.Variant.Vector2 {
+            value: bloodot.core.Vector2.new(0.0, 0.0),
+        }),
+        .Vector3 { .. } => .Some(bloodot.core.Variant.Vector3 {
+            value: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        }),
+        .Color { .. } => .Some(bloodot.core.Variant.Color {
+            value: bloodot.core.Color.new(0.0, 0.0, 0.0, 0.0),
+        }),
+        .Quaternion { .. } => .Some(bloodot.core.Variant.Quaternion {
+            value: tree_quat_identity(),
+        }),
+        .Null | .String { .. } | .StringName { .. } | .NodePath { .. } | .Rid { .. }
+            | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3i { .. }
+            | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Aabb { .. }
+            | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Object { .. }
+            | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => .None,
+    }
+}
+
+fn tree_accum_apply(
+    mut state: NativeState,
+    mut accum: Vec<TreeBlendAccum>,
+    target_path: str,
+    target_node: u64,
+    property: str,
+    sample: bloodot.core.Variant,
+    weight: f64,
+    is_scale: bool,
+) fails { bloodot.core.Fault } {
+    let mut_found: bool = false
+    let i: u64 = 0u64
+    while i < accum.len() {
+        if accum[i].target_path == target_path && accum[i].property == property {
+            mut_found = true
+            let current: bloodot.core.Variant = accum[i].value.clone()
+            let adjusted_sample: bloodot.core.Variant = if is_scale {
+                match sample.clone() {
+                    .Vector3 { value: v } => bloodot.core.Variant.Vector3 {
+                        value: bloodot.core.Vector3.new(v.x - 1.0, v.y - 1.0, v.z - 1.0),
+                    },
+                    _ => bloodot.core.Variant.Vector3 {
+                        value: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+                    },
+                }
+            } else {
+                sample.clone()
+            }
+            let .Some(next) = tree_blend_value(current, adjusted_sample.clone(), weight, property.clone()) else {
+                fail bloodot.core.Fault.new(
+                    "animation.tree_unsupported",
+                    "track value type for '${property}' is not supported in AnimationTree blending",
+                    .Unsupported,
+                )
+            }
+            accum[i].value = next
+        }
+        i += 1u64
+    }
+    if !mut_found {
+        let .Some(zero) = tree_zero_for_sample(sample.clone(), property.clone()) else {
+            fail bloodot.core.Fault.new(
+                "animation.tree_unsupported",
+                "track value type for '${property}' is not supported in AnimationTree blending",
+                .Unsupported,
+            )
+        }
+        let adjusted_sample: bloodot.core.Variant = if is_scale {
+            match sample.clone() {
+                .Vector3 { value: v } => bloodot.core.Variant.Vector3 {
+                    value: bloodot.core.Vector3.new(v.x - 1.0, v.y - 1.0, v.z - 1.0),
+                },
+                _ => bloodot.core.Variant.Vector3 {
+                    value: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+                },
+            }
+        } else {
+            sample.clone()
+        }
+        let .Some(first) = tree_blend_value(zero, adjusted_sample, weight, property.clone()) else {
+            fail bloodot.core.Fault.new(
+                "animation.tree_unsupported",
+                "track value type for '${property}' is not supported in AnimationTree blending",
+                .Unsupported,
+            )
+        }
+        accum.push(TreeBlendAccum {
+            target_path: target_path.clone(),
+            target_node: target_node,
+            property: property.clone(),
+            value: first,
+            initialized: true,
+        })
+        let _ = state
+    }
+}
+
+fn tree_apply_instances(
+    mut state: NativeState,
+    mut ctx: TreeEvalCtx,
+    tree_node: view bloodot.scene.Node,
+) fails { bloodot.core.Fault } {
+    let accum: Vec<TreeBlendAccum> = Vec.new()
+    let deferred_methods: bool = tree_node.anim_callback_method == bloodot.scene.ANIMATION_METHOD_DEFERRED
+    let eps: f64 = 0.00001
+    for inst in ctx.instances {
+        if !tree_cmp_weight(inst.weight) {
+            continue
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, inst.anim_id)
+        let backward_sample: bool = inst.delta < 0.0
+        for track in tracks {
+            if !track.enabled {
+                continue
+            }
+            if track.kind == bloodot.scene.ANIMATION_TRACK_VALUE {
+                let .Some(sample) = bloodot.scene.animation_sample_track(
+                    state.store,
+                    track.clone(),
+                    inst.time,
+                    backward_sample,
+                ) else {
+                    continue
+                }
+                let .Some(target) = animation_resolve_track_target(
+                    state,
+                    tree_node,
+                    track.path.clone(),
+                ) else {
+                    continue
+                }
+                tree_accum_apply(
+                    mut state,
+                    mut accum,
+                    target.0.clone(),
+                    target.1,
+                    target.2.clone(),
+                    sample,
+                    inst.weight,
+                    false,
+                )?
+            } else if track.kind == bloodot.scene.ANIMATION_TRACK_POSITION_3D
+                || track.kind == bloodot.scene.ANIMATION_TRACK_ROTATION_3D
+                || track.kind == bloodot.scene.ANIMATION_TRACK_SCALE_3D
+            {
+                let .Some(sample) = bloodot.scene.animation_sample_3d(
+                    state.store,
+                    track.clone(),
+                    inst.time,
+                    backward_sample,
+                ) else {
+                    continue
+                }
+                let .Some(target) = animation_resolve_track_target(
+                    state,
+                    tree_node,
+                    track.path.clone(),
+                ) else {
+                    continue
+                }
+                let property: str = if track.kind == bloodot.scene.ANIMATION_TRACK_POSITION_3D {
+                    "position"
+                } else if track.kind == bloodot.scene.ANIMATION_TRACK_ROTATION_3D {
+                    "quaternion"
+                } else {
+                    "scale"
+                }
+                tree_accum_apply(
+                    mut state,
+                    mut accum,
+                    target.0.clone(),
+                    target.1,
+                    property.clone(),
+                    sample,
+                    inst.weight,
+                    property == "scale",
+                )?
+            } else if track.kind == bloodot.scene.ANIMATION_TRACK_METHOD {
+                if track.keys.len() == 0u64 {
+                    continue
+                }
+                let .Some(target) = animation_resolve_track_target(
+                    state,
+                    tree_node,
+                    track.path.clone(),
+                ) else {
+                    continue
+                }
+                for key in track.keys {
+                    let key_time: f64 = key.time
+                    let fire: bool = if inst.seeked {
+                        if inst.external {
+                            key_time >= inst.time - eps && key_time <= inst.time + eps
+                        } else {
+                            std.f64.abs(key_time - inst.time) <= eps
+                        }
+                    } else if inst.delta > 0.0 {
+                        key_time > inst.time - inst.delta - eps && key_time <= inst.time + eps
+                    } else if inst.delta < 0.0 {
+                        key_time < inst.time - inst.delta + eps && key_time >= inst.time - eps
+                    } else {
+                        false
+                    }
+                    if !fire {
+                        continue
+                    }
+                    let .Some(method) = animation_method_name(state.store, key.value) else {
+                        continue
+                    }
+                    if method.len() == 0u64 {
+                        continue
+                    }
+                    ctx.method_calls.push(AnimationMethodCall {
+                        node_id: target.1,
+                        method,
+                        args: animation_method_args(state.store, key.value),
+                        deferred: deferred_methods,
+                    })
+                }
+            }
+        }
+    }
+    for entry in accum {
+        let .Some(target_node) = find_node_anywhere(state, entry.target_node) else {
+            continue
+        }
+        let _ = animation_apply_property_value(
+            mut state,
+            entry.target_path,
+            target_node,
+            entry.property,
+            entry.value,
+        )
+    }
+}
+
+fn tree_state_machine_load(
+    state: view NativeState,
+    playback: u64,
+) -> TreeSmState {
+    let path: Vec<str> = Vec.new()
+    match state.store.object_get_property(playback, "_path") {
+        .Some(.Array { id: arr_id }) => {
+            for item in state.store.array_items(arr_id) {
+                match bloodot.scene.animation_variant_text(state.store, item) {
+                    .Some(text) => path.push(text),
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    let curve: Option<u64> = match state.store.object_get_property(playback, "_curve") {
+        .Some(.Object { id }) => if state.store.object_is_valid(id) {
+            .Some(id)
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+    TreeSmState {
+        current: tree_pget_string(state.store, playback, "_current", "Start"),
+        playing: tree_pget_bool(state.store, playback, "_playing", false),
+        fading_from: tree_pget_string(state.store, playback, "_fading_from", ""),
+        fading_pos: tree_pget_float(state.store, playback, "_fading_pos"),
+        fading_time: tree_pget_float(state.store, playback, "_fading_time"),
+        current_pos: tree_pget_float(state.store, playback, "_current_pos"),
+        current_len: tree_pget_float(state.store, playback, "_current_len"),
+        fading_from_pos: tree_pget_float(state.store, playback, "_fading_from_pos"),
+        fading_from_len: tree_pget_float(state.store, playback, "_fading_from_len"),
+        path: path,
+        travel_request: tree_pget_string(state.store, playback, "_travel_request", ""),
+        start_request: tree_pget_string(state.store, playback, "_start_request", ""),
+        next_request: tree_pget_bool(state.store, playback, "_next_request", false),
+        stop_request: tree_pget_bool(state.store, playback, "_stop_request", false),
+        reset_request: tree_pget_bool(state.store, playback, "_reset_request", false),
+        reset_on_teleport: tree_pget_bool(state.store, playback, "_reset_on_teleport", true),
+        teleport_request: tree_pget_bool(state.store, playback, "_teleport_request", false),
+        reset_fading: tree_pget_bool(state.store, playback, "_reset_fading", false),
+        curve: curve,
+    }
+}
+
+fn tree_state_machine_store(
+    mut state: NativeState,
+    playback: u64,
+    sm: view TreeSmState,
+) {
+    tree_pset_string(mut state, playback, "_current", sm.current.clone())
+    tree_pset_bool(mut state, playback, "_playing", sm.playing)
+    tree_pset_string(mut state, playback, "_fading_from", sm.fading_from.clone())
+    tree_pset_float(mut state, playback, "_fading_pos", sm.fading_pos)
+    tree_pset_float(mut state, playback, "_fading_time", sm.fading_time)
+    tree_pset_float(mut state, playback, "_current_pos", sm.current_pos)
+    tree_pset_float(mut state, playback, "_current_len", sm.current_len)
+    tree_pset_float(mut state, playback, "_fading_from_pos", sm.fading_from_pos)
+    tree_pset_float(mut state, playback, "_fading_from_len", sm.fading_from_len)
+    let path_items: Vec<bloodot.core.Variant> = Vec.new()
+    for item in sm.path {
+        path_items.push(bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(item),
+        ))
+    }
+    let path_value: bloodot.core.Variant = state.store.array_new(move path_items)
+    tree_pset(mut state, playback, "_path", path_value)
+    tree_pset_string(mut state, playback, "_travel_request", sm.travel_request.clone())
+    tree_pset_string(mut state, playback, "_start_request", sm.start_request.clone())
+    tree_pset_bool(mut state, playback, "_next_request", sm.next_request)
+    tree_pset_bool(mut state, playback, "_stop_request", sm.stop_request)
+    tree_pset_bool(mut state, playback, "_reset_request", sm.reset_request)
+    tree_pset_bool(mut state, playback, "_reset_on_teleport", sm.reset_on_teleport)
+    tree_pset_bool(mut state, playback, "_teleport_request", sm.teleport_request)
+    tree_pset_bool(mut state, playback, "_reset_fading", sm.reset_fading)
+    match sm.curve {
+        .Some(curve_id) => tree_pset(mut state, playback, "_curve", bloodot.core.Variant.from_object(curve_id)),
+        .None => tree_pset(mut state, playback, "_curve", bloodot.core.Variant.nil()),
+    }
+}
+
+fn tree_sm_emit(
+    mut ctx: TreeEvalCtx,
+    playback: u64,
+    signal: str,
+    state_name: str,
+) {
+    let args: Vec<bloodot.core.Variant> = Vec.new()
+    args.push(anim_string_name_variant_placeholder(state_name))
+    ctx.object_signals.push(AnimationObjectSignal {
+        handle: playback,
+        signal: signal.clone(),
+        args: args,
+    })
+}
+
+fn anim_string_name_variant_placeholder(_text: str) -> bloodot.core.Variant {
+    // StringName arguments are normalized to their text in scenarios; use String for determinism.
+    bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(_text))
+}
+
+fn tree_sm_state_position(
+    state: view NativeState,
+    machine_id: u64,
+    name: str,
+) -> (f64, f64) {
+    let pos: bloodot.core.Vector2 = bloodot.scene.animation_tree_state_machine_position(
+        state.store,
+        machine_id,
+        name,
+    )
+    (pos.x, pos.y)
+}
+
+fn tree_sm_can_auto_advance(
+    state: view NativeState,
+    ctx: view TreeEvalCtx,
+    base: str,
+    transition_id: u64,
+) -> bool {
+    let advance_mode: i64 = tree_props_int(state.store, transition_id, "advance_mode", 1i64)
+    if advance_mode != 2i64 {
+        return false
+    }
+    let condition: str = tree_props_string(state.store, transition_id, "advance_condition", "")
+    if condition.len() == 0u64 {
+        return true
+    }
+    tree_pget_bool(state.store, ctx.state_handle, "${base}conditions/${condition}", false)
+}
+
+fn tree_sm_find_next(
+    state: view NativeState,
+    ctx: view TreeEvalCtx,
+    machine_id: u64,
+    base: str,
+    sm: view TreeSmState,
+) -> TreeSmNext {
+    let transitions: Vec<bloodot.scene.AnimationTreeTransition> =
+        bloodot.scene.animation_tree_state_machine_transitions(state.store, machine_id)
+    if sm.path.len() > 0u64 {
+        let target: str = sm.path[0u64].clone()
+        for tr in transitions {
+            if tr.from != sm.current || tr.to != target {
+                continue
+            }
+            let advance_mode: i64 = tree_props_int(state.store, tr.transition, "advance_mode", 1i64)
+            if advance_mode == 0i64 {
+                continue
+            }
+            return tree_sm_next_from(state, tr.transition, target)
+        }
+        return TreeSmNext {
+            node: "",
+            xfade: 0.0,
+            switch_mode: 0i64,
+            is_reset: true,
+            break_loop: false,
+            curve: .None,
+        }
+    }
+    let best_priority: i64 = -1i64
+    let next: TreeSmNext = TreeSmNext {
+        node: "",
+        xfade: 0.0,
+        switch_mode: 0i64,
+        is_reset: true,
+        break_loop: false,
+        curve: .None,
+    }
+    let mut_best: TreeSmNext = next
+    let mut_best_priority: i64 = best_priority
+    for tr in transitions {
+        if tr.from != sm.current {
+            continue
+        }
+        let advance_mode: i64 = tree_props_int(state.store, tr.transition, "advance_mode", 1i64)
+        if advance_mode == 0i64 {
+            continue
+        }
+        if !tree_sm_can_auto_advance(state, ctx, base.clone(), tr.transition) {
+            continue
+        }
+        let priority: i64 = tree_props_int(state.store, tr.transition, "priority", 1i64)
+        if priority <= mut_best_priority {
+            continue
+        }
+        mut_best_priority = priority
+        mut_best = tree_sm_next_from(state, tr.transition, tr.to)
+    }
+    mut_best
+}
+
+fn tree_sm_next_from(
+    state: view NativeState,
+    transition_id: u64,
+    target: str,
+) -> TreeSmNext {
+    let curve: Option<u64> = match state.store.object_get_property(transition_id, "xfade_curve") {
+        .Some(.Object { id }) => if state.store.object_is_valid(id) {
+            .Some(id)
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+    TreeSmNext {
+        node: target.clone(),
+        xfade: tree_props_float(state.store, transition_id, "xfade_time", 0.0),
+        switch_mode: tree_props_int(state.store, transition_id, "switch_mode", 0i64),
+        is_reset: tree_props_bool(state.store, transition_id, "reset", true),
+        break_loop: tree_props_bool(state.store, transition_id, "break_loop_at_end", false),
+        curve: curve,
+    }
+}
+
+fn tree_sm_make_path(
+    state: view NativeState,
+    machine_id: u64,
+    from: str,
+    to: str,
+) -> Option<Vec<str>> {
+    if from == to {
+        let empty: Vec<str> = Vec.new()
+        return .Some(empty)
+    }
+    let transitions: Vec<bloodot.scene.AnimationTreeTransition> =
+        bloodot.scene.animation_tree_state_machine_transitions(state.store, machine_id)
+    let open: Vec<str> = Vec.new()
+    let gscore: Vec<(str, f64)> = Vec.new()
+    let came: Vec<(str, str)> = Vec.new()
+    open.push(from.clone())
+    gscore.push((from.clone(), 0.0))
+    let mut_found: bool = false
+    let max_steps: u64 = 256u64
+    let step: u64 = 0u64
+    while open.len() > 0u64 && step < max_steps {
+        let current: str = open[0u64].clone()
+        let mut_cur: str = current
+        let mut_best: f64 = 1.0e30
+        let mut_best_idx: u64 = 0u64
+        let oi: u64 = 0u64
+        while oi < open.len() {
+            let g: f64 = tree_sm_gscore(gscore, open[oi].clone())
+            if g < mut_best {
+                mut_best = g
+                mut_best_idx = oi
+                mut_cur = open[oi].clone()
+            }
+            oi += 1u64
+        }
+        let mut_open: Vec<str> = Vec.new()
+        let oi2: u64 = 0u64
+        while oi2 < open.len() {
+            if oi2 != mut_best_idx {
+                mut_open.push(open[oi2].clone())
+            }
+            oi2 += 1u64
+        }
+        open = mut_open
+        if mut_cur == to {
+            mut_found = true
+            let path: Vec<str> = Vec.new()
+            let mut_node: str = to.clone()
+            let guard: u64 = 0u64
+            while guard < max_steps {
+                if mut_node == from {
+                    break
+                }
+                let prev: Option<str> = tree_sm_lookup(came, mut_node.clone())
+                let .Some(parent) = prev else {
+                    break
+                }
+                let prefix: Vec<str> = Vec.new()
+                prefix.push(mut_node.clone())
+                for item in path {
+                    prefix.push(item.clone())
+                }
+                path = prefix
+                mut_node = parent
+            }
+            return .Some(path)
+        }
+        let (cx, cy) = tree_sm_state_position(state, machine_id, mut_cur.clone())
+        for tr in transitions {
+            if tr.from != mut_cur {
+                continue
+            }
+            let advance_mode: i64 = tree_props_int(state.store, tr.transition, "advance_mode", 1i64)
+            if advance_mode == 0i64 {
+                continue
+            }
+            let (nx, ny) = tree_sm_state_position(state, machine_id, tr.to.clone())
+            let dx: f64 = nx - cx
+            let dy: f64 = ny - cy
+            let dist: f64 = std.f64.sqrt(dx * dx + dy * dy)
+            let priority: f64 = tree_props_int(state.store, tr.transition, "priority", 1i64).to_f64()
+            let cost: f64 = dist * priority
+            let cur_g: f64 = tree_sm_gscore(gscore, mut_cur.clone())
+            let tentative: f64 = cur_g + cost
+            let known: Option<f64> = tree_sm_gscore_opt(gscore, tr.to.clone())
+            let known_value: f64 = known ?? 1.0e30
+            if known is .None || tentative < known_value {
+                tree_sm_set_score(mut gscore, tr.to.clone(), tentative)
+                tree_sm_set_parent(mut came, mut_cur.clone(), tr.to.clone())
+                let mut_present: bool = false
+                for item in open {
+                    if item == tr.to {
+                        mut_present = true
+                    }
+                }
+                if !mut_present {
+                    open.push(tr.to.clone())
+                }
+            }
+        }
+        let _ = step
+        let _ = mut_found
+        return tree_sm_astar_continue(state, machine_id, transitions, open, gscore, came, to, from, 1u64)
+    }
+    .None
+}
+
+fn tree_sm_astar_continue(
+    state: view NativeState,
+    machine_id: u64,
+    transitions: Vec<bloodot.scene.AnimationTreeTransition>,
+    open: Vec<str>,
+    gscore: Vec<(str, f64)>,
+    came: Vec<(str, str)>,
+    to: str,
+    from: str,
+    step: u64,
+) -> Option<Vec<str>> {
+    let mut_open: Vec<str> = open.clone()
+    let mut_g: Vec<(str, f64)> = gscore.clone()
+    let mut_came: Vec<(str, str)> = came.clone()
+    let mut_steps: u64 = step
+    let max_steps: u64 = 512u64
+    while mut_open.len() > 0u64 && mut_steps < max_steps {
+        let mut_cur: str = mut_open[0u64].clone()
+        let mut_best: f64 = 1.0e30
+        let mut_best_idx: u64 = 0u64
+        let oi: u64 = 0u64
+        while oi < mut_open.len() {
+            let g: f64 = tree_sm_gscore(mut_g.clone(), mut_open[oi].clone())
+            if g < mut_best {
+                mut_best = g
+                mut_best_idx = oi
+                mut_cur = mut_open[oi].clone()
+            }
+            oi += 1u64
+        }
+        let next_open: Vec<str> = Vec.new()
+        let oi2: u64 = 0u64
+        while oi2 < mut_open.len() {
+            if oi2 != mut_best_idx {
+                next_open.push(mut_open[oi2].clone())
+            }
+            oi2 += 1u64
+        }
+        mut_open = next_open
+        if mut_cur == to {
+            let path: Vec<str> = Vec.new()
+            let mut_node: str = to.clone()
+            let guard: u64 = 0u64
+            while guard < max_steps {
+                if mut_node == from {
+                    break
+                }
+                let prev: Option<str> = tree_sm_lookup(mut_came.clone(), mut_node.clone())
+                let .Some(parent) = prev else {
+                    break
+                }
+                let prefix: Vec<str> = Vec.new()
+                prefix.push(mut_node.clone())
+                for item in path {
+                    prefix.push(item.clone())
+                }
+                path = prefix
+                mut_node = parent
+            }
+            return .Some(path)
+        }
+        let (cx, cy) = tree_sm_state_position(state, machine_id, mut_cur.clone())
+        for tr in transitions {
+            if tr.from != mut_cur {
+                continue
+            }
+            let advance_mode: i64 = tree_props_int(state.store, tr.transition, "advance_mode", 1i64)
+            if advance_mode == 0i64 {
+                continue
+            }
+            let (nx, ny) = tree_sm_state_position(state, machine_id, tr.to.clone())
+            let dx: f64 = nx - cx
+            let dy: f64 = ny - cy
+            let dist: f64 = std.f64.sqrt(dx * dx + dy * dy)
+            let priority: f64 = tree_props_int(state.store, tr.transition, "priority", 1i64).to_f64()
+            let cur_g: f64 = tree_sm_gscore(mut_g.clone(), mut_cur.clone())
+            let tentative: f64 = cur_g + dist * priority
+            let known: Option<f64> = tree_sm_gscore_opt(mut_g.clone(), tr.to.clone())
+            let known_value: f64 = known ?? 1.0e30
+            if known is .None || tentative < known_value {
+                tree_sm_set_score(mut mut_g, tr.to.clone(), tentative)
+                tree_sm_set_parent(mut mut_came, mut_cur.clone(), tr.to.clone())
+                let mut_present: bool = false
+                for item in mut_open {
+                    if item == tr.to {
+                        mut_present = true
+                    }
+                }
+                if !mut_present {
+                    mut_open.push(tr.to.clone())
+                }
+            }
+        }
+        mut_steps += 1u64
+    }
+    .None
+}
+
+fn tree_sm_gscore(scores: Vec<(str, f64)>, name: str) -> f64 {
+    for pair in scores {
+        if pair.0 == name {
+            return pair.1
+        }
+    }
+    1.0e30
+}
+
+fn tree_sm_gscore_opt(scores: Vec<(str, f64)>, name: str) -> Option<f64> {
+    for pair in scores {
+        if pair.0 == name {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+fn tree_sm_set_score(mut scores: Vec<(str, f64)>, name: str, value: f64) {
+    let i: u64 = 0u64
+    while i < scores.len() {
+        if scores[i].0 == name {
+            scores[i] = (name.clone(), value)
+            return
+        }
+        i += 1u64
+    }
+    scores.push((name.clone(), value))
+}
+
+fn tree_sm_set_parent(mut parents: Vec<(str, str)>, parent: str, child: str) {
+    let i: u64 = 0u64
+    while i < parents.len() {
+        if parents[i].1 == child {
+            parents[i] = (parent.clone(), child.clone())
+            return
+        }
+        i += 1u64
+    }
+    parents.push((parent.clone(), child.clone()))
+}
+
+fn tree_sm_lookup(parents: Vec<(str, str)>, child: str) -> Option<str> {
+    for pair in parents {
+        if pair.1 == child {
+            return .Some(pair.0)
+        }
+    }
+    .None
+}
+
+fn tree_state_eval_node(
+    mut state: NativeState,
+    mut ctx: TreeEvalCtx,
+    tree_node: view bloodot.scene.Node,
+    machine_id: u64,
+    machine_base: str,
+    state_name: str,
+    depth: u64,
+    cumulative: f64,
+    pi: TreePlayback,
+    test_only: bool,
+) -> TreeNti fails { bloodot.core.Fault } {
+    if state_name == "Start" || state_name == "End" || state_name.len() == 0u64 {
+        return tree_nti_empty()
+    }
+    let .Some(state_handle) = bloodot.scene.animation_tree_state_machine_node_handle(
+        state.store,
+        machine_id,
+        state_name.clone(),
+    ) else {
+        fail bloodot.core.Fault.new(
+            "animation.tree_graph_invalid",
+            "AnimationNodeStateMachine state '${state_name}' was not found",
+            .Project,
+        )
+    }
+    tree_eval_node(
+        mut state,
+        mut ctx,
+        tree_node,
+        state_handle,
+        "${machine_base}${state_name}/",
+        .None,
+        depth + 1u64,
+        cumulative,
+        pi,
+        test_only,
+    )?
+}
+
+fn tree_curve_blend(
+    state: view NativeState,
+    curve: Option<u64>,
+    value: f64,
+) -> f64 {
+    let clamped: f64 = std.f64.min(1.0, std.f64.max(0.0, value))
+    match curve {
+        .Some(curve_id) => bloodot.scene.curve_sample(state.store, curve_id, clamped),
+        .None => clamped,
+    }
+}
+
+fn tree_eval_state_machine(
+    mut state: NativeState,
+    mut ctx: TreeEvalCtx,
+    tree_node: view bloodot.scene.Node,
+    handle: u64,
+    base: str,
+    depth: u64,
+    cumulative: f64,
+    pi: TreePlayback,
+    test_only: bool,
+) -> TreeNti fails { bloodot.core.Fault } {
+    let .Some(.Object { id: playback }) = state.store.object_get_property(
+        ctx.state_handle,
+        "${base}playback",
+    ) else {
+        fail bloodot.core.Fault.new(
+            "animation.tree_graph_invalid",
+            "AnimationNodeStateMachine playback parameter is unavailable",
+            .Project,
+        )
+    }
+    if !state.store.object_is_valid(playback) {
+        fail bloodot.core.Fault.new(
+            "animation.tree_graph_invalid",
+            "AnimationNodeStateMachine playback object is invalid",
+            .Project,
+        )
+    }
+    let sm: TreeSmState = tree_state_machine_load(state, playback)
+    let base_time: f64 = pi.time
+    let delta: f64 = pi.delta
+    if pi.time == 0.0 && pi.seeked && !pi.external {
+        sm.path = Vec.new()
+        if !sm.playing {
+            sm.current = "Start"
+            sm.playing = true
+            sm.teleport_request = true
+            sm.reset_request = true
+        } else {
+            sm.reset_request = true
+            sm.teleport_request = true
+        }
+    }
+    if sm.stop_request {
+        sm.stop_request = false
+        sm.playing = false
+        sm.start_request = ""
+        sm.travel_request = ""
+        sm.path = Vec.new()
+        sm.fading_from = ""
+        sm.fading_pos = 0.0
+        sm.fading_time = 0.0
+        if !test_only {
+            tree_state_machine_store(mut state, playback, sm.clone())
+        }
+        return tree_nti_empty()
+    }
+    if sm.start_request.len() > 0u64 {
+        let target: str = sm.start_request.clone()
+        if !bloodot.scene.animation_tree_state_machine_has_state(
+            state.store,
+            handle,
+            target.clone(),
+        ) {
+            fail bloodot.core.Fault.new(
+                "animation.tree_graph_invalid",
+                "AnimationNodeStateMachine state '${target}' was not found",
+                .Project,
+            )
+        }
+        sm.start_request = ""
+        sm.path = Vec.new()
+        sm.current = target
+        sm.playing = true
+        sm.teleport_request = true
+        sm.fading_from = ""
+        sm.fading_pos = 0.0
+        sm.fading_time = 0.0
+        if !test_only {
+            tree_sm_emit(mut ctx, playback, "state_started", sm.current.clone())
+        }
+    }
+    if sm.travel_request.len() > 0u64 {
+        let target: str = sm.travel_request.clone()
+        if !bloodot.scene.animation_tree_state_machine_has_state(
+            state.store,
+            handle,
+            target.clone(),
+        ) {
+            fail bloodot.core.Fault.new(
+                "animation.tree_graph_invalid",
+                "AnimationNodeStateMachine state '${target}' was not found",
+                .Project,
+            )
+        }
+        sm.travel_request = ""
+        if !sm.playing {
+            sm.current = "Start"
+            sm.playing = true
+        }
+        let path_opt: Option<Vec<str>> = tree_sm_make_path(
+            state,
+            handle,
+            sm.current.clone(),
+            target.clone(),
+        )
+        if path_opt is .Some(found_path) {
+            sm.path = found_path
+            if sm.path.len() == 0u64 && sm.current != target {
+                sm.path = Vec.new()
+                sm.path.push(target)
+            }
+        } else {
+            sm.current = target.clone()
+            sm.path = Vec.new()
+            sm.teleport_request = true
+            sm.reset_request = sm.reset_on_teleport
+            if !test_only {
+                tree_sm_emit(mut ctx, playback, "state_started", target)
+            }
+        }
+    }
+    if !sm.playing && sm.start_request.len() == 0u64 && sm.travel_request.len() == 0u64 {
+        if !test_only {
+            tree_state_machine_store(mut state, playback, sm.clone())
+        }
+        return tree_nti_empty()
+    }
+    let current_nti: TreeNti = TreeNti {
+        length: sm.current_len,
+        position: sm.current_pos,
+        delta: 0.0,
+        loop_mode: 0i64,
+        will_end: false,
+        is_infinity: false,
+    }
+    let fading_nti: TreeNti = TreeNti {
+        length: sm.fading_from_len,
+        position: sm.fading_from_pos,
+        delta: 0.0,
+        loop_mode: 0i64,
+        will_end: false,
+        is_infinity: false,
+    }
+    if sm.teleport_request {
+        sm.teleport_request = false
+        sm.fading_from = ""
+        sm.fading_pos = 0.0
+        sm.fading_time = 0.0
+        sm.path = Vec.new()
+        let reset_pi: TreePlayback = TreePlayback {
+            time: 0.0,
+            delta: 0.0,
+            seeked: true,
+            external: false,
+        }
+        current_nti = tree_state_eval_node(
+            mut state,
+            mut ctx,
+            tree_node,
+            handle,
+            base.clone(),
+            sm.current.clone(),
+            depth,
+            cumulative * 0.0,
+            reset_pi,
+            test_only,
+        )?
+        // Immediately resolve start transitions.
+        let mut_guard: u64 = 0u64
+        while mut_guard < bloodot.scene.ANIMATION_TREE_MAX_EVALUATION_STEPS {
+            let next: TreeSmNext = tree_sm_find_next(
+                state,
+                ctx,
+                handle,
+                base.clone(),
+                sm.clone(),
+            )
+            if next.node.len() == 0u64 {
+                break
+            }
+            let can: bool = if sm.next_request {
+                sm.next_request = false
+                true
+            } else if sm.fading_from.len() > 0u64 {
+                false
+            } else if sm.current != "Start" && next.switch_mode == 2i64 {
+                tree_nti_remain(current_nti.clone(), next.break_loop) <= next.xfade
+            } else {
+                true
+            }
+            if !can {
+                break
+            }
+            let previous: str = sm.current.clone()
+            if next.xfade > 0.0 && sm.current != "Start" && sm.current != "End" {
+                sm.fading_from = previous.clone()
+                sm.fading_pos = 0.0
+                sm.fading_time = next.xfade
+                sm.curve = next.curve
+            } else {
+                sm.fading_from = ""
+                sm.fading_pos = 0.0
+                sm.fading_time = 0.0
+                sm.curve = next.curve
+                if previous != "Start" && previous != "End" && !test_only {
+                    tree_sm_emit(mut ctx, playback, "state_finished", previous.clone())
+                }
+            }
+            if sm.path.len() > 0u64 {
+                let mut_path: Vec<str> = Vec.new()
+                let pi2: u64 = 1u64
+                while pi2 < sm.path.len() {
+                    mut_path.push(sm.path[pi2].clone())
+                    pi2 += 1u64
+                }
+                sm.path = mut_path
+            }
+            sm.current = next.node.clone()
+            if !test_only {
+                tree_sm_emit(mut ctx, playback, "state_started", sm.current.clone())
+            }
+            if sm.current == "End" {
+                sm.playing = false
+                break
+            }
+            sm.reset_fading = sm.reset_request
+            sm.reset_request = next.is_reset
+            if next.switch_mode == 1i64 {
+                let sync_pi: TreePlayback = TreePlayback {
+                    time: current_nti.position,
+                    delta: 0.0,
+                    seeked: true,
+                    external: false,
+                }
+                let _ = tree_state_eval_node(
+                    mut state,
+                    mut ctx,
+                    tree_node,
+                    handle,
+                    base.clone(),
+                    sm.current.clone(),
+                    depth,
+                    cumulative * 0.0,
+                    sync_pi,
+                    true,
+                )?
+            }
+            let probe_pi: TreePlayback = TreePlayback {
+                time: 0.0,
+                delta: 0.0,
+                seeked: next.is_reset,
+                external: false,
+            }
+            current_nti = tree_state_eval_node(
+                mut state,
+                mut ctx,
+                tree_node,
+                handle,
+                base.clone(),
+                sm.current.clone(),
+                depth,
+                cumulative * 0.0,
+                probe_pi,
+                true,
+            )?
+            mut_guard += 1u64
+        }
+    }
+    let fade_blend: f64 = 1.0
+    if sm.fading_time != 0.0 && sm.fading_from.len() > 0u64 {
+        if !pi.seeked {
+            sm.fading_pos += std.f64.abs(delta)
+        }
+        fade_blend = tree_curve_blend(state, sm.curve, sm.fading_pos / sm.fading_time)
+    }
+    if (sm.current == "Start" || sm.current == "End") && sm.fading_from.len() > 0u64 {
+        let reset_ends: bool = tree_props_bool(state.store, handle, "reset_ends", false)
+        if !reset_ends {
+            if sm.fading_from == "Start" {
+                fade_blend = 1.0
+            }
+            if sm.current == "End" {
+                fade_blend = 0.0
+            }
+        }
+    }
+    if !tree_cmp_weight(fade_blend) {
+        fade_blend = 0.00001
+    }
+    let current_pi: TreePlayback = if sm.reset_request {
+        sm.reset_request = false
+        TreePlayback {
+            time: 0.0,
+            delta: delta,
+            seeked: true,
+            external: false,
+        }
+    } else {
+        pi.clone()
+    }
+    current_nti = tree_state_eval_node(
+        mut state,
+        mut ctx,
+        tree_node,
+        handle,
+        base.clone(),
+        sm.current.clone(),
+        depth,
+        cumulative * fade_blend,
+        current_pi,
+        test_only,
+    )?
+    if sm.fading_from.len() > 0u64 {
+        let fade_inv: f64 = 1.0 - fade_blend
+        if !tree_cmp_weight(fade_inv) {
+            fade_inv = 0.00001
+        }
+        let fading_pi: TreePlayback = if sm.reset_fading {
+            sm.reset_fading = false
+            TreePlayback {
+                time: 0.0,
+                delta: delta,
+                seeked: true,
+                external: false,
+            }
+        } else {
+            pi.clone()
+        }
+        fading_nti = tree_state_eval_node(
+            mut state,
+            mut ctx,
+            tree_node,
+            handle,
+            base.clone(),
+            sm.fading_from.clone(),
+            depth,
+            cumulative * fade_inv,
+            fading_pi,
+            test_only,
+        )?
+    } else {
+        sm.fading_from_pos = 0.0
+        sm.fading_from_len = 0.0
+    }
+    sm.current_pos = current_nti.position
+    sm.current_len = current_nti.length
+    if sm.fading_from.len() > 0u64 {
+        sm.fading_from_pos = fading_nti.position
+        sm.fading_from_len = fading_nti.length
+        if sm.fading_time > 0.0 && sm.fading_pos >= sm.fading_time {
+            let finished: str = sm.fading_from.clone()
+            sm.fading_from = ""
+            sm.fading_pos = 0.0
+            sm.fading_time = 0.0
+            if finished != "Start" && finished != "End" && !test_only {
+                tree_sm_emit(mut ctx, playback, "state_finished", finished)
+            }
+        }
+    }
+    // advance to next transition after processing
+    let mut_guard2: u64 = 0u64
+    while mut_guard2 < bloodot.scene.ANIMATION_TREE_MAX_EVALUATION_STEPS {
+        let next: TreeSmNext = tree_sm_find_next(
+                state,
+                ctx,
+            handle,
+            base.clone(),
+            sm.clone(),
+        )
+        if next.node.len() == 0u64 {
+            break
+        }
+        let can: bool = if sm.next_request {
+            sm.next_request = false
+            true
+        } else if sm.fading_from.len() > 0u64 {
+            false
+        } else if sm.current != "Start" && next.switch_mode == 2i64 {
+            tree_nti_remain(current_nti.clone(), next.break_loop) <= next.xfade
+        } else {
+            true
+        }
+        if !can {
+            break
+        }
+        let previous: str = sm.current.clone()
+        if next.xfade > 0.0 && sm.current != "Start" && sm.current != "End" {
+            sm.fading_from = previous.clone()
+            sm.fading_pos = 0.0
+            sm.fading_time = next.xfade
+            sm.curve = next.curve
+        } else {
+            sm.fading_from = ""
+            sm.fading_pos = 0.0
+            sm.fading_time = 0.0
+            sm.curve = next.curve
+            if previous != "Start" && previous != "End" && !test_only {
+                tree_sm_emit(mut ctx, playback, "state_finished", previous.clone())
+            }
+        }
+        if sm.path.len() > 0u64 {
+            let mut_path: Vec<str> = Vec.new()
+            let pi2: u64 = 1u64
+            while pi2 < sm.path.len() {
+                mut_path.push(sm.path[pi2].clone())
+                pi2 += 1u64
+            }
+            sm.path = mut_path
+        }
+        sm.current = next.node.clone()
+        if !test_only {
+            tree_sm_emit(mut ctx, playback, "state_started", sm.current.clone())
+        }
+        if sm.current == "End" {
+            sm.playing = false
+            break
+        }
+        sm.reset_fading = sm.reset_request
+        sm.reset_request = next.is_reset
+        mut_guard2 += 1u64
+        break
+    }
+    if !test_only {
+        tree_state_machine_store(mut state, playback, sm.clone())
+    }
+    let _ = base_time
+    current_nti
+}
+
+fn tree_eval_node(
+    mut state: NativeState,
+    mut ctx: TreeEvalCtx,
+    tree_node: view bloodot.scene.Node,
+    handle: u64,
+    base: str,
+    parent: Option<TreeBlendParent>,
+    depth: u64,
+    cumulative: f64,
+    pi: TreePlayback,
+    test_only: bool,
+) -> TreeNti fails { bloodot.core.Fault } {
+    let steps: u64 = ctx.steps[0] + 1u64
+    ctx.steps[0] = steps
+    if steps > bloodot.scene.ANIMATION_TREE_MAX_EVALUATION_STEPS * 4u64 {
+        fail bloodot.core.Fault.new(
+            "animation.tree_limit_exceeded",
+            "AnimationTree evaluation steps exceeded the deterministic limit",
+            .Project,
+        )
+    }
+    if depth > bloodot.scene.ANIMATION_TREE_MAX_DEPTH {
+        fail bloodot.core.Fault.new(
+            "animation.tree_limit_exceeded",
+            "AnimationTree evaluation depth exceeded the deterministic limit",
+            .Project,
+        )
+    }
+    let class_name: str = tree_node_class(state.store, handle)?
+    tree_node_supported_class(class_name.clone(), handle)?
+    let stored_position: f64 = tree_pget_float(
+        state.store,
+        ctx.state_handle,
+        "${base}current_position",
+    )
+    let mut_pi: TreePlayback = pi.clone()
+    let process_delta: f64 = if class_name == "AnimationNodeAnimation" {
+        let backward: bool = tree_pget_bool(state.store, ctx.state_handle, "${base}backward", false)
+        if backward {
+            -mut_pi.delta
+        } else {
+            mut_pi.delta
+        }
+    } else {
+        mut_pi.delta
+    }
+    if mut_pi.seeked {
+        if mut_pi.external {
+            mut_pi.delta = stored_position - mut_pi.time
+        }
+    } else {
+        mut_pi.time = stored_position + process_delta
+    }
+    let nti: TreeNti = tree_nti_empty()
+    if class_name == "AnimationNodeAnimation" {
+        let anim_name: str = tree_props_string(state.store, handle, "animation", "")
+        let .Some(anim_id) = node_lookup_animation(state, tree_node, anim_name.clone()) else {
+            fail bloodot.core.Fault.new(
+                "animation.tree_graph_invalid",
+                "AnimationNodeAnimation animation '${anim_name}' was not found",
+                .Project,
+            )
+        }
+        let anim_length: f64 = animation_length(state, anim_id)
+        let custom: bool = tree_props_bool(state.store, handle, "use_custom_timeline", false)
+        let custom_length: f64 = tree_props_float(state.store, handle, "timeline_length", 1.0)
+        let stretch: bool = tree_props_bool(state.store, handle, "stretch_time_scale", true)
+        let start_offset: f64 = tree_props_float(state.store, handle, "start_offset", 0.0)
+        let play_mode: i64 = tree_props_int(state.store, handle, "play_mode", 0i64)
+        let backward_param: bool = tree_pget_bool(state.store, ctx.state_handle, "${base}backward", false)
+        let loop_mode: i64 = if tree_props_int(state.store, handle, "loop_mode", 0i64) != 0i64 {
+            tree_props_int(state.store, handle, "loop_mode", 0i64)
+        } else {
+            animation_loop_mode(state, anim_id)
+        }
+        let anim_size: f64 = anim_length
+        let speed: f64 = 1.0
+        if custom {
+            anim_size = custom_length
+            if stretch && anim_length > 0.0 && custom_length > 0.0 {
+                speed = anim_length / custom_length
+            }
+        } else if stretch && anim_length > 0.0 {
+            let _ = start_offset
+        }
+        let cur: f64 = mut_pi.time
+        let delta: f64 = mut_pi.delta
+        let start: f64 = start_offset
+        let end: f64 = start + anim_size
+        let looped_flag: i64 = 0i64
+        let at_end: bool = false
+        let is_started: bool = false
+        if play_mode == 1i64 {
+            cur = anim_size - cur
+            delta = -delta
+        }
+        if anim_size <= 0.0 {
+            cur = 0.0
+            delta = 0.0
+        } else if loop_mode == 1i64 {
+            // LOOP_END
+            if cur >= anim_size || cur < 0.0 {
+                let wrapped: f64 = cur - std.f64.floor(cur / anim_size) * anim_size
+                looped_flag = 1i64
+                cur = wrapped
+            }
+            cur = std.f64.min(anim_size, std.f64.max(0.0, cur))
+        } else if loop_mode == 2i64 {
+            // LOOP_START (ping pong)
+            let local: f64 = cur
+            let guard: u64 = 0u64
+            while (local > anim_size || local < 0.0) && guard < 64u64 {
+                if local > anim_size {
+                    local = anim_size * 2.0 - local
+                    looped_flag = 2i64
+                } else if local < 0.0 {
+                    local = -local
+                    looped_flag = 1i64
+                }
+                guard += 1u64
+            }
+            cur = std.f64.min(anim_size, std.f64.max(0.0, local))
+        } else {
+            if cur > anim_size {
+                cur = anim_size
+                at_end = true
+            } else if cur < 0.0 {
+                cur = 0.0
+                is_started = true
+            }
+        }
+        if backward_param {
+            if play_mode == 0i64 {
+                cur = anim_size - cur
+            }
+        }
+        let sample_time: f64 = std.f64.min(anim_size, std.f64.max(0.0, cur))
+        let sample_delta: f64 = delta
+        if !test_only && tree_cmp_weight(cumulative) {
+            ctx.instances.push(TreeAnimInst {
+                anim_id: anim_id,
+                time: sample_time,
+                delta: sample_delta,
+                start: 0.0,
+                end: anim_size,
+                weight: cumulative,
+                seeked: mut_pi.seeked,
+                external: mut_pi.external,
+                looped_flag: looped_flag,
+            })
+        }
+        if !test_only && loop_mode == 0i64 {
+            let prev: f64 = stored_position
+            if mut_pi.seeked && mut_pi.time == 0.0 {
+                ctx.deferred_signals.push(anim_signal(
+                    ctx.tree_id,
+                    "animation_started",
+                    vec_clone_single(anim_string_name_variant(mut state, anim_name.clone())),
+                ))
+            } else if prev < anim_size && mut_pi.time >= anim_size && delta >= 0.0 {
+                ctx.deferred_signals.push(anim_signal(
+                    ctx.tree_id,
+                    "animation_finished",
+                    vec_clone_single(anim_string_name_variant(mut state, anim_name.clone())),
+                ))
+            }
+        }
+        let _ = is_started
+        let _ = at_end
+        let _ = speed
+        let _ = looped_flag
+        nti = TreeNti {
+            length: anim_size,
+            position: sample_time,
+            delta: sample_delta,
+            loop_mode: loop_mode,
+            will_end: at_end,
+            is_infinity: false,
+        }
+    } else if class_name == "AnimationNodeOutput" {
+        nti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            0u64,
+            1.0,
+            true,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+    } else if class_name == "AnimationNodeBlend2" {
+        let amount: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}blend_amount")
+        let child0: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            0u64,
+            1.0 - amount,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let child1: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            1u64,
+            amount,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        nti = if amount > 0.5 { child1 } else { child0 }
+    } else if class_name == "AnimationNodeBlend3" {
+        let amount: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}blend_amount")
+        let w0: f64 = std.f64.max(0.0, -amount)
+        let w1: f64 = 1.0 - std.f64.abs(amount)
+        let w2: f64 = std.f64.max(0.0, amount)
+        let child0: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            0u64,
+            w0,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let child1: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            1u64,
+            w1,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let child2: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            2u64,
+            w2,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        nti = if amount > 0.5 { child2 } else if amount < -0.5 { child0 } else { child1 }
+    } else if class_name == "AnimationNodeAdd2" {
+        let amount: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}add_amount")
+        let child0: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            0u64,
+            1.0,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let _child1: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            1u64,
+            amount,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        nti = child0
+    } else if class_name == "AnimationNodeAdd3" {
+        let amount: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}add_amount")
+        let w0: f64 = std.f64.max(0.0, -amount)
+        let w2: f64 = std.f64.max(0.0, amount)
+        let _child0: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            0u64,
+            w0,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let child1: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            1u64,
+            1.0,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let _child2: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            2u64,
+            w2,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        nti = child1
+    } else if class_name == "AnimationNodeSub2" {
+        let amount: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}sub_amount")
+        let child0: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            0u64,
+            1.0,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let _child1: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            1u64,
+            -amount,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        nti = child0
+    } else if class_name == "AnimationNodeTimeScale" {
+        let scale: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}scale")
+        let scaled_pi: TreePlayback = mut_pi.clone()
+        if !mut_pi.seeked {
+            scaled_pi.delta = mut_pi.delta * scale
+        }
+        nti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            0u64,
+            1.0,
+            true,
+            scaled_pi,
+            depth,
+            cumulative,
+            test_only,
+        )?
+    } else if class_name == "AnimationNodeTimeSeek" {
+        let request: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}seek_request")
+        let seek_pi: TreePlayback = mut_pi.clone()
+        if request >= 0.0 {
+            let explicit: bool = tree_props_bool(state.store, handle, "explicit_elapse", false)
+            seek_pi.time = request
+            seek_pi.seeked = true
+            seek_pi.external = explicit
+            if !test_only {
+                tree_pset_float(mut state, ctx.state_handle, "${base}seek_request", -1.0)
+            }
+        }
+        nti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            0u64,
+            1.0,
+            true,
+            seek_pi,
+            depth,
+            cumulative,
+            test_only,
+        )?
+    } else if class_name == "AnimationNodeOneShot" {
+        let active: bool = tree_pget_bool(state.store, ctx.state_handle, "${base}internal_active", false)
+        let request: i64 = tree_pget_int(state.store, ctx.state_handle, "${base}request")
+        let fadein_time: f64 = tree_props_float(state.store, handle, "fadein_time", 0.0)
+        let fadeout_time: f64 = tree_props_float(state.store, handle, "fadeout_time", 0.0)
+        let fade_in_remaining: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}fade_in_remaining")
+        let fade_out_remaining: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}fade_out_remaining")
+        let time_to_restart: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}time_to_restart")
+        let autorestart: bool = tree_props_bool(state.store, handle, "autorestart", false)
+        let autorestart_delay: f64 = tree_props_float(state.store, handle, "autorestart_delay", 0.0)
+        let mix_mode: i64 = tree_props_int(state.store, handle, "mix_mode", 0i64)
+        let shot_weight: f64 = 0.0
+        if request == 1i64 && !active {
+            active = true
+            fade_in_remaining = fadein_time
+            fade_out_remaining = 0.0
+            time_to_restart = -1.0
+        } else if request == 2i64 {
+            active = false
+            fade_in_remaining = 0.0
+            fade_out_remaining = 0.0
+            time_to_restart = -1.0
+        } else if request == 3i64 && active {
+            fade_out_remaining = fadeout_time
+        }
+        if !test_only && request != 0i64 {
+            tree_pset_int(mut state, ctx.state_handle, "${base}request", 0i64)
+        }
+        if active {
+            if !mut_pi.seeked {
+                if fade_in_remaining > 0.0 {
+                    fade_in_remaining = std.f64.max(0.0, fade_in_remaining - std.f64.abs(mut_pi.delta))
+                }
+                if fade_out_remaining > 0.0 {
+                    fade_out_remaining = std.f64.max(0.0, fade_out_remaining - std.f64.abs(mut_pi.delta))
+                }
+            }
+            let fade_in_alpha: f64 = if fadein_time > 0.0 {
+                1.0 - fade_in_remaining / fadein_time
+            } else {
+                1.0
+            }
+            let fade_out_alpha: f64 = if fadeout_time > 0.0 {
+                fade_out_remaining / fadeout_time
+            } else {
+                1.0
+            }
+            shot_weight = tree_curve_blend(
+                state,
+                match state.store.object_get_property(handle, "fadein_curve") {
+                    .Some(.Object { id }) => if state.store.object_is_valid(id) { .Some(id) } else { .None },
+                    _ => .None,
+                },
+                fade_in_alpha,
+            ) * tree_curve_blend(
+                state,
+                match state.store.object_get_property(handle, "fadeout_curve") {
+                    .Some(.Object { id }) => if state.store.object_is_valid(id) { .Some(id) } else { .None },
+                    _ => .None,
+                },
+                fade_out_alpha,
+            )
+            if mix_mode == 0i64 {
+                shot_weight = shot_weight
+            }
+        }
+        let main_weight: f64 = if mix_mode == 0i64 {
+            1.0 - shot_weight
+        } else {
+            1.0
+        }
+        let main_nti: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent.clone(),
+            0u64,
+            main_weight,
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        let shot_nti: TreeNti = tree_blend_input(
+            mut state,
+            mut ctx,
+            tree_node,
+            parent,
+            1u64,
+            if mix_mode == 0i64 { shot_weight } else { shot_weight * 1.0 },
+            false,
+            mut_pi.clone(),
+            depth,
+            cumulative,
+            test_only,
+        )?
+        if active && fade_out_remaining <= 0.0 && fadein_time >= 0.0 {
+            let breaking: bool = tree_props_bool(state.store, handle, "break_loop_at_end", false)
+            let shot_remain: f64 = tree_nti_remain(shot_nti.clone(), breaking)
+            if shot_remain <= TREE_EPS || (!mut_pi.seeked && fade_out_remaining <= 0.0 && fadeout_time == 0.0 && shot_weight >= 0.999) {
+                // check shot end in main loop below
+            }
+            if !mut_pi.seeked && shot_nti.length > 0.0 && shot_remain <= TREE_EPS && fade_in_remaining <= 0.0 {
+                if autorestart {
+                    fade_out_remaining = fadeout_time
+                } else {
+                    active = false
+                    shot_weight = 0.0
+                }
+            }
+            if fade_out_remaining == 0.0 && fade_out_time_zero(fadeout_time) && !autorestart && shot_nti.length > 0.0 && shot_remain <= TREE_EPS {
+                active = false
+                shot_weight = 0.0
+            }
+        }
+        if autorestart && active && shot_nti.length > 0.0 {
+            let remaining: f64 = tree_nti_remain(shot_nti.clone(), true)
+            if remaining <= TREE_EPS && fade_out_remaining <= 0.0 {
+                if autorestart_delay > 0.0 && time_to_restart < 0.0 {
+                    time_to_restart = autorestart_delay
+                } else if time_to_restart >= 0.0 {
+                    if !mut_pi.seeked {
+                        time_to_restart -= std.f64.abs(mut_pi.delta)
+                    }
+                    if time_to_restart <= 0.0 {
+                        fade_in_remaining = fadein_time
+                        fade_out_remaining = 0.0
+                        time_to_restart = -1.0
+                        fade_out_remaining = fadeout_time
+                    }
+                }
+            }
+        }
+        if !test_only {
+            tree_pset_bool(mut state, ctx.state_handle, "${base}active", active)
+            tree_pset_bool(mut state, ctx.state_handle, "${base}internal_active", active)
+            tree_pset_float(mut state, ctx.state_handle, "${base}fade_in_remaining", fade_in_remaining)
+            tree_pset_float(mut state, ctx.state_handle, "${base}fade_out_remaining", fade_out_remaining)
+            tree_pset_float(mut state, ctx.state_handle, "${base}time_to_restart", time_to_restart)
+        }
+        nti = main_nti
+    } else if class_name == "AnimationNodeTransition" {
+        let inputs: Vec<str> = bloodot.scene.animation_tree_inputs(state.store, handle)
+        let count: u64 = inputs.len()
+        let current_index: i64 = tree_pget_int(state.store, ctx.state_handle, "${base}current_index")
+        let prev_index: i64 = tree_pget_int(state.store, ctx.state_handle, "${base}prev_index")
+        let current_state: str = tree_pget_string(state.store, ctx.state_handle, "${base}current_state", "")
+        let prev_xfading: f64 = tree_pget_float(state.store, ctx.state_handle, "${base}prev_xfading")
+        let request: str = tree_pget_string(state.store, ctx.state_handle, "${base}transition_request", "")
+        let xfade_time: f64 = tree_props_float(state.store, handle, "xfade_time", 0.0)
+        let allow_self: bool = tree_props_bool(state.store, handle, "allow_transition_to_self", false)
+        let curve: Option<u64> = match state.store.object_get_property(handle, "xfade_curve") {
+            .Some(.Object { id }) => if state.store.object_is_valid(id) { .Some(id) } else { .None },
+            _ => .None,
+        }
+        if current_index < 0i64 && count > 0u64 {
+            current_index = 0i64
+            current_state = inputs[0u64].clone()
+        }
+        if request.len() > 0u64 {
+            let i: u64 = 0u64
+            while i < count {
+                if inputs[i] == request {
+                    let next_idx: i64 = i.to_i64()
+                    if next_idx != current_index || allow_self {
+                        prev_index = current_index
+                        current_index = next_idx
+                        current_state = inputs[i].clone()
+                        prev_xfading = 0.0
+                    }
+                    break
+                }
+                i += 1u64
+            }
+            if !test_only {
+                tree_pset_string(mut state, ctx.state_handle, "${base}transition_request", "")
+            }
+        }
+        let cur_nti: TreeNti = tree_nti_empty()
+        if current_index >= 0i64 && current_index.to_u64() < count {
+            cur_nti = tree_blend_input(
+                mut state,
+                mut ctx,
+                tree_node,
+                parent.clone(),
+                current_index.to_u64(),
+                1.0,
+                true,
+                mut_pi.clone(),
+                depth,
+                cumulative,
+                test_only,
+            )?
+        }
+        if prev_index >= 0i64 && prev_index != current_index && prev_index.to_u64() < count {
+            let xfade: f64 = 1.0
+            if xfade_time > 0.0 {
+                if !mut_pi.seeked {
+                    prev_xfading += std.f64.abs(mut_pi.delta)
+                }
+                xfade = tree_curve_blend(state, curve, prev_xfading / xfade_time)
+                if prev_xfading >= xfade_time {
+                    prev_index = -1i64
+                    prev_xfading = 0.0
+                    xfade = 0.0
+                }
+            } else {
+                prev_index = -1i64
+                xfade = 0.0
+            }
+            if prev_index >= 0i64 {
+                let prev_norm: f64 = 1.0 - xfade
+                if !tree_cmp_weight(prev_norm) {
+                    prev_norm = 0.00001
+                }
+                let _ = tree_blend_input(
+                    mut state,
+                    mut ctx,
+                    tree_node,
+                    parent,
+                    prev_index.to_u64(),
+                    prev_norm,
+                    true,
+                    mut_pi.clone(),
+                    depth,
+                    cumulative,
+                    test_only,
+                )?
+            }
+        }
+        if !test_only {
+            tree_pset_string(mut state, ctx.state_handle, "${base}current_state", current_state)
+            tree_pset_int(mut state, ctx.state_handle, "${base}current_index", current_index)
+            tree_pset_int(mut state, ctx.state_handle, "${base}prev_index", prev_index)
+            tree_pset_float(mut state, ctx.state_handle, "${base}prev_xfading", prev_xfading)
+        }
+        nti = cur_nti
+    } else if class_name == "AnimationNodeBlendTree" {
+        let .Some(output_handle) = bloodot.scene.animation_tree_blendtree_node_handle(
+            state.store,
+            handle,
+            "output",
+        ) else {
+            fail bloodot.core.Fault.new(
+                "animation.tree_graph_invalid",
+                "AnimationNodeBlendTree is missing its built-in output node",
+                .Project,
+            )
+        }
+        nti = tree_eval_node(
+            mut state,
+            mut ctx,
+            tree_node,
+            output_handle,
+            "${base}output/",
+            .Some(TreeBlendParent {
+                tree_id: handle,
+                tree_base: base.clone(),
+                child_name: "output",
+            }),
+            depth + 1u64,
+            cumulative,
+            mut_pi.clone(),
+            test_only,
+        )?
+    } else if class_name == "AnimationNodeStateMachine" {
+        nti = tree_eval_state_machine(
+            mut state,
+            mut ctx,
+            tree_node,
+            handle,
+            base.clone(),
+            depth,
+            cumulative,
+            mut_pi.clone(),
+            test_only,
+        )?
+    }
+    if !test_only {
+        tree_pset_float(mut state, ctx.state_handle, "${base}current_length", nti.length)
+        tree_pset_float(mut state, ctx.state_handle, "${base}current_position", nti.position)
+        tree_pset_float(mut state, ctx.state_handle, "${base}current_delta", nti.delta)
+    }
+    nti
+}
+
+fn fade_out_time_zero(value: f64) -> bool {
+    std.f64.abs(value) <= TREE_EPS
+}
+
+/// Advances one AnimationTree node by `delta` and returns deferred/immediate signals and method calls.
+pub fn animation_tree_advance_internal(
+    mut state: NativeState,
+    node: bloodot.scene.Node,
+    delta: f64,
+) -> AnimationCallOutcome fails { bloodot.core.Fault } {
+    let (state_handle, fresh) = animation_tree_ensure_state(mut state, node.clone())?
+    let .Some(root_handle) = fresh.anim_tree_root else {
+        return anim_nil_outcome()
+    }
+    let steps: Vec<u64> = Vec.new()
+    steps.push(0u64)
+    let ctx: TreeEvalCtx = TreeEvalCtx {
+        state_handle: state_handle,
+        tree_id: fresh.id,
+        steps: steps,
+        instances: Vec.new(),
+        method_calls: Vec.new(),
+        object_signals: Vec.new(),
+        deferred_signals: Vec.new(),
+    }
+    let seeked: bool = fresh.anim_tree_started
+    let pi: TreePlayback = TreePlayback {
+        time: 0.0,
+        delta: delta,
+        seeked: seeked,
+        external: false,
+    }
+    let _ = tree_eval_node(
+        mut state,
+        mut ctx,
+        fresh,
+        root_handle,
+        "parameters/",
+        .None,
+        0u64,
+        1.0,
+        pi,
+        false,
+    )?
+    tree_apply_instances(mut state, mut ctx, fresh)?
+    if fresh.anim_tree_started {
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(fresh)
+        updated.anim_tree_started = false
+        let _ = install_node_update(mut state, updated)
+    }
+    let outcome: AnimationCallOutcome = anim_nil_outcome()
+    let mut_outcome: AnimationCallOutcome = outcome
+    mut_outcome.object_signals = ctx.object_signals
+    mut_outcome.method_calls = ctx.method_calls
+    mut_outcome.deferred_signals = ctx.deferred_signals
+    mut_outcome
+}
