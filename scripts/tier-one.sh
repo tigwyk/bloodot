@@ -257,11 +257,20 @@ done
 for pid in "${import_pids[@]}"; do
   wait "$pid" || fail "concurrent glTF import run failed"
 done
+for i in 1 2 3 4; do
+  sed -E 's/"cache":"[^"]*"/"cache":"normalized"/g' "$TMP/import-conc-$i/trace.jsonl" > "$TMP/import-conc-$i/trace.norm"
+done
 for i in 2 3 4; do
-  cmp -s "$TMP/import-conc-1/trace.jsonl" "$TMP/import-conc-$i/trace.jsonl" || fail "concurrent glTF import trace differs"
+  cmp -s "$TMP/import-conc-1/trace.norm" "$TMP/import-conc-$i/trace.norm" || fail "concurrent glTF import trace differs"
   diff -r "$TMP/import-conc-1/captures" "$TMP/import-conc-$i/captures" >/dev/null || fail "concurrent glTF import captures differ"
 done
 [ -n "$(find "$shared_import_cache" -type f -name 'import-gltf-*' | head -n 1)" ] || fail "concurrent glTF imports did not populate the shared cache"
+mkdir -p "$TMP/import-warm/captures"
+"$RUNTIME" scenario --headless --path fixtures/stage4-gltf \
+  --scenario conformance/scenarios/stage4-gltf.json \
+  --cache-dir "$shared_import_cache" --capture-dir "$TMP/import-warm/captures" \
+  --fixed-fps 60 --seed 0 --trace "$TMP/import-warm/trace.jsonl" >/dev/null
+if grep -q '"cache":"rebuilt"' "$TMP/import-warm/trace.jsonl"; then fail "warm shared glTF import cache was not reused"; fi
 
 # Scripted CLI failure exit status must match the documented contract.
 set +e
