@@ -474,6 +474,11 @@ func _execute_step(step: Dictionary, action: String):
 		if typeof(name) != TYPE_STRING or str(name) == "":
 			return _err("scenario.malformed", "snapshot requires field 'name'")
 		return _step_snapshot(str(name), step)
+	if action == "ui_state":
+		var state_name = step.get("name")
+		if typeof(state_name) != TYPE_STRING or str(state_name) == "":
+			return _err("scenario.malformed", "ui_state requires field 'name'")
+		return _step_ui_state(str(state_name))
 	if action == "watch_signal":
 		return _step_watch_signal(step)
 	if action == "watch_physics_signal":
@@ -613,6 +618,34 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "AnimationPlayer":
 			if into != null:
 				_vars[str(into)] = AnimationPlayer.new()
+			return null
+		if cls_name == "AnimationTree":
+			if into != null:
+				_vars[str(into)] = AnimationTree.new()
+			return null
+		if cls_name == "AnimationNodeBlendTree":
+			if into != null:
+				_vars[str(into)] = AnimationNodeBlendTree.new()
+			return null
+		if cls_name == "AnimationNodeAnimation":
+			if into != null:
+				_vars[str(into)] = AnimationNodeAnimation.new()
+			return null
+		if cls_name == "AnimationNodeBlend2":
+			if into != null:
+				_vars[str(into)] = AnimationNodeBlend2.new()
+			return null
+		if cls_name == "AnimationNodeStateMachine":
+			if into != null:
+				_vars[str(into)] = AnimationNodeStateMachine.new()
+			return null
+		if cls_name == "AnimationNodeStateMachineTransition":
+			if into != null:
+				_vars[str(into)] = AnimationNodeStateMachineTransition.new()
+			return null
+		if cls_name == "AnimationNodeStateMachinePlayback":
+			if into != null:
+				_vars[str(into)] = AnimationNodeStateMachinePlayback.new()
 			return null
 		if cls_name == "Sprite2D":
 			if into != null:
@@ -2369,7 +2402,11 @@ func _control_property_kind(cls_name: String, prop: String) -> String:
 			"offset_left", "offset_top", "offset_right", "offset_bottom",
 			"size_flags_stretch_ratio"]:
 		return "float"
-	if prop in ["grow_horizontal", "grow_vertical", "size_flags_horizontal", "size_flags_vertical"]:
+	if prop in ["grow_horizontal", "grow_vertical", "size_flags_horizontal", "size_flags_vertical", "focus_mode", "mouse_filter"]:
+		return "int"
+	if prop in ["focus_neighbor_left", "focus_neighbor_top", "focus_neighbor_right", "focus_neighbor_bottom", "focus_next", "focus_previous"]:
+		return "node_path"
+	if cls_name in ["BaseButton", "Button"] and prop == "action_mode":
 		return "int"
 	if prop == "theme":
 		return "object"
@@ -2750,6 +2787,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "SubViewport" and _viewport_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
+	if cls_name == "AnimationTree" and (prop in ["tree_root", "advance_expression_base_node", "anim_player"] or prop.begins_with("parameters/")):
+		return {"value": node.get(prop)}
 	if cls_name == "TileMapLayer" and _tilemap_layer_property_kind(prop) != "":
 		return {"value": node.get(prop)}
 	if cls_name == "WorldEnvironment" and prop == "environment":
@@ -2831,6 +2870,19 @@ func _node_property_write(node, prop: String, raw):
 		kind = _physics_property_kind(cls_name, prop)
 	if kind == "" and node is AnimationMixer:
 		kind = _animation_property_kind(cls_name, prop)
+	if cls_name == "AnimationTree" and prop.begins_with("parameters/"):
+		var current = node.get(prop)
+		var converted = raw
+		if typeof(current) == TYPE_FLOAT:
+			converted = float(raw)
+		elif typeof(current) == TYPE_INT:
+			converted = int(raw)
+		elif typeof(current) == TYPE_BOOL:
+			converted = bool(raw)
+		elif typeof(current) == TYPE_STRING:
+			converted = str(raw)
+		node.set(prop, converted)
+		return {"value": node.get(prop)}
 	if kind != "":
 		if cls_name == "SubViewport" and prop == "size":
 			if typeof(raw) != TYPE_VECTOR2I:
@@ -2935,6 +2987,8 @@ func _node_property_write(node, prop: String, raw):
 			if raw is Curve and cls_name == "CPUParticles2D" and (prop.ends_with("_curve") or prop in ["scale_curve_x", "scale_curve_y"]):
 				object_ok = true
 			if raw is Shape3D and cls_name == "CollisionShape3D":
+				object_ok = true
+			if cls_name == "AnimationTree" and prop == "tree_root" and (raw is AnimationNodeStateMachine or raw is AnimationNodeBlendTree or raw is AnimationNode):
 				object_ok = true
 			if raw is Theme and prop == "theme":
 				object_ok = true
@@ -3264,6 +3318,33 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 			return true
 		return prop in ["bg_color", "draw_center", "border_width_left", "border_width_top",
 			"border_width_right", "border_width_bottom", "border_color"]
+	if _animation_tree_resource_class(cls_name):
+		if cls_name == "AnimationNodeBlendTree":
+			return prop == "graph_offset" or prop == "node_connections" \
+				or (prop.begins_with("nodes/") and (prop.ends_with("/node") or prop.ends_with("/position")))
+		if cls_name == "AnimationNodeStateMachine":
+			return prop in ["state_machine_type", "allow_transition_to_self", "reset_ends", "transitions"] \
+				or (prop.begins_with("states/") and (prop.ends_with("/node") or prop.ends_with("/position")))
+		if cls_name == "AnimationNodeSync":
+			return prop == "sync"
+		if cls_name == "AnimationNodeAnimation":
+			return prop in ["animation", "play_mode", "advance_on_start", "use_custom_timeline",
+				"timeline_length", "stretch_time_scale", "start_offset", "loop_mode"]
+		if cls_name == "AnimationNodeOneShot":
+			return prop in ["mix_mode", "fadein_time", "fadein_curve", "fadeout_time",
+				"fadeout_curve", "break_loop_at_end", "abort_on_reset", "autorestart",
+				"autorestart_delay", "autorestart_random_delay"]
+		if cls_name == "AnimationNodeTimeSeek":
+			return prop == "explicit_elapse"
+		if cls_name == "AnimationNodeTransition":
+			return prop in ["xfade_time", "xfade_curve", "allow_transition_to_self", "input_count"] \
+				or prop.begins_with("input_")
+		if cls_name == "AnimationNodeStateMachineTransition":
+			return prop in ["xfade_time", "xfade_curve", "break_loop_at_end", "reset",
+				"priority", "switch_mode", "advance_mode", "advance_condition", "advance_expression"]
+		if cls_name == "AnimationNode":
+			return prop == "filter_enabled"
+		return false
 	return false
 
 
@@ -3300,7 +3381,8 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "Environment" or cls_name == "Sky" \
 		or cls_name == "ProceduralSkyMaterial" \
 		or cls_name == "TileSet" or cls_name == "TileSetAtlasSource" \
-		or cls_name == "TileSetSource" or cls_name == "TileData"
+		or cls_name == "TileSetSource" or cls_name == "TileData" \
+		or _animation_tree_resource_class(cls_name)
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -3686,7 +3768,119 @@ func _particle_node_call_args(cls_name: String, method: String, args: Array) -> 
 	return call_args
 
 
+func _animation_tree_resource_class(cls_name: String) -> bool:
+	return cls_name == "AnimationNode" or cls_name == "AnimationRootNode" or cls_name == "AnimationNodeSync" \
+		or cls_name.begins_with("AnimationNode")
+
+
+func _animation_tree_resource_call_args(target, method: String, args: Array) -> Array:
+	var a := args.duplicate()
+	var cls := str(target.get_class())
+	if cls == "AnimationNodeBlendTree":
+		if method in ["get_node", "remove_node", "has_node", "get_node_position"] and a.size() == 1:
+			a[0] = StringName(str(a[0]))
+		elif method == "add_node" and a.size() >= 2:
+			a[0] = StringName(str(a[0]))
+			if a.size() == 2:
+				a.append(Vector2(0, 0))
+		elif method == "rename_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method == "connect_node" and a.size() == 3:
+			a[0] = StringName(str(a[0]))
+			a[1] = int(a[1])
+			a[2] = StringName(str(a[2]))
+		elif method == "disconnect_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = int(a[1])
+		elif method == "set_node_position" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+		elif method == "set_graph_offset" and a.size() == 1:
+			a[0] = Vector2(a[0][0], a[0][1]) if typeof(a[0]) == TYPE_ARRAY else a[0]
+	elif cls == "AnimationNodeAnimation":
+		if method == "set_animation" and a.size() == 1:
+			a[0] = StringName(str(a[0]))
+		elif method in ["set_play_mode", "set_loop_mode"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_advance_on_start", "set_use_custom_timeline", "set_stretch_time_scale"] and a.size() == 1:
+			a[0] = bool(a[0])
+		elif method in ["set_timeline_length", "set_start_offset"] and a.size() == 1:
+			a[0] = float(a[0])
+	elif cls == "AnimationNodeStateMachine":
+		if method in ["get_node", "remove_node", "has_node", "get_node_name", "get_node_position", "remove_transition"] and a.size() == 1:
+			if method != "get_node_name":
+				a[0] = StringName(str(a[0]))
+		elif method == "add_node" and a.size() >= 2:
+			a[0] = StringName(str(a[0]))
+			if a.size() == 2:
+				a.append(Vector2(0, 0))
+		elif method == "replace_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+		elif method == "rename_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method == "set_node_position" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+		elif method in ["has_transition", "remove_transition"] and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method == "add_transition" and a.size() == 3:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method in ["get_transition", "get_transition_from", "get_transition_to", "remove_transition_by_index"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method == "set_graph_offset" and a.size() == 1:
+			a[0] = Vector2(a[0][0], a[0][1]) if typeof(a[0]) == TYPE_ARRAY else a[0]
+		elif method in ["set_state_machine_type"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_allow_transition_to_self", "set_reset_ends"] and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeStateMachineTransition":
+		if method in ["set_switch_mode", "set_advance_mode", "set_priority"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_advance_condition", "set_advance_expression"] and a.size() == 1:
+			a[0] = str(a[0])
+		elif method == "set_xfade_time" and a.size() == 1:
+			a[0] = float(a[0])
+		elif method in ["set_break_loop_at_end", "set_reset"] and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeStateMachinePlayback":
+		if method in ["travel", "start"] and a.size() >= 1:
+			a[0] = StringName(str(a[0]))
+			if a.size() == 2:
+				a[1] = bool(a[1])
+	elif cls == "AnimationNodeSync":
+		if method == "set_use_sync" and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeTimeSeek":
+		if method == "set_explicit_elapse" and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeOneShot":
+		if method in ["set_fadein_time", "set_fadeout_time", "set_autorestart_delay", "set_autorestart_random_delay"] and a.size() == 1:
+			a[0] = float(a[0])
+		elif method in ["set_break_loop_at_end", "set_abort_on_reset", "set_autorestart"] and a.size() == 1:
+			a[0] = bool(a[0])
+		elif method == "set_mix_mode" and a.size() == 1:
+			a[0] = int(a[0])
+	elif cls == "AnimationNodeTransition":
+		if method == "set_input_count" and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_input_as_auto_advance", "set_input_break_loop_at_end", "set_input_reset"] and a.size() == 2:
+			a[0] = int(a[0])
+			a[1] = bool(a[1])
+		elif method == "set_xfade_time" and a.size() == 1:
+			a[0] = float(a[0])
+		elif method == "set_allow_transition_to_self" and a.size() == 1:
+			a[0] = bool(a[0])
+	return a
+
+
 func _animation_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "AnimationTree":
+		if prop == "tree_root":
+			return "object"
+		if prop in ["advance_expression_base_node", "anim_player"]:
+			return "node_path"
 	if cls_name == "AnimationPlayer":
 		if prop in ["current_animation", "assigned_animation", "autoplay"]:
 			return "string_name"
@@ -3791,6 +3985,9 @@ func _animation_node_call(node, method: String, args: Array):
 	elif method in ["set_root_node", "set_root", "set_root_motion_track"]:
 		if call_args.size() == 1:
 			call_args[0] = NodePath(str(call_args[0]))
+	elif method in ["set_advance_expression_base_node", "set_animation_player"]:
+		if call_args.size() == 1:
+			call_args[0] = NodePath(str(call_args[0]))
 	elif method == "stop":
 		if call_args.size() == 1:
 			call_args[0] = bool(call_args[0])
@@ -3812,7 +4009,7 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		return null
 	if _particle_node_method_supported(cls_name, method):
 		return _particle_node_method_error(cls_name, method, args)
-	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer" or cls_name == "AnimationTree":
 		return null
 	var no_args := [
 		"show", "hide", "is_visible", "is_visible_in_tree",
@@ -3834,6 +4031,7 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		"get_layer", "get_transform", "get_final_transform",
 		"get_follow_viewport_scale", "get_size", "get_update_mode",
 		"get_texture", "has_transparent_background",
+		"gui_release_focus", "gui_get_focus_owner", "gui_get_hovered_control",
 	]
 	var one_bool := [
 		"set_visible", "set_draw_behind_parent", "set_as_top_level",
@@ -4219,7 +4417,11 @@ func _control_core_method_supported(method: String) -> bool:
 		"has_theme_color_override", "has_theme_constant_override",
 		"get_theme_stylebox", "get_theme_font", "get_theme_font_size",
 		"get_theme_color", "get_theme_constant", "get_theme_default_font_size",
-		"get_parent_control",
+		"get_parent_control", "accept_event", "set_focus_mode", "get_focus_mode",
+		"has_focus", "grab_focus", "release_focus", "find_prev_valid_focus",
+		"find_next_valid_focus", "set_focus_neighbor", "get_focus_neighbor",
+		"set_focus_next", "get_focus_next", "set_focus_previous",
+		"get_focus_previous", "set_mouse_filter", "get_mouse_filter",
 	]
 
 
@@ -4279,7 +4481,8 @@ func _ui_class_method_supported(cls_name: String, method: String) -> bool:
 		]
 	if cls_name in ["BaseButton", "Button"]:
 		if method in ["is_disabled", "set_disabled", "is_toggle_mode",
-				"set_toggle_mode", "is_pressed", "set_pressed", "set_pressed_no_signal"]:
+				"set_toggle_mode", "is_pressed", "set_pressed", "set_pressed_no_signal",
+				"is_hovered", "set_action_mode", "get_action_mode", "press"]:
 			return true
 	if cls_name == "Button":
 		return method in ["get_text", "set_text", "get_text_alignment",
@@ -4291,6 +4494,7 @@ func _ui_class_method_supported(cls_name: String, method: String) -> bool:
 			"set_caret_column", "get_placeholder", "set_placeholder",
 			"is_editable", "set_editable", "get_max_length", "set_max_length",
 			"get_horizontal_alignment", "set_horizontal_alignment",
+			"edit", "unedit", "is_editing",
 		]
 	return false
 
@@ -4523,11 +4727,19 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 		return true
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return _animation_method_supported(method)
+	if cls_name == "AnimationTree":
+		return _animation_method_supported(method) or method in [
+			"set_tree_root", "get_tree_root", "set_advance_expression_base_node",
+			"get_advance_expression_base_node", "set_animation_player", "get_animation_player",
+		]
 	if _nav_class_method_supported(cls_name, method):
 		return true
 	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D", "CollisionShape2D"]:
 		return _node_class_method_supported("Node2D", method) \
 			or _physics_node_method_supported(cls_name, method)
+	if cls_name in ["Window", "Viewport", "SubViewport"]:
+		if method in ["gui_release_focus", "gui_get_focus_owner", "gui_get_hovered_control"]:
+			return true
 	if cls_name == "SubViewport":
 		return method in [
 			"get_texture", "has_transparent_background", "set_transparent_background",
@@ -4607,7 +4819,7 @@ func _node_class_call(node, method: String, args: Array):
 	if _particle_node_method_supported(cls_name, method):
 		var particle_args := _particle_node_call_args(cls_name, method, args)
 		return {"value": node.callv(method, particle_args)}
-	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer" or cls_name == "AnimationTree":
 		return _animation_node_call(node, method, args)
 	var call_args := args.duplicate()
 	if _is_node3d_cls(cls_name):
@@ -4643,6 +4855,11 @@ func _node_class_call(node, method: String, args: Array):
 		call_args[0] = StringName(str(args[0]))
 	elif method == "set_theme_type_variation" and call_args.size() == 1:
 		call_args[0] = StringName(str(args[0]))
+	elif method == "set_focus_neighbor" and call_args.size() == 2:
+		call_args[0] = int(args[0])
+		call_args[1] = NodePath(str(args[1]))
+	elif method in ["set_focus_next", "set_focus_previous"] and call_args.size() == 1:
+		call_args[0] = NodePath(str(args[0]))
 	elif method in ["add_theme_stylebox_override", "add_theme_font_override",
 			"add_theme_font_size_override", "add_theme_color_override",
 			"add_theme_constant_override", "remove_theme_stylebox_override",
@@ -5129,6 +5346,8 @@ func _object_var_call(name: String, method: String, args: Array):
 		result = target.call("duplicate")
 	elif target is ParticleProcessMaterial or target is GradientTexture1D:
 		result = target.callv(method, _particle_resource_call_args(target, method, args))
+	elif _animation_tree_resource_class(str(target.get_class())):
+		result = target.callv(method, _animation_tree_resource_call_args(target, method, args))
 	elif target is BaseMaterial3D:
 		result = target.callv(method, _material3d_call_args(method, args))
 	elif target is Environment:
@@ -5173,7 +5392,9 @@ func _window_method_allowed(method: String) -> bool:
 		or method == "show" or method == "hide" \
 		or method == "has_focus" or method == "grab_focus" \
 		or method == "move_to_center" or method == "request_attention" \
-		or method == "get_window_id" or method == "get_mouse_position"
+		or method == "get_window_id" or method == "get_mouse_position" \
+		or method == "gui_release_focus" or method == "gui_get_focus_owner" \
+		or method == "gui_get_hovered_control"
 
 
 func _input_method_allowed(method: String) -> bool:
@@ -5904,6 +6125,10 @@ func _object_method_args_ok(target, method: String, args: Array):
 	var weak_only := method == "get_ref"
 	if generic:
 		pass
+	elif _animation_tree_resource_class(str(target.get_class())):
+		if not target.has_method(method):
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
+		return null
 	elif target is SceneTree and _scene_tree_only_method(method):
 		pass
 	elif gradient_only:
@@ -6896,6 +7121,11 @@ func _step_inject_input(step: Dictionary):
 			return location["error"]
 		if int(location["value"]) < 0 or int(location["value"]) > 2:
 			return _err("scenario.argument_invalid", "inject_input field 'location' must be between 0 and 2")
+		var unicode = _inject_read_int(step, "unicode", false, 0)
+		if unicode.has("error"):
+			return unicode["error"]
+		if int(unicode["value"]) < 0 or int(unicode["value"]) > 1114111:
+			return _err("scenario.argument_invalid", "inject_input field 'unicode' must be a Unicode code point between 0 and 1114111")
 		var device = _inject_read_device(step, 16)
 		if device.has("error"):
 			return device["error"]
@@ -6912,6 +7142,7 @@ func _step_inject_input(step: Dictionary):
 			"pressed": bool(pressed["value"]),
 			"echo": bool(echo["value"]),
 			"modifiers": int(modifiers["value"]),
+			"unicode": int(unicode["value"]),
 		})
 		return null
 	if kind == "mouse_button":
@@ -7021,6 +7252,7 @@ func _flush_pending_inputs() -> void:
 			ev.location = int(item["location"])
 			ev.pressed = bool(item["pressed"])
 			ev.echo = bool(item["echo"])
+			ev.unicode = int(item["unicode"])
 			_apply_event_modifiers(ev, int(item["modifiers"]))
 			Input.parse_input_event(ev)
 			Input.flush_buffered_events()
@@ -7089,6 +7321,24 @@ func _flush_pending_inputs() -> void:
 				+ ',"focused":' + _js(focused)
 				+ "}"
 			)
+
+
+func _step_ui_state(name: String):
+	var focus_path := ""
+	var hover_path := ""
+	var focus_control = root.gui_get_focus_owner()
+	if focus_control != null:
+		focus_path = str(focus_control.get_path())
+	var hover_control = root.gui_get_hovered_control()
+	if hover_control != null:
+		hover_path = str(hover_control.get_path())
+	_trace_lines.append(
+		'{"v":1,"event":"ui_state","name":' + _js(name)
+		+ ',"focus":' + _js(focus_path)
+		+ ',"hover":' + _js(hover_path)
+		+ "}"
+	)
+	return null
 
 
 func _step_snapshot(name: String, step: Dictionary):
