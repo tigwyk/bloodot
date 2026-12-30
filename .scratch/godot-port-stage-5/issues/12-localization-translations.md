@@ -2,7 +2,7 @@
 
 **What to build:** Deterministic localization support: `.po` parser/writer, `Translation` resource loading, supported `TranslationServer`/`TranslationDomain` locale/domain/fallback lookup, pluralization, `tr`/`tr_n` from scripts/scenarios, and project localization settings integrated with resource/cache/export metadata.
 
-**Blocked by:** 08 (Platform target profiles and feature-tag resolution) — locale/target metadata context; parser/server work may start after 02 if needed.
+**Blocked by:** None (pure `.po`/translation work can start immediately; target/feature metadata integration follows ticket 08).
 
 **Status:** ready-for-agent
 

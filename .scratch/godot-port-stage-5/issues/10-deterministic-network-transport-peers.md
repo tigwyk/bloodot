@@ -2,7 +2,7 @@
 
 **What to build:** The pure `bloodot.net` deterministic networking substrate and public packet/stream peer surface: `PacketPeer`, `StreamPeer`, `StreamPeerBuffer`, and `MultiplayerPeer` foundation with Godot-compatible primitive serialization, peer IDs/connection status, transfer modes (reliable, unreliable, unreliable-ordered), channels, fragmentation/ordering/acks/window bounds, and a seeded virtual transport schedule for latency/loss/duplicate/reorder with deterministic frame stepping.
 
-**Blocked by:** 08 (Platform target profiles and feature-tag resolution) — target/feature context for transport capability metadata; pure transport work can start earlier if needed.
+**Blocked by:** None (pure transport/peer work can start immediately; target/feature integration follows ticket 08).
 
 **Status:** ready-for-agent
 
