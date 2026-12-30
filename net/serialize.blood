@@ -20,6 +20,7 @@ pub const NET_REASSEMBLY_TIMEOUT: u64 = 60u64
 pub const NET_MAX_STEP_TICKS: u64 = 10_000u64
 pub const NET_MAX_VARIANT_DEPTH: u64 = 32u64
 pub const NET_MAX_VARIANT_ITEMS: u64 = 65_536u64
+pub const NET_MAX_OBJECT_PROPERTIES: u64 = 64u64
 
 /// Error codes shared with Godot's `Error` enum where the stream API returns them.
 pub const NET_OK: i64 = 0i64
@@ -553,11 +554,167 @@ fn variant_limits() -> bloodot.core.Fault {
     bloodot.core.Fault.new("net.limit_exceeded", "variant exceeds the deterministic nesting or item limit", .Project)
 }
 
+priv fn codec_object_class_supported(class_name: str) -> bool {
+    class_name == "InputEventKey" || class_name == "InputEventMouseButton"
+        || class_name == "InputEventMouseMotion"
+}
+
+priv fn codec_object_property_names(class_name: str) -> Vec<str> {
+    if class_name == "InputEventKey" {
+        return [
+            "resource_local_to_scene", "resource_name", "device", "window_id",
+            "alt_pressed", "shift_pressed", "ctrl_pressed", "meta_pressed",
+            "pressed", "keycode", "physical_keycode", "key_label", "unicode",
+            "location", "echo", "script",
+        ]
+    }
+    if class_name == "InputEventMouseButton" {
+        return [
+            "resource_local_to_scene", "resource_name", "device", "window_id",
+            "alt_pressed", "shift_pressed", "ctrl_pressed", "meta_pressed",
+            "button_mask", "position", "global_position", "factor", "button_index",
+            "canceled", "pressed", "double_click", "script",
+        ]
+    }
+    if class_name == "InputEventMouseMotion" {
+        return [
+            "resource_local_to_scene", "resource_name", "device", "window_id",
+            "alt_pressed", "shift_pressed", "ctrl_pressed", "meta_pressed",
+            "button_mask", "position", "global_position", "tilt", "pressure",
+            "pen_inverted", "relative", "screen_relative", "velocity",
+            "screen_velocity", "script",
+        ]
+    }
+    Vec.new()
+}
+
+priv fn codec_object_property_kind(name: str) -> u8 {
+    if name == "script" {
+        return 0u8
+    }
+    if name == "resource_name" {
+        return 5u8
+    }
+    if name == "resource_local_to_scene" || name == "alt_pressed"
+        || name == "shift_pressed" || name == "ctrl_pressed"
+        || name == "meta_pressed" || name == "pressed" || name == "echo"
+        || name == "double_click" || name == "canceled" || name == "pen_inverted"
+    {
+        return 1u8
+    }
+    if name == "factor" || name == "pressure" {
+        return 3u8
+    }
+    if name == "position" || name == "global_position" || name == "tilt"
+        || name == "relative" || name == "screen_relative" || name == "velocity"
+        || name == "screen_velocity"
+    {
+        return 4u8
+    }
+    2u8
+}
+
+priv fn codec_object_property_default(class_name: str, name: str) -> bloodot.core.Variant {
+    if name == "script" {
+        return bloodot.core.Variant.nil()
+    }
+    if name == "resource_name" {
+        return bloodot.core.Variant.from_string(bloodot.core.GodotString.empty())
+    }
+    if name == "resource_local_to_scene" || name == "alt_pressed"
+        || name == "shift_pressed" || name == "ctrl_pressed"
+        || name == "meta_pressed" || name == "pressed" || name == "echo"
+        || name == "double_click" || name == "canceled" || name == "pen_inverted"
+    {
+        return bloodot.core.Variant.from_bool(false)
+    }
+    if name == "device" {
+        return bloodot.core.Variant.from_int(if class_name == "InputEventKey" { 16i64 } else { 32i64 })
+    }
+    if name == "factor" {
+        return bloodot.core.Variant.from_float(1.0)
+    }
+    if name == "pressure" {
+        return bloodot.core.Variant.from_float(0.0)
+    }
+    if name == "position" || name == "global_position" || name == "tilt"
+        || name == "relative" || name == "screen_relative" || name == "velocity"
+        || name == "screen_velocity"
+    {
+        return bloodot.core.Variant.from_vector2(bloodot.core.Vector2.new(0.0, 0.0))
+    }
+    bloodot.core.Variant.from_int(0i64)
+}
+
+priv fn codec_object_property_value(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    class_name: str,
+    name: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let kind: u8 = codec_object_property_kind(name)
+    let .Some(raw) = store.object_get_property(id, name) else {
+        return codec_object_property_default(class_name, name)
+    }
+    if kind == 0u8 {
+        match raw {
+            .Null => return bloodot.core.Variant.nil(),
+            _ => fail bloodot.core.Fault.new(
+                "net.object_property_unsupported",
+                "object property '$name' on '$class_name' is not supported by the deterministic variant codec",
+                .Unsupported,
+            ),
+        }
+    }
+    if kind == 1u8 {
+        return bloodot.core.Variant.from_bool(bloodot.core.variant_to_bool(store, raw))
+    }
+    if kind == 2u8 {
+        return bloodot.core.Variant.from_int(bloodot.core.variant_to_int(raw))
+    }
+    if kind == 3u8 {
+        return bloodot.core.Variant.from_float(bloodot.core.variant_to_float(raw))
+    }
+    if kind == 4u8 {
+        match raw {
+            .Vector2 { value } => return bloodot.core.Variant.from_vector2(value),
+            _ => fail bloodot.core.Fault.new(
+                "net.object_property_unsupported",
+                "object property '$name' on '$class_name' requires a Vector2 value",
+                .Unsupported,
+            ),
+        }
+    }
+    match raw {
+        .String { value } => bloodot.core.Variant.from_string(value),
+        .StringName { value: name_id } => bloodot.core.Variant.from_string(
+            store.string_name_text(name_id),
+        ),
+        _ => fail bloodot.core.Fault.new(
+            "net.object_property_unsupported",
+            "object property '$name' on '$class_name' requires a String value",
+            .Unsupported,
+        ),
+    }
+}
+
+priv fn write_variant_string(mut out: Vec<u8>, text: str) {
+    let bytes: Vec<u8> = bloodot.core.GodotString.encode_utf8(
+        bloodot.core.GodotString.from_str(text),
+    )
+    write_u32_le_at(mut out, bytes.len().to_u32())
+    for byte in bytes {
+        out.push(byte)
+    }
+    write_padding(mut out)
+}
+
 fn encode_variant_into(
     mut out: Vec<u8>,
     store: view bloodot.core.ValueStore,
     value: bloodot.core.Variant,
     depth: u64,
+    full_objects: bool,
 ) fails { bloodot.core.Fault } {
     if depth > NET_MAX_VARIANT_DEPTH {
         fail variant_limits()
@@ -620,7 +777,7 @@ fn encode_variant_into(
             write_u32_le_at(mut out, 28u32)
             write_u32_le_at(mut out, items.len().to_u32())
             for item in items {
-                encode_variant_into(mut out, store, item, depth + 1u64)?
+                encode_variant_into(mut out, store, item, depth + 1u64, full_objects)?
             }
         },
         .Dictionary { id } => {
@@ -631,8 +788,8 @@ fn encode_variant_into(
             write_u32_le_at(mut out, 27u32)
             write_u32_le_at(mut out, entries.len().to_u32())
             for entry in entries {
-                encode_variant_into(mut out, store, entry.key, depth + 1u64)?
-                encode_variant_into(mut out, store, entry.value, depth + 1u64)?
+                encode_variant_into(mut out, store, entry.key, depth + 1u64, full_objects)?
+                encode_variant_into(mut out, store, entry.value, depth + 1u64, full_objects)?
             }
         },
         .PackedByteArray { id } => {
@@ -669,7 +826,45 @@ fn encode_variant_into(
                 write_f32_le(mut out, item)
             }
         },
-        .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+        .Object { id } => if !store.object_is_valid(id) {
+            write_u32_le_at(mut out, 0u32)
+        } else if !full_objects {
+            fail bloodot.core.Fault.new(
+                "net.object_encoding_unsupported",
+                "object-bearing variant encoding requires full_objects=true",
+                .Unsupported,
+            )
+        } else {
+            let .Some(class_name) = store.object_class_name(id) else {
+                fail bloodot.core.Fault.new(
+                    "net.object_encoding_unsupported",
+                    "object handle is no longer valid",
+                    .Unsupported,
+                )
+            }
+            if !codec_object_class_supported(class_name) {
+                fail bloodot.core.Fault.new(
+                    "net.object_class_unsupported",
+                    "object class '${class_name}' is not supported by the deterministic variant codec",
+                    .Unsupported,
+                )
+            }
+            write_u32_le_at(mut out, 24u32)
+            write_variant_string(mut out, class_name)
+            let names: Vec<str> = codec_object_property_names(class_name)
+            write_u32_le_at(mut out, names.len().to_u32())
+            for name in names {
+                write_variant_string(mut out, name)
+                let prop_value: bloodot.core.Variant = codec_object_property_value(
+                    store,
+                    id,
+                    class_name,
+                    name,
+                )?
+                encode_variant_into(mut out, store, prop_value, depth + 1u64, full_objects)?
+            }
+        },
+        .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Callable { .. } | .Signal { .. }
         | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
         | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. }
         | .Projection { .. } | .PackedInt64Array { .. } | .PackedFloat64Array { .. } | .PackedStringArray { .. }
@@ -682,8 +877,18 @@ fn encode_variant_into(
 /// Encodes a Godot variant payload (u32 type header, flags, and little-endian body) without a
 /// leading byte-length field. `PacketPeer.put_var` sends these bytes directly.
 pub fn encode_variant(store: view bloodot.core.ValueStore, value: bloodot.core.Variant) -> Vec<u8> fails { bloodot.core.Fault } {
+    encode_variant_objects(store, value, false)?
+}
+
+/// Encodes one Godot variant payload with explicit `full_objects` handling, matching
+/// `FileAccess.store_var` / `marshalls.cpp` for the supported InputEvent object set.
+pub fn encode_variant_objects(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    full_objects: bool,
+) -> Vec<u8> fails { bloodot.core.Fault } {
     let out: Vec<u8> = Vec.new()
-    encode_variant_into(mut out, store, value, 0u64)?
+    encode_variant_into(mut out, store, value, 0u64, full_objects)?
     out
 }
 
@@ -702,11 +907,45 @@ fn skip_padding(bytes: [u8], pos: u64) -> u64 {
     }
 }
 
+priv fn read_variant_string(bytes: [u8], pos: u64) -> (str, u64) fails { bloodot.core.Fault } {
+    need(bytes, pos, 4u64)?
+    let len: u64 = read_u32_le_unchecked(bytes, pos).to_u64()
+    if len > bytes.len() {
+        fail variant_malformed("variant string length exceeds payload")
+    }
+    need(bytes, pos + 4u64, len)?
+    let body: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < len {
+        body.push(bytes[pos + 4u64 + i])
+        i += 1u64
+    }
+    let decoded = bloodot.core.GodotString.decode_utf8(body.view_of())
+    let text: str = match decoded {
+        (value, _) => bloodot.core.GodotString.to_str_lossy(value),
+    }
+    let next: u64 = skip_padding(bytes, pos + 4u64 + len)
+    if next > bytes.len() {
+        fail variant_malformed("variant string padding is truncated")
+    }
+    (text, next)
+}
+
+priv fn codec_object_property_known(class_name: str, name: str) -> bool {
+    for candidate in codec_object_property_names(class_name) {
+        if candidate == name {
+            return true
+        }
+    }
+    false
+}
+
 fn decode_variant_at(
     mut store: bloodot.core.ValueStore,
     bytes: [u8],
     pos: u64,
     depth: u64,
+    allow_objects: bool,
 ) -> (bloodot.core.Variant, u64) fails { bloodot.core.Fault } {
     if depth > NET_MAX_VARIANT_DEPTH {
         fail variant_limits()
@@ -793,7 +1032,13 @@ fn decode_variant_at(
         let cursor: u64 = start + 4u64
         let i: u64 = 0u64
         while i < count {
-            let decoded = decode_variant_at(mut store, bytes, cursor, depth + 1u64)?
+            let decoded = decode_variant_at(
+                mut store,
+                bytes,
+                cursor,
+                depth + 1u64,
+                allow_objects,
+            )?
             match decoded {
                 (item, next) => {
                     items.push(item)
@@ -814,14 +1059,26 @@ fn decode_variant_at(
         let cursor: u64 = start + 4u64
         let i: u64 = 0u64
         while i < count {
-            let key_decoded = decode_variant_at(mut store, bytes, cursor, depth + 1u64)?
+            let key_decoded = decode_variant_at(
+                mut store,
+                bytes,
+                cursor,
+                depth + 1u64,
+                allow_objects,
+            )?
             let key_value: bloodot.core.Variant = match key_decoded {
                 (item, next) => {
                     cursor = next
                     item
                 },
             }
-            let value_decoded = decode_variant_at(mut store, bytes, cursor, depth + 1u64)?
+            let value_decoded = decode_variant_at(
+                mut store,
+                bytes,
+                cursor,
+                depth + 1u64,
+                allow_objects,
+            )?
             let entry_value: bloodot.core.Variant = match value_decoded {
                 (item, next) => {
                     cursor = next
@@ -887,6 +1144,88 @@ fn decode_variant_at(
         }
         return (store.packed_float32_new(move items), cursor)
     }
+    if kind == 24u32 {
+        if (header & (1u32 << 16u32)) != 0u32 {
+            fail bloodot.core.Fault.new(
+                "net.object_encoding_unsupported",
+                "object ID variant encoding is not supported",
+                .Unsupported,
+            )
+        }
+        if !allow_objects {
+            fail bloodot.core.Fault.new(
+                "net.object_encoding_unsupported",
+                "object-bearing variant decoding requires allow_objects=true",
+                .Unsupported,
+            )
+        }
+        let name_decoded = read_variant_string(bytes, start)?
+        let class_name: str = match name_decoded {
+            (text, _) => text.clone(),
+        }
+        let name_cursor: u64 = match name_decoded {
+            (_, next) => next,
+        }
+        if !codec_object_class_supported(class_name) {
+            fail bloodot.core.Fault.new(
+                "net.object_class_unsupported",
+                "object class '${class_name}' is not supported by the deterministic variant codec",
+                .Unsupported,
+            )
+        }
+        need(bytes, name_cursor, 4u64)?
+        let count: u64 = read_u32_le_unchecked(bytes, name_cursor).to_u64()
+        if count > NET_MAX_OBJECT_PROPERTIES {
+            fail variant_limits()
+        }
+        let mut_cursor: u64 = name_cursor + 4u64
+        let prop_names: Vec<str> = Vec.new()
+        let prop_values: Vec<bloodot.core.Variant> = Vec.new()
+        let i: u64 = 0u64
+        while i < count {
+            let prop_decoded = read_variant_string(bytes, mut_cursor)?
+            let prop_name: str = match prop_decoded {
+                (text, _) => text.clone(),
+            }
+            mut_cursor = match prop_decoded {
+                (_, next) => next,
+            }
+            if !codec_object_property_known(class_name, prop_name) {
+                fail bloodot.core.Fault.new(
+                    "net.object_property_unsupported",
+                    "object property '${prop_name}' on '${class_name}' is not supported by the deterministic variant codec",
+                    .Unsupported,
+                )
+            }
+            let value_decoded = decode_variant_at(
+                mut store,
+                bytes,
+                mut_cursor,
+                depth + 1u64,
+                allow_objects,
+            )?
+            prop_names.push(prop_name)
+            let prop_value: bloodot.core.Variant = match value_decoded {
+                (item, next) => {
+                    mut_cursor = next
+                    item
+                },
+            }
+            prop_values.push(prop_value.clone())
+            i += 1u64
+        }
+        let object_id: u64 = store.object_new(class_name, true)
+        let j: u64 = 0u64
+        while j < prop_names.len() {
+            let _ = store.object_set_property(
+                object_id,
+                prop_names[j],
+                prop_values[j].clone(),
+            )
+            j += 1u64
+        }
+        return (bloodot.core.Variant.from_object(object_id), mut_cursor)
+    }
     fail variant_unsupported("variant type ${kind} is not supported by the deterministic packet codec")
 }
 
@@ -895,7 +1234,17 @@ pub fn decode_variant(
     mut store: bloodot.core.ValueStore,
     bytes: [u8],
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
-    let decoded = decode_variant_at(mut store, bytes, 0u64, 0u64)?
+    decode_variant_objects(mut store, bytes, false)?
+}
+
+/// Decodes one encoded variant payload with explicit `allow_objects`, matching
+/// `FileAccess.get_var` / `marshalls.cpp` for the supported InputEvent object set.
+pub fn decode_variant_objects(
+    mut store: bloodot.core.ValueStore,
+    bytes: [u8],
+    allow_objects: bool,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let decoded = decode_variant_at(mut store, bytes, 0u64, 0u64, allow_objects)?
     match decoded {
         (value, consumed) => {
             if consumed != bytes.len() {
