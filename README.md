@@ -58,6 +58,12 @@ evidence are recorded in `metadata/supported_surface.json`; oracle-derived golde
 oracle provenance while Bloodot-only runtime/diagnostic cases are explicitly labeled
 `generator: "bloodot-runtime"`.
 
+Stage 5 adds deterministic writers in `bloodot.formats` for Godot 4.9 text formats: text
+Variants and property fields, `ConfigFile`/`project.godot`, text `.tres` resources, and text
+`.tscn` scenes (headers, UIDs, external/internal resources, nodes, groups, instances,
+properties, and connections). Writers emit canonical syntax with bounded output and fail with
+stable `format.*` diagnostics/limits instead of approximating unsupported values.
+
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -283,7 +289,7 @@ check. It requires no Godot binary, display server, audio device, or network acc
 Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 (Stage 5 networking branch):
 `blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
 (496 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
-pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 258
+pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 259
 registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
 shared-cache/import-cache concurrency and corruption recovery, isolated caches, and
 CLI/diagnostic exit-status probes. Net conformance verification covers the oracle-derived
@@ -371,12 +377,13 @@ explicit oracle jobs below.
 - `bloodot.presentation` — pure deterministic 2D/3D software reference rendering, canonical
   RGBA8 PNG encoding/decoding (via the pinned Blood `image` package), and frame diff reporting.
   No capabilities, no FFI; depends on `bloodot.core`, `bloodot.shader`, and `image`.
-- `bloodot.formats` — pure readers and codecs for `project.godot`, text `.tscn`/`.tres`
-  documents, Godot text Variant syntax with `ExtResource`/`SubResource` references, UID
-  canonicalization, `ConfigFile` (`parse`, `get_value`, `get_sections`, `has_section`,
-  `has_section_key`, `get_section_keys`), `ProjectSettings` parsing/lookup and validation
-  (including physics and UI settings), WAV/FLAC/BMFont/glTF 2.0 source readers, and PNG/atlas
-  helpers. No capabilities, no FFI; depends on `bloodot.core`, `image`, and `flac`.
+- `bloodot.formats` — pure readers and deterministic Godot 4.9 text writers for
+  `project.godot`, text `.tscn`/`.tres` documents, Godot text Variant syntax with
+  `ExtResource`/`SubResource` references, UID canonicalization, `ConfigFile` (`parse`,
+  `set_value`, `get_value`, `get_sections`, `has_section`, `has_section_key`,
+  `get_section_keys`), `ProjectSettings` parsing/lookup and validation (including physics and
+  UI settings), WAV/FLAC/BMFont/glTF 2.0 source readers, and PNG/atlas helpers. No capabilities,
+  no FFI; depends on `bloodot.core`, `image`, and `flac`.
 - `bloodot.scene` — pure node model with ids, owners, groups, unique-name flags, scene file
   paths, stored connections, recursion/path lookup and mutation helpers, a minimal `SceneTree`,
   `Node` state, `Timer` processing helpers, `CanvasItem`/`Node2D`/`Node3D`/`Control` state and
@@ -2352,7 +2359,7 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   internals. Goldens with oracle parity carry the Godot oracle provenance block; Bloodot-only
   diagnostic/warning/backtrace/limit goldens are explicitly marked `"generator":
   "bloodot-runtime"` and `runtime_only: true` with per-case reasons in provenance. Normal
-  `blood test` never launches Godot; `--verify-release` verifies all 258 registered cases
+  `blood test` never launches Godot; `--verify-release` verifies all 259 registered cases
   through the release binary offline. The upstream GDScript corpus triage above records every
   included, adapted, and excluded upstream file and the known divergences; see "Out of scope"
   for excluded subsystems.
@@ -2459,7 +2466,7 @@ to match the checked-in golden, Bloodot's trace to match the oracle, capture sid
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
   `ok <case> (oracle)` or `ok <case> (bloodot-only)` line per case and separate counts such as
-  `verified 156 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 102
+  `verified 157 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 102
   Bloodot-only cases against runtime goldens`. Oracle-derived goldens record
   `"generator": "bloodot-conformance --oracle"` plus their Godot oracle provenance block;
   runtime-generated goldens (for Bloodot-only synthetic classes, import/diagnostic traces, and
@@ -2881,6 +2888,32 @@ set, additional native node or resource classes, presentation node/resource memb
 supported surface, embedded/compiled script payloads in binary resources, deep resource
 duplication, editor/LSP/hot-reload features, and the other out-of-scope subsystems below are
 rejected with explicit diagnostics rather than silently succeeding.
+
+## Stage 5 text writers
+
+`bloodot.formats` exposes pure deterministic writers: `write_variant`,
+`write_property_name`, `write_property_field`, `write_config_file`,
+`write_project_file`, `write_project_settings`, `write_text_resource`,
+`write_text_tres`, and `write_text_scene`. They canonicalize escapes, numeric formatting,
+typed containers, packed arrays, object literals, headers, UIDs, ext/sub resources, node
+attributes, and connection fields while preserving semantic document order and dictionary key
+sorting. `project.godot` output emits the standard Godot header comment, `config_version=5`,
+top-level keys, and named sections; `ConfigFile.set_value` mirrors Godot replacement/erasure.
+
+Output and input are bounded by `format.max_text_bytes` (8388608),
+`format.max_value_depth` (128), `format.max_document_entries` (65536), and
+`format.max_variant_items` (65536). Invalid, malformed, or unsupported documents/values fail
+with `format.limit_exceeded`, `format.unsupported_value` (`ExitClass.Unsupported`),
+`format.malformed_value`, `format.invalid_identifier`, `format.invalid_uid`, or
+`format.invalid_document`.
+
+`formats/text_writer_tests.blood` covers canonical output, diagnostics, limits, typed
+containers, and references. `conformance/text_writer_tests.blood` proves every parseable
+existing fixture round-trips deterministically and that `fixtures/stage5-text-roundtrip/`
+(`project.godot`, `main.tscn`, `sub.tscn`, `gradient.tres`) is byte-identical to writer
+output. The registered oracle-derived `stage5-text-roundtrip` case loads that fixture in both
+the pinned Godot oracle and Bloodot runtime and verifies project settings, resources, scene
+references, node overrides, groups, and bound connection delivery.
 
 ## Out of scope
 
