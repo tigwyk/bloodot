@@ -48,7 +48,7 @@ cmp -s core/surface_generated.blood "$TMP/surface_generated.blood" || fail "core
 cmp -s metadata/provenance_manifest.json "$TMP/provenance_manifest.json" || fail "metadata/provenance_manifest.json is stale"
 
 # Pure packages must stay host- and FFI-free; host capabilities stay in adapters.
-for pkg in core formats shader presentation scene physics binding scripting export; do
+for pkg in core formats shader presentation scene physics net binding scripting export; do
   manifest="$pkg/package.blood"
   [ -f "$manifest" ] || fail "missing $manifest"
   grep -qE '^[[:space:]]*caps: \[\]$' "$manifest" || fail "$manifest must declare caps: []"
@@ -158,6 +158,8 @@ check_deterministic fixtures/stage4-sky-shader conformance/scenarios/stage4-sky-
 check_deterministic fixtures/stage4-gltf conformance/scenarios/stage4-gltf.json gltf
 check_deterministic fixtures/stage4-gltf-skin conformance/scenarios/stage4-gltf-skin.json gltf-skin
 check_deterministic fixtures/stage4-helpers conformance/scenarios/stage4-helpers-runtime.json helpers
+check_deterministic fixtures/stage5-net conformance/scenarios/stage5-net-transport.json net-transport
+check_deterministic fixtures/stage5-net-script conformance/scenarios/stage5-net-script.json net-script
 
 # Shared-cache concurrent scripted runs must stay isolated and deterministic.
 shared_cache="$TMP/shared-cache"
