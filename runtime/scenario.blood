@@ -42,6 +42,7 @@ priv enum Step {
     Alias { from: str, into: str },
     SetVar { name: str, value: Expr },
     Snapshot { name: str, source: SnapshotSource },
+    UiState { name: str },
     ExpectDiagnostic { code: str },
     WaitSignal { signal: str },
     WaitTimer { seconds: f64 },
@@ -580,6 +581,8 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
             name: required_str(step, "name", action)?,
             source,
         }
+    } else if action == "ui_state" {
+        .UiState { name: required_str(step, "name", action)? }
     } else if action == "particle_sample" {
         let raw_limit: Option<i64> = optional_i64(step, "limit", action)?
         let limit: u64 = match raw_limit {
@@ -1924,6 +1927,8 @@ priv fn exec_capture_text(
                     shader_uniforms: Vec.new(),
                     shader_textures: Vec.new(),
                     shader_time: 0.0f64,
+                    light_mask: 1i64,
+                    light_z: 0i64,
                 }),
                 group: .None,
             })
@@ -2758,6 +2763,7 @@ priv fn process_pending_input(
                 pressed,
                 echo,
                 modifiers,
+                unicode,
             } => {
                 let key_event = bloodot.scene.KeyInputEvent {
                     device,
@@ -2780,8 +2786,27 @@ priv fn process_pending_input(
                     pressed,
                     echo,
                     modifiers,
+                    unicode,
                 )
-                dispatch_script_input_event(mut state, event_handle, true, load_miss)?
+                let gui_event: UiGuiEvent = UiGuiEvent.Key {
+                    device,
+                    keycode,
+                    physical_keycode,
+                    key_label,
+                    location,
+                    pressed,
+                    echo,
+                    modifiers,
+                    unicode,
+                    event_handle,
+                }
+                dispatch_script_input_event_with_gui(
+                    mut state,
+                    event_handle,
+                    true,
+                    .Some(gui_event),
+                    load_miss,
+                )?
                 state.native.trace.push(input_event_key(
                     frame,
                     pressed,
@@ -2834,7 +2859,24 @@ priv fn process_pending_input(
                     mapped,
                     0u32,
                 )
-                dispatch_script_input_event(mut state, event_handle, false, load_miss)?
+                ui_update_hover(mut state, mapped.x, mapped.y, load_miss)?
+                let gui_event: UiGuiEvent = UiGuiEvent.MouseButton {
+                    device,
+                    button,
+                    pressed,
+                    double_click,
+                    modifiers,
+                    x: mapped.x,
+                    y: mapped.y,
+                    event_handle,
+                }
+                dispatch_script_input_event_with_gui(
+                    mut state,
+                    event_handle,
+                    false,
+                    .Some(gui_event),
+                    load_miss,
+                )?
                 state.native.trace.push(input_event_mouse_button(
                     frame,
                     pressed,
@@ -2895,7 +2937,25 @@ priv fn process_pending_input(
                     bloodot.core.Vector2.new(rx, ry),
                     0u32,
                 )
-                dispatch_script_input_event(mut state, event_handle, false, load_miss)?
+                ui_update_hover(mut state, mapped.x, mapped.y, load_miss)?
+                let gui_event: UiGuiEvent = UiGuiEvent.MouseMotion {
+                    device,
+                    modifiers,
+                    x: mapped.x,
+                    y: mapped.y,
+                    relative_x: viewport_relative.x,
+                    relative_y: viewport_relative.y,
+                    screen_relative_x: rx,
+                    screen_relative_y: ry,
+                    event_handle,
+                }
+                dispatch_script_input_event_with_gui(
+                    mut state,
+                    event_handle,
+                    false,
+                    .Some(gui_event),
+                    load_miss,
+                )?
                 state.native.trace.push(input_event_mouse_motion(
                     frame,
                     modifiers,
@@ -2954,6 +3014,7 @@ priv fn advance_one_frame(
     flush_deferred_ui_signals(mut state, load_miss)?
     emit_tree_signal(mut state, "process_frame", Vec.new(), load_miss)?
     flush_deferred(mut state, load_miss)
+    bloodot.binding.helper_idle_tick(mut state.native)
     process_phase(mut state, false, delta, load_miss)?
     flush_deferred(mut state, load_miss)
     flush_pending_free(mut state, load_miss)?
@@ -2999,6 +3060,7 @@ priv fn advance_one_frame(
                 load_miss,
             )?
         }
+        bloodot.binding.helper_physics_tick(mut state.native)?
         runtime_navigation_tick(mut state, load_miss)?
         process_phase(mut state, true, physics_delta, load_miss)?
         flush_deferred(mut state, load_miss)
@@ -3019,12 +3081,19 @@ priv fn advance_one_frame(
             state.native.viewport.width,
             state.native.viewport.height,
         )?
+    match bloodot.binding.helper_scene_limit_violation(state.native) {
+        .Some((code, message)) => fail bloodot.core.Fault.new(code, message, .Project),
+        .None => (),
+    }
+    let lighting: bloodot.presentation.CanvasLighting2D =
+        bloodot.binding.scene_render_lighting_2d(state.native)
     let next_frame: bloodot.presentation.Frame = try {
-        bloodot.presentation.render_root_viewport_scene3d_draws_with_shaders(
+        bloodot.presentation.render_root_viewport_scene3d_draws_with_shaders_and_lighting(
             state.native.viewport,
             draws,
             state.native.shader_programs,
             scene3d,
+            .Some(lighting),
         )?
     } catch {
         _ => fail bloodot.core.Fault.new(
@@ -3210,17 +3279,19 @@ priv fn exec_set_property(
     property: str,
     expr: Expr,
     mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
 ) fails { bloodot.core.Fault } {
     let display: str = target_display(target)
     match target {
         .Node { path } => {
-            let .Some(_node) = lookup_node(state, path) else {
+            let .Some(node) = lookup_node(state, path) else {
                 fail bloodot.core.Fault.new(
                     "scenario.target_not_found",
                     "node target '$display' was not found",
                     .Project,
                 )
             }
+            let target_id: u64 = node.id
             let evaluated: bloodot.core.Variant = eval_expr(expr, mut state)?
             let written: bloodot.core.Variant = node_set_property_variant(
                 mut state,
@@ -3228,6 +3299,15 @@ priv fn exec_set_property(
                 property,
                 evaluated,
             )?
+            if property == "visible" {
+                let hidden: bool = match written.clone() {
+                    .Bool { value } => !value,
+                    _ => false,
+                }
+                if hidden {
+                    bloodot.runtime.ui_release_focus_control(mut state, target_id, load_miss)?
+                }
+            }
             state.native.trace.push(property_written_event(display, property, written, mut state.native.store))
             state.native.trace.push("\n")
         },
@@ -3289,6 +3369,15 @@ priv fn exec_set_property(
                     property,
                     evaluated,
                 )?,
+            }
+            if property == "visible" {
+                let hidden: bool = match written.clone() {
+                    .Bool { value } => !value,
+                    _ => false,
+                }
+                if hidden {
+                    bloodot.runtime.ui_release_focus_control(mut state, target_id, load_miss)?
+                }
             }
             state.native.trace.push(property_written_event(display, property, written, mut state.native.store))
             state.native.trace.push("\n")
@@ -4707,6 +4796,16 @@ priv fn exec_call(
     }
 }
 
+priv fn exec_ui_state(
+    name: str,
+    mut state: Execution,
+) {
+    let focus: str = ui_focus_path(state)
+    let hover: str = ui_hover_path(state)
+    state.native.trace.push(ui_state_event(name, focus, hover))
+    state.native.trace.push("\n")
+}
+
 priv fn exec_snapshot(
     name: str,
     source: SnapshotSource,
@@ -5799,6 +5898,14 @@ priv fn parse_injected_input(
                 .Cli,
             )
         }
+        let unicode: i64 = inject_optional_int(payload, "unicode", 0i64, "inject_input")?
+        if unicode < 0i64 || unicode > 1114111i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "inject_input field 'unicode' must be a Unicode code point between 0 and 1114111",
+                .Cli,
+            )
+        }
         let device: i32 = inject_device(payload, bloodot.scene.INPUT_DEVICE_KEYBOARD)?
         let modifiers: u32 = inject_modifiers(payload)?
         bloodot.presentation.WindowEvent.Key {
@@ -5810,6 +5917,7 @@ priv fn parse_injected_input(
             pressed,
             echo,
             modifiers,
+            unicode,
         }
     } else if kind == "mouse_button" {
         let pressed: bool = inject_required_bool(payload, "pressed")?
@@ -5885,7 +5993,7 @@ priv fn execute_step(
         .LoadScene { scene } => exec_load_scene(scene, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .AdvanceFrames { count } => exec_advance_frames(count, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .GetProperty { target, property, into } => exec_get_property(target, property, into, mut state)?,
-        .SetProperty { target, property, value } => exec_set_property(target, property, value, mut state)?,
+        .SetProperty { target, property, value } => exec_set_property(target, property, value, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .Call { target, method, args, into } => exec_call(target, method, args, into, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .Alias { from, into } => {
             let value: bloodot.core.Variant = lookup_var(state, from)?
@@ -5896,6 +6004,7 @@ priv fn execute_step(
             vars_set(mut state, name, evaluated)
         },
         .Snapshot { name, source } => exec_snapshot(name, source, mut state)?,
+        .UiState { name } => exec_ui_state(name, mut state),
         .ExpectDiagnostic { .. } => fail bloodot.core.Fault.new(
             "scenario.malformed",
             "expect_diagnostic must immediately follow a failing step",
@@ -6161,7 +6270,7 @@ priv fn execute_steps(
                                 | .LayoutText { .. } | .CaptureText { .. }
                                 | .CaptureFontAtlas { .. }
                                 | .ParticleSample { .. }
-                                | .InjectInput { .. } => .None,
+                                | .InjectInput { .. } | .UiState { .. } => .None,
                         },
                         .None => .None,
                     }
@@ -6434,6 +6543,10 @@ priv fn start_scenario_execution(
             ui_project_theme: .None,
             ui_project_font: .None,
             ui_default_font_size: bloodot.scene.UI_DEFAULT_FONT_SIZE,
+            ui_focus_id: .None,
+            ui_hover_ids: Vec.new(),
+            ui_mouse_focus_id: .None,
+            ui_mouse_focus_mask: 0u32,
         },
         spare_native: .Some(bloodot.binding.NativeState.empty()),
         vars: Map.new(),
@@ -6660,6 +6773,10 @@ pub fn run_project_scene_trace(
             ui_project_theme: .None,
             ui_project_font: .None,
             ui_default_font_size: bloodot.scene.UI_DEFAULT_FONT_SIZE,
+            ui_focus_id: .None,
+            ui_hover_ids: Vec.new(),
+            ui_mouse_focus_id: .None,
+            ui_mouse_focus_mask: 0u32,
         },
         spare_native: .Some(bloodot.binding.NativeState.empty()),
         vars: Map.new(),
