@@ -55,7 +55,6 @@ priv fn export_header_uid(content: str) -> Option<str> {
     let limit: u64 = if content.len() < 4096u64 { content.len() } else { 4096u64 }
     let marker: str = "uid=\"uid://"
     let mut_i: u64 = 0u64
-    let found: Option<u64> = .None
     while mut_i + marker.len() <= limit {
         if content[mut_i..mut_i + marker.len()] == marker {
             let f: u64 = mut_i
@@ -122,7 +121,7 @@ priv fn export_read_entry_bytes(
 ) -> Vec<u8> needs { std.sys.Fs } fails { bloodot.core.Fault } {
     let path: str = entry.source_path.clone()
     let full: Option<str> = if path.starts_with("res://") {
-        match bloodot.formats.res_file_path(path.clone()) {
+        match bloodot.formats.res_file_path(path) {
             .Some(relative) => contained_project_path(project_path, relative),
             .None => .None,
         }
@@ -152,13 +151,11 @@ priv fn export_read_entry_bytes(
     }
 }
 
-/// Runs `bloodot export --path <project> --pack <file> [--preset <name>]` transactionally.
-pub fn run_export_command(
+/// Builds the validated project PCK bytes and export manifest in memory for a preset.
+priv fn build_project_pack(
     project_path: str,
-    pack_path: str,
     preset_name: Option<str>,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
-    let validated_output: str = validate_output_path(pack_path, project_path, .Pack)?
+) -> (Vec<u8>, bloodot.export.ExportManifest, bloodot.export.ExportPreset) needs { std.sys.Fs } fails { bloodot.core.Fault } {
     let settings_path: str = match contained_project_path(project_path, "project.godot") {
         .Some(path) => path,
         .None => fail bloodot.core.Fault.new(
@@ -178,7 +175,7 @@ pub fn run_export_command(
     let settings_store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
     let settings: bloodot.formats.ProjectSettings = bloodot.formats.parse_project(
         mut settings_store,
-        settings_text.clone(),
+        settings_text,
     )?
     let presets_path: str = match contained_project_path(project_path, "export_presets.cfg") {
         .Some(path) => path,
@@ -219,7 +216,7 @@ pub fn run_export_command(
     let uid_sidecars: Map<str, str> = Map.new()
     for rel in rel_files {
         if rel.ends_with(".uid") && rel.len() > 4u64 {
-            let full: str = join_path(project_path, rel.clone())
+            let full: str = join_path(project_path, rel)
             match export_read_optional_text(full) {
                 .Some(text) => {
                     let trimmed: str = text.trim()
@@ -242,8 +239,8 @@ pub fn run_export_command(
     let inventory: Vec<bloodot.export.ExportInventoryFile> = Vec.new()
     for rel in rel_files {
         let path: str = "res://${rel}"
-        let kind: bloodot.export.ExportFileKind = export_kind_for(path.clone())
-        let full: str = join_path(project_path, rel.clone())
+        let kind: bloodot.export.ExportFileKind = export_kind_for(path)
+        let full: str = join_path(project_path, rel)
         let content: Option<str> = if export_is_text_kind(kind) {
             export_read_optional_text(full)
         } else {
@@ -302,8 +299,23 @@ pub fn run_export_command(
         pck_files,
         bloodot.export.PCK_DEFAULT_ALIGNMENT,
     )?
+    (pack_bytes, manifest, preset)
+}
+
+/// Runs `bloodot export --path <project> --pack <file> [--preset <name>]` transactionally.
+pub fn run_export_command(
+    project_path: str,
+    pack_path: str,
+    preset_name: Option<str>,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let validated_output: str = validate_output_path(pack_path, project_path, .Pack)?
+    let built: (Vec<u8>, bloodot.export.ExportManifest, bloodot.export.ExportPreset) = build_project_pack(
+        project_path,
+        preset_name,
+    )?
+    let pack_bytes: Vec<u8> = built.0
     let written: bool = try {
-        std.sys.Fs.write_atomic(validated_output.clone(), pack_bytes.view_of())?
+        std.sys.Fs.write_atomic(validated_output, pack_bytes.view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -312,6 +324,78 @@ pub fn run_export_command(
         fail bloodot.core.Fault.new(
             "export.write_failed",
             "could not write PCK output '${validated_output}'",
+            .Project,
+        )
+    }
+}
+
+/// Runs `bloodot export --path <project> --template <template> --bundle <file> [--build kind]
+/// [--preset <name>]`, assembling a self-contained validated bundle transactionally.
+pub fn run_export_bundle_command(
+    project_path: str,
+    template_path: str,
+    bundle_path: str,
+    preset_name: Option<str>,
+    build: str,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let validated_output: str = validate_output_path(bundle_path, project_path, .Bundle)?
+    if template_path.contains("://") || template_path.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "cli.template_invalid",
+            "--template path must be a filesystem path to a template archive",
+            .Cli,
+        )
+    }
+    if canonical_path(template_path) == canonical_path(validated_output) {
+        fail bloodot.core.Fault.new(
+            "cli.bundle_invalid",
+            "--bundle path must not overwrite --template '${template_path}'",
+            .Cli,
+        )
+    }
+    let template_bytes: Vec<u8> = try {
+        std.sys.Fs.read(template_path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound {
+                fail bloodot.core.Fault.new(
+                    "template.file_missing",
+                    "export template '${template_path}' was not found",
+                    .Project,
+                )
+            }
+            fail bloodot.core.Fault.new(
+                "template.file_missing",
+                "export template '${template_path}' could not be read",
+                .Project,
+            )
+        },
+    }
+    let built: (Vec<u8>, bloodot.export.ExportManifest, bloodot.export.ExportPreset) = build_project_pack(
+        project_path,
+        preset_name,
+    )?
+    let pack_bytes: Vec<u8> = built.0
+    let manifest: bloodot.export.ExportManifest = built.1
+    let preset: bloodot.export.ExportPreset = built.2
+    let target_id: str = bloodot.export.export_preset_target_id(preset)?
+    let bundle_bytes: Vec<u8> = bloodot.export.build_export_bundle(
+        template_bytes.view_of(),
+        pack_bytes.view_of(),
+        manifest,
+        target_id,
+        build,
+    )?
+    let written: bool = try {
+        std.sys.Fs.write_atomic(validated_output, bundle_bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !written {
+        fail bloodot.core.Fault.new(
+            "bundle.write_failed",
+            "could not write bundle output '${validated_output}'",
             .Project,
         )
     }
