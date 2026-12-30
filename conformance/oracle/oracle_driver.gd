@@ -568,6 +568,18 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Node2D.new()
 			return null
+		if cls_name == "Animation":
+			if into != null:
+				_vars[str(into)] = Animation.new()
+			return null
+		if cls_name == "AnimationLibrary":
+			if into != null:
+				_vars[str(into)] = AnimationLibrary.new()
+			return null
+		if cls_name == "AnimationPlayer":
+			if into != null:
+				_vars[str(into)] = AnimationPlayer.new()
+			return null
 		if cls_name == "Sprite2D":
 			if into != null:
 				_vars[str(into)] = Sprite2D.new()
@@ -2256,6 +2268,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if _physics_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
+	if node is AnimationMixer and _animation_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
 
@@ -2315,6 +2329,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _node3d_property_kind(cls_name, prop)
 	if kind == "":
 		kind = _physics_property_kind(cls_name, prop)
+	if kind == "" and node is AnimationMixer:
+		kind = _animation_property_kind(cls_name, prop)
 	if kind != "":
 		if cls_name == "SubViewport" and prop == "size":
 			if typeof(raw) != TYPE_VECTOR2I:
@@ -2399,6 +2415,10 @@ func _node_property_write(node, prop: String, raw):
 			if typeof(raw) != TYPE_STRING and typeof(raw) != TYPE_STRING_NAME:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, StringName(str(raw)))
+		elif kind == "node_path":
+			if typeof(raw) != TYPE_STRING and typeof(raw) != TYPE_STRING_NAME and typeof(raw) != TYPE_NODE_PATH:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, NodePath(str(raw)))
 		elif kind == "any":
 			node.set(prop, raw)
 		return {"value": node.get(prop)}
@@ -2873,9 +2893,122 @@ func _step_call(target: Dictionary, method: String, exprs: Array, into):
 	return null
 
 
+func _animation_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "AnimationPlayer":
+		if prop in ["current_animation", "assigned_animation", "autoplay"]:
+			return "string_name"
+		if prop in [
+			"current_animation_length", "current_animation_position",
+			"playback_auto_capture_duration", "playback_default_blend_time",
+			"speed_scale",
+		]:
+			return "float"
+		if prop in ["playback_auto_capture", "movie_quit_on_finish", "clear_cache_on_stop"]:
+			return "bool"
+		if prop in ["playback_auto_capture_transition_type", "playback_auto_capture_ease_type"]:
+			return "int"
+	if prop in ["root_node", "root_motion_track"]:
+		return "node_path"
+	if prop in ["root_motion_local", "active", "deterministic", "reset_on_save"]:
+		return "bool"
+	if prop in [
+		"audio_max_polyphony", "callback_mode_process", "callback_mode_method",
+		"callback_mode_discrete",
+	]:
+		return "int"
+	return ""
+
+
+func _animation_method_supported(method: String) -> bool:
+	return method in [
+		"play", "play_backwards", "pause", "stop", "is_playing",
+		"is_animation_active", "advance", "seek", "queue", "get_queue",
+		"clear_queue", "set_current_animation", "get_current_animation",
+		"set_assigned_animation", "get_assigned_animation",
+		"get_current_animation_position", "get_current_animation_length",
+		"set_speed_scale", "get_speed_scale", "get_playing_speed",
+		"set_autoplay", "get_autoplay", "set_callback_mode_process",
+		"get_callback_mode_process", "set_callback_mode_method",
+		"get_callback_mode_method", "set_callback_mode_discrete",
+		"get_callback_mode_discrete", "set_root_node", "get_root_node",
+		"set_root", "get_root", "set_active", "is_active",
+		"set_deterministic", "is_deterministic",
+		"set_root_motion_track", "get_root_motion_track",
+		"set_root_motion_local", "is_root_motion_local",
+		"set_audio_max_polyphony", "get_audio_max_polyphony",
+		"set_default_blend_time", "get_default_blend_time",
+		"set_blend_time", "get_blend_time", "animation_set_next",
+		"animation_get_next", "clear_caches", "has_animation",
+		"get_animation", "get_animation_list", "has_animation_library",
+		"get_animation_library", "get_animation_library_list",
+		"add_animation_library", "remove_animation_library",
+		"rename_animation_library", "find_animation", "find_animation_library",
+	]
+
+
+func _animation_node_call(node, method: String, args: Array):
+	var call_args := args.duplicate()
+	if method == "play" or method == "play_backwards":
+		if call_args.size() >= 1:
+			call_args[0] = StringName(str(call_args[0]))
+		if call_args.size() >= 2:
+			call_args[1] = float(call_args[1])
+		if call_args.size() >= 3:
+			call_args[2] = float(call_args[2])
+		if call_args.size() >= 4:
+			call_args[3] = bool(call_args[3])
+	elif method == "seek":
+		call_args[0] = float(call_args[0])
+		if call_args.size() >= 2:
+			call_args[1] = bool(call_args[1])
+		if call_args.size() >= 3:
+			call_args[2] = bool(call_args[2])
+	elif method == "advance":
+		if call_args.size() == 1:
+			call_args[0] = float(call_args[0])
+	elif method in [
+		"queue", "set_current_animation", "set_assigned_animation",
+		"set_autoplay", "animation_get_next", "get_animation", "has_animation",
+		"get_animation_library", "has_animation_library",
+	]:
+		if call_args.size() >= 1:
+			call_args[0] = StringName(str(call_args[0]))
+	elif method == "animation_set_next":
+		call_args[0] = StringName(str(call_args[0]))
+		call_args[1] = StringName(str(call_args[1]))
+	elif method in [
+		"set_callback_mode_method", "set_callback_mode_process",
+		"set_callback_mode_discrete", "set_audio_max_polyphony",
+	]:
+		if call_args.size() == 1:
+			call_args[0] = int(call_args[0])
+	elif method in ["set_speed_scale", "set_default_blend_time"]:
+		if call_args.size() == 1:
+			call_args[0] = float(call_args[0])
+	elif method == "set_blend_time":
+		call_args[0] = StringName(str(call_args[0]))
+		call_args[1] = StringName(str(call_args[1]))
+		call_args[2] = float(call_args[2])
+	elif method in ["get_blend_time"]:
+		call_args[0] = StringName(str(call_args[0]))
+		call_args[1] = StringName(str(call_args[1]))
+	elif method in ["set_active", "set_deterministic", "set_root_motion_local"]:
+		if call_args.size() == 1:
+			call_args[0] = bool(call_args[0])
+	elif method in ["set_root_node", "set_root", "set_root_motion_track"]:
+		if call_args.size() == 1:
+			call_args[0] = NodePath(str(call_args[0]))
+	elif method == "stop":
+		if call_args.size() == 1:
+			call_args[0] = bool(call_args[0])
+	return {"value": node.callv(method, call_args)}
+
+
 func _node_class_method_error(cls_name: String, method: String, args: Array):
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_error(cls_name, method, args)
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return null
 	var no_args := [
 		"show", "hide", "is_visible", "is_visible_in_tree",
 		"get_modulate", "get_self_modulate", "is_draw_behind_parent_enabled",
@@ -3387,6 +3520,8 @@ func _node3d_method_error(cls_name: String, method: String, args: Array):
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_supported(cls_name, method)
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return _animation_method_supported(method)
 	if _nav_class_method_supported(cls_name, method):
 		return true
 	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D", "CollisionShape2D"]:
@@ -3466,6 +3601,8 @@ func _node_class_call(node, method: String, args: Array):
 	var arg_error = _node_class_method_error(cls_name, method, args)
 	if arg_error != null:
 		return {"error": arg_error}
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return _animation_node_call(node, method, args)
 	var call_args := args.duplicate()
 	if _is_node3d_cls(cls_name):
 		if cls_name == "Camera3D" and method in ["set_fov", "set_far", "set_near", "set_size", "set_h_offset", "set_v_offset"]:
