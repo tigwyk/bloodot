@@ -2085,18 +2085,34 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `render3d.mesh_invalid`, `render3d.mesh_unsupported`, `render3d.material_unsupported`, or
   `render3d.unsupported`. Frustum projection, ArrayMesh text `.tres` authoring, and advanced
   renderer features remain explicit unsupported diagnostics or later-stage work.
-- glTF 2.0 static import: supports JSON `.gltf`, binary `.glb`, embedded data-URI buffers and
+- glTF 2.0 import: supports JSON `.gltf`, binary `.glb`, embedded data-URI buffers and
   images, external buffer/image dependencies, node hierarchy with TRS/matrix transforms,
-  `TRIANGLES` primitives with `POSITION`/`NORMAL`/`TEXCOORD_0` (area-weighted normal generation
-  and winding conversion), metallic-roughness PBR materials/textures, perspective/orthographic
-  cameras, and `KHR_lights_punctual` directional/omni/spot lights. `.import` sidecars support
-  deterministic root options (`nodes/root_name`, `nodes/root_type`); imports use an isolated,
-  content-addressed cache with corruption recovery and dependency/option invalidation. Skins,
-  animations, Draco/KTX2/BasisU/meshopt compression, sparse accessors, and other extensions are
-  rejected with stable `gltf.*`, `import.option_unsupported`, and `import.sidecar_malformed`
-  diagnostics. `fixtures/stage4-gltf` and `fixtures/stage4-gltf-bad` back the explicitly
-  Bloodot-only (`generator: "bloodot-runtime"`) scenarios/goldens/captures `stage4-gltf`,
-  `stage4-gltf-glb`, and `stage4-gltf-diagnostics` with no Godot parity claim.
+  `TRIANGLES` primitives with `POSITION`/`NORMAL`/`TEXCOORD_0`/`JOINTS_0`/`WEIGHTS_0`
+  (area-weighted normal generation, winding conversion, normalized 4-weight skinning),
+  metallic-roughness PBR materials/textures, perspective/orthographic cameras,
+  `KHR_lights_punctual` directional/omni/spot lights, skins with joints and inverse bind
+  matrices, and `translation`/`rotation`/`scale` animation channels with LINEAR/STEP
+  interpolation. Imported skins become `Skin` resources, joint hierarchies become `Skeleton3D`
+  nodes with glTF joint order and bind poses, and animations become `Animation` resources in an
+  `AnimationLibrary` exposed through a generated `AnimationPlayer`; the reference 3D renderer
+  performs deterministic CPU linear-blend skinning and `Skeleton3D` bone methods/poses are
+  available through binding and scripts. `.import` sidecars support deterministic root options
+  (`nodes/root_name`, `nodes/root_type`); imports use an isolated, content-addressed cache with
+  corruption recovery and dependency/option invalidation. Deterministic skin/animation limits
+  are 64 skins, 256 joints per skin, 1,024 total joints, 64 animations, 256 channels/samplers/
+  tracks per animation, 4,096 keys per track, 32,768 total keys, and 3,600 seconds per clip;
+  violations report `gltf.limit_exceeded`. Invalid skin data/weights/joint references report
+  `gltf.skin_invalid`, invalid animation data reports `gltf.animation_invalid`, morph `weights`
+  channels report `gltf.morph_unsupported`, and unsupported skin/animation forms (including
+  `CUBICSPLINE` interpolation and multi-set `JOINTS_1`/`WEIGHTS_1`) report
+  `gltf.skin_unsupported`/`gltf.animation_unsupported`. Draco/KTX2/BasisU/meshopt compression,
+  sparse accessors, and other extensions remain rejected with stable `gltf.*`,
+  `import.option_unsupported`, and `import.sidecar_malformed` diagnostics.
+  `fixtures/stage4-gltf`, `fixtures/stage4-gltf-bad`, `fixtures/stage4-gltf-skin`, and
+  `fixtures/stage4-gltf-skin-bad` back the explicitly Bloodot-only
+  (`generator: "bloodot-runtime"`) scenarios/goldens/captures `stage4-gltf`, `stage4-gltf-glb`,
+  `stage4-gltf-diagnostics`, `stage4-gltf-skin`, and `stage4-gltf-skin-diagnostics` with no
+  Godot parity claim.
 - Stage 4 shader slice: `Shader`, `ShaderMaterial`, `Sky`, `WorldEnvironment`, and `Environment`
   integrate a shared Godot Shading Language front end for `canvas_item`, `spatial`, and `sky`
   shaders. Supported source syntax includes uniforms (`bool`, `int`, `float`, `vec2`, `vec3`,
