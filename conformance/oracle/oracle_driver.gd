@@ -612,6 +612,10 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Engine.get_singleton("NavigationServer2D")
 			return null
+		if cls_name == "NavigationServer3D":
+			if into != null:
+				_vars[str(into)] = Engine.get_singleton("NavigationServer3D")
+			return null
 		if cls_name == "NavigationPolygon":
 			if into != null:
 				_vars[str(into)] = NavigationPolygon.new()
@@ -624,6 +628,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = TileSetAtlasSource.new()
 			return null
+		if cls_name == "NavigationMesh":
+			if into != null:
+				_vars[str(into)] = NavigationMesh.new()
+			return null
+		if cls_name == "NavigationMeshSourceGeometryData3D":
+			if into != null:
+				_vars[str(into)] = NavigationMeshSourceGeometryData3D.new()
+			return null
 		if cls_name == "NavigationPathQueryParameters2D":
 			if into != null:
 				_vars[str(into)] = NavigationPathQueryParameters2D.new()
@@ -631,6 +643,14 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "NavigationPathQueryResult2D":
 			if into != null:
 				_vars[str(into)] = NavigationPathQueryResult2D.new()
+			return null
+		if cls_name == "NavigationPathQueryParameters3D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryParameters3D.new()
+			return null
+		if cls_name == "NavigationPathQueryResult3D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryResult3D.new()
 			return null
 		if cls_name == "Input":
 			if into != null:
@@ -2682,7 +2702,7 @@ func _step_get_property(target: Dictionary, prop: String, into):
 			+ "}"
 		)
 		return null
-	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D) and str(target_value.get_class()) != "TileData":
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D or target_value is NavigationPathQueryParameters3D or target_value is NavigationPathQueryResult3D) and str(target_value.get_class()) != "TileData":
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
@@ -2774,6 +2794,19 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop in ["flip_h", "flip_v", "transpose", "texture_origin", "material", \
 			"modulate", "z_index", "y_sort_origin", "probability"] \
 			or prop.begins_with("physics_layer_") or prop.begins_with("navigation_layer_")
+	if cls_name == "NavigationMesh":
+		return prop == "vertices" or prop == "polygons" \
+			or prop == "cell_size" or prop == "agent_max_slope"
+	if cls_name == "NavigationMeshSourceGeometryData3D":
+		return prop == "vertices" or prop == "indices"
+	if cls_name == "NavigationPathQueryParameters3D":
+		return prop in ["map", "start_position", "target_position", "navigation_layers", \
+			"pathfinding_algorithm", "path_postprocessing", "metadata_flags", \
+			"simplify_path", "simplify_epsilon", "included_regions", \
+			"excluded_regions", "path_return_max_length", "path_return_max_radius", \
+			"path_search_max_polygons", "path_search_max_distance"]
+	if cls_name == "NavigationPathQueryResult3D":
+		return prop in ["path", "path_types", "path_rids", "path_owner_ids", "path_length"]
 	if cls_name == "NavigationPathQueryParameters2D":
 		return prop in ["map", "start_position", "target_position", "navigation_layers", \
 			"pathfinding_algorithm", "path_postprocessing", "metadata_flags", \
@@ -2830,8 +2863,12 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "Image" or cls_name == "Texture" or cls_name == "Texture2D" \
 		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D" \
 		or cls_name == "GDScript" or cls_name == "Script" \
-		or cls_name == "NavigationPolygon" or cls_name == "NavigationPathQueryParameters2D" \
+		or cls_name == "NavigationPolygon" or cls_name == "NavigationMesh" \
+		or cls_name == "NavigationMeshSourceGeometryData3D" \
+		or cls_name == "NavigationPathQueryParameters2D" \
 		or cls_name == "NavigationPathQueryResult2D" \
+		or cls_name == "NavigationPathQueryParameters3D" \
+		or cls_name == "NavigationPathQueryResult3D" \
 		or cls_name == "Curve" or cls_name == "Curve2D" or cls_name == "Curve3D" \
 		or cls_name == "CurveTexture" or cls_name == "CurveXYZTexture" \
 		or cls_name == "CircleShape2D" or cls_name == "RectangleShape2D" \
@@ -2993,7 +3030,7 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 				+ "}"
 		)
 		return null
-	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D) and str(target_value.get_class()) != "TileData":
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D or target_value is NavigationPathQueryParameters3D or target_value is NavigationPathQueryResult3D) and str(target_value.get_class()) != "TileData":
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
@@ -3171,6 +3208,8 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		return null
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_error(cls_name, method, args)
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return null
 	var no_args := [
 		"show", "hide", "is_visible", "is_visible_in_tree",
 		"get_modulate", "get_self_modulate", "is_draw_behind_parent_enabled",
@@ -3772,12 +3811,12 @@ func _node3d_method_error(cls_name: String, method: String, args: Array):
 
 
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
-	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
-		return _animation_method_supported(method)
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_supported(cls_name, method)
 	if _ui_class_method_supported(cls_name, method):
 		return true
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return _animation_method_supported(method)
 	if _nav_class_method_supported(cls_name, method):
 		return true
 	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D", "CollisionShape2D"]:
@@ -4678,7 +4717,22 @@ func _scene_tree_only_method(method: String) -> bool:
 
 
 func _nav_node_property_kind(cls_name: String, prop: String) -> String:
-	if cls_name == "NavigationRegion2D":
+	if cls_name == "Node3D":
+		if prop in ["position", "rotation", "rotation_degrees", "scale", "transform", "global_position", "global_transform", "rotation_order"]:
+			return "any"
+	elif cls_name == "NavigationRegion3D":
+		if prop in ["enabled", "use_edge_connections", "navigation_layers", "enter_cost", "travel_cost", "navigation_mesh"]:
+			return "any"
+	elif cls_name == "NavigationAgent3D":
+		if prop in ["target_position", "path_desired_distance", "target_desired_distance", "path_height_offset", "path_max_distance", "navigation_layers", "pathfinding_algorithm", "path_postprocessing", "path_metadata_flags", "simplify_path", "simplify_epsilon", "path_return_max_length", "path_return_max_radius", "path_search_max_polygons", "path_search_max_distance", "avoidance_enabled", "velocity", "height", "radius", "neighbor_distance", "max_neighbors", "time_horizon_agents", "time_horizon_obstacles", "max_speed", "use_3d_avoidance", "keep_y_velocity", "avoidance_layers", "avoidance_mask", "avoidance_priority"]:
+			return "any"
+	elif cls_name == "NavigationObstacle3D":
+		if prop in ["radius", "height", "vertices", "affect_navigation_mesh", "carve_navigation_mesh", "avoidance_enabled", "velocity", "avoidance_layers", "use_3d_avoidance"]:
+			return "any"
+	elif cls_name == "NavigationLink3D":
+		if prop in ["enabled", "bidirectional", "navigation_layers", "start_position", "end_position", "enter_cost", "travel_cost"]:
+			return "any"
+	elif cls_name == "NavigationRegion2D":
 		if prop in ["enabled", "use_edge_connections", "navigation_layers", "enter_cost", "travel_cost", "navigation_polygon"]:
 			return "any"
 	elif cls_name == "NavigationAgent2D":
@@ -4694,6 +4748,16 @@ func _nav_node_property_kind(cls_name: String, prop: String) -> String:
 
 
 func _nav_class_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Node3D":
+		return method in ["get_position", "set_position", "get_rotation", "set_rotation", "get_rotation_degrees", "set_rotation_degrees", "get_scale", "set_scale", "get_transform", "set_transform", "get_global_position", "set_global_position", "get_global_transform", "set_global_transform", "get_rotation_order", "to_global", "to_local"]
+	if cls_name == "NavigationRegion3D":
+		return method in ["get_rid", "get_region_rid", "get_navigation_mesh", "is_enabled", "get_use_edge_connections", "get_navigation_layers", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_enabled", "set_use_edge_connections", "set_navigation_layers", "set_navigation_layer_value", "set_enter_cost", "set_travel_cost", "set_navigation_map", "set_navigation_mesh", "get_bounds", "is_baking"]
+	if cls_name == "NavigationAgent3D":
+		return method in ["get_rid", "get_target_position", "get_path_desired_distance", "get_target_desired_distance", "get_path_height_offset", "get_path_max_distance", "get_navigation_layers", "get_pathfinding_algorithm", "get_path_postprocessing", "get_path_metadata_flags", "get_simplify_path", "get_simplify_epsilon", "get_path_return_max_length", "get_path_return_max_radius", "get_path_search_max_polygons", "get_path_search_max_distance", "get_avoidance_enabled", "get_velocity", "get_height", "get_radius", "get_neighbor_distance", "get_max_neighbors", "get_time_horizon_agents", "get_time_horizon_obstacles", "get_max_speed", "get_use_3d_avoidance", "get_keep_y_velocity", "get_avoidance_layers", "get_avoidance_mask", "get_avoidance_priority", "get_navigation_map", "get_navigation_layer_value", "get_avoidance_layer_value", "get_avoidance_mask_value", "get_current_navigation_path", "get_current_navigation_path_index", "get_current_navigation_result", "get_final_position", "get_next_path_position", "distance_to_target", "is_target_reached", "get_path_length", "set_avoidance_enabled", "set_path_desired_distance", "set_target_desired_distance", "set_height", "set_path_height_offset", "set_use_3d_avoidance", "set_keep_y_velocity", "set_neighbor_distance", "set_max_neighbors", "set_time_horizon_agents", "set_time_horizon_obstacles", "set_max_speed", "set_path_max_distance", "set_navigation_layers", "set_navigation_layer_value", "set_target_position", "set_avoidance_layers", "set_avoidance_layer_value", "set_avoidance_mask", "set_avoidance_mask_value", "set_avoidance_priority", "set_navigation_map", "set_pathfinding_algorithm", "set_path_postprocessing", "set_path_metadata_flags", "set_simplify_path", "set_simplify_epsilon", "set_path_return_max_length", "set_path_return_max_radius", "set_path_search_max_polygons", "set_path_search_max_distance"]
+	if cls_name == "NavigationObstacle3D":
+		return method in ["get_rid", "get_radius", "get_height", "get_vertices", "get_affect_navigation_mesh", "get_carve_navigation_mesh", "get_avoidance_enabled", "get_velocity", "get_avoidance_layers", "get_use_3d_avoidance", "get_navigation_map", "get_avoidance_layer_value", "set_navigation_map", "set_radius", "set_height", "set_vertices", "set_affect_navigation_mesh", "set_carve_navigation_mesh", "set_avoidance_enabled", "set_velocity", "set_avoidance_layers", "set_avoidance_layer_value", "set_use_3d_avoidance"]
+	if cls_name == "NavigationLink3D":
+		return method in ["get_rid", "is_enabled", "is_bidirectional", "get_navigation_layers", "get_start_position", "get_end_position", "get_global_start_position", "get_global_end_position", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_navigation_map", "set_enabled", "set_bidirectional", "set_navigation_layers", "set_navigation_layer_value", "set_start_position", "set_end_position", "set_global_start_position", "set_global_end_position", "set_enter_cost", "set_travel_cost"]
 	if cls_name == "NavigationRegion2D":
 		return method in ["get_rid", "get_region_rid", "get_navigation_polygon", "is_enabled", "get_use_edge_connections", "get_navigation_layers", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_enabled", "set_use_edge_connections", "set_navigation_layers", "set_navigation_layer_value", "set_enter_cost", "set_travel_cost", "set_navigation_map", "set_navigation_polygon"]
 	if cls_name == "NavigationAgent2D":
@@ -4707,6 +4771,16 @@ func _nav_class_method_supported(cls_name: String, method: String) -> bool:
 
 func _nav_object_method_supported(target, method: String) -> bool:
 	var cls_name := str(target.get_class())
+	if cls_name == "NavigationServer3D" or target == NavigationServer3D:
+		return method in ["get_maps", "map_create", "free_rid", "map_set_active", "map_is_active", "map_set_up", "map_get_up", "map_set_cell_size", "map_get_cell_size", "map_set_cell_height", "map_get_cell_height", "map_set_use_edge_connections", "map_get_use_edge_connections", "map_set_edge_connection_margin", "map_get_edge_connection_margin", "map_set_link_connection_radius", "map_get_link_connection_radius", "map_set_use_async_iterations", "map_get_use_async_iterations", "map_force_update", "map_get_iteration_id", "map_get_path", "map_get_closest_point", "map_get_closest_point_normal", "map_get_closest_point_owner", "map_get_closest_point_to_segment", "map_get_regions", "map_get_links", "map_get_agents", "map_get_obstacles", "query_path", "bake_from_source_geometry_data"]
+	if cls_name == "NavigationMesh":
+		return method in ["get_vertices", "set_vertices", "get_polygons", "set_polygons", "get_polygon_count", "get_polygon", "add_polygon", "clear_polygons", "clear", "_get_polygons", "_set_polygons", "get_cell_size", "set_cell_size", "get_agent_max_slope", "set_agent_max_slope"]
+	if cls_name == "NavigationMeshSourceGeometryData3D":
+		return method in ["get_vertices", "set_vertices", "get_indices", "set_indices", "append_arrays", "clear", "has_data", "add_faces", "merge", "get_bounds"]
+	if cls_name == "NavigationPathQueryParameters3D":
+		return method.begins_with("get_") or method.begins_with("set_")
+	if cls_name == "NavigationPathQueryResult3D":
+		return method in ["get_path", "set_path", "get_path_types", "set_path_types", "get_path_rids", "set_path_rids", "get_path_owner_ids", "set_path_owner_ids", "get_path_length", "set_path_length", "reset"]
 	if cls_name == "NavigationServer2D" or target == NavigationServer2D:
 		return method in ["get_maps", "map_create", "free_rid", "map_set_active", "map_is_active", "map_set_cell_size", "map_get_cell_size", "map_set_use_edge_connections", "map_get_use_edge_connections", "map_set_edge_connection_margin", "map_get_edge_connection_margin", "map_set_link_connection_radius", "map_get_link_connection_radius", "map_set_use_async_iterations", "map_get_use_async_iterations", "map_force_update", "map_get_iteration_id", "map_get_path", "map_get_closest_point", "map_get_closest_point_owner", "map_get_regions", "map_get_links", "map_get_agents", "map_get_obstacles", "query_path"]
 	if cls_name == "NavigationPolygon":
