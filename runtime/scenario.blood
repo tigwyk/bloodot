@@ -169,6 +169,30 @@ priv enum Step {
     CaptureText { fields: TextStepFields, name: str, x: f64, y: f64 },
     CaptureFontAtlas { name: str, font_var: str, texture_index: i64 },
     InjectInput { payload: std.json.Value },
+    NetCreatePeer { id: i64, server: bool, into: Option<str> },
+    NetConnect { from: i64, to: i64 },
+    NetDisconnect { from: i64, to: i64 },
+    NetConfigureLink {
+        from: i64,
+        to: i64,
+        latency: u64,
+        loss_permille: u64,
+        duplicate_permille: u64,
+        reorder_permille: u64,
+        seed: u64,
+    },
+    NetSend {
+        from: i64,
+        to: i64,
+        channel: i64,
+        mode: i64,
+        payload: Vec<u8>,
+        repeat: u64,
+    },
+    NetInject { from: i64, to: i64, bytes: Vec<u8> },
+    NetStep { ticks: u64 },
+    NetReceive { peer: i64, into: Option<str> },
+    NetState { peer: i64 },
 }
 
 priv struct Scenario {
@@ -885,6 +909,71 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
             font_var: required_str(step, "font_var", action)?,
             texture_index: match optional_i64(step, "texture_index", action)? { .Some(v) => v, .None => 0i64 },
         }
+    } else if action == "net_create_peer" {
+        let requested_id: i64 = optional_i64_or(step, "id", action, 0i64)?
+        let server_opt: Option<bool> = optional_bool(step, "server", action)?
+        let server: bool = match server_opt {
+            .Some(flag) => flag,
+            .None => requested_id == 1i64,
+        }
+        .NetCreatePeer {
+            id: requested_id,
+            server,
+            into: optional_str(step, "into", action)?,
+        }
+    } else if action == "net_connect" {
+        .NetConnect {
+            from: required_i64_field(step, "from", action)?,
+            to: required_i64_field(step, "to", action)?,
+        }
+    } else if action == "net_disconnect" {
+        .NetDisconnect {
+            from: required_i64_field(step, "from", action)?,
+            to: required_i64_field(step, "to", action)?,
+        }
+    } else if action == "net_configure_link" {
+        .NetConfigureLink {
+            from: required_i64_field(step, "from", action)?,
+            to: required_i64_field(step, "to", action)?,
+            latency: parse_net_u64(step, "latency", action, 0i64)?,
+            loss_permille: parse_net_u64(step, "loss_permille", action, 0i64)?,
+            duplicate_permille: parse_net_u64(step, "duplicate_permille", action, 0i64)?,
+            reorder_permille: parse_net_u64(step, "reorder_permille", action, 0i64)?,
+            seed: parse_net_u64(step, "seed", action, 0i64)?,
+        }
+    } else if action == "net_send" {
+        let repeat_value: i64 = optional_i64_or(step, "repeat", action, 1i64)?
+        if repeat_value < 1i64 || repeat_value > 1024i64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "net_send field 'repeat' must be between 1 and 1024", .Cli)
+        }
+        .NetSend {
+            from: required_i64_field(step, "from", action)?,
+            to: optional_i64_or(step, "to", action, 0i64)?,
+            channel: optional_i64_or(step, "channel", action, 0i64)?,
+            mode: parse_net_mode(step, action)?,
+            payload: parse_net_payload(step, action)?,
+            repeat: repeat_value.to_u64(),
+        }
+    } else if action == "net_inject" {
+        let hex_text: str = required_str(step, "hex", action)?
+        .NetInject {
+            from: required_i64_field(step, "from", action)?,
+            to: required_i64_field(step, "to", action)?,
+            bytes: parse_net_hex(hex_text)?,
+        }
+    } else if action == "net_step" {
+        let ticks_value: i64 = optional_i64_or(step, "ticks", action, 1i64)?
+        if ticks_value < 0i64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "net_step field 'ticks' must be non-negative", .Cli)
+        }
+        .NetStep { ticks: ticks_value.to_u64() }
+    } else if action == "net_receive" {
+        .NetReceive {
+            peer: required_i64_field(step, "peer", action)?,
+            into: optional_str(step, "into", action)?,
+        }
+    } else if action == "net_state" {
+        .NetState { peer: required_i64_field(step, "peer", action)? }
     } else {
         fail bloodot.core.Fault.new(
             "scenario.action_unknown",
@@ -892,6 +981,132 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
             .Cli,
         )
     }
+}
+
+priv fn required_i64_field(
+    obj: std.json.Value,
+    key: str,
+    what: str,
+) -> i64 fails { bloodot.core.Fault } {
+    match optional_i64(obj, key, what)? {
+        .Some(value) => value,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$what requires field '$key'",
+            .Cli,
+        ),
+    }
+}
+
+priv fn net_hex_nibble(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 87u8).to_i64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i64()
+    } else {
+        -1i64
+    }
+}
+
+priv fn parse_net_hex(text: str) -> Vec<u8> fails { bloodot.core.Fault } {
+    if (text.len() % 2u64) != 0u64 {
+        fail bloodot.core.Fault.new("scenario.malformed", "net payload hex must have an even number of digits", .Cli)
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < text.len() {
+        let hi: i64 = net_hex_nibble(text.byte(i))
+        let lo: i64 = net_hex_nibble(text.byte(i + 1u64))
+        if hi < 0i64 || lo < 0i64 {
+            fail bloodot.core.Fault.new("scenario.malformed", "net payload hex contains an invalid digit", .Cli)
+        }
+        out.push((hi * 16i64 + lo).to_u8())
+        i += 2u64
+    }
+    out
+}
+
+priv fn parse_net_payload(step: std.json.Value, action: str) -> Vec<u8> fails { bloodot.core.Fault } {
+    let hex_text: Option<str> = optional_str(step, "payload_hex", action)?
+    let text_value: Option<str> = optional_str(step, "payload_text", action)?
+    let size_value: Option<i64> = optional_i64(step, "payload_size", action)?
+    let choices: u64 = (if hex_text.is_some() { 1u64 } else { 0u64 })
+        + (if text_value.is_some() { 1u64 } else { 0u64 })
+        + (if size_value.is_some() { 1u64 } else { 0u64 })
+    if choices > 1u64 {
+        fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$action accepts only one of payload_hex, payload_text, or payload_size",
+            .Cli,
+        )
+    }
+    match hex_text {
+        .Some(text) => return parse_net_hex(text)?,
+        .None => (),
+    }
+    match text_value {
+        .Some(text) => return bloodot.core.GodotString.from_str(text).encode_utf8(),
+        .None => (),
+    }
+    match size_value {
+        .Some(value) => {
+            if value < 0i64 {
+                fail bloodot.core.Fault.new("scenario.malformed", "$action payload_size must be non-negative", .Cli)
+            }
+            let requested: u64 = value.to_u64()
+            let capped: u64 = std.num.min<u64>(requested, bloodot.net.NET_MAX_PACKET_BYTES + 1u64)
+            let out: Vec<u8> = Vec.new()
+            let i: u64 = 0u64
+            while i < capped {
+                out.push((i % 251u64).to_u8())
+                i += 1u64
+            }
+            return out
+        },
+        .None => (),
+    }
+    Vec.new()
+}
+
+priv fn parse_net_mode(step: std.json.Value, action: str) -> i64 fails { bloodot.core.Fault } {
+    match json_field(step, "mode") {
+        .Some(value) => match value {
+            .Str { value: mode_name } => if mode_name == "unreliable" {
+                0i64
+            } else if mode_name == "unreliable_ordered" {
+                1i64
+            } else if mode_name == "reliable" {
+                2i64
+            } else {
+                99i64
+            },
+            .Number { .. } => match value.as_i64() {
+                .Some(number) => number,
+                .None => 99i64,
+            },
+            .Null | .Bool { .. } | .List { .. } | .Object { .. } => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$action field 'mode' must be an integer or transfer mode name",
+                .Cli,
+            ),
+        },
+        .None => 2i64,
+    }
+}
+
+priv fn parse_net_u64(
+    step: std.json.Value,
+    key: str,
+    action: str,
+    default: i64,
+) -> u64 fails { bloodot.core.Fault } {
+    let value: i64 = optional_i64_or(step, key, action, default)?
+    if value < 0i64 {
+        fail bloodot.core.Fault.new("scenario.argument_invalid", "$action field '$key' must be non-negative", .Cli)
+    }
+    value.to_u64()
 }
 
 priv fn parse_scenario(text: str) -> Scenario fails { bloodot.core.Fault } {
@@ -3106,6 +3321,7 @@ priv fn advance_one_frame(
     state.native.viewport_frame = next_frame
     mix_audio_frame(mut state)?
     state.native.frames += 1u64
+    flush_net_events(mut state)
     state.native.trace.push(frame_finished(frame))
     state.native.trace.push("\n")
 }
@@ -4849,6 +5065,17 @@ priv fn exec_instantiate(
         let id: u64 = state.native.store.object_new("ConfigFile", true)
         state.native.objects.push(bloodot.binding.ConfigObject { id, config: bloodot.formats.ConfigFile.new() })
         id
+    } else if class_name == "StreamPeerBuffer" {
+        match bloodot.binding.net_construct_stream_peer_buffer(mut state.native) {
+            .Object { id } => id,
+            _ => 0u64,
+        }
+    } else if bloodot.binding.net_is_unsupported_transport(class_name) {
+        fail bloodot.core.Fault.new(
+            "net.unsupported_transport",
+            "network transport '$class_name' is not supported by the deterministic virtual transport",
+            .Unsupported,
+        )
     } else if bloodot.scene.resource_is_supported_class(class_name) {
         match bloodot.scene.resource_create(mut state.native.store, class_name) {
             .Some(id) => id,
@@ -6003,6 +6230,61 @@ priv fn exec_inject_input(
     state.pending_input.push(event)
 }
 
+priv fn flush_net_events(mut state: Execution) {
+    let events: Vec<bloodot.net.NetEvent> = std.mem.take(mut state.native.net.events)
+    let i: u64 = 0u64
+    while i < events.len() {
+        state.native.trace.push(bloodot.binding.net_event_line(events[i]))
+        state.native.trace.push("\n")
+        i += 1u64
+    }
+}
+
+priv fn exec_net_create_peer(
+    id: i64,
+    server: bool,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let created = bloodot.binding.net_create_peer(mut state.native, id, server)?
+    match created {
+        (peer_id, object_id) => {
+            let _ = peer_id
+            match into {
+                .Some(_) => store_into(
+                    mut state,
+                    into,
+                    bloodot.core.Variant.from_object(object_id),
+                ),
+                .None => (),
+            }
+        },
+    }
+}
+
+priv fn exec_net_send(
+    from_peer: i64,
+    to_peer: i64,
+    channel: i64,
+    mode: i64,
+    payload: Vec<u8>,
+    repeat: u64,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let i: u64 = 0u64
+    while i < repeat {
+        bloodot.binding.net_enqueue_packet(
+            mut state.native,
+            from_peer,
+            to_peer,
+            channel,
+            mode,
+            payload.view_of(),
+        )?
+        i += 1u64
+    }
+}
+
 priv fn execute_step(
     move step: Step,
     mut state: Execution,
@@ -6246,6 +6528,57 @@ priv fn execute_step(
             mut state,
         )?,
         .InjectInput { payload } => exec_inject_input(payload, mut state)?,
+        .NetCreatePeer { id, server, into } => exec_net_create_peer(id, server, into, mut state)?,
+        .NetConnect { from, to } => bloodot.binding.net_connect_peers(mut state.native, from, to)?,
+        .NetDisconnect { from, to } => bloodot.binding.net_disconnect_peers(mut state.native, from, to)?,
+        .NetConfigureLink {
+            from,
+            to,
+            latency,
+            loss_permille,
+            duplicate_permille,
+            reorder_permille,
+            seed,
+        } => bloodot.binding.net_configure_link(
+            mut state.native,
+            from,
+            to,
+            latency,
+            loss_permille,
+            duplicate_permille,
+            reorder_permille,
+            seed,
+        )?,
+        .NetSend { from, to, channel, mode, payload, repeat } => exec_net_send(
+            from,
+            to,
+            channel,
+            mode,
+            payload,
+            repeat,
+            mut state,
+        )?,
+        .NetInject { from, to, bytes } => bloodot.binding.net_inject_frame(
+            mut state.native,
+            from,
+            to,
+            bytes,
+        )?,
+        .NetStep { ticks } => bloodot.binding.net_step(mut state.native, ticks)?,
+        .NetReceive { peer, into } => {
+            match bloodot.binding.net_receive_packet(mut state.native, peer)? {
+                .Some(packet) => {
+                    let payload_variant: bloodot.core.Variant = state.native.store.packed_byte_new(packet.payload)
+                    store_into(mut state, into, payload_variant)
+                },
+                .None => fail bloodot.core.Fault.new(
+                    "net.packet_unavailable",
+                    "peer ${peer} has no received packet",
+                    .Project,
+                ),
+            }
+        },
+        .NetState { peer } => bloodot.binding.net_push_state(mut state.native, peer)?,
     }
 }
 
@@ -6260,7 +6593,10 @@ priv fn execute_steps(
         }
         let outcome: Result<(), bloodot.core.Fault> = try execute_step(move step, mut state)
         match outcome {
-            .Ok(_) => i += 1u64,
+            .Ok(_) => {
+                flush_net_events(mut state)
+                i += 1u64
+            },
             .Err(fault) => {
                 let expected: Option<str> = if i + 1u64 < steps.len() {
                     match steps.get_cloned(i + 1u64) {
@@ -6288,7 +6624,11 @@ priv fn execute_steps(
                                 | .LayoutText { .. } | .CaptureText { .. }
                                 | .CaptureFontAtlas { .. }
                                 | .ParticleSample { .. }
-                                | .InjectInput { .. } | .UiState { .. } => .None,
+                                | .InjectInput { .. } | .UiState { .. }
+                                | .NetCreatePeer { .. } | .NetConnect { .. }
+                                | .NetDisconnect { .. } | .NetConfigureLink { .. }
+                                | .NetSend { .. } | .NetInject { .. } | .NetStep { .. }
+                                | .NetReceive { .. } | .NetState { .. } => .None,
                         },
                         .None => .None,
                     }
@@ -6298,6 +6638,7 @@ priv fn execute_steps(
                 match expected {
                     .Some(code) => {
                         if code == fault.code {
+                            flush_net_events(mut state)
                             state.native.trace.push(diagnostic_event(fault.code))
                             state.native.trace.push("\n")
                             i += 2u64
@@ -6514,6 +6855,9 @@ priv fn start_scenario_execution(
             deferred_ui_signals: Vec.new(),
             pending_free: Vec.new(),
             signal_counts: Map.new(),
+        net: bloodot.net.NetWorld.new(),
+        net_peer_objects: Vec.new(),
+        net_streams: Vec.new(),
             viewport,
             viewport_frame,
             audio_buses: bloodot.presentation.AudioBusGraph.new_default(),
@@ -6744,6 +7088,9 @@ pub fn run_project_scene_trace(
             deferred_ui_signals: Vec.new(),
             pending_free: Vec.new(),
             signal_counts: Map.new(),
+        net: bloodot.net.NetWorld.new(),
+        net_peer_objects: Vec.new(),
+        net_streams: Vec.new(),
             viewport,
             viewport_frame,
             audio_buses: bloodot.presentation.AudioBusGraph.new_default(),
