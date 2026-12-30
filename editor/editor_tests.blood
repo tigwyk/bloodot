@@ -1,0 +1,1791 @@
+namespace bloodot.editor
+
+priv fn t_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn t_apply_fault(
+    doc: EditorDocument,
+    move command: EditorCommand,
+) -> bloodot.core.Fault {
+    try {
+        let _ = apply_editor_command(doc, move command)?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => bloodot.core.Fault {
+            code,
+            message,
+            line,
+            class,
+        },
+    }
+}
+
+priv fn t_apply_fault_code(
+    doc: EditorDocument,
+    move command: EditorCommand,
+) -> str {
+    let fault: bloodot.core.Fault = t_apply_fault(doc, move command)
+    fault.code
+}
+
+priv fn t_scene_fixture() -> str {
+    "[gd_scene format=3 uid=\"uid://aa\"]\n\n[ext_resource type=\"Script\" path=\"res://player.gd\" uid=\"uid://bb\" id=\"1_script\"]\n[ext_resource type=\"Gradient\" path=\"res://grad.tres\" id=\"2_grad\"]\n\n[sub_resource type=\"Gradient\" id=\"Grad_1\"]\noffsets = PackedFloat32Array(0, 1)\ncolors = PackedColorArray(1, 0, 0, 1, 0, 1, 0, 1)\n\n[node name=\"Main\" type=\"Node2D\" groups=[\"root\"]]\nscript = ExtResource(\"1_script\")\nmetadata/grad = ExtResource(\"2_grad\")\n\n[node name=\"Child\" type=\"Node\" parent=\".\"]\nposition = Vector2(1, 2)\nunique_name_in_owner = true\nmetadata/local = SubResource(\"Grad_1\")\n\n[connection signal=\"ready\" from=\".\" to=\"Child\" method=\"on_ready\" binds=[\"x\"]]\n"
+}
+
+priv fn TestHost.new() -> TestHost {
+    TestHost {
+        files: Map.new<str, str>(),
+        ops: Vec.new(),
+        reads: 0u64,
+        writes: 0u64,
+        renames: 0u64,
+        removes: 0u64,
+        fail_read: .None,
+        fail_write: .None,
+        fail_rename: .None,
+        fail_remove: .None,
+    }
+}
+
+priv struct TestHost {
+    files: Map<str, str>,
+    ops: Vec<str>,
+    reads: u64,
+    writes: u64,
+    renames: u64,
+    removes: u64,
+    fail_read: Option<u64>,
+    fail_write: Option<u64>,
+    fail_rename: Option<u64>,
+    fail_remove: Option<u64>,
+}
+
+impl EditorFileHost for TestHost {
+    fn read_text(mut host: Self, path: str) -> Option<str> fails { bloodot.core.Fault } {
+        host.ops.push("read:${path}")
+        let index: u64 = host.reads
+        host.reads += 1u64
+        match host.fail_read {
+            .Some(target) => if target == index {
+                fail bloodot.core.Fault.new("host.read_failed", "injected read failure", .Project)
+            },
+            .None => (),
+        }
+        match host.files.lookup(path) {
+            .Some(text) => .Some(text),
+            .None => .None,
+        }
+    }
+
+    fn write_text(mut host: Self, path: str, text: str) -> () fails { bloodot.core.Fault } {
+        host.ops.push("write:${path}")
+        let index: u64 = host.writes
+        host.writes += 1u64
+        match host.fail_write {
+            .Some(target) => if target == index {
+                fail bloodot.core.Fault.new("host.write_failed", "injected write failure", .Project)
+            },
+            .None => (),
+        }
+        host.files.insert(path.clone(), text.clone())
+    }
+
+    fn rename_file(mut host: Self, from: str, to: str) -> () fails { bloodot.core.Fault } {
+        host.ops.push("rename:${from}->${to}")
+        let index: u64 = host.renames
+        host.renames += 1u64
+        match host.fail_rename {
+            .Some(target) => if target == index {
+                fail bloodot.core.Fault.new("host.rename_failed", "injected rename failure", .Project)
+            },
+            .None => (),
+        }
+        match host.files.lookup(from) {
+            .Some(text) => {
+                let _ = host.files.remove(from)
+                host.files.insert(to.clone(), text)
+            },
+            .None => fail bloodot.core.Fault.new(
+                "host.rename_failed",
+                "missing source '$from'",
+                .Project,
+            ),
+        }
+    }
+
+    fn remove_file(mut host: Self, path: str) -> () fails { bloodot.core.Fault } {
+        host.ops.push("remove:${path}")
+        let index: u64 = host.removes
+        host.removes += 1u64
+        match host.fail_remove {
+            .Some(target) => if target == index {
+                fail bloodot.core.Fault.new("host.remove_failed", "injected remove failure", .Project)
+            },
+            .None => (),
+        }
+        let _ = host.files.remove(path)
+    }
+}
+
+priv fn TestHost.seed(mut host: TestHost, path: str, text: str) {
+    host.files.insert(path.clone(), text.clone())
+}
+
+priv fn TestHost.file_text(host: view TestHost, path: str) -> Option<str> {
+    match host.files.lookup(path) {
+        .Some(text) => .Some(text),
+        .None => .None,
+    }
+}
+
+priv fn TestHost.has_file(host: view TestHost, path: str) -> bool {
+    host.files.contains(path)
+}
+
+priv fn t_child_names(doc: view EditorDocument, path: str) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    let node: EditorNode = match node_by_path(doc, path) {
+        .Some(value) => value,
+        .None => return names,
+    }
+    for child_id in node.children {
+        let i: u64 = 0u64
+        while i < doc.nodes.len() {
+            if doc.nodes[i].id == child_id {
+                names.push(doc.nodes[i].name.clone())
+                break
+            }
+            i += 1u64
+        }
+    }
+    names
+}
+
+priv fn t_names_equal(left: Vec<str>, right: Vec<str>) -> bool {
+    if left.len() != right.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "editor documents load and serialize canonical project, scene, and resource text" {
+    let scene_text: str = t_scene_fixture()
+    let doc: EditorDocument = load_scene_document(scene_text)?
+    assert doc.kind is .Scene
+    assert doc.format_version == 3u64
+    assert doc.uid == .Some("uid://a")
+    assert doc.resource_type == ""
+    assert doc.ext_resources.len() == 2u64
+    assert doc.ext_resources[0u64].id == "1_script"
+    assert doc.ext_resources[0u64].uid == .Some("uid://bb")
+    assert doc.ext_resources[1u64].type_name == "Gradient"
+    assert doc.sub_resources.len() == 1u64
+    assert doc.sub_resources[0u64].id == "Grad_1"
+    assert doc.nodes.len() == 2u64
+    assert find_node_id(doc, ".") == .Some(1u64)
+    assert find_node_id(doc, "Child") == .Some(2u64)
+    assert node_by_path(doc, "Child").is_some()
+    assert node_is_unique(doc, "Child")
+    assert !node_is_unique(doc, ".")
+    assert node_property_text(doc, ".", "script") == .Some("ExtResource(\"1_script\")")
+    assert doc.connections.len() == 1u64
+    assert doc.connections[0u64].binds == .Some("[\"x\"]")
+    assert doc.connections[0u64].flags == 0i64
+    assert doc.connections[0u64].unbinds == 0u64
+
+    let serialized: str = serialize_document(doc)?
+    assert serialized.starts_with("[gd_scene format=3 uid=\"uid://a\"]\n\n")
+    assert serialized.contains("[ext_resource type=\"Script\" uid=\"uid://bb\" path=\"res://player.gd\" id=\"1_script\"]\n")
+    assert serialized.contains("[connection signal=\"ready\" from=\".\" to=\"Child\" method=\"on_ready\" binds=[\"x\"]]\n")
+    let reloaded: EditorDocument = load_scene_document(serialized)?
+    assert serialize_document(reloaded)? == serialized
+    assert reloaded.uid == doc.uid
+    assert reloaded.sub_resources.len() == 1u64
+
+    let project_text: str = "config_version=5\n[application]\nconfig/name=\"Editor Demo\"\nrun/main_scene=\"res://main.tscn\"\n[display]\nwindow/size/viewport_width=320\n[demo]\nflag=true\ncount=7\nlist=[1, 2, 3]\n[input]\njump={\n\"deadzone\": 0.25,\n\"events\": [Object(InputEventKey,\"keycode\":65,\"pressed\":false)]\n}\n"
+    let project: EditorDocument = load_project_document(project_text)?
+    assert project.kind is .Project
+    assert project_setting_lookup(project, "", "config_version") == .Some("5")
+    assert project_setting_lookup(project, "application", "config/name") == .Some("\"Editor Demo\"")
+    assert project_setting_lookup(project, "demo", "count") == .Some("7")
+    let project_out: str = serialize_document(project)?
+    assert project_out.starts_with("; Engine configuration file.\n")
+    assert project_out.contains("\nconfig_version=5\n")
+    assert project_out.contains("[demo]\n\nflag=true\ncount=7\nlist=[1, 2, 3]\n")
+    assert project_out.contains("jump={\n\"deadzone\": 0.25,\n\"events\": [Object(InputEventKey,\"keycode\":65,\"pressed\":false)]\n}\n")
+    let project_reloaded: EditorDocument = load_project_document(project_out)?
+    assert serialize_document(project_reloaded)? == project_out
+
+    let resource_text: str = "[gd_resource type=\"ShaderMaterial\" format=3 uid=\"uid://b\"]\n\n[ext_resource type=\"Shader\" path=\"res://shader.tres\" id=\"1_sh\"]\n\n[sub_resource type=\"Gradient\" id=\"Sub_1\"]\noffsets = PackedFloat32Array(0, 0.5, 1)\n\n[resource]\n\"quoted property\" = \"value\"\nshader = ExtResource(\"1_sh\")\ngradient = SubResource(\"Sub_1\")\n"
+    let resource: EditorDocument = load_resource_document(resource_text)?
+    assert resource.kind is .Resource
+    assert resource.resource_type == "ShaderMaterial"
+    assert resource.uid == .Some("uid://b")
+    assert resource.resource_properties.len() == 3u64
+    let resource_out: str = serialize_document(resource)?
+    assert resource_out.starts_with("[gd_resource type=\"ShaderMaterial\" format=3 uid=\"uid://b\"]\n\n")
+    assert resource_out.contains("\"quoted property\" = \"value\"\n")
+    let resource_reloaded: EditorDocument = load_resource_document(resource_out)?
+    assert serialize_document(resource_reloaded)? == resource_out
+}
+
+test "editor node tree mutations cover add, rename, reparent, reorder, type, owner, unique name, groups, and remove" {
+    let doc0: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    let doc1: EditorDocument = apply_editor_command(doc0, .AddNode {
+        parent: ".",
+        name: "A",
+        class_name: .Some("Node2D"),
+        instance_id: .None,
+    })?
+    let doc2: EditorDocument = apply_editor_command(doc1, .AddNode {
+        parent: ".",
+        name: "B",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    let doc3: EditorDocument = apply_editor_command(doc2, .AddNode {
+        parent: "A",
+        name: "C",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    assert find_node_id(doc3, "A/C").is_some()
+    assert t_names_equal(t_child_names(doc3, "."), ["A", "B"])
+    assert t_names_equal(t_child_names(doc3, "A"), ["C"])
+
+    let doc4: EditorDocument = apply_editor_command(doc3, .RenameNode {
+        path: "A",
+        name: "Alpha",
+    })?
+    assert find_node_id(doc4, "A").is_none()
+    assert find_node_id(doc4, "Alpha").is_some()
+    assert find_node_id(doc4, "Alpha/C").is_some()
+    assert node_by_path(doc4, "Alpha/C") is .Some(_)
+    assert node_property_text(doc4, ".", "script") is .None
+
+    let doc5: EditorDocument = apply_editor_command(doc4, .SetNodeType {
+        path: "Alpha/C",
+        class_name: "Sprite2D",
+    })?
+    let sprite: EditorNode = node_by_path(doc5, "Alpha/C").get() ?? doc5.nodes[0u64].clone()
+    assert sprite.class == .Some("Sprite2D")
+
+    let doc6: EditorDocument = apply_editor_command(doc5, .SetNodeOwner {
+        path: "Alpha/C",
+        owner: .Some("."),
+    })?
+    let owned: EditorNode = node_by_path(doc6, "Alpha/C").get() ?? doc6.nodes[0u64].clone()
+    assert owned.owner == .Some(1u64)
+
+    let doc7: EditorDocument = apply_editor_command(doc6, .SetNodeUniqueName {
+        path: "Alpha",
+        unique: true,
+    })?
+    assert node_is_unique(doc7, "Alpha")
+    assert node_property_text(doc7, "Alpha", "unique_name_in_owner") == .Some("true")
+    let doc8: EditorDocument = apply_editor_command(doc7, .SetNodeUniqueName {
+        path: "Alpha",
+        unique: false,
+    })?
+    assert !node_is_unique(doc8, "Alpha")
+    assert node_property_text(doc8, "Alpha", "unique_name_in_owner") is .None
+
+    let groups: Vec<str> = Vec.new()
+    groups.push("enemies")
+    groups.push("ui")
+    let doc9: EditorDocument = apply_editor_command(doc8, .SetNodeGroups {
+        path: "B",
+        groups: groups.clone(),
+    })?
+    let b_node: EditorNode = node_by_path(doc9, "B").get() ?? doc9.nodes[0u64].clone()
+    assert t_names_equal(b_node.groups, groups)
+
+    let doc10: EditorDocument = apply_editor_command(doc9, .ReparentNode {
+        path: "Alpha/C",
+        new_parent: "B",
+        index: .Some(0u64),
+    })?
+    assert find_node_id(doc10, "Alpha/C").is_none()
+    assert find_node_id(doc10, "B/C").is_some()
+    assert t_names_equal(t_child_names(doc10, "Alpha"), [])
+    assert t_names_equal(t_child_names(doc10, "B"), ["C"])
+
+    let doc11: EditorDocument = apply_editor_command(doc10, .AddNode {
+        parent: "B",
+        name: "D",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    assert t_names_equal(t_child_names(doc11, "B"), ["C", "D"])
+    let doc12: EditorDocument = apply_editor_command(doc11, .ReorderNode {
+        path: "B/C",
+        index: 1u64,
+    })?
+    assert t_names_equal(t_child_names(doc12, "B"), ["D", "C"])
+    let doc13: EditorDocument = apply_editor_command(doc12, .ReorderNode {
+        path: "B/C",
+        index: 0u64,
+    })?
+    assert t_names_equal(t_child_names(doc13, "B"), ["C", "D"])
+
+    let doc14: EditorDocument = apply_editor_command(doc13, .RemoveNode {
+        path: "B",
+    })?
+    assert find_node_id(doc14, "B").is_none()
+    assert find_node_id(doc14, "B/C").is_none()
+    assert find_node_id(doc14, "B/D").is_none()
+    assert find_node_id(doc14, ".").is_some()
+    assert find_node_id(doc14, "Alpha").is_some()
+    let serialized: str = serialize_document(doc14)?
+    let reloaded: EditorDocument = load_scene_document(serialized)?
+    assert serialize_document(reloaded)? == serialized
+}
+
+test "editor invalid node mutations fail without changing document state" {
+    let base: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    let with_a: EditorDocument = apply_editor_command(base, .AddNode {
+        parent: ".",
+        name: "A",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    let with_b: EditorDocument = apply_editor_command(with_a, .AddNode {
+        parent: ".",
+        name: "B",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    let with_c: EditorDocument = apply_editor_command(with_b, .AddNode {
+        parent: "A",
+        name: "C",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    let baseline: str = serialize_document(with_c)?
+
+    let duplicate: bloodot.core.Fault = t_apply_fault(with_c, .AddNode {
+        parent: ".",
+        name: "A",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })
+    assert duplicate.code == "editor.node_exists"
+    let unknown_parent: bloodot.core.Fault = t_apply_fault(with_c, .AddNode {
+        parent: "Missing",
+        name: "X",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })
+    assert unknown_parent.code == "editor.node_parent_invalid"
+    let bad_name: bloodot.core.Fault = t_apply_fault(with_c, .AddNode {
+        parent: ".",
+        name: "Bad/Name",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })
+    assert bad_name.code == "editor.node_name_invalid"
+    let bad_class: bloodot.core.Fault = t_apply_fault(with_c, .AddNode {
+        parent: ".",
+        name: "X",
+        class_name: .Some("9Bad"),
+        instance_id: .None,
+    })
+    assert bad_class.code == "editor.node_type_invalid"
+    let both: bloodot.core.Fault = t_apply_fault(with_c, .AddNode {
+        parent: ".",
+        name: "X",
+        class_name: .Some("Node"),
+        instance_id: .Some("1"),
+    })
+    assert both.code == "editor.node_type_invalid"
+    let no_type: bloodot.core.Fault = t_apply_fault(with_c, .AddNode {
+        parent: ".",
+        name: "X",
+        class_name: .None,
+        instance_id: .None,
+    })
+    assert no_type.code == "editor.node_type_invalid"
+    let root_remove: bloodot.core.Fault = t_apply_fault(with_c, .RemoveNode { path: "." })
+    assert root_remove.code == "editor.node_immutable"
+    let missing_remove: bloodot.core.Fault = t_apply_fault(with_c, .RemoveNode {
+        path: "Missing",
+    })
+    assert missing_remove.code == "editor.node_not_found"
+    let dup_rename: bloodot.core.Fault = t_apply_fault(with_c, .RenameNode {
+        path: "A",
+        name: "B",
+    })
+    assert dup_rename.code == "editor.node_exists"
+    let bad_rename: bloodot.core.Fault = t_apply_fault(with_c, .RenameNode {
+        path: "A",
+        name: "",
+    })
+    assert bad_rename.code == "editor.node_name_invalid"
+    let bad_owner: bloodot.core.Fault = t_apply_fault(with_c, .SetNodeOwner {
+        path: "A",
+        owner: .Some("C"),
+    })
+    assert bad_owner.code == "editor.owner_invalid"
+    let self_owner: bloodot.core.Fault = t_apply_fault(with_c, .SetNodeOwner {
+        path: "A",
+        owner: .Some("A"),
+    })
+    assert self_owner.code == "editor.owner_invalid"
+    let root_owner: bloodot.core.Fault = t_apply_fault(with_c, .SetNodeOwner {
+        path: ".",
+        owner: .Some("."),
+    })
+    assert root_owner.code == "editor.owner_invalid"
+    let cycle: bloodot.core.Fault = t_apply_fault(with_c, .ReparentNode {
+        path: "A",
+        new_parent: "C",
+        index: .None,
+    })
+    assert cycle.code == "editor.node_parent_invalid"
+    let root_reparent: bloodot.core.Fault = t_apply_fault(with_c, .ReparentNode {
+        path: ".",
+        new_parent: "A",
+        index: .None,
+    })
+    assert root_reparent.code == "editor.node_immutable"
+    let bad_position: bloodot.core.Fault = t_apply_fault(with_c, .ReparentNode {
+        path: "A",
+        new_parent: "B",
+        index: .Some(3u64),
+    })
+    assert bad_position.code == "editor.node_index_invalid"
+    let root_reorder: bloodot.core.Fault = t_apply_fault(with_c, .ReorderNode {
+        path: ".",
+        index: 0u64,
+    })
+    assert root_reorder.code == "editor.node_immutable"
+    let bad_reorder: bloodot.core.Fault = t_apply_fault(with_c, .ReorderNode {
+        path: "A",
+        index: 2u64,
+    })
+    assert bad_reorder.code == "editor.node_index_invalid"
+    let bad_groups: Vec<str> = Vec.new()
+    bad_groups.push("")
+    let group_fault: bloodot.core.Fault = t_apply_fault(with_c, .SetNodeGroups {
+        path: "A",
+        groups: bad_groups,
+    })
+    assert group_fault.code == "editor.group_invalid"
+    let create_here: bloodot.core.Fault = t_apply_fault(with_c, .CreateScene {
+        path: "res://new.tscn",
+        root_name: "NewRoot",
+        root_class: "Node",
+        uid: .None,
+    })
+    assert create_here.code == "editor.command_invalid"
+    assert serialize_document(with_c)? == baseline
+
+    let bad_root_name: bloodot.core.Fault = try {
+        let _ = EditorDocument.new_scene("", "Node", .None)?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert bad_root_name.code == "editor.node_name_invalid"
+    let bad_root_class: bloodot.core.Fault = try {
+        let _ = EditorDocument.new_scene("Main", "Not A Class", .None)?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert bad_root_class.code == "editor.node_type_invalid"
+    let bad_uid: bloodot.core.Fault = try {
+        let _ = EditorDocument.new_scene("Main", "Node", .Some("uid://INVALID"))?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert bad_uid.code == "editor.invalid_uid"
+    let bad_resource_type: bloodot.core.Fault = try {
+        let _ = EditorDocument.new_resource("Bad Type", .None)?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert bad_resource_type.code == "author.invalid_document"
+}
+
+test "editor property commands convert Godot values, clear properties, and reject invalid conversions" {
+    let base: EditorDocument = load_scene_document(
+        "[gd_scene format=3]\n[ext_resource type=\"Gradient\" path=\"res://g.tres\" id=\"g\"]\n[ext_resource type=\"Gradient\" path=\"res://h.tres\" id=\"h\"]\n[node name=\"Main\" type=\"Node2D\"]\nposition = Vector2(4, 2)\ncount = 7\nlabel = \"hi\"\ntexture = ExtResource(\"g\")\n[node name=\"Child\" type=\"Node\" parent=\".\"]\n",
+    )?
+    let converted_position: EditorDocument = apply_editor_command(base, .SetProperty {
+        target: .Node { path: "." },
+        name: "position",
+        value_text: "Vector3(1, 2, 3)",
+    })?
+    assert node_property_text(converted_position, ".", "position") == .Some("Vector2(1, 2)")
+
+    let converted_count: EditorDocument = apply_editor_command(converted_position, .SetProperty {
+        target: .Node { path: "." },
+        name: "count",
+        value_text: "2.9",
+    })?
+    assert node_property_text(converted_count, ".", "count") == .Some("2")
+
+    let converted_label: EditorDocument = apply_editor_command(converted_count, .SetProperty {
+        target: .Node { path: "." },
+        name: "label",
+        value_text: "&\"renamed\"",
+    })?
+    assert node_property_text(converted_label, ".", "label") == .Some("\"renamed\"")
+
+    let added: EditorDocument = apply_editor_command(converted_label, .SetProperty {
+        target: .Node { path: "." },
+        name: "new_flag",
+        value_text: "true",
+    })?
+    assert node_property_text(added, ".", "new_flag") == .Some("true")
+    let cleared: EditorDocument = apply_editor_command(added, .ClearProperty {
+        target: .Node { path: "." },
+        name: "new_flag",
+    })?
+    assert node_property_text(cleared, ".", "new_flag") is .None
+    let clear_missing: bloodot.core.Fault = t_apply_fault(cleared, .ClearProperty {
+        target: .Node { path: "." },
+        name: "new_flag",
+    })
+    assert clear_missing.code == "editor.property_not_found"
+
+    let rendered: EditorDocument = apply_editor_command(cleared, .SetProperty {
+        target: .Node { path: "." },
+        name: "texture",
+        value_text: "ExtResource(\"h\")",
+    })?
+    assert node_property_text(rendered, ".", "texture") == .Some("ExtResource(\"h\")")
+    let null_texture: EditorDocument = apply_editor_command(rendered, .SetProperty {
+        target: .Node { path: "." },
+        name: "texture",
+        value_text: "null",
+    })?
+    assert node_property_text(null_texture, ".", "texture") == .Some("null")
+    let array_prop: EditorDocument = apply_editor_command(null_texture, .SetProperty {
+        target: .Node { path: "." },
+        name: "items",
+        value_text: "[ExtResource(\"g\")]",
+    })?
+    assert node_property_text(array_prop, ".", "items") == .Some("[ExtResource(\"g\")]")
+
+    let baseline: str = serialize_document(array_prop)?
+    let mismatch: bloodot.core.Fault = t_apply_fault(array_prop, .SetProperty {
+        target: .Node { path: "." },
+        name: "position",
+        value_text: "\"oops\"",
+    })
+    assert mismatch.code == "editor.property_type_mismatch"
+    let bad_text: bloodot.core.Fault = t_apply_fault(array_prop, .SetProperty {
+        target: .Node { path: "." },
+        name: "count",
+        value_text: "[1,",
+    })
+    assert bad_text.code == "editor.property_value_invalid"
+    let bad_object_mismatch: bloodot.core.Fault = t_apply_fault(rendered, .SetProperty {
+        target: .Node { path: "." },
+        name: "texture",
+        value_text: "3",
+    })
+    assert bad_object_mismatch.code == "editor.property_type_mismatch"
+    let unknown_ref: bloodot.core.Fault = t_apply_fault(array_prop, .SetProperty {
+        target: .Node { path: "." },
+        name: "texture",
+        value_text: "ExtResource(\"missing\")",
+    })
+    assert unknown_ref.code == "editor.property_value_invalid"
+    let wrong_target: bloodot.core.Fault = t_apply_fault(array_prop, .SetProperty {
+        target: .Resource,
+        name: "anything",
+        value_text: "1",
+    })
+    assert wrong_target.code == "editor.command_invalid"
+    let missing_node: bloodot.core.Fault = t_apply_fault(array_prop, .SetProperty {
+        target: .Node { path: "Missing" },
+        name: "x",
+        value_text: "1",
+    })
+    assert missing_node.code == "editor.node_not_found"
+    let missing_sub: bloodot.core.Fault = t_apply_fault(array_prop, .SetProperty {
+        target: .SubResource { id: "none" },
+        name: "x",
+        value_text: "1",
+    })
+    assert missing_sub.code == "editor.resource_not_found"
+    assert serialize_document(array_prop)? == baseline
+
+    let resource0: EditorDocument = EditorDocument.new_resource("Gradient", .None)?
+    let resource1: EditorDocument = apply_editor_command(resource0, .SetProperty {
+        target: .Resource,
+        name: "resource_name",
+        value_text: "\"Demo\"",
+    })?
+    assert resource1.resource_properties.len() == 1u64
+    assert resource1.resource_properties[0u64].name == "resource_name"
+    assert resource1.resource_properties[0u64].raw_value == "\"Demo\""
+    let resource2: EditorDocument = apply_editor_command(resource1, .ClearProperty {
+        target: .Resource,
+        name: "resource_name",
+    })?
+    assert resource2.resource_properties.len() == 0u64
+
+    let props: Vec<EditorProperty> = Vec.new()
+    props.push(EditorProperty { name: "offsets", raw_value: "PackedFloat32Array(0, 1)" })
+    let with_sub: EditorDocument = apply_editor_command(resource2, .AddSubResource {
+        id: .Some("Sub"),
+        type_name: "Gradient",
+        properties: props,
+    })?
+    let sub_prop: EditorDocument = apply_editor_command(with_sub, .SetProperty {
+        target: .SubResource { id: "Sub" },
+        name: "offsets",
+        value_text: "PackedFloat32Array(0, 0.25, 1)",
+    })?
+    let sub: EditorSubResource = sub_resource_by_id(sub_prop, "Sub").get() ?? sub_prop.sub_resources[0u64].clone()
+    assert sub.properties[0u64].raw_value == "PackedFloat32Array(0, 0.25, 1)"
+    let cleared_sub: EditorDocument = apply_editor_command(sub_prop, .ClearProperty {
+        target: .SubResource { id: "Sub" },
+        name: "offsets",
+    })?
+    let sub_after: EditorSubResource = sub_resource_by_id(cleared_sub, "Sub").get() ?? cleared_sub.sub_resources[0u64].clone()
+    assert sub_after.properties.len() == 0u64
+}
+
+test "editor resource, script, and connection mutations validate references and undo/redo exactly" {
+    let scene0: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    let scene1: EditorDocument = apply_editor_command(scene0, .AddNode {
+        parent: ".",
+        name: "Child",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    let generated: EditorDocument = apply_editor_command(scene1, .AddExtResource {
+        id: .None,
+        type_name: "Gradient",
+        path: "res://g.tres",
+        uid: .None,
+    })?
+    assert generated.ext_resources.len() == 1u64
+    assert generated.ext_resources[0u64].id == "1"
+
+    let with_ext: EditorDocument = apply_editor_command(scene1, .AddExtResource {
+        id: .Some("1_tex"),
+        type_name: "Gradient",
+        path: "res://g.tres",
+        uid: .Some("uid://bb"),
+    })?
+    assert ext_resource_by_id(with_ext, "1_tex").is_some()
+    let ext_item: EditorExtResource = ext_resource_by_id(with_ext, "1_tex").get() ?? with_ext.ext_resources[0u64].clone()
+    assert ext_item.uid == .Some("uid://bb")
+    assert t_apply_fault_code(with_ext, .AddExtResource {
+        id: .Some("1_tex"),
+        type_name: "Gradient",
+        path: "res://other.tres",
+        uid: .None,
+    }) == "editor.resource_exists"
+    assert t_apply_fault_code(with_ext, .AddExtResource {
+        id: .Some("bad id"),
+        type_name: "Gradient",
+        path: "res://other.tres",
+        uid: .None,
+    }) == "editor.invalid_identifier"
+    assert t_apply_fault_code(with_ext, .AddExtResource {
+        id: .Some("2"),
+        type_name: "9Bad",
+        path: "res://other.tres",
+        uid: .None,
+    }) == "editor.resource_type_invalid"
+    assert t_apply_fault_code(with_ext, .AddExtResource {
+        id: .Some("2"),
+        type_name: "Gradient",
+        path: "",
+        uid: .None,
+    }) == "editor.resource_path_invalid"
+    assert t_apply_fault_code(with_ext, .AddExtResource {
+        id: .Some("2"),
+        type_name: "Gradient",
+        path: "res://other.tres",
+        uid: .Some("uid://INVALID"),
+    }) == "editor.invalid_uid"
+
+    let updated_ext: EditorDocument = apply_editor_command(with_ext, .UpdateExtResource {
+        id: "1_tex",
+        type_name: "Gradient",
+        path: "res://changed.tres",
+        uid: .Some("uid://b"),
+    })?
+    let updated_item: EditorExtResource = ext_resource_by_id(updated_ext, "1_tex").get() ?? updated_ext.ext_resources[0u64].clone()
+    assert updated_item.path == "res://changed.tres"
+    assert updated_item.uid == .Some("uid://b")
+    assert t_apply_fault_code(updated_ext, .UpdateExtResource {
+        id: "missing",
+        type_name: "Gradient",
+        path: "res://x.tres",
+        uid: .None,
+    }) == "editor.resource_not_found"
+
+    let sub_props: Vec<EditorProperty> = Vec.new()
+    sub_props.push(EditorProperty { name: "offsets", raw_value: "PackedFloat32Array(0, 1)" })
+    let with_sub: EditorDocument = apply_editor_command(updated_ext, .AddSubResource {
+        id: .None,
+        type_name: "Gradient",
+        properties: sub_props.clone(),
+    })?
+    assert with_sub.sub_resources.len() == 1u64
+    assert with_sub.sub_resources[0u64].id == "1"
+    assert t_apply_fault_code(with_sub, .AddSubResource {
+        id: .Some("1"),
+        type_name: "Gradient",
+        properties: Vec.new(),
+    }) == "editor.resource_exists"
+    assert t_apply_fault_code(with_sub, .AddSubResource {
+        id: .Some("2"),
+        type_name: "Bad Type",
+        properties: Vec.new(),
+    }) == "editor.resource_type_invalid"
+    let updated_sub: EditorDocument = apply_editor_command(with_sub, .UpdateSubResource {
+        id: "1",
+        type_name: "ShaderMaterial",
+        properties: Vec.new(),
+    })?
+    let sub_item: EditorSubResource = sub_resource_by_id(updated_sub, "1").get() ?? updated_sub.sub_resources[0u64].clone()
+    assert sub_item.type_name == "ShaderMaterial"
+    assert sub_item.properties.len() == 0u64
+    assert t_apply_fault_code(updated_sub, .UpdateSubResource {
+        id: "missing",
+        type_name: "Gradient",
+        properties: Vec.new(),
+    }) == "editor.resource_not_found"
+
+    let using_ext: EditorDocument = apply_editor_command(with_sub, .SetProperty {
+        target: .Node { path: "." },
+        name: "metadata/gradient",
+        value_text: "ExtResource(\"1_tex\")",
+    })?
+    assert t_apply_fault_code(using_ext, .RemoveExtResource { id: "1_tex" }) == "editor.resource_in_use"
+    let using_sub: EditorDocument = apply_editor_command(with_sub, .SetProperty {
+        target: .Node { path: "." },
+        name: "metadata/local",
+        value_text: "SubResource(\"1\")",
+    })?
+    assert t_apply_fault_code(using_sub, .RemoveSubResource { id: "1" }) == "editor.resource_in_use"
+    let removed_ext: EditorDocument = apply_editor_command(with_sub, .RemoveExtResource { id: "1_tex" })?
+    assert ext_resource_by_id(removed_ext, "1_tex") is .None
+    let removed_sub: EditorDocument = apply_editor_command(removed_ext, .RemoveSubResource { id: "1" })?
+    assert sub_resource_by_id(removed_sub, "1") is .None
+
+    let scripted: EditorDocument = apply_editor_command(scene1, .AttachScript {
+        target: .Node { path: "Child" },
+        script_path: "res://player.gd",
+        script_uid: .None,
+    })?
+    assert scripted.ext_resources.len() == 1u64
+    assert scripted.ext_resources[0u64].type_name == "Script"
+    let script_ext_id: str = scripted.ext_resources[0u64].id.clone()
+    assert node_property_text(scripted, "Child", "script") == .Some("ExtResource(\"${script_ext_id}\")")
+    let scripted_again: EditorDocument = apply_editor_command(scripted, .AttachScript {
+        target: .Node { path: "." },
+        script_path: "res://player.gd",
+        script_uid: .None,
+    })?
+    assert scripted_again.ext_resources.len() == 1u64
+    assert node_property_text(scripted_again, ".", "script") == .Some("ExtResource(\"${script_ext_id}\")")
+    let script_cleared: EditorDocument = apply_editor_command(scripted_again, .ClearScript {
+        target: .Node { path: "." },
+    })?
+    assert node_property_text(script_cleared, ".", "script") is .None
+    assert t_apply_fault_code(script_cleared, .ClearScript {
+        target: .Node { path: "." },
+    }) == "editor.property_not_found"
+    assert t_apply_fault_code(scripted_again, .AttachScript {
+        target: .Node { path: "Child" },
+        script_path: "res://player.txt",
+        script_uid: .None,
+    }) == "editor.script_invalid"
+    assert t_apply_fault_code(scripted_again, .AttachScript {
+        target: .Node { path: "Child" },
+        script_path: "res://../player.gd",
+        script_uid: .None,
+    }) == "editor.script_invalid"
+    assert t_apply_fault_code(scripted_again, .AttachScript {
+        target: .Node { path: "Missing" },
+        script_path: "res://player.gd",
+        script_uid: .None,
+    }) == "editor.node_not_found"
+
+    let res0: EditorDocument = EditorDocument.new_resource("Gradient", .None)?
+    let res1: EditorDocument = apply_editor_command(res0, .AttachScript {
+        target: .Resource,
+        script_path: "res://res.gd",
+        script_uid: .Some("uid://c"),
+    })?
+    assert res1.resource_properties[0u64].name == "script"
+    assert res1.ext_resources[0u64].type_name == "Script"
+    assert res1.ext_resources[0u64].uid == .Some("uid://c")
+
+    let connected: EditorDocument = apply_editor_command(scene1, .AddConnection {
+        signal: "ready",
+        from: ".",
+        to: "Child",
+        method: "on_ready",
+        flags: 4i64,
+        binds: .Some("[1, \"x\"]"),
+        unbinds: 2u64,
+    })?
+    assert connected.connections.len() == 1u64
+    assert connected.connections[0u64].binds == .Some("[1, \"x\"]")
+    assert connected.connections[0u64].flags == 4i64
+    assert connected.connections[0u64].unbinds == 2u64
+    assert t_apply_fault_code(connected, .AddConnection {
+        signal: "ready",
+        from: ".",
+        to: "Child",
+        method: "on_ready",
+        flags: 4i64,
+        binds: .Some("[1, \"x\"]"),
+        unbinds: 2u64,
+    }) == "editor.connection_exists"
+    assert t_apply_fault_code(connected, .AddConnection {
+        signal: "ready",
+        from: ".",
+        to: "Missing",
+        method: "on_ready",
+        flags: 0i64,
+        binds: .None,
+        unbinds: 0u64,
+    }) == "editor.node_not_found"
+    assert t_apply_fault_code(connected, .AddConnection {
+        signal: "ready",
+        from: ".",
+        to: "Child",
+        method: "on_ready",
+        flags: 0i64,
+        binds: .Some("1"),
+        unbinds: 0u64,
+    }) == "editor.connection_invalid"
+    assert t_apply_fault_code(connected, .RemoveConnection {
+        signal: "ready",
+        from: ".",
+        to: "Child",
+        method: "missing",
+    }) == "editor.connection_not_found"
+    let disconnected: EditorDocument = apply_editor_command(connected, .RemoveConnection {
+        signal: "ready",
+        from: ".",
+        to: "Child",
+        method: "on_ready",
+    })?
+    assert disconnected.connections.len() == 0u64
+
+    let session: EditorSession = EditorSession.new()
+    session.load("res://main.tscn", .Scene, t_scene_fixture())?
+    let initial: str = serialize_document(session.document("res://main.tscn").get() ?? scene1)?
+    session.apply("res://main.tscn", .AddNode {
+        parent: ".",
+        name: "Extra",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    session.apply("res://main.tscn", .RenameNode {
+        path: "Extra",
+        name: "Renamed",
+    })?
+    session.apply("res://main.tscn", .SetProperty {
+        target: .Node { path: "Renamed" },
+        name: "visible",
+        value_text: "false",
+    })?
+    session.apply("res://main.tscn", .AddExtResource {
+        id: .None,
+        type_name: "Gradient",
+        path: "res://extra.tres",
+        uid: .None,
+    })?
+    session.apply("res://main.tscn", .AddConnection {
+        signal: "ready",
+        from: ".",
+        to: "Renamed",
+        method: "on_ready",
+        flags: 0i64,
+        binds: .None,
+        unbinds: 0u64,
+    })?
+    session.apply("res://main.tscn", .AttachScript {
+        target: .Node { path: "Renamed" },
+        script_path: "res://renamed.gd",
+        script_uid: .None,
+    })?
+    let final_text: str = serialize_document(session.document("res://main.tscn").get() ?? scene1)?
+    assert final_text != initial
+    assert session.is_dirty("res://main.tscn")
+    assert session.undo_depth() == 6u64
+    let mut_undone: u64 = 0u64
+    while true {
+        match session.undo()? {
+            .Some(entry) => {
+                assert entry.document_path == "res://main.tscn"
+                assert EditorCommand.kind_name(entry.command) != ""
+                mut_undone += 1u64
+            },
+            .None => break,
+        }
+    }
+    assert mut_undone == 6u64
+    assert session.undo_depth() == 0u64
+    assert session.redo_depth() == 6u64
+    assert !session.is_dirty("res://main.tscn")
+    let undone_text: str = serialize_document(session.document("res://main.tscn").get() ?? scene1)?
+    assert undone_text == initial
+    let mut_redone: u64 = 0u64
+    while true {
+        match session.redo()? {
+            .Some(entry) => {
+                assert entry.document_path == "res://main.tscn"
+                mut_redone += 1u64
+            },
+            .None => break,
+        }
+    }
+    assert mut_redone == 6u64
+    assert session.is_dirty("res://main.tscn")
+    let redone_text: str = serialize_document(session.document("res://main.tscn").get() ?? scene1)?
+    assert redone_text == final_text
+    let undo_once: Option<EditorHistoryEntry> = session.undo()?
+    assert undo_once is .Some(_)
+    assert session.redo_depth() == 1u64
+    session.apply("res://main.tscn", .RenameNode {
+        path: "Renamed",
+        name: "Branched",
+    })?
+    assert session.redo_depth() == 0u64
+    assert session.undo_depth() == 6u64
+
+    let before_invalid: str = serialize_document(session.document("res://main.tscn").get() ?? scene1)?
+    let invalid_code: str = try {
+        session.apply("res://main.tscn", .AddNode {
+            parent: ".",
+            name: "Child",
+            class_name: .Some("Node"),
+            instance_id: .None,
+        })?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert invalid_code == "editor.node_exists"
+    assert session.undo_depth() == 6u64
+    assert serialize_document(session.document("res://main.tscn").get() ?? scene1)? == before_invalid
+    assert session.is_dirty("res://main.tscn")
+}
+
+test "editor sessions track dirty state, snapshots, validation results, and bounded history" {
+    let session: EditorSession = EditorSession.with_history_limit(2u64)
+    session.load("res://main.tscn", .Scene, t_scene_fixture())?
+    session.load(
+        "res://project.godot",
+        .Project,
+        "config_version=5\n[application]\nconfig/name=\"Session\"\n",
+    )?
+    session.load(
+        "res://grad.tres",
+        .Resource,
+        "[gd_resource type=\"Gradient\" format=3]\n[resource]\nresource_name = \"G\"\n",
+    )?
+    assert session.document_paths().len() == 3u64
+    assert !session.any_dirty()
+    let initial_snapshot: EditorSessionSnapshot = session.snapshot()
+    assert initial_snapshot.documents.len() == 3u64
+    assert !initial_snapshot.dirty
+    assert !initial_snapshot.can_undo
+    assert !initial_snapshot.can_redo
+    assert initial_snapshot.undo_depth == 0u64
+    assert initial_snapshot.redo_depth == 0u64
+    let scene_snapshot: EditorDocumentSnapshot = initial_snapshot.documents[0u64].clone()
+    assert scene_snapshot.path == "res://main.tscn"
+    assert scene_snapshot.kind is .Scene
+    assert !scene_snapshot.dirty
+    assert scene_snapshot.node_count == 2u64
+    assert t_names_equal(scene_snapshot.node_paths, [".", "Child"])
+    assert t_names_equal(scene_snapshot.ext_resource_ids, ["1_script", "2_grad"])
+    assert t_names_equal(scene_snapshot.sub_resource_ids, ["Grad_1"])
+    assert scene_snapshot.connection_count == 1u64
+    assert scene_snapshot.property_count == 7u64
+    let validation: EditorValidationResult = session.validate("res://main.tscn").get() ?? EditorValidationResult { valid: false, diagnostics: Vec.new() }
+    assert validation.valid
+    assert validation.diagnostics.len() == 0u64
+    assert session.validate("res://missing.tscn") is .None
+
+    session.apply("res://main.tscn", .AddNode {
+        parent: ".",
+        name: "Added",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    assert session.is_dirty("res://main.tscn")
+    assert session.any_dirty()
+    let dirty_snapshot: EditorSessionSnapshot = session.snapshot()
+    assert dirty_snapshot.dirty
+    assert dirty_snapshot.can_undo
+    assert !dirty_snapshot.can_redo
+    assert dirty_snapshot.undo_depth == 1u64
+    assert dirty_snapshot.documents[0u64].node_count == 3u64
+    assert !dirty_snapshot.documents[1u64].dirty
+    let undone: Option<EditorHistoryEntry> = session.undo()?
+    assert undone is .Some(_)
+    assert !session.is_dirty("res://main.tscn")
+    let after_undo: EditorSessionSnapshot = session.snapshot()
+    assert !after_undo.dirty
+    assert after_undo.documents[0u64].node_count == 2u64
+    assert after_undo.can_redo
+    assert after_undo.redo_depth == 1u64
+    let redone: Option<EditorHistoryEntry> = session.redo()?
+    assert redone is .Some(_)
+    assert session.is_dirty("res://main.tscn")
+
+    let host: TestHost = TestHost.new()
+    host.seed("res://main.tscn", "old-main")
+    host.seed("res://project.godot", "old-project")
+    host.seed("res://grad.tres", "old-grad")
+    let commit: SaveCommit = session.save(.None, mut host)?
+    assert commit.written.len() == 3u64
+    assert !session.any_dirty()
+    let saved_snapshot: EditorSessionSnapshot = session.snapshot()
+    assert !saved_snapshot.dirty
+    assert !saved_snapshot.documents[0u64].dirty
+    let _ = session.undo()?
+    assert session.is_dirty("res://main.tscn")
+    assert session.snapshot().documents[0u64].dirty
+    let _ = session.redo()?
+    assert !session.is_dirty("res://main.tscn")
+
+    let bounded: EditorSession = EditorSession.with_history_limit(2u64)
+    bounded.load("res://main.tscn", .Scene, t_scene_fixture())?
+    bounded.apply("res://main.tscn", .AddNode {
+        parent: ".",
+        name: "A",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    bounded.apply("res://main.tscn", .AddNode {
+        parent: ".",
+        name: "B",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    bounded.apply("res://main.tscn", .AddNode {
+        parent: ".",
+        name: "C",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    assert bounded.undo_depth() == 2u64
+    assert bounded.redo_depth() == 0u64
+    let _ = bounded.undo()?
+    let _ = bounded.undo()?
+    assert bounded.undo_depth() == 0u64
+    let bounded_doc: EditorDocument = bounded.document("res://main.tscn").get() ?? EditorDocument.new_project()
+    assert find_node_id(bounded_doc, "A").is_some()
+    assert find_node_id(bounded_doc, "B").is_none()
+    assert find_node_id(bounded_doc, "C").is_none()
+    assert bounded.undo()? is .None
+    assert bounded.redo_depth() == 2u64
+    let _ = bounded.redo()?
+    assert find_node_id(bounded.document("res://main.tscn").get() ?? bounded_doc, "B").is_some()
+
+    let one: EditorSession = EditorSession.with_history_limit(0u64)
+    one.load("res://main.tscn", .Scene, t_scene_fixture())?
+    one.apply("res://main.tscn", .AddNode {
+        parent: ".",
+        name: "A",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    one.apply("res://main.tscn", .AddNode {
+        parent: ".",
+        name: "B",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    assert one.undo_depth() == 1u64
+    let _ = one.undo()?
+    assert one.undo()? is .None
+
+    let created: EditorSession = EditorSession.new()
+    created.create_scene("res://new.tscn", "NewRoot", "Node2D", .Some("uid://bb"))?
+    assert created.document_paths().len() == 1u64
+    assert created.is_dirty("res://new.tscn")
+    assert created.any_dirty()
+    let created_doc: EditorDocument = created.document("res://new.tscn").get() ?? EditorDocument.new_project()
+    assert created_doc.uid == .Some("uid://bb")
+    let created_undo: Option<EditorHistoryEntry> = created.undo()?
+    assert created_undo is .Some(_)
+    assert created.document_paths().len() == 0u64
+    assert created.document("res://new.tscn") is .None
+    let created_redo: Option<EditorHistoryEntry> = created.redo()?
+    assert created_redo is .Some(_)
+    assert created.document_paths().len() == 1u64
+    assert created.is_dirty("res://new.tscn")
+    assert EditorCommand.kind_name(EditorCommand.CreateScene {
+        path: "res://x.tscn",
+        root_name: "X",
+        root_class: "Node",
+        uid: .None,
+    }) == "create_scene"
+    assert EditorCommand.kind_name(EditorCommand.AddNode {
+        parent: ".",
+        name: "X",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    }) == "add_node"
+}
+
+test "editor project setting commands validate and canonicalize settings" {
+    let project: EditorDocument = load_project_document(
+        "config_version=5\n[application]\nconfig/name=\"Demo\"\n",
+    )?
+    let set1: EditorDocument = apply_editor_command(project, .SetProjectSetting {
+        section: "custom",
+        key: "config",
+        value_text: "{\"b\": 2, \"a\": 1}",
+    })?
+    assert project_setting_lookup(set1, "custom", "config") == .Some("{\n\"a\": 1,\n\"b\": 2\n}")
+    let set2: EditorDocument = apply_editor_command(set1, .SetProjectSetting {
+        section: "custom",
+        key: "config",
+        value_text: "true",
+    })?
+    assert project_setting_lookup(set2, "custom", "config") == .Some("true")
+    let set3: EditorDocument = apply_editor_command(set2, .SetProjectSetting {
+        section: "",
+        key: "feature",
+        value_text: "\"x\"",
+    })?
+    assert project_setting_lookup(set3, "", "feature") == .Some("\"x\"")
+    let cleared: EditorDocument = apply_editor_command(set3, .ClearProjectSetting {
+        section: "custom",
+        key: "config",
+    })?
+    assert project_setting_lookup(cleared, "custom", "config") is .None
+    assert t_apply_fault_code(cleared, .ClearProjectSetting {
+        section: "custom",
+        key: "config",
+    }) == "editor.setting_not_found"
+    assert t_apply_fault_code(set3, .SetProjectSetting {
+        section: "",
+        key: "config_version",
+        value_text: "4",
+    }) == "editor.setting_invalid"
+    assert t_apply_fault_code(set3, .SetProjectSetting {
+        section: "",
+        key: "config_version",
+        value_text: "\"5\"",
+    }) == "editor.setting_invalid"
+    assert t_apply_fault_code(set3, .SetProjectSetting {
+        section: "custom",
+        key: "bad",
+        value_text: "[1,",
+    }) == "editor.setting_invalid"
+    assert t_apply_fault_code(set3, .SetProjectSetting {
+        section: "custom",
+        key: "",
+        value_text: "1",
+    }) == "editor.setting_invalid"
+    assert t_apply_fault_code(set3, .SetProjectSetting {
+        section: " custom",
+        key: "x",
+        value_text: "1",
+    }) == "editor.setting_invalid"
+    let scene: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    assert t_apply_fault_code(scene, .SetProjectSetting {
+        section: "",
+        key: "x",
+        value_text: "1",
+    }) == "editor.command_invalid"
+    let out: str = serialize_document(set3)?
+    assert out.contains("[custom]\n\nconfig=true\n")
+    let reloaded: EditorDocument = load_project_document(out)?
+    assert project_setting_lookup(reloaded, "", "feature") == .Some("\"x\"")
+}
+
+test "editor transactional save writes atomically, rolls back failures, and preserves files" {
+    let session: EditorSession = EditorSession.new()
+    session.load(
+        "res://project.godot",
+        .Project,
+        "config_version=5\n[application]\nconfig/name=\"Save\"\n[unrelated]\nkeep=\"yes\"\n",
+    )?
+    session.load("res://main.tscn", .Scene, t_scene_fixture())?
+    session.load(
+        "res://grad.tres",
+        .Resource,
+        "[gd_resource type=\"Gradient\" format=3 uid=\"uid://b\"]\n[resource]\nresource_name = \"G\"\n",
+    )?
+    session.apply("res://project.godot", .SetProjectSetting {
+        section: "application",
+        key: "run/main_scene",
+        value_text: "\"res://main.tscn\"",
+    })?
+    session.apply("res://main.tscn", .SetProperty {
+        target: .Node { path: "Child" },
+        name: "position",
+        value_text: "Vector2(9, 8)",
+    })?
+    session.apply("res://grad.tres", .SetProperty {
+        target: .Resource,
+        name: "resource_name",
+        value_text: "\"Saved\"",
+    })?
+    assert session.any_dirty()
+
+    let plan: SavePlan = session.plan_save(.None)?
+    let plan_again: SavePlan = session.plan_save(.None)?
+    assert plan.writes.len() == 3u64
+    assert plan_again.writes.len() == 3u64
+    assert plan.writes[0u64].target_path == "res://project.godot"
+    assert plan.writes[0u64].temp_path == "res://project.godot.bloodot.tmp"
+    assert plan.writes[1u64].target_path == "res://main.tscn"
+    assert plan.writes[2u64].target_path == "res://grad.tres"
+    let i: u64 = 0u64
+    while i < plan.writes.len() {
+        assert plan.writes[i].target_path == plan_again.writes[i].target_path
+        assert plan.writes[i].temp_path == plan_again.writes[i].temp_path
+        assert plan.writes[i].content == plan_again.writes[i].content
+        i += 1u64
+    }
+
+    let staged_plan: SavePlan = session.plan_save(.Some("/stage"))?
+    assert staged_plan.writes[0u64].temp_path == "/stage/0.bloodot.tmp"
+    assert staged_plan.writes[1u64].temp_path == "/stage/1.bloodot.tmp"
+    assert staged_plan.writes[2u64].temp_path == "/stage/2.bloodot.tmp"
+
+    let host: TestHost = TestHost.new()
+    host.seed("res://project.godot", "old-project")
+    host.seed("res://main.tscn", "old-main")
+    host.seed("res://grad.tres", "old-grad")
+    let commit: SaveCommit = commit_save(plan, mut host)?
+    assert commit.written.len() == 3u64
+    assert host.ops[0u64] == "read:res://project.godot"
+    assert host.ops[1u64] == "write:res://project.godot.bloodot.tmp"
+    assert host.ops[2u64] == "read:res://main.tscn"
+    assert host.ops[3u64] == "write:res://main.tscn.bloodot.tmp"
+    assert !host.has_file("res://project.godot.bloodot.tmp")
+    assert !host.has_file("res://main.tscn.bloodot.tmp")
+    assert !host.has_file("res://grad.tres.bloodot.tmp")
+    let saved_main: str = host.file_text("res://main.tscn").get() ?? ""
+    assert saved_main.contains("uid=\"uid://a\"")
+    assert saved_main.contains("uid=\"uid://bb\"")
+    assert saved_main.contains("position = Vector2(9, 8)")
+    assert saved_main.contains("[connection signal=\"ready\" from=\".\" to=\"Child\" method=\"on_ready\" binds=[\"x\"]]")
+    let saved_project: str = host.file_text("res://project.godot").get() ?? ""
+    assert saved_project.contains("[unrelated]\n\nkeep=\"yes\"\n")
+    assert saved_project.contains("run/main_scene=\"res://main.tscn\"")
+    let reloaded: EditorDocument = load_scene_document(saved_main)?
+    assert serialize_document(reloaded)? == saved_main
+
+    let session_host: TestHost = TestHost.new()
+    session_host.seed("res://project.godot", "old-project")
+    session_host.seed("res://main.tscn", "old-main")
+    session_host.seed("res://grad.tres", "old-grad")
+    let session_commit: SaveCommit = session.save(.None, mut session_host)?
+    assert session_commit.written.len() == 3u64
+    assert !session.any_dirty()
+    assert !session.is_dirty("res://main.tscn")
+    assert session_host.file_text("res://main.tscn") == host.file_text("res://main.tscn")
+    session.apply("res://main.tscn", .SetProperty {
+        target: .Node { path: "." },
+        name: "metadata/after",
+        value_text: "1",
+    })?
+    assert session.is_dirty("res://main.tscn")
+
+    let write_host: TestHost = TestHost.new()
+    write_host.seed("res://project.godot", "old-project")
+    write_host.seed("res://main.tscn", "old-main")
+    write_host.seed("res://grad.tres", "old-grad")
+    write_host.fail_write = .Some(1u64)
+    let write_code: str = try {
+        let _ = session.save(.None, mut write_host)?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert write_code == "editor.save_io_failed"
+    assert write_host.file_text("res://project.godot") == .Some("old-project")
+    assert write_host.file_text("res://main.tscn") == .Some("old-main")
+    assert write_host.file_text("res://grad.tres") == .Some("old-grad")
+    assert !write_host.has_file("res://project.godot.bloodot.tmp")
+    assert !write_host.has_file("res://main.tscn.bloodot.tmp")
+
+    let rename_host: TestHost = TestHost.new()
+    rename_host.seed("res://project.godot", "old-project")
+    rename_host.seed("res://main.tscn", "old-main")
+    rename_host.seed("res://grad.tres", "old-grad")
+    rename_host.fail_rename = .Some(1u64)
+    let rename_code: str = try {
+        let _ = session.save(.None, mut rename_host)?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert rename_code == "editor.save_commit_failed"
+    assert rename_host.file_text("res://project.godot") == .Some("old-project")
+    assert rename_host.file_text("res://main.tscn") == .Some("old-main")
+    assert rename_host.file_text("res://grad.tres") == .Some("old-grad")
+    assert !rename_host.has_file("res://project.godot.bloodot.tmp")
+    assert !rename_host.has_file("res://main.tscn.bloodot.tmp")
+    assert !rename_host.has_file("res://grad.tres.bloodot.tmp")
+    assert session.is_dirty("res://main.tscn")
+
+    let rollback_host: TestHost = TestHost.new()
+    rollback_host.seed("res://project.godot", "old-project")
+    rollback_host.seed("res://main.tscn", "old-main")
+    rollback_host.seed("res://grad.tres", "old-grad")
+    rollback_host.fail_rename = .Some(1u64)
+    rollback_host.fail_write = .Some(3u64)
+    let rollback_code: str = try {
+        let _ = session.save(.None, mut rollback_host)?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert rollback_code == "editor.save_rollback_failed"
+    assert rollback_host.file_text("res://project.godot") == .Some(plan.writes[0u64].content.clone())
+    assert rollback_host.file_text("res://main.tscn") == .Some("old-main")
+    assert rollback_host.file_text("res://grad.tres") == .Some("old-grad")
+    assert !rollback_host.has_file("res://main.tscn.bloodot.tmp")
+    assert !rollback_host.has_file("res://grad.tres.bloodot.tmp")
+    assert session.is_dirty("res://main.tscn")
+
+    let bad_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    bad_doc.nodes[0u64].class = .Some("Bad Class")
+    let inputs: Vec<EditorSaveDocument> = Vec.new()
+    inputs.push(EditorSaveDocument { path: "res://bad.tscn", document: bad_doc })
+    let invalid_plan_code: str = try {
+        let _ = plan_save_documents(inputs, .None)?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code
+    }
+    assert invalid_plan_code == "author.invalid_document"
+
+    let staged_host: TestHost = TestHost.new()
+    staged_host.seed("res://project.godot", "old-project")
+    staged_host.seed("res://main.tscn", "old-main")
+    staged_host.seed("res://grad.tres", "old-grad")
+    let staged_commit: SaveCommit = commit_save(staged_plan, mut staged_host)?
+    assert staged_commit.written.len() == 3u64
+    assert !staged_host.has_file("/stage/0.bloodot.tmp")
+    assert !staged_host.has_file("/stage/1.bloodot.tmp")
+    assert !staged_host.has_file("/stage/2.bloodot.tmp")
+    assert staged_host.file_text("res://main.tscn") == .Some(saved_main)
+}
+
+test "editor validation reports deterministic diagnostics for malformed documents and structural errors" {
+    let malformed_scene: bloodot.core.Fault = try {
+        let _ = load_scene_document("this is not a scene")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert malformed_scene.code == "author.malformed_document"
+    let unsupported_scene: bloodot.core.Fault = try {
+        let _ = load_scene_document("[gd_scene format=2]\n[node name=\"Main\" type=\"Node\"]\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert unsupported_scene.code == "author.unsupported_document"
+    assert unsupported_scene.class is .Unsupported
+    let no_root: bloodot.core.Fault = try {
+        let _ = load_scene_document("[gd_scene format=3]\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert no_root.code == "author.malformed_document"
+    let unknown_ref: bloodot.core.Fault = try {
+        let _ = load_scene_document("[gd_scene format=3]\n[node name=\"Main\" type=\"Node\"]\nmetadata/x = ExtResource(\"missing\")\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert unknown_ref.code == "author.invalid_document"
+    let malformed_project: bloodot.core.Fault = try {
+        let _ = load_project_document("config_version=")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert malformed_project.code == "author.malformed_document"
+    let missing_version: bloodot.core.Fault = try {
+        let _ = load_project_document("[application]\nconfig/name=\"X\"\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert missing_version.code == "author.malformed_document"
+    let future_version: bloodot.core.Fault = try {
+        let _ = load_project_document("config_version=6\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert future_version.code == "author.unsupported_document"
+    assert future_version.class is .Unsupported
+    let bad_setting: bloodot.core.Fault = try {
+        let _ = load_project_document("config_version=5\n[display]\nwindow/size/mode=9\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert bad_setting.code == "author.invalid_document"
+    let bad_resource: bloodot.core.Fault = try {
+        let _ = load_resource_document("[gd_resource type=\"Gradient\" format=3]\n[resource]\noffsets = [\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert bad_resource.code == "author.malformed_document"
+    let old_resource: bloodot.core.Fault = try {
+        let _ = load_resource_document("[gd_resource type=\"Gradient\" format=2]\n[resource]\n")?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert old_resource.code == "author.unsupported_document"
+
+    let bad_class_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    bad_class_doc.nodes[0u64].class = .Some("9Bad")
+    let bad_class_result: EditorValidationResult = editor_validate_document(bad_class_doc)
+    assert !bad_class_result.valid
+    assert bad_class_result.diagnostics[0u64].code == "author.invalid_document"
+    let bad_class_fault: bloodot.core.Fault = try {
+        validate_editor_document(bad_class_doc)?
+        bloodot.core.Fault.new("none", "", .Project)
+    } catch {
+        e => e,
+    }
+    assert bad_class_fault.code == "author.invalid_document"
+
+    let duplicate_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    duplicate_doc.nodes.push(EditorNode {
+        id: 2u64,
+        name: "Same",
+        class: .Some("Node"),
+        parent: .Some(1u64),
+        owner: .None,
+        index: .None,
+        groups: Vec.new(),
+        instance_id: .None,
+        properties: Vec.new(),
+        children: Vec.new(),
+    })
+    duplicate_doc.nodes.push(EditorNode {
+        id: 3u64,
+        name: "Same",
+        class: .Some("Node"),
+        parent: .Some(1u64),
+        owner: .None,
+        index: .None,
+        groups: Vec.new(),
+        instance_id: .None,
+        properties: Vec.new(),
+        children: Vec.new(),
+    })
+    duplicate_doc.nodes[0u64].children.push(2u64)
+    duplicate_doc.nodes[0u64].children.push(3u64)
+    let duplicate_result: EditorValidationResult = editor_validate_document(duplicate_doc)
+    assert !duplicate_result.valid
+    assert duplicate_result.diagnostics.len() >= 1u64
+    assert duplicate_result.diagnostics[0u64].code == "author.invalid_document"
+
+    let connection_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    connection_doc.connections.push(EditorConnection {
+        signal: "ready",
+        from: ".",
+        to: "Missing",
+        method: "on_ready",
+        flags: 0i64,
+        binds: .None,
+        unbinds: 0u64,
+    })
+    let connection_result: EditorValidationResult = editor_validate_document(connection_doc)
+    assert !connection_result.valid
+    assert connection_result.diagnostics[0u64].code == "author.invalid_reference"
+
+    let script_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    script_doc.ext_resources.push(EditorExtResource {
+        id: "g",
+        type_name: "Gradient",
+        path: "res://g.tres",
+        uid: .None,
+    })
+    script_doc.nodes[0u64].properties.push(EditorProperty {
+        name: "script",
+        raw_value: "ExtResource(\"g\")",
+    })
+    let script_result: EditorValidationResult = editor_validate_document(script_doc)
+    assert !script_result.valid
+    assert script_result.diagnostics[0u64].code == "author.invalid_script"
+
+    let uid_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    uid_doc.uid = .Some("uid://aa")
+    let uid_result: EditorValidationResult = editor_validate_document(uid_doc)
+    assert !uid_result.valid
+    assert uid_result.diagnostics[0u64].code == "author.invalid_uid"
+
+    let malformed_prop_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    malformed_prop_doc.nodes[0u64].properties.push(EditorProperty {
+        name: "broken",
+        raw_value: "[1,",
+    })
+    let malformed_prop_result: EditorValidationResult = editor_validate_document(malformed_prop_doc)
+    assert !malformed_prop_result.valid
+    assert malformed_prop_result.diagnostics[0u64].code == "author.invalid_document"
+
+    let owner_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    owner_doc.nodes.push(EditorNode {
+        id: 2u64,
+        name: "Child",
+        class: .Some("Node"),
+        parent: .Some(1u64),
+        owner: .Some(2u64),
+        index: .None,
+        groups: Vec.new(),
+        instance_id: .None,
+        properties: Vec.new(),
+        children: Vec.new(),
+    })
+    owner_doc.nodes[0u64].children.push(2u64)
+    let owner_result: EditorValidationResult = editor_validate_document(owner_doc)
+    assert !owner_result.valid
+    assert owner_result.diagnostics[0u64].code == "author.invalid_reference"
+
+    let bounded_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    let mut_id: u64 = 2u64
+    let mut_added: u64 = 0u64
+    while mut_added < 100u64 {
+        bounded_doc.nodes.push(EditorNode {
+            id: mut_id,
+            name: "Same",
+            class: .Some("Node"),
+            parent: .Some(1u64),
+            owner: .None,
+            index: .None,
+            groups: Vec.new(),
+            instance_id: .None,
+            properties: Vec.new(),
+            children: Vec.new(),
+        })
+        bounded_doc.nodes[0u64].children.push(mut_id)
+        mut_id += 1u64
+        mut_added += 1u64
+    }
+    let bounded_result: EditorValidationResult = editor_validate_document(bounded_doc)
+    assert !bounded_result.valid
+    assert bounded_result.diagnostics.len() == EDITOR_MAX_VALIDATION_DIAGNOSTICS
+
+    let huge_doc: EditorDocument = EditorDocument.new_scene("Main", "Node2D", .None)?
+    let mut_huge_id: u64 = 2u64
+    let mut_huge_added: u64 = 0u64
+    while mut_huge_added < EDITOR_MAX_NODES {
+        huge_doc.nodes.push(EditorNode {
+            id: mut_huge_id,
+            name: "Node${mut_huge_id}",
+            class: .Some("Node"),
+            parent: .Some(1u64),
+            owner: .None,
+            index: .None,
+            groups: Vec.new(),
+            instance_id: .None,
+            properties: Vec.new(),
+            children: Vec.new(),
+        })
+        huge_doc.nodes[0u64].children.push(mut_huge_id)
+        mut_huge_id += 1u64
+        mut_huge_added += 1u64
+    }
+    let huge_result: EditorValidationResult = editor_validate_document(huge_doc)
+    assert !huge_result.valid
+    assert huge_result.diagnostics[0u64].code == "author.limit_exceeded"
+}
+
+
+priv fn t_check_undo_redo(
+    mut session: EditorSession,
+    path: str,
+    move command: EditorCommand,
+) fails { bloodot.core.Fault } {
+    let before_doc: EditorDocument = match session.document(path) {
+        .Some(value) => value,
+        .None => EditorDocument.new_project(),
+    }
+    let before: str = serialize_document(before_doc)?
+    let before_depth: u64 = session.undo_depth()
+    session.apply(path, move command)?
+    let after_doc: EditorDocument = match session.document(path) {
+        .Some(value) => value,
+        .None => EditorDocument.new_project(),
+    }
+    let after: str = serialize_document(after_doc)?
+    assert after != before
+    assert session.undo_depth() == before_depth + 1u64
+    let undone: Option<EditorHistoryEntry> = session.undo()?
+    assert undone is .Some(_)
+    assert session.undo_depth() == before_depth
+    let undone_doc: EditorDocument = match session.document(path) {
+        .Some(value) => value,
+        .None => EditorDocument.new_project(),
+    }
+    assert serialize_document(undone_doc)? == before
+    let redone: Option<EditorHistoryEntry> = session.redo()?
+    assert redone is .Some(_)
+    assert session.undo_depth() == before_depth + 1u64
+    let redone_doc: EditorDocument = match session.document(path) {
+        .Some(value) => value,
+        .None => EditorDocument.new_project(),
+    }
+    assert serialize_document(redone_doc)? == after
+}
+
+test "editor undo and redo restore exact state for every command kind" {
+    let session: EditorSession = EditorSession.new()
+    session.load("res://main.tscn", .Scene, t_scene_fixture())?
+    session.load(
+        "res://project.godot",
+        .Project,
+        "config_version=5\n[application]\nconfig/name=\"Undo\"\n",
+    )?
+    t_check_undo_redo(mut session, "res://main.tscn", .SetNodeOwner {
+        path: "Child",
+        owner: .Some("."),
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .SetNodeUniqueName {
+        path: "Child",
+        unique: false,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .SetNodeUniqueName {
+        path: "Child",
+        unique: true,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .SetNodeGroups {
+        path: "Child",
+        groups: ["g1", "g2"],
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .SetNodeType {
+        path: "Child",
+        class_name: "Node2D",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .AddNode {
+        parent: ".",
+        name: "Extra",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .AddNode {
+        parent: ".",
+        name: "Sibling",
+        class_name: .Some("Node"),
+        instance_id: .None,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .ReparentNode {
+        path: "Extra",
+        new_parent: "Child",
+        index: .Some(0u64),
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .ReorderNode {
+        path: "Child",
+        index: 1u64,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .RenameNode {
+        path: "Sibling",
+        name: "RenamedSibling",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .RemoveNode {
+        path: "Child/Extra",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .SetProperty {
+        target: .Node { path: "Child" },
+        name: "position",
+        value_text: "Vector2(3, 4)",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .ClearProperty {
+        target: .Node { path: "Child" },
+        name: "position",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .AddExtResource {
+        id: .Some("3_extra"),
+        type_name: "Gradient",
+        path: "res://extra.tres",
+        uid: .None,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .UpdateExtResource {
+        id: "3_extra",
+        type_name: "Gradient",
+        path: "res://extra2.tres",
+        uid: .Some("uid://c"),
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .RemoveExtResource {
+        id: "3_extra",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .AddSubResource {
+        id: .Some("SubExtra"),
+        type_name: "Gradient",
+        properties: Vec.new(),
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .UpdateSubResource {
+        id: "SubExtra",
+        type_name: "ShaderMaterial",
+        properties: Vec.new(),
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .AddSubResource {
+        id: .Some("SubTwo"),
+        type_name: "Gradient",
+        properties: Vec.new(),
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .RemoveSubResource {
+        id: "SubExtra",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .AddConnection {
+        signal: "ready",
+        from: ".",
+        to: "Child",
+        method: "again",
+        flags: 0i64,
+        binds: .None,
+        unbinds: 0u64,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .RemoveConnection {
+        signal: "ready",
+        from: ".",
+        to: "Child",
+        method: "again",
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .AttachScript {
+        target: .Node { path: "Child" },
+        script_path: "res://extra.gd",
+        script_uid: .None,
+    })?
+    t_check_undo_redo(mut session, "res://main.tscn", .ClearScript {
+        target: .Node { path: "Child" },
+    })?
+    t_check_undo_redo(mut session, "res://project.godot", .SetProjectSetting {
+        section: "extra",
+        key: "value",
+        value_text: "1",
+    })?
+    t_check_undo_redo(mut session, "res://project.godot", .ClearProjectSetting {
+        section: "extra",
+        key: "value",
+    })?
+}

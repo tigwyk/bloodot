@@ -1,0 +1,958 @@
+namespace bloodot.editor
+
+/// Maximum number of undo history entries retained by one editor session.
+pub const EDITOR_MAX_HISTORY: u64 = 256u64
+/// Maximum number of nodes accepted in one authored scene document.
+pub const EDITOR_MAX_NODES: u64 = 1024u64
+/// Maximum number of ext_resource and sub_resource declarations accepted per document.
+pub const EDITOR_MAX_RESOURCES: u64 = 1024u64
+/// Maximum number of documents held by one editor session.
+pub const EDITOR_MAX_DOCUMENTS: u64 = 64u64
+/// Maximum validation diagnostics returned for one document.
+pub const EDITOR_MAX_VALIDATION_DIAGNOSTICS: u64 = 64u64
+/// Maximum number of files committed by one transactional save.
+pub const EDITOR_MAX_SAVE_FILES: u64 = 64u64
+
+/// The authoring document kind.
+@derive(Copy, Eq)
+pub enum EditorDocumentKind {
+    Project,
+    Scene,
+    Resource,
+}
+
+/// One `ConfigFile` project setting entry preserving declaration order.
+pub struct EditorConfigEntry {
+    pub key: str,
+    pub value_text: str,
+}
+
+/// One `ConfigFile` project setting section preserving declaration order.
+pub struct EditorConfigSection {
+    pub name: str,
+    pub entries: Vec<EditorConfigEntry>,
+}
+
+/// One text-resource property with canonical raw Variant text.
+pub struct EditorProperty {
+    pub name: str,
+    pub raw_value: str,
+}
+
+/// One external resource declaration from a scene/resource document.
+pub struct EditorExtResource {
+    pub id: str,
+    pub type_name: str,
+    pub path: str,
+    pub uid: Option<str>,
+}
+
+/// One internal subresource declaration from a scene/resource document.
+pub struct EditorSubResource {
+    pub id: str,
+    pub type_name: str,
+    pub properties: Vec<EditorProperty>,
+}
+
+/// One node in an authored scene tree. `id` is stable across edits; `parent` and `owner`
+/// reference node ids and `children` preserves sibling order.
+pub struct EditorNode {
+    pub id: u64,
+    pub name: str,
+    pub class: Option<str>,
+    pub parent: Option<u64>,
+    pub owner: Option<u64>,
+    pub index: Option<i64>,
+    pub groups: Vec<str>,
+    pub instance_id: Option<str>,
+    pub properties: Vec<EditorProperty>,
+    pub children: Vec<u64>,
+}
+
+/// One stored scene signal connection.
+pub struct EditorConnection {
+    pub signal: str,
+    pub from: str,
+    pub to: str,
+    pub method: str,
+    pub flags: i64,
+    pub binds: Option<str>,
+    pub unbinds: u64,
+}
+
+/// One authored project, scene, or text resource document.
+pub struct EditorDocument {
+    pub kind: EditorDocumentKind,
+    pub format_version: u64,
+    pub uid: Option<str>,
+    pub resource_type: str,
+    pub config: Vec<EditorConfigSection>,
+    pub ext_resources: Vec<EditorExtResource>,
+    pub sub_resources: Vec<EditorSubResource>,
+    pub resource_properties: Vec<EditorProperty>,
+    pub nodes: Vec<EditorNode>,
+    pub connections: Vec<EditorConnection>,
+}
+
+priv fn editor_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn text_has_control(text: str) -> bool {
+    for code: u32 in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn identifier_char(byte: u8, first: bool) -> bool {
+    let letter: bool = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+    if letter || byte == 95u8 {
+        return true
+    }
+    !first && byte >= 48u8 && byte <= 57u8
+}
+
+priv fn identifier_valid(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len() {
+        if !identifier_char(text.byte(i), i == 0u64) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn resource_id_byte(byte: u8) -> bool {
+    (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+        || (byte >= 48u8 && byte <= 57u8) || byte == 95u8 || byte == 45u8 || byte == 46u8
+}
+
+priv fn resource_id_valid(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len() {
+        if !resource_id_byte(text.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn plain_text_valid(text: str) -> bool {
+    text.len() > 0u64 && !text_has_control(text)
+}
+
+priv fn node_name_valid(name: str) -> bool {
+    if !plain_text_valid(name) || name == "." || name == ".." {
+        return false
+    }
+    for code: u32 in name.chars() {
+        if code == 47u32 || code == 58u32 || code == 92u32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn property_name_valid(name: str) -> bool {
+    plain_text_valid(name)
+}
+
+pub fn EditorDocument.new_scene(
+    root_name: str,
+    root_class: str,
+    uid: Option<str>,
+) -> EditorDocument fails { bloodot.core.Fault } {
+    if !node_name_valid(root_name) {
+        fail bloodot.core.Fault.new(
+            "editor.node_name_invalid",
+            "root node name '$root_name' is not a valid Godot node name",
+            .Project,
+        )
+    }
+    if !identifier_valid(root_class) {
+        fail bloodot.core.Fault.new(
+            "editor.node_type_invalid",
+            "root node class '$root_class' must be a Godot identifier",
+            .Project,
+        )
+    }
+    let canonical_uid: Option<str> = match uid {
+        .Some(raw) => match bloodot.formats.canonical_uid(raw) {
+            .Some(value) => .Some(value),
+            .None => fail bloodot.core.Fault.new(
+                "editor.invalid_uid",
+                "scene UID '$raw' is not a valid uid:// value",
+                .Project,
+            ),
+        },
+        .None => .None,
+    }
+    let root: EditorNode = EditorNode {
+        id: 1u64,
+        name: root_name.clone(),
+        class: .Some(root_class.clone()),
+        parent: .None,
+        owner: .None,
+        index: .None,
+        groups: Vec.new(),
+        instance_id: .None,
+        properties: Vec.new(),
+        children: Vec.new(),
+    }
+    let nodes: Vec<EditorNode> = Vec.new()
+    nodes.push(root)
+    EditorDocument {
+        kind: .Scene,
+        format_version: 3u64,
+        uid: canonical_uid,
+        resource_type: "",
+        config: Vec.new(),
+        ext_resources: Vec.new(),
+        sub_resources: Vec.new(),
+        resource_properties: Vec.new(),
+        nodes,
+        connections: Vec.new(),
+    }
+}
+
+pub fn EditorDocument.new_resource(
+    resource_type: str,
+    uid: Option<str>,
+) -> EditorDocument fails { bloodot.core.Fault } {
+    if !identifier_valid(resource_type) {
+        fail bloodot.core.Fault.new(
+            "author.invalid_document",
+            "resource type '$resource_type' must be a Godot identifier",
+            .Project,
+        )
+    }
+    let canonical_uid: Option<str> = match uid {
+        .Some(raw) => match bloodot.formats.canonical_uid(raw) {
+            .Some(value) => .Some(value),
+            .None => fail bloodot.core.Fault.new(
+                "editor.invalid_uid",
+                "resource UID '$raw' is not a valid uid:// value",
+                .Project,
+            ),
+        },
+        .None => .None,
+    }
+    EditorDocument {
+        kind: .Resource,
+        format_version: 3u64,
+        uid: canonical_uid,
+        resource_type: resource_type.clone(),
+        config: Vec.new(),
+        ext_resources: Vec.new(),
+        sub_resources: Vec.new(),
+        resource_properties: Vec.new(),
+        nodes: Vec.new(),
+        connections: Vec.new(),
+    }
+}
+
+pub fn EditorDocument.new_project() -> EditorDocument {
+    let entries: Vec<EditorConfigEntry> = Vec.new()
+    entries.push(EditorConfigEntry { key: "config_version", value_text: "5" })
+    let sections: Vec<EditorConfigSection> = Vec.new()
+    sections.push(EditorConfigSection { name: "", entries })
+    EditorDocument {
+        kind: .Project,
+        format_version: 0u64,
+        uid: .None,
+        resource_type: "",
+        config: sections,
+        ext_resources: Vec.new(),
+        sub_resources: Vec.new(),
+        resource_properties: Vec.new(),
+        nodes: Vec.new(),
+        connections: Vec.new(),
+    }
+}
+
+// --- Node tree helpers ---
+
+priv fn node_index_by_id(doc: view EditorDocument, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        if doc.nodes[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn node_root_id(doc: view EditorDocument) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        if doc.nodes[i].parent is .None {
+            return .Some(doc.nodes[i].id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn node_path(doc: view EditorDocument, node_id: u64) -> Option<str> {
+    let names: Vec<str> = Vec.new()
+    let current: u64 = node_id
+    let steps: u64 = 0u64
+    let found_root: bool = false
+    while steps <= doc.nodes.len() {
+        let index: u64 = match node_index_by_id(doc, current) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let node: EditorNode = doc.nodes[index].clone()
+        match node.parent {
+            .Some(parent_id) => {
+                names.push(node.name.clone())
+                current = parent_id
+            },
+            .None => {
+                found_root = true
+                break
+            },
+        }
+    }
+    if !found_root {
+        return .None
+    }
+    if names.len() == 0u64 {
+        return .Some(".")
+    }
+    let out: str = ""
+    let i: u64 = names.len()
+    while i > 0u64 {
+        i -= 1u64
+        if out.len() > 0u64 {
+            out.push("/")
+        }
+        out.push(names[i])
+    }
+    .Some(out)
+}
+
+pub fn find_node_id(doc: view EditorDocument, path: str) -> Option<u64> {
+    let root: u64 = match node_root_id(doc) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    if path == "." {
+        return .Some(root)
+    }
+    if path.len() == 0u64 {
+        return .None
+    }
+    let segments: Vec<str> = path.split("/")
+    let current: u64 = root
+    for segment in segments {
+        let index: u64 = match node_index_by_id(doc, current) {
+            .Some(value) => value,
+            .None => return .None,
+        }
+        let children: Vec<u64> = doc.nodes[index].children.clone()
+        let mut_found: Option<u64> = .None
+        for child_id in children {
+            let child_index: u64 = match node_index_by_id(doc, child_id) {
+                .Some(value) => value,
+                .None => continue,
+            }
+            if doc.nodes[child_index].name == segment {
+                mut_found = .Some(child_id)
+                break
+            }
+        }
+        match mut_found {
+            .Some(next) => current = next,
+            .None => return .None,
+        }
+    }
+    .Some(current)
+}
+
+pub fn node_by_path(doc: view EditorDocument, path: str) -> Option<EditorNode> {
+    match find_node_id(doc, path) {
+        .Some(id) => match node_index_by_id(doc, id) {
+            .Some(index) => .Some(doc.nodes[index].clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn node_property_text(doc: view EditorDocument, path: str, name: str) -> Option<str> {
+    let node: EditorNode = match node_by_path(doc, path) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let i: u64 = 0u64
+    while i < node.properties.len() {
+        if node.properties[i].name == name {
+            return .Some(node.properties[i].raw_value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn node_is_unique(doc: view EditorDocument, path: str) -> bool {
+    let raw: str = match node_property_text(doc, path, "unique_name_in_owner") {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let parsed: bloodot.core.Variant = match try bloodot.formats.parse_variant(mut store, editor_gs(raw)) {
+        .Ok(value) => value,
+        .Err(_) => return false,
+    }
+    match parsed {
+        .Bool { value } => value,
+        _ => false,
+    }
+}
+
+pub fn ext_resource_by_id(doc: view EditorDocument, id: str) -> Option<EditorExtResource> {
+    let i: u64 = 0u64
+    while i < doc.ext_resources.len() {
+        if doc.ext_resources[i].id == id {
+            return .Some(doc.ext_resources[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn sub_resource_by_id(doc: view EditorDocument, id: str) -> Option<EditorSubResource> {
+    let i: u64 = 0u64
+    while i < doc.sub_resources.len() {
+        if doc.sub_resources[i].id == id {
+            return .Some(doc.sub_resources[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn connection_equal(a: view EditorConnection, b: view EditorConnection) -> bool {
+    if a.signal != b.signal || a.from != b.from || a.to != b.to || a.method != b.method
+        || a.flags != b.flags || a.unbinds != b.unbinds
+    {
+        return false
+    }
+    match (a.binds, b.binds) {
+        (.None, .None) => true,
+        (.Some(left), .Some(right)) => left == right,
+        _ => false,
+    }
+}
+
+// --- Format integration ---
+
+priv fn author_fault(
+    code: str,
+    message: str,
+    class: bloodot.core.ExitClass,
+) -> bloodot.core.Fault {
+    if code.starts_with("author.") || code.starts_with("editor.") {
+        return bloodot.core.Fault.new(code, message, class)
+    }
+    let mapped: str = if code == "format.limit_exceeded" {
+        "author.limit_exceeded"
+    } else if class is .Unsupported {
+        "author.unsupported_document"
+    } else {
+        "author.invalid_document"
+    }
+    bloodot.core.Fault.new(mapped, "${message} (${code})", class)
+}
+
+priv fn document_references(doc: view EditorDocument) -> bloodot.formats.ResourceReferences {
+    let refs: bloodot.formats.ResourceReferences = bloodot.formats.ResourceReferences.new()
+    let ext_count: u64 = doc.ext_resources.len()
+    let i: u64 = 0u64
+    while i < ext_count {
+        refs.add_ext(doc.ext_resources[i].id.clone(), i + 1u64)
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < doc.sub_resources.len() {
+        refs.add_sub(doc.sub_resources[j].id.clone(), ext_count + j + 1u64)
+        j += 1u64
+    }
+    refs
+}
+
+priv fn object_ref_text(doc: view EditorDocument, handle: u64) -> Option<str> {
+    let ext_count: u64 = doc.ext_resources.len()
+    if handle >= 1u64 && handle <= ext_count {
+        return .Some("ExtResource(\"${doc.ext_resources[handle - 1u64].id}\")")
+    }
+    if handle > ext_count {
+        let sub_index: u64 = handle - ext_count - 1u64
+        if sub_index < doc.sub_resources.len() {
+            return .Some("SubResource(\"${doc.sub_resources[sub_index].id}\")")
+        }
+    }
+    .None
+}
+
+priv fn format_props(props: view Vec<bloodot.formats.TextProperty>) -> Vec<EditorProperty> {
+    let out: Vec<EditorProperty> = Vec.new()
+    let i: u64 = 0u64
+    while i < props.len() {
+        out.push(EditorProperty {
+            name: props[i].name.clone(),
+            raw_value: props[i].raw_value.clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn text_props(props: view Vec<EditorProperty>) -> Vec<bloodot.formats.TextProperty> {
+    let out: Vec<bloodot.formats.TextProperty> = Vec.new()
+    let i: u64 = 0u64
+    while i < props.len() {
+        out.push(bloodot.formats.TextProperty {
+            name: props[i].name.clone(),
+            raw_value: props[i].raw_value.clone(),
+            line: 0u64,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn doc_fail(code: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, .Project)
+}
+
+priv fn document_from_text_resource(
+    parsed: view bloodot.formats.TextResourceDocument,
+) -> EditorDocument fails { bloodot.core.Fault } {
+    let ext: Vec<EditorExtResource> = Vec.new()
+    let e: u64 = 0u64
+    while e < parsed.ext_resources.len() {
+        let item: bloodot.formats.TextExtResource = parsed.ext_resources[e].clone()
+        ext.push(EditorExtResource {
+            id: item.id,
+            type_name: item.type_name,
+            path: item.path,
+            uid: item.uid,
+        })
+        e += 1u64
+    }
+    let sub: Vec<EditorSubResource> = Vec.new()
+    let s: u64 = 0u64
+    while s < parsed.sub_resources.len() {
+        let item: bloodot.formats.TextSubResource = parsed.sub_resources[s].clone()
+        sub.push(EditorSubResource {
+            id: item.id,
+            type_name: item.type_name,
+            properties: format_props(item.properties),
+        })
+        s += 1u64
+    }
+    let nodes: Vec<EditorNode> = Vec.new()
+    let paths: Vec<str> = Vec.new()
+    let mut_root: Option<u64> = .None
+    let n: u64 = 0u64
+    while n < parsed.nodes.len() {
+        let item: bloodot.formats.TextNode = parsed.nodes[n].clone()
+        let id: u64 = n + 1u64
+        let node_path_value: str = match item.parent {
+            .None => {
+                if mut_root is .Some(_) {
+                    fail doc_fail("author.invalid_document", "scene has more than one root node")
+                }
+                mut_root = .Some(id)
+                "."
+            },
+            .Some(parent_path) => {
+                let resolved_parent: Option<u64> = find_resolved_path(paths, parent_path)
+                match resolved_parent {
+                    .Some(_) => (),
+                    .None => fail doc_fail(
+                        "author.invalid_document",
+                        "node '${item.name}' parent '$parent_path' is not defined before the node",
+                    ),
+                }
+                if parent_path == "." {
+                    item.name.clone()
+                } else {
+                    "${parent_path}/${item.name}"
+                }
+            },
+        }
+        if item.parent is .Some(_) && duplicate_path(paths, node_path_value) {
+            fail doc_fail("author.invalid_document", "duplicate node path '$node_path_value'")
+        }
+        paths.push(node_path_value.clone())
+        nodes.push(EditorNode {
+            id,
+            name: item.name.clone(),
+            class: item.class.clone(),
+            parent: .None,
+            owner: .None,
+            index: item.index,
+            groups: item.groups.clone(),
+            instance_id: item.instance_id.clone(),
+            properties: format_props(item.properties),
+            children: Vec.new(),
+        })
+        n += 1u64
+    }
+    // Resolve parent and owner paths now that every node path is known.
+    let p: u64 = 0u64
+    while p < parsed.nodes.len() {
+        let item: bloodot.formats.TextNode = parsed.nodes[p].clone()
+        let id: u64 = p + 1u64
+        match item.parent {
+            .Some(parent_path) => match find_resolved_path(paths, parent_path) {
+                .Some(parent_id) => {
+                    let parent_index: u64 = parent_id - 1u64
+                    nodes[p].parent = .Some(parent_id)
+                    nodes[parent_index].children.push(id)
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+        match item.owner {
+            .Some(owner_path) => match find_resolved_path(paths, owner_path) {
+                .Some(owner_id) => nodes[p].owner = .Some(owner_id),
+                .None => fail doc_fail(
+                    "author.invalid_document",
+                    "node '${item.name}' owner '$owner_path' is not defined",
+                ),
+            },
+            .None => (),
+        }
+        p += 1u64
+    }
+    let connections: Vec<EditorConnection> = Vec.new()
+    let c: u64 = 0u64
+    while c < parsed.connections.len() {
+        let item: bloodot.formats.TextConnection = parsed.connections[c].clone()
+        connections.push(EditorConnection {
+            signal: item.signal,
+            from: item.from,
+            to: item.to,
+            method: item.method,
+            flags: item.flags,
+            binds: item.binds,
+            unbinds: item.unbinds,
+        })
+        c += 1u64
+    }
+    let kind: EditorDocumentKind = match parsed.kind {
+        .Scene => .Scene,
+        .Resource => .Resource,
+    }
+    EditorDocument {
+        kind,
+        format_version: parsed.format_version,
+        uid: parsed.uid.clone(),
+        resource_type: parsed.resource_type.clone(),
+        config: Vec.new(),
+        ext_resources: ext,
+        sub_resources: sub,
+        resource_properties: format_props(parsed.resource_properties),
+        nodes,
+        connections,
+    }
+}
+
+priv fn find_resolved_path(paths: view Vec<str>, wanted: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if paths[i] == wanted {
+            return .Some(i + 1u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn duplicate_path(paths: view Vec<str>, wanted: str) -> bool {
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if paths[i] == wanted {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn editor_uids_equal(left: Option<str>, right: Option<str>) -> bool {
+    match (left, right) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+priv fn build_text_resource(doc: view EditorDocument) -> bloodot.formats.TextResourceDocument fails { bloodot.core.Fault } {
+    let ext: Vec<bloodot.formats.TextExtResource> = Vec.new()
+    let e: u64 = 0u64
+    while e < doc.ext_resources.len() {
+        let item: EditorExtResource = doc.ext_resources[e].clone()
+        ext.push(bloodot.formats.TextExtResource {
+            id: item.id,
+            type_name: item.type_name,
+            path: item.path,
+            uid: item.uid,
+            line: 0u64,
+        })
+        e += 1u64
+    }
+    let sub: Vec<bloodot.formats.TextSubResource> = Vec.new()
+    let s: u64 = 0u64
+    while s < doc.sub_resources.len() {
+        let item: EditorSubResource = doc.sub_resources[s].clone()
+        sub.push(bloodot.formats.TextSubResource {
+            id: item.id,
+            type_name: item.type_name,
+            properties: text_props(item.properties),
+            line: 0u64,
+        })
+        s += 1u64
+    }
+    let nodes: Vec<bloodot.formats.TextNode> = Vec.new()
+    let kind_scene: bool = match doc.kind {
+        .Scene => true,
+        .Resource => false,
+        .Project => fail doc_fail("author.invalid_document", "project documents have no text scene body"),
+    }
+    if kind_scene {
+        let root_id: u64 = match node_root_id(doc) {
+            .Some(value) => value,
+            .None => fail doc_fail("author.invalid_document", "scene document has no root node"),
+        }
+        let stack: Vec<u64> = Vec.new()
+        stack.push(root_id)
+        let guard: u64 = 0u64
+        while stack.len() > 0u64 && guard <= doc.nodes.len() {
+            let current_id: u64 = stack[stack.len() - 1u64]
+            let _ = stack.pop() ?? current_id
+            let current_index: u64 = match node_index_by_id(doc, current_id) {
+                .Some(value) => value,
+                .None => continue,
+            }
+            let node: EditorNode = doc.nodes[current_index].clone()
+            let parent_path: Option<str> = match node.parent {
+                .Some(parent_id) => node_path(doc, parent_id),
+                .None => .None,
+            }
+            let owner_path: Option<str> = match node.owner {
+                .Some(owner_id) => match node_path(doc, owner_id) {
+                    .Some(value) => .Some(value),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+            nodes.push(bloodot.formats.TextNode {
+                name: node.name.clone(),
+                class: node.class.clone(),
+                parent: parent_path,
+                owner: owner_path,
+                index: node.index,
+                groups: node.groups.clone(),
+                instance_id: node.instance_id.clone(),
+                properties: text_props(node.properties),
+                line: 0u64,
+            })
+            let children: Vec<u64> = node.children.clone()
+            let c: u64 = children.len()
+            while c > 0u64 {
+                c -= 1u64
+                stack.push(children[c])
+            }
+        }
+    }
+    let connections: Vec<bloodot.formats.TextConnection> = Vec.new()
+    let c: u64 = 0u64
+    while c < doc.connections.len() {
+        let item: EditorConnection = doc.connections[c].clone()
+        connections.push(bloodot.formats.TextConnection {
+            signal: item.signal,
+            from: item.from,
+            to: item.to,
+            method: item.method,
+            flags: item.flags,
+            binds: item.binds,
+            unbinds: item.unbinds,
+            line: 0u64,
+        })
+        c += 1u64
+    }
+    let kind: bloodot.formats.TextResourceKind = match doc.kind {
+        .Scene => .Scene,
+        .Resource => .Resource,
+        .Project => .Scene,
+    }
+    bloodot.formats.TextResourceDocument {
+        kind,
+        format_version: doc.format_version,
+        uid: doc.uid.clone(),
+        resource_type: doc.resource_type.clone(),
+        ext_resources: ext,
+        sub_resources: sub,
+        resource_properties: text_props(doc.resource_properties),
+        nodes,
+        connections,
+    }
+}
+
+priv fn project_text(doc: view EditorDocument) -> str fails { bloodot.core.Fault } {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let cfg: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    let s: u64 = 0u64
+    while s < doc.config.len() {
+        let section: EditorConfigSection = doc.config[s].clone()
+        let section_name: bloodot.core.GodotString = editor_gs(section.name)
+        let e: u64 = 0u64
+        while e < section.entries.len() {
+            let entry: EditorConfigEntry = section.entries[e].clone()
+            let value: bloodot.core.Variant = bloodot.formats.parse_variant(
+                mut store,
+                editor_gs(entry.value_text),
+            )?
+            cfg.set_value(section_name, editor_gs(entry.key), value)
+            e += 1u64
+        }
+        s += 1u64
+    }
+    bloodot.formats.write_project_file(store, cfg)?
+}
+
+/// Serializes one editor document through the canonical `bloodot.formats` writers. Failures
+/// are reported with stable `author.*` diagnostics.
+pub fn serialize_document(doc: view EditorDocument) -> str fails { bloodot.core.Fault } {
+    try {
+        match doc.kind {
+            .Project => project_text(doc)?,
+            .Scene | .Resource => {
+                let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+                let text_doc: bloodot.formats.TextResourceDocument = build_text_resource(doc)?
+                bloodot.formats.write_text_resource(mut store, text_doc)?
+            },
+        }
+    } catch {
+        bloodot.core.Fault { code, message, class, line: _ } => fail author_fault(code, message, class),
+    }
+}
+
+/// Loads a `project.godot` document through `bloodot.formats` validation.
+pub fn load_project_document(text: str) -> EditorDocument fails { bloodot.core.Fault } {
+    let validate_store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    try {
+        let _ = bloodot.formats.parse_project(mut validate_store, text)?
+    } catch {
+        bloodot.core.Fault { code, message, class, line: _ } => {
+            let mapped: str = if class is .Unsupported {
+                "author.unsupported_document"
+            } else if code == "project.malformed" {
+                "author.malformed_document"
+            } else {
+                "author.invalid_document"
+            }
+            fail bloodot.core.Fault.new(mapped, "${message} (${code})", class)
+        },
+    }
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let cfg: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    try {
+        cfg.parse(mut store, editor_gs(text))?
+    } catch {
+        bloodot.core.Fault { code, message, class, line: _ } => fail author_fault(code, message, class),
+    }
+    let sections: Vec<EditorConfigSection> = Vec.new()
+    let sections_value: bloodot.core.Variant = cfg.get_sections(mut store)
+    let section_names: Vec<bloodot.core.GodotString> = match sections_value {
+        .PackedStringArray { id } => store.packed_string_items(id),
+        _ => Vec.new(),
+    }
+    let si: u64 = 0u64
+    while si < section_names.len() {
+        let section_name: str = bloodot.core.GodotString.to_str_lossy(section_names[si])
+        let keys_value: bloodot.core.Variant = cfg.get_section_keys(mut store, section_names[si])
+        let keys: Vec<bloodot.core.GodotString> = match keys_value {
+            .PackedStringArray { id } => store.packed_string_items(id),
+            _ => Vec.new(),
+        }
+        let entries: Vec<EditorConfigEntry> = Vec.new()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let key: str = bloodot.core.GodotString.to_str_lossy(keys[ki])
+            let value: bloodot.core.Variant = cfg.get_value(
+                section_names[si],
+                keys[ki],
+                bloodot.core.Variant.nil(),
+            )
+            let value_text: str = bloodot.formats.write_variant(store, value)?
+            entries.push(EditorConfigEntry { key, value_text })
+            ki += 1u64
+        }
+        if entries.len() > 0u64 || section_name.len() > 0u64 {
+            sections.push(EditorConfigSection { name: section_name, entries })
+        }
+        si += 1u64
+    }
+    let doc: EditorDocument = EditorDocument {
+        kind: .Project,
+        format_version: 0u64,
+        uid: .None,
+        resource_type: "",
+        config: sections,
+        ext_resources: Vec.new(),
+        sub_resources: Vec.new(),
+        resource_properties: Vec.new(),
+        nodes: Vec.new(),
+        connections: Vec.new(),
+    }
+    validate_editor_document(doc)?
+    doc
+}
+
+priv fn load_text_resource_document(text: str, scene_file: bool) -> EditorDocument fails { bloodot.core.Fault } {
+    let parsed: bloodot.formats.TextResourceDocument = try {
+        bloodot.formats.parse_text_resource(text, scene_file)?
+    } catch {
+        bloodot.core.Fault { code, message, class, line: _ } => {
+            let mapped: str = if class is .Unsupported {
+                "author.unsupported_document"
+            } else {
+                "author.malformed_document"
+            }
+            fail bloodot.core.Fault.new(mapped, "${message} (${code})", class)
+        },
+    }
+    let doc: EditorDocument = document_from_text_resource(parsed)?
+    validate_editor_document(doc)?
+    doc
+}
+
+/// Loads a text scene (`.tscn`) document through `bloodot.formats`.
+pub fn load_scene_document(text: str) -> EditorDocument fails { bloodot.core.Fault } {
+    load_text_resource_document(text, true)?
+}
+
+/// Loads a text resource (`.tres`) document through `bloodot.formats`.
+pub fn load_resource_document(text: str) -> EditorDocument fails { bloodot.core.Fault } {
+    load_text_resource_document(text, false)?
+}
