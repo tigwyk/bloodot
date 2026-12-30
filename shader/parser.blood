@@ -1,0 +1,866 @@
+namespace bloodot.shader
+
+pub enum ShaderExpr {
+    FloatLit { value: f64, line: u64, col: u64 },
+    IntLit { value: i64, line: u64, col: u64 },
+    BoolLit { value: bool, line: u64, col: u64 },
+    Ident { name: str, line: u64, col: u64 },
+    Unary { op: str, operand: Box<ShaderExpr>, line: u64, col: u64 },
+    Binary { op: str, left: Box<ShaderExpr>, right: Box<ShaderExpr>, line: u64, col: u64 },
+    Assign { op: str, target: Box<ShaderExpr>, value: Box<ShaderExpr>, line: u64, col: u64 },
+    IncDec { op: str, target: Box<ShaderExpr>, line: u64, col: u64 },
+    Ternary {
+        cond: Box<ShaderExpr>,
+        then_value: Box<ShaderExpr>,
+        else_value: Box<ShaderExpr>,
+        line: u64,
+        col: u64,
+    },
+    Call { name: str, args: Vec<ShaderExpr>, line: u64, col: u64 },
+    Member { object: Box<ShaderExpr>, name: str, line: u64, col: u64 },
+    Index { object: Box<ShaderExpr>, index: Box<ShaderExpr>, line: u64, col: u64 },
+}
+
+pub enum ShaderStmt {
+    VarDecl {
+        type_name: str,
+        name: str,
+        init: Option<ShaderExpr>,
+        line: u64,
+        col: u64,
+    },
+    Expr { expr: ShaderExpr, line: u64, col: u64 },
+    If {
+        cond: ShaderExpr,
+        then_body: Vec<ShaderStmt>,
+        else_body: Option<Vec<ShaderStmt>>,
+        line: u64,
+        col: u64,
+    },
+    While { cond: ShaderExpr, body: Vec<ShaderStmt>, line: u64, col: u64 },
+    For {
+        init: Option<Box<ShaderStmt>>,
+        cond: Option<ShaderExpr>,
+        step: Option<ShaderExpr>,
+        body: Vec<ShaderStmt>,
+        line: u64,
+        col: u64,
+    },
+    Return { value: Option<ShaderExpr>, line: u64, col: u64 },
+    Break { line: u64, col: u64 },
+    Continue { line: u64, col: u64 },
+}
+
+pub struct ShaderHint {
+    pub name: str,
+    pub args: Vec<ShaderExpr>,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub struct ShaderUniformDecl {
+    pub name: str,
+    pub type_name: str,
+    pub hints: Vec<ShaderHint>,
+    pub init: Option<ShaderExpr>,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub struct ShaderVaryingDecl {
+    pub name: str,
+    pub type_name: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub struct ShaderConstDecl {
+    pub name: str,
+    pub type_name: str,
+    pub init: ShaderExpr,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub struct ShaderParamDecl {
+    pub name: str,
+    pub type_name: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub struct ShaderFunctionDecl {
+    pub name: str,
+    pub return_type: str,
+    pub params: Vec<ShaderParamDecl>,
+    pub body: Vec<ShaderStmt>,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub struct ParsedShader {
+    pub shader_type: str,
+    pub shader_type_line: u64,
+    pub shader_type_col: u64,
+    pub render_modes: Vec<str>,
+    pub render_modes_line: u64,
+    pub render_modes_col: u64,
+    pub uniforms: Vec<ShaderUniformDecl>,
+    pub varyings: Vec<ShaderVaryingDecl>,
+    pub consts: Vec<ShaderConstDecl>,
+    pub functions: Vec<ShaderFunctionDecl>,
+}
+
+priv struct ShaderParser {
+    tokens: Vec<ShaderToken>,
+    pos: u64,
+    depth: u64,
+    nodes: u64,
+}
+
+priv fn shader_parse_peek(p: view ShaderParser) -> ShaderToken {
+    p.tokens[p.pos].clone()
+}
+
+priv fn shader_parse_peek_at(p: view ShaderParser, ahead: u64) -> ShaderToken {
+    let index: u64 = p.pos + ahead
+    if index >= p.tokens.len() {
+        return p.tokens[p.tokens.len() - 1u64].clone()
+    }
+    p.tokens[index].clone()
+}
+
+priv fn shader_parse_advance(mut p: ShaderParser) -> ShaderToken {
+    let token: ShaderToken = shader_parse_peek(p)
+    if p.pos + 1u64 < p.tokens.len() {
+        p.pos += 1u64
+    }
+    token
+}
+
+priv fn shader_parse_check(p: view ShaderParser, text: str) -> bool {
+    let token: ShaderToken = shader_parse_peek(p)
+    (token.kind is .Punct || token.kind is .Ident) && token.text == text
+}
+
+priv fn shader_parse_accept(mut p: ShaderParser, text: str) -> bool {
+    if shader_parse_check(p, text) {
+        let _ = shader_parse_advance(mut p)
+        return true
+    }
+    false
+}
+
+priv fn shader_parse_expect(mut p: ShaderParser, text: str, what: str) fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_peek(p)
+    if token.text != text || !(token.kind is .Punct || token.kind is .Ident) {
+        fail shader_syntax_fault(
+            "expected '$text' $what, found '${token.text}'",
+            token.line,
+            token.column,
+        )
+    }
+    let _ = shader_parse_advance(mut p)
+}
+
+priv fn shader_parse_expect_ident(mut p: ShaderParser, what: str) -> ShaderToken fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_peek(p)
+    if !(token.kind is .Ident) {
+        fail shader_syntax_fault(
+            "expected $what, found '${token.text}'",
+            token.line,
+            token.column,
+        )
+    }
+    shader_parse_advance(mut p)
+}
+
+priv fn shader_parse_bump_expr(mut p: ShaderParser, line: u64, col: u64) fails { bloodot.core.Fault } {
+    p.nodes += 1u64
+    if p.nodes > SHADER_MAX_AST_NODES {
+        fail shader_limit_fault(
+            "shader expression/instruction count exceeds ${SHADER_MAX_AST_NODES}",
+            line,
+            col,
+        )
+    }
+}
+
+priv fn shader_parse_enter_depth(mut p: ShaderParser, line: u64, col: u64) fails { bloodot.core.Fault } {
+    p.depth += 1u64
+    if p.depth > SHADER_MAX_DEPTH {
+        fail shader_limit_fault(
+            "shader nesting depth exceeds ${SHADER_MAX_DEPTH}",
+            line,
+            col,
+        )
+    }
+}
+
+priv fn shader_parse_leave_depth(mut p: ShaderParser) {
+    if p.depth > 0u64 {
+        p.depth -= 1u64
+    }
+}
+
+priv fn shader_parse_is_type_word(name: str) -> bool {
+    ShaderType.parse(name) is .Some(_) || shader_type_is_unsupported_known(name)
+}
+
+priv fn shader_parse_parse_type_name(mut p: ShaderParser) -> (str, u64, u64) fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_expect_ident(mut p, "a type name")?
+    (token.text.clone(), token.line, token.column)
+}
+
+priv fn shader_parse_expr(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_peek(p)
+    shader_parse_enter_depth(mut p, token.line, token.column)?
+    shader_parse_bump_expr(mut p, token.line, token.column)?
+    let value: ShaderExpr = shader_parse_assignment(mut p)?
+    shader_parse_leave_depth(mut p)
+    value
+}
+
+priv fn shader_parse_assignment(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let left: ShaderExpr = shader_parse_ternary(mut p)?
+    let token: ShaderToken = shader_parse_peek(p)
+    if token.kind is .Punct
+        && (token.text == "=" || token.text == "+=" || token.text == "-="
+            || token.text == "*=" || token.text == "/=")
+    {
+        let _ = shader_parse_advance(mut p)
+        let right: ShaderExpr = shader_parse_assignment(mut p)?
+        return ShaderExpr.Assign {
+            op: token.text.clone(),
+            target: Box.new(left),
+            value: Box.new(right),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    left
+}
+
+priv fn shader_parse_ternary(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let cond: ShaderExpr = shader_parse_or(mut p)?
+    if shader_parse_accept(mut p, "?") {
+        let token: ShaderToken = shader_parse_peek_at(p, 0u64)
+        let then_value: ShaderExpr = shader_parse_assignment(mut p)?
+        shader_parse_expect(mut p, ":", "in conditional expression")?
+        let else_value: ShaderExpr = shader_parse_ternary(mut p)?
+        return ShaderExpr.Ternary {
+            cond: Box.new(cond),
+            then_value: Box.new(then_value),
+            else_value: Box.new(else_value),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    cond
+}
+
+priv fn shader_parse_or(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let mut_result: ShaderExpr = shader_parse_and(mut p)?
+    while shader_parse_check(p, "||") {
+        let token: ShaderToken = shader_parse_advance(mut p)
+        let right: ShaderExpr = shader_parse_and(mut p)?
+        mut_result = ShaderExpr.Binary {
+            op: "||",
+            left: Box.new(mut_result),
+            right: Box.new(right),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    mut_result
+}
+
+priv fn shader_parse_and(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let mut_result: ShaderExpr = shader_parse_equality(mut p)?
+    while shader_parse_check(p, "&&") {
+        let token: ShaderToken = shader_parse_advance(mut p)
+        let right: ShaderExpr = shader_parse_equality(mut p)?
+        mut_result = ShaderExpr.Binary {
+            op: "&&",
+            left: Box.new(mut_result),
+            right: Box.new(right),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    mut_result
+}
+
+priv fn shader_parse_equality(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let mut_result: ShaderExpr = shader_parse_relational(mut p)?
+    while shader_parse_check(p, "==") || shader_parse_check(p, "!=") {
+        let token: ShaderToken = shader_parse_advance(mut p)
+        let right: ShaderExpr = shader_parse_relational(mut p)?
+        mut_result = ShaderExpr.Binary {
+            op: token.text.clone(),
+            left: Box.new(mut_result),
+            right: Box.new(right),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    mut_result
+}
+
+priv fn shader_parse_relational(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let mut_result: ShaderExpr = shader_parse_additive(mut p)?
+    while shader_parse_check(p, "<") || shader_parse_check(p, "<=")
+        || shader_parse_check(p, ">") || shader_parse_check(p, ">=")
+    {
+        let token: ShaderToken = shader_parse_advance(mut p)
+        let right: ShaderExpr = shader_parse_additive(mut p)?
+        mut_result = ShaderExpr.Binary {
+            op: token.text.clone(),
+            left: Box.new(mut_result),
+            right: Box.new(right),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    mut_result
+}
+
+priv fn shader_parse_additive(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let mut_result: ShaderExpr = shader_parse_multiplicative(mut p)?
+    while shader_parse_check(p, "+") || shader_parse_check(p, "-") {
+        let token: ShaderToken = shader_parse_advance(mut p)
+        let right: ShaderExpr = shader_parse_multiplicative(mut p)?
+        mut_result = ShaderExpr.Binary {
+            op: token.text.clone(),
+            left: Box.new(mut_result),
+            right: Box.new(right),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    mut_result
+}
+
+priv fn shader_parse_multiplicative(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let mut_result: ShaderExpr = shader_parse_unary(mut p)?
+    while shader_parse_check(p, "*") || shader_parse_check(p, "/") || shader_parse_check(p, "%") {
+        let token: ShaderToken = shader_parse_advance(mut p)
+        let right: ShaderExpr = shader_parse_unary(mut p)?
+        mut_result = ShaderExpr.Binary {
+            op: token.text.clone(),
+            left: Box.new(mut_result),
+            right: Box.new(right),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    mut_result
+}
+
+priv fn shader_parse_unary(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_peek(p)
+    if token.kind is .Punct && (token.text == "-" || token.text == "+" || token.text == "!") {
+        let _ = shader_parse_advance(mut p)
+        let operand: ShaderExpr = shader_parse_unary(mut p)?
+        return ShaderExpr.Unary {
+            op: token.text.clone(),
+            operand: Box.new(operand),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    shader_parse_postfix(mut p)?
+}
+
+priv fn shader_parse_postfix(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let mut_result: ShaderExpr = shader_parse_primary(mut p)?
+    while true {
+        if shader_parse_accept(mut p, ".") {
+            let name_token: ShaderToken = shader_parse_expect_ident(mut p, "a member name")?
+            mut_result = ShaderExpr.Member {
+                object: Box.new(mut_result),
+                name: name_token.text.clone(),
+                line: name_token.line,
+                col: name_token.column,
+            }
+        } else if shader_parse_accept(mut p, "[") {
+            let line: u64 = shader_parse_peek(p).line
+            let col: u64 = shader_parse_peek(p).column
+            let index: ShaderExpr = shader_parse_expr(mut p)?
+            shader_parse_expect(mut p, "]", "after index expression")?
+            mut_result = ShaderExpr.Index {
+                object: Box.new(mut_result),
+                index: Box.new(index),
+                line,
+                col,
+            }
+        } else if shader_parse_check(p, "++") || shader_parse_check(p, "--") {
+            let token: ShaderToken = shader_parse_advance(mut p)
+            mut_result = ShaderExpr.IncDec {
+                op: token.text.clone(),
+                target: Box.new(mut_result),
+                line: token.line,
+                col: token.column,
+            }
+        } else {
+            break
+        }
+    }
+    mut_result
+}
+
+priv fn shader_parse_primary(mut p: ShaderParser) -> ShaderExpr fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_peek(p)
+    if token.kind is .Int {
+        let _ = shader_parse_advance(mut p)
+        return ShaderExpr.IntLit {
+            value: token.int_value,
+            line: token.line,
+            col: token.column,
+        }
+    }
+    if token.kind is .Float {
+        let _ = shader_parse_advance(mut p)
+        return ShaderExpr.FloatLit {
+            value: token.float_value,
+            line: token.line,
+            col: token.column,
+        }
+    }
+    if token.kind is .Ident {
+        let _ = shader_parse_advance(mut p)
+        if token.text == "true" {
+            return ShaderExpr.BoolLit { value: true, line: token.line, col: token.column }
+        }
+        if token.text == "false" {
+            return ShaderExpr.BoolLit { value: false, line: token.line, col: token.column }
+        }
+        if shader_parse_accept(mut p, "(") {
+            let args: Vec<ShaderExpr> = Vec.new()
+            if !shader_parse_accept(mut p, ")") {
+                while true {
+                    args.push(shader_parse_expr(mut p)?)
+                    if shader_parse_accept(mut p, ",") {
+                        continue
+                    }
+                    shader_parse_expect(mut p, ")", "after function arguments")?
+                    break
+                }
+            }
+            return ShaderExpr.Call {
+                name: token.text.clone(),
+                args,
+                line: token.line,
+                col: token.column,
+            }
+        }
+        return ShaderExpr.Ident {
+            name: token.text.clone(),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    if token.kind is .Punct && token.text == "(" {
+        let _ = shader_parse_advance(mut p)
+        let inner: ShaderExpr = shader_parse_expr(mut p)?
+        shader_parse_expect(mut p, ")", "after parenthesized expression")?
+        return inner
+    }
+    fail shader_syntax_fault(
+        "unexpected token '${token.text}' in expression",
+        token.line,
+        token.column,
+    )
+}
+
+priv fn shader_parse_hints(mut p: ShaderParser) -> Vec<ShaderHint> fails { bloodot.core.Fault } {
+    let hints: Vec<ShaderHint> = Vec.new()
+    if !shader_parse_accept(mut p, ":") {
+        return hints
+    }
+    while true {
+        let name_token: ShaderToken = shader_parse_expect_ident(mut p, "a uniform hint")?
+        let args: Vec<ShaderExpr> = Vec.new()
+        if shader_parse_accept(mut p, "(") {
+            if !shader_parse_accept(mut p, ")") {
+                while true {
+                    args.push(shader_parse_expr(mut p)?)
+                    if shader_parse_accept(mut p, ",") {
+                        continue
+                    }
+                    shader_parse_expect(mut p, ")", "after hint arguments")?
+                    break
+                }
+            }
+        }
+        hints.push(ShaderHint {
+            name: name_token.text.clone(),
+            args,
+            line: name_token.line,
+            col: name_token.column,
+        })
+        if !shader_parse_accept(mut p, ",") {
+            break
+        }
+    }
+    hints
+}
+
+priv fn shader_parse_var_decl_stmt(
+    mut p: ShaderParser,
+    allow_no_semicolon: bool,
+) -> ShaderStmt fails { bloodot.core.Fault } {
+    let (type_name, line, col) = shader_parse_parse_type_name(mut p)?
+    let name_token: ShaderToken = shader_parse_expect_ident(mut p, "a variable name")?
+    let init: Option<ShaderExpr> = if shader_parse_accept(mut p, "=") {
+        .Some(shader_parse_expr(mut p)?)
+    } else {
+        .None
+    }
+    if !allow_no_semicolon {
+        shader_parse_expect(mut p, ";", "after variable declaration")?
+    }
+    ShaderStmt.VarDecl {
+        type_name,
+        name: name_token.text.clone(),
+        init,
+        line,
+        col,
+    }
+}
+
+priv fn shader_parse_body(mut p: ShaderParser, line: u64, col: u64) -> Vec<ShaderStmt> fails { bloodot.core.Fault } {
+    let body: Vec<ShaderStmt> = Vec.new()
+    if shader_parse_accept(mut p, "{") {
+        while !shader_parse_check(p, "}") {
+            if (shader_parse_peek(p).kind is .Eof) {
+                fail shader_syntax_fault("unterminated block", line, col)
+            }
+            body.push(shader_parse_stmt(mut p)?)
+        }
+        shader_parse_expect(mut p, "}", "to close block")?
+    } else {
+        body.push(shader_parse_stmt(mut p)?)
+    }
+    body
+}
+
+priv fn shader_parse_stmt(mut p: ShaderParser) -> ShaderStmt fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_peek(p)
+    shader_parse_enter_depth(mut p, token.line, token.column)?
+    shader_parse_bump_expr(mut p, token.line, token.column)?
+    let stmt: ShaderStmt = shader_parse_stmt_inner(mut p)?
+    shader_parse_leave_depth(mut p)
+    stmt
+}
+
+priv fn shader_parse_stmt_inner(mut p: ShaderParser) -> ShaderStmt fails { bloodot.core.Fault } {
+    let token: ShaderToken = shader_parse_peek(p)
+    if token.kind is .Ident && token.text == "if" {
+        let _ = shader_parse_advance(mut p)
+        shader_parse_expect(mut p, "(", "after if")?
+        let cond: ShaderExpr = shader_parse_expr(mut p)?
+        shader_parse_expect(mut p, ")", "after if condition")?
+        let then_body: Vec<ShaderStmt> = shader_parse_body(mut p, token.line, token.column)?
+        let else_body: Option<Vec<ShaderStmt>> = if shader_parse_check(p, "else") {
+            let _ = shader_parse_advance(mut p)
+            .Some(shader_parse_body(mut p, token.line, token.column)?)
+        } else {
+            .None
+        }
+        return ShaderStmt.If {
+            cond,
+            then_body,
+            else_body,
+            line: token.line,
+            col: token.column,
+        }
+    }
+    if token.kind is .Ident && token.text == "while" {
+        let _ = shader_parse_advance(mut p)
+        shader_parse_expect(mut p, "(", "after while")?
+        let cond: ShaderExpr = shader_parse_expr(mut p)?
+        shader_parse_expect(mut p, ")", "after while condition")?
+        let body: Vec<ShaderStmt> = shader_parse_body(mut p, token.line, token.column)?
+        return ShaderStmt.While {
+            cond,
+            body,
+            line: token.line,
+            col: token.column,
+        }
+    }
+    if token.kind is .Ident && token.text == "for" {
+        let _ = shader_parse_advance(mut p)
+        shader_parse_expect(mut p, "(", "after for")?
+        let init: Option<Box<ShaderStmt>> = if shader_parse_accept(mut p, ";") {
+            .None
+        } else {
+            let init_token: ShaderToken = shader_parse_peek(p)
+            let next_token: ShaderToken = shader_parse_peek_at(p, 1u64)
+            if init_token.kind is .Ident && next_token.kind is .Ident
+                && shader_parse_is_type_word(init_token.text)
+            {
+                .Some(Box.new(shader_parse_var_decl_stmt(mut p, false)?))
+            } else {
+                let expr: ShaderExpr = shader_parse_expr(mut p)?
+                shader_parse_expect(mut p, ";", "after for initializer")?
+                .Some(Box.new(ShaderStmt.Expr {
+                    expr,
+                    line: init_token.line,
+                    col: init_token.column,
+                }))
+            }
+        }
+        let cond: Option<ShaderExpr> = if shader_parse_accept(mut p, ";") {
+            .None
+        } else {
+            let expr: ShaderExpr = shader_parse_expr(mut p)?
+            shader_parse_expect(mut p, ";", "after for condition")?
+            .Some(expr)
+        }
+        let step: Option<ShaderExpr> = if shader_parse_accept(mut p, ")") {
+            .None
+        } else {
+            let expr: ShaderExpr = shader_parse_expr(mut p)?
+            shader_parse_expect(mut p, ")", "after for step")?
+            .Some(expr)
+        }
+        let body: Vec<ShaderStmt> = shader_parse_body(mut p, token.line, token.column)?
+        return ShaderStmt.For {
+            init,
+            cond,
+            step,
+            body,
+            line: token.line,
+            col: token.column,
+        }
+    }
+    if token.kind is .Ident && token.text == "return" {
+        let _ = shader_parse_advance(mut p)
+        if shader_parse_accept(mut p, ";") {
+            return ShaderStmt.Return {
+                value: .None,
+                line: token.line,
+                col: token.column,
+            }
+        }
+        let value: ShaderExpr = shader_parse_expr(mut p)?
+        shader_parse_expect(mut p, ";", "after return value")?
+        return ShaderStmt.Return {
+            value: .Some(value),
+            line: token.line,
+            col: token.column,
+        }
+    }
+    if token.kind is .Ident && token.text == "break" {
+        let _ = shader_parse_advance(mut p)
+        shader_parse_expect(mut p, ";", "after break")?
+        return ShaderStmt.Break { line: token.line, col: token.column }
+    }
+    if token.kind is .Ident && token.text == "continue" {
+        let _ = shader_parse_advance(mut p)
+        shader_parse_expect(mut p, ";", "after continue")?
+        return ShaderStmt.Continue { line: token.line, col: token.column }
+    }
+    if token.kind is .Punct && token.text == "{" {
+        let _ = shader_parse_advance(mut p)
+        let body: Vec<ShaderStmt> = Vec.new()
+        while !shader_parse_check(p, "}") {
+            if shader_parse_peek(p).kind is .Eof {
+                fail shader_syntax_fault("unterminated block", token.line, token.column)
+            }
+            body.push(shader_parse_stmt(mut p)?)
+        }
+        shader_parse_expect(mut p, "}", "to close block")?
+        if body.len() == 1u64 {
+            return body[0u64].clone()
+        }
+        // Nested bare blocks are flattened into an if-true guard so the AST stays statement-based.
+        return ShaderStmt.If {
+            cond: ShaderExpr.BoolLit { value: true, line: token.line, col: token.column },
+            then_body: body,
+            else_body: .None,
+            line: token.line,
+            col: token.column,
+        }
+    }
+    let next_token: ShaderToken = shader_parse_peek_at(p, 1u64)
+    if token.kind is .Ident && next_token.kind is .Ident
+        && shader_parse_is_type_word(token.text)
+    {
+        return shader_parse_var_decl_stmt(mut p, false)?
+    }
+    let expr: ShaderExpr = shader_parse_expr(mut p)?
+    shader_parse_expect(mut p, ";", "after expression statement")?
+    ShaderStmt.Expr {
+        expr,
+        line: token.line,
+        col: token.column,
+    }
+}
+
+priv fn shader_parse_function(mut p: ShaderParser) -> ShaderFunctionDecl fails { bloodot.core.Fault } {
+    let (return_type, line, col) = shader_parse_parse_type_name(mut p)?
+    let name_token: ShaderToken = shader_parse_expect_ident(mut p, "a function name")?
+    shader_parse_expect(mut p, "(", "after function name")?
+    let params: Vec<ShaderParamDecl> = Vec.new()
+    if !shader_parse_accept(mut p, ")") {
+        while true {
+            let (param_type, param_line, param_col) = shader_parse_parse_type_name(mut p)?
+            let param_name: ShaderToken = shader_parse_expect_ident(mut p, "a parameter name")?
+            params.push(ShaderParamDecl {
+                name: param_name.text.clone(),
+                type_name: param_type,
+                line: param_line,
+                col: param_col,
+            })
+            if params.len() > SHADER_MAX_PARAMS {
+                fail shader_limit_fault(
+                    "shader function parameter count exceeds ${SHADER_MAX_PARAMS}",
+                    param_line,
+                    param_col,
+                )
+            }
+            if shader_parse_accept(mut p, ",") {
+                continue
+            }
+            shader_parse_expect(mut p, ")", "after function parameters")?
+            break
+        }
+    }
+    shader_parse_expect(mut p, "{", "to open function body")?
+    let body: Vec<ShaderStmt> = Vec.new()
+    while !shader_parse_check(p, "}") {
+        if shader_parse_peek(p).kind is .Eof {
+            fail shader_syntax_fault("unterminated function body", line, col)
+        }
+        body.push(shader_parse_stmt(mut p)?)
+    }
+    shader_parse_expect(mut p, "}", "to close function body")?
+    ShaderFunctionDecl {
+        name: name_token.text.clone(),
+        return_type,
+        params,
+        body,
+        line: name_token.line,
+        col: name_token.column,
+    }
+}
+
+pub fn shader_parse(source: str) -> ParsedShader fails { bloodot.core.Fault } {
+    let tokens: Vec<ShaderToken> = shader_lex(source)?
+    let p: ShaderParser = ShaderParser {
+        tokens,
+        pos: 0u64,
+        depth: 0u64,
+        nodes: 0u64,
+    }
+    let first: ShaderToken = shader_parse_peek(p)
+    if !(first.kind is .Ident) || first.text != "shader_type" {
+        fail shader_syntax_fault(
+            "shader must begin with 'shader_type <type>;'",
+            first.line,
+            first.column,
+        )
+    }
+    let _ = shader_parse_advance(mut p)
+    let type_token: ShaderToken = shader_parse_expect_ident(mut p, "a shader type")?
+    shader_parse_expect(mut p, ";", "after shader_type")?
+    let render_modes: Vec<str> = Vec.new()
+    let render_modes_line: u64 = 1u64
+    let render_modes_col: u64 = 1u64
+    let uniforms: Vec<ShaderUniformDecl> = Vec.new()
+    let varyings: Vec<ShaderVaryingDecl> = Vec.new()
+    let consts: Vec<ShaderConstDecl> = Vec.new()
+    let functions: Vec<ShaderFunctionDecl> = Vec.new()
+    while !(shader_parse_peek(p).kind is .Eof) {
+        let token: ShaderToken = shader_parse_peek(p)
+        if token.kind is .Ident && token.text == "shader_type" {
+            fail shader_syntax_fault("duplicate shader_type declaration", token.line, token.column)
+        }
+        if token.kind is .Ident && token.text == "render_mode" {
+            let _ = shader_parse_advance(mut p)
+            while true {
+                let mode: ShaderToken = shader_parse_expect_ident(mut p, "a render mode")?
+                render_modes.push(mode.text.clone())
+                if shader_parse_accept(mut p, ",") {
+                    continue
+                }
+                shader_parse_expect(mut p, ";", "after render_mode")?
+                break
+            }
+            continue
+        }
+        if token.kind is .Ident && token.text == "uniform" {
+            let _ = shader_parse_advance(mut p)
+            let (type_name, line, col) = shader_parse_parse_type_name(mut p)?
+            let name_token: ShaderToken = shader_parse_expect_ident(mut p, "a uniform name")?
+            let hints: Vec<ShaderHint> = shader_parse_hints(mut p)?
+            let init: Option<ShaderExpr> = if shader_parse_accept(mut p, "=") {
+                .Some(shader_parse_expr(mut p)?)
+            } else {
+                .None
+            }
+            shader_parse_expect(mut p, ";", "after uniform declaration")?
+            uniforms.push(ShaderUniformDecl {
+                name: name_token.text.clone(),
+                type_name,
+                hints,
+                init,
+                line,
+                col,
+            })
+            continue
+        }
+        if token.kind is .Ident && token.text == "varying" {
+            let _ = shader_parse_advance(mut p)
+            let (type_name, line, col) = shader_parse_parse_type_name(mut p)?
+            let name_token: ShaderToken = shader_parse_expect_ident(mut p, "a varying name")?
+            shader_parse_expect(mut p, ";", "after varying declaration")?
+            varyings.push(ShaderVaryingDecl {
+                name: name_token.text.clone(),
+                type_name,
+                line,
+                col,
+            })
+            continue
+        }
+        if token.kind is .Ident && token.text == "const" {
+            let _ = shader_parse_advance(mut p)
+            let (type_name, line, col) = shader_parse_parse_type_name(mut p)?
+            let name_token: ShaderToken = shader_parse_expect_ident(mut p, "a constant name")?
+            shader_parse_expect(mut p, "=", "in constant declaration")?
+            let init: ShaderExpr = shader_parse_expr(mut p)?
+            shader_parse_expect(mut p, ";", "after constant declaration")?
+            consts.push(ShaderConstDecl {
+                name: name_token.text.clone(),
+                type_name,
+                init,
+                line,
+                col,
+            })
+            continue
+        }
+        if token.kind is .Ident {
+            functions.push(shader_parse_function(mut p)?)
+            continue
+        }
+        fail shader_syntax_fault(
+            "unexpected token '${token.text}' at shader top level",
+            token.line,
+            token.column,
+        )
+    }
+    ParsedShader {
+        shader_type: type_token.text.clone(),
+        shader_type_line: type_token.line,
+        shader_type_col: type_token.column,
+        render_modes,
+        render_modes_line,
+        render_modes_col,
+        uniforms,
+        varyings,
+        consts,
+        functions,
+    }
+}
