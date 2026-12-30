@@ -158,6 +158,8 @@ check_deterministic fixtures/stage4-sky-shader conformance/scenarios/stage4-sky-
 check_deterministic fixtures/stage4-gltf conformance/scenarios/stage4-gltf.json gltf
 check_deterministic fixtures/stage4-gltf-skin conformance/scenarios/stage4-gltf-skin.json gltf-skin
 check_deterministic fixtures/stage4-helpers conformance/scenarios/stage4-helpers-runtime.json helpers
+check_deterministic fixtures/stage5-net conformance/scenarios/stage5-net-transport.json net-transport
+check_deterministic fixtures/stage5-net-script conformance/scenarios/stage5-net-script.json net-script
 
 # Shared-cache concurrent scripted runs must stay isolated and deterministic.
 shared_cache="$TMP/shared-cache"
