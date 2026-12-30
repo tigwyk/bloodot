@@ -767,6 +767,7 @@ pub struct ResourceLoaderState {
     priv cache_dir: Option<str>,
     priv import_reports: Vec<ImageImportReport>,
     priv font_import_reports: Vec<FontImportReport>,
+    priv gltf_import_reports: Vec<GltfImportReport>,
     priv diagnostics: Vec<bloodot.scripting.ScriptDiagnostic>,
     priv global_classes: Option<Vec<bloodot.scripting.GlobalClassEntry>>,
     priv autoloads: Vec<bloodot.scripting.AutoloadBinding>,
@@ -782,6 +783,7 @@ pub fn ResourceLoaderState.new() -> ResourceLoaderState {
         cache_dir: .None,
         import_reports: Vec.new(),
         font_import_reports: Vec.new(),
+        gltf_import_reports: Vec.new(),
         diagnostics: Vec.new(),
         global_classes: .None,
         autoloads: Vec.new(),
@@ -808,6 +810,14 @@ pub fn ResourceLoaderState.take_font_import_reports(
     mut loader: ResourceLoaderState,
 ) -> Vec<FontImportReport> {
     std.mem.take<Vec<FontImportReport>>(mut loader.font_import_reports)
+}
+
+
+/// Takes and clears the glTF import reports observed since the previous top-level load.
+pub fn ResourceLoaderState.take_gltf_import_reports(
+    mut loader: ResourceLoaderState,
+) -> Vec<GltfImportReport> {
+    std.mem.take<Vec<GltfImportReport>>(mut loader.gltf_import_reports)
 }
 
 /// Cache directory configured for this run, or none when the loader has no import/script cache.
@@ -4144,11 +4154,12 @@ priv fn script_preload_supported(path: str) -> bool {
         || path.ends_with(".res") || path.ends_with(".scn")
         || bloodot.formats.is_image_source_path(path)
         || bloodot.formats.is_audio_source_path(path)
+        || bloodot.formats.is_gltf_source_path(path)
 }
 
 priv fn script_preload_known_unsupported(path: str) -> bool {
     path.ends_with(".ogg") || path.ends_with(".mp3") || path.ends_with(".svg")
-        || path.ends_with(".obj") || path.ends_with(".glb") || path.ends_with(".gltf")
+        || path.ends_with(".obj")
         || path.ends_with(".ttf") || path.ends_with(".otf") || path.ends_with(".woff")
         || path.ends_with(".woff2")
 }
@@ -4714,6 +4725,519 @@ priv fn load_font_document(
     LoadedDocument { handle }
 }
 
+
+priv fn gltf_create_resource(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    res_path: str,
+) -> u64 fails { bloodot.core.Fault } {
+    match bloodot.scene.resource_create(mut store, class_name) {
+        .Some(handle) => handle,
+        .None => fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type '${class_name}' is not supported for '$res_path'",
+            .Unsupported,
+        ),
+    }
+}
+
+priv fn gltf_push_scene_property(
+    mut properties: Vec<bloodot.scene.SceneProperty>,
+    name: str,
+    value: bloodot.core.Variant,
+) {
+    properties.push(bloodot.scene.SceneProperty {
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
+priv fn gltf_set_material_float(
+    mut store: bloodot.core.ValueStore,
+    handle: u64,
+    name: str,
+    value: f64,
+) {
+    let _ = store.object_set_property(handle, name, bloodot.core.Variant.from_float(value))
+}
+
+priv fn load_gltf_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let extension: str = match bloodot.formats.gltf_source_extension(res_path) {
+        .Some(ext) => ext,
+        .None => fail bloodot.core.Fault.new(
+            "gltf.format_unsupported",
+            "resource '$res_path' does not name a supported glTF source",
+            .Unsupported,
+        ),
+    }
+    if expected_type is .Some(expected) {
+        if !bloodot.scene.resource_class_inherits("PackedScene", expected) {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'PackedScene', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(cache_dir) = loader.cache_dir else {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "no import cache directory is available for '$res_path'",
+            .Project,
+        )
+    }
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
+            .Project,
+        ),
+    }
+    let sidecar_path: str = "${full}.import"
+    let sidecar_exists: bool = try {
+        std.sys.Fs.exists(sidecar_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let options: bloodot.formats.GltfImportOptions = if sidecar_exists {
+        let sidecar_text: str = try {
+            std.sys.Fs.read_text(sidecar_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' could not be read",
+                .Project,
+            ),
+            std.Malformed { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' is not valid UTF-8",
+                .Project,
+            ),
+        }
+        bloodot.formats.parse_gltf_import_sidecar(sidecar_text, extension)?
+    } else {
+        bloodot.formats.GltfImportOptions.default()
+    }
+    let imported: ImportedGltf = import_gltf_source(
+        cache_dir,
+        project_path,
+        res_path,
+        bytes.view_of(),
+        extension,
+        options,
+    )?
+    let packed_handle: u64 = gltf_create_resource(mut store, "PackedScene", res_path)?
+    let main_entry_index: u64 = tx.entries.len()
+    tx.entries.push(StagedEntry {
+        handle: packed_handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+
+    // ImageTexture resources for every decoded glTF image.
+    let image_handles: Vec<u64> = Vec.new()
+    let image_i: u64 = 0u64
+    while image_i < imported.scene.images.len() {
+        let image: view bloodot.formats.GltfImageData = imported.scene.images[image_i]
+        let tex_handle: u64 = gltf_create_resource(mut store, "ImageTexture", res_path)?
+        let pixels: Vec<u8> = image.pixels.clone()
+        bloodot.scene.texture_set_state(
+            mut store,
+            tex_handle,
+            image.width.to_i64(),
+            image.height.to_i64(),
+            bloodot.scene.IMAGE_FORMAT_RGBA8,
+            false,
+            move pixels,
+        )
+        image_handles.push(tex_handle)
+        tx.entries.push(StagedEntry {
+            handle: tex_handle,
+            cache_key: "${res_path}::gltf_image_${image_i}",
+            properties: Vec.new(),
+            held: Vec.new(),
+        })
+        image_i += 1u64
+    }
+
+    // StandardMaterial3D resources converted from glTF materials.
+    let material_handles: Vec<u64> = Vec.new()
+    let material_i: u64 = 0u64
+    while material_i < imported.scene.materials.len() {
+        let material: view bloodot.formats.GltfMaterialData = imported.scene.materials[material_i]
+        let mat_handle: u64 = gltf_create_resource(mut store, "StandardMaterial3D", res_path)?
+        let mat_held: Vec<u64> = Vec.new()
+        let _ = store.object_set_property(
+            mat_handle,
+            "albedo_color",
+            bloodot.core.Variant.Color { value: material.albedo },
+        )
+        if material.albedo_image is .Some(_) {
+            let .Some(albedo_index) = material.albedo_image else {
+                continue
+            }
+            let albedo_tex: u64 = image_handles[albedo_index.to_u64()]
+            let _ = store.object_set_property(
+                mat_handle,
+                "albedo_texture",
+                bloodot.core.Variant.from_object(albedo_tex),
+            )
+            mat_held.push(albedo_tex)
+        }
+        gltf_set_material_float(mut store, mat_handle, "metallic", material.metallic)
+        gltf_set_material_float(mut store, mat_handle, "roughness", material.roughness)
+        let _ = store.object_set_property(
+            mat_handle,
+            "emission_enabled",
+            bloodot.core.Variant.from_bool(material.emission_enabled),
+        )
+        let _ = store.object_set_property(
+            mat_handle,
+            "emission",
+            bloodot.core.Variant.Color { value: material.emission },
+        )
+        gltf_set_material_float(
+            mut store,
+            mat_handle,
+            "emission_energy_multiplier",
+            material.emission_energy_multiplier,
+        )
+        if material.emission_image is .Some(_) {
+            let .Some(emission_index) = material.emission_image else {
+                continue
+            }
+            let emission_tex: u64 = image_handles[emission_index.to_u64()]
+            let _ = store.object_set_property(
+                mat_handle,
+                "emission_texture",
+                bloodot.core.Variant.from_object(emission_tex),
+            )
+            mat_held.push(emission_tex)
+        }
+        let _ = store.object_set_property(
+            mat_handle,
+            "transparency",
+            bloodot.core.Variant.from_int(material.transparency),
+        )
+        let _ = store.object_set_property(
+            mat_handle,
+            "cull_mode",
+            bloodot.core.Variant.from_int(material.cull_mode),
+        )
+        let _ = store.object_set_property(
+            mat_handle,
+            "shading_mode",
+            bloodot.core.Variant.from_int(1i64),
+        )
+        material_handles.push(mat_handle)
+        tx.entries.push(StagedEntry {
+            handle: mat_handle,
+            cache_key: "${res_path}::gltf_material_${material_i}",
+            properties: Vec.new(),
+            held: mat_held,
+        })
+        material_i += 1u64
+    }
+
+    // Shared default StandardMaterial3D for primitives without a declared glTF material.
+    let mut_needs_default: bool = false
+    let mesh_scan: u64 = 0u64
+    while mesh_scan < imported.scene.meshes.len() {
+        let scan_surfaces: view Vec<bloodot.formats.GltfSurfaceData> = imported.scene.meshes[mesh_scan].surfaces
+        let si: u64 = 0u64
+        while si < scan_surfaces.len() {
+            if scan_surfaces[si].material is .None {
+                mut_needs_default = true
+            }
+            si += 1u64
+        }
+        mesh_scan += 1u64
+    }
+    let mut_default_material: Option<u64> = .None
+    let mut_material_count: u64 = material_handles.len()
+    if mut_needs_default {
+        let default_handle: u64 = gltf_create_resource(mut store, "StandardMaterial3D", res_path)?
+        gltf_set_material_float(mut store, default_handle, "metallic", 1.0f64)
+        gltf_set_material_float(mut store, default_handle, "roughness", 1.0f64)
+        let _ = store.object_set_property(
+            default_handle,
+            "shading_mode",
+            bloodot.core.Variant.from_int(1i64),
+        )
+        mut_default_material = .Some(default_handle)
+        mut_material_count += 1u64
+        tx.entries.push(StagedEntry {
+            handle: default_handle,
+            cache_key: "${res_path}::gltf_default_material",
+            properties: Vec.new(),
+            held: Vec.new(),
+        })
+    }
+
+    // ArrayMesh resources with indexed triangle surfaces and glTF winding reversed.
+    let mesh_handles: Vec<u64> = Vec.new()
+    let mesh_i: u64 = 0u64
+    while mesh_i < imported.scene.meshes.len() {
+        let mesh_data: view bloodot.formats.GltfMeshData = imported.scene.meshes[mesh_i]
+        let mesh_handle: u64 = gltf_create_resource(mut store, "ArrayMesh", res_path)?
+        let mesh_held: Vec<u64> = Vec.new()
+        let surface_i: u64 = 0u64
+        while surface_i < mesh_data.surfaces.len() {
+            let surface: view bloodot.formats.GltfSurfaceData = mesh_data.surfaces[surface_i]
+            let material_id: u64 = match surface.material {
+                .Some(index) => material_handles[index.to_u64()],
+                .None => match mut_default_material {
+                    .Some(handle) => handle,
+                    .None => gltf_create_resource(mut store, "StandardMaterial3D", res_path)?,
+                },
+            }
+            let arrays: Vec<bloodot.core.Variant> = Vec.with_capacity<bloodot.core.Variant>(13u64)
+            let vertices: Vec<bloodot.core.Vector3> = surface.vertices.clone()
+            arrays.push(store.packed_vector3_new(move vertices))
+            let normals: Vec<bloodot.core.Vector3> = surface.normals.clone()
+            arrays.push(store.packed_vector3_new(move normals))
+            arrays.push(bloodot.core.Variant.nil())
+            arrays.push(bloodot.core.Variant.nil())
+            if surface.uvs.len() > 0u64 {
+                let uvs: Vec<bloodot.core.Vector2> = surface.uvs.clone()
+                arrays.push(store.packed_vector2_new(move uvs))
+            } else {
+                arrays.push(bloodot.core.Variant.nil())
+            }
+            let pad_i: u64 = 0u64
+            while pad_i < 7u64 {
+                arrays.push(bloodot.core.Variant.nil())
+                pad_i += 1u64
+            }
+            let indices_i32: Vec<i32> = Vec.with_capacity<i32>(surface.indices.len())
+            let idx_i: u64 = 0u64
+            while idx_i < surface.indices.len() {
+                indices_i32.push(surface.indices[idx_i].to_i32())
+                idx_i += 1u64
+            }
+            let index_variant: bloodot.core.Variant = store.packed_int32_new(move indices_i32)
+            arrays.push(index_variant)
+            let arrays_value: bloodot.core.Variant = store.array_new(move arrays)
+            let surface_index: i64 = bloodot.scene.array_mesh_add_surface_arrays(
+                mut store,
+                mesh_handle,
+                3i64,
+                arrays_value,
+            )?
+            bloodot.scene.mesh3d_surface_set_material(
+                mut store,
+                mesh_handle,
+                surface_index,
+                bloodot.core.Variant.from_object(material_id),
+            )?
+            if !mesh_held.contains(material_id) {
+                mesh_held.push(material_id)
+            }
+            surface_i += 1u64
+        }
+        mesh_handles.push(mesh_handle)
+        tx.entries.push(StagedEntry {
+            handle: mesh_handle,
+            cache_key: "${res_path}::gltf_mesh_${mesh_i}",
+            properties: Vec.new(),
+            held: mesh_held,
+        })
+        mesh_i += 1u64
+    }
+
+    // Build the PackedScene template mirroring the converted glTF node hierarchy.
+    let defs: Vec<bloodot.scene.SceneNodeDef> = Vec.new()
+    let node_paths: Vec<str> = Vec.new()
+    let node_i: u64 = 0u64
+    while node_i < imported.scene.nodes.len() {
+        let node: view bloodot.formats.GltfNodeData = imported.scene.nodes[node_i]
+        let parent_opt: Option<str> = if node_i == 0u64 {
+            .None
+        } else if node.parent == 0i64 {
+            .Some(".")
+        } else {
+            .Some(node_paths[node.parent.to_u64()].clone())
+        }
+        let node_path: str = if node_i == 0u64 {
+            "."
+        } else if node.parent == 0i64 {
+            node.name.clone()
+        } else {
+            "${node_paths[node.parent.to_u64()]}/${node.name}"
+        }
+        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        gltf_push_scene_property(
+            mut properties,
+            "transform",
+            bloodot.core.Variant.from_transform3d(node.transform),
+        )
+        if node.class == "MeshInstance3D" {
+            let .Some(mesh_index) = node.mesh else {
+                fail bloodot.core.Fault.new(
+                    "gltf.node_invalid",
+                    "glTF mesh node '${node.name}' is missing its mesh reference",
+                    .Project,
+                )
+            }
+            gltf_push_scene_property(
+                mut properties,
+                "mesh",
+                bloodot.core.Variant.from_object(mesh_handles[mesh_index.to_u64()]),
+            )
+        } else if node.class == "Camera3D" {
+            let .Some(camera_index) = node.camera else {
+                fail bloodot.core.Fault.new(
+                    "gltf.node_invalid",
+                    "glTF camera node '${node.name}' is missing its camera reference",
+                    .Project,
+                )
+            }
+            let camera: view bloodot.formats.GltfCameraData =
+                imported.scene.cameras[camera_index.to_u64()]
+            gltf_push_scene_property(mut properties, "projection", bloodot.core.Variant.from_int(camera.projection))
+            gltf_push_scene_property(mut properties, "fov", bloodot.core.Variant.from_float(camera.fov))
+            gltf_push_scene_property(mut properties, "near", bloodot.core.Variant.from_float(camera.near))
+            gltf_push_scene_property(mut properties, "far", bloodot.core.Variant.from_float(camera.far))
+            gltf_push_scene_property(mut properties, "size", bloodot.core.Variant.from_float(camera.size))
+            gltf_push_scene_property(
+                mut properties,
+                "current",
+                bloodot.core.Variant.from_bool(node.current_camera),
+            )
+        } else if node.class == "DirectionalLight3D" || node.class == "OmniLight3D"
+            || node.class == "SpotLight3D"
+        {
+            let .Some(light_index) = node.light else {
+                fail bloodot.core.Fault.new(
+                    "gltf.node_invalid",
+                    "glTF light node '${node.name}' is missing its light reference",
+                    .Project,
+                )
+            }
+            let light: view bloodot.formats.GltfLightData =
+                imported.scene.lights[light_index.to_u64()]
+            gltf_push_scene_property(
+                mut properties,
+                "light_color",
+                bloodot.core.Variant.Color { value: light.color },
+            )
+            gltf_push_scene_property(
+                mut properties,
+                "light_energy",
+                bloodot.core.Variant.from_float(light.energy),
+            )
+            if node.class == "OmniLight3D" {
+                gltf_push_scene_property(
+                    mut properties,
+                    "omni_range",
+                    bloodot.core.Variant.from_float(light.range),
+                )
+            } else if node.class == "SpotLight3D" {
+                gltf_push_scene_property(
+                    mut properties,
+                    "spot_range",
+                    bloodot.core.Variant.from_float(light.range),
+                )
+                gltf_push_scene_property(
+                    mut properties,
+                    "spot_angle",
+                    bloodot.core.Variant.from_float(light.spot_angle),
+                )
+            }
+        }
+        defs.push(bloodot.scene.SceneNodeDef {
+            name: node.name.clone(),
+            class: .Some(node.class.clone()),
+            parent: parent_opt,
+            owner: .None,
+            index: .Some(node_i.to_i64()),
+            groups: Vec.new(),
+            instance_path: .None,
+            script_path: .None,
+            properties,
+            runtime_properties: Vec.new(),
+            line: 0u64,
+        })
+        node_paths.push(node_path)
+        node_i += 1u64
+    }
+    let template: bloodot.scene.SceneTemplate = bloodot.scene.SceneTemplate {
+        scene_path: res_path.clone(),
+        nodes: defs,
+        connections: Vec.new(),
+    }
+    let combined: Vec<bloodot.scene.SceneTemplateEntry> = merged_templates(loader, tx)
+    bloodot.scene.scene_validate_template(template, combined)?
+    tx.templates.push(bloodot.scene.SceneTemplateEntry {
+        scene_path: res_path.clone(),
+        template: template.clone(),
+    })
+
+    let held: Vec<u64> = Vec.new()
+    for handle in image_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    for handle in material_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    match mut_default_material {
+        .Some(handle) => if !held.contains(handle) {
+            held.push(handle)
+        },
+        .None => (),
+    }
+    for handle in mesh_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    tx.entries[main_entry_index].held = held
+
+    loader.gltf_import_reports.push(GltfImportReport {
+        path: res_path.clone(),
+        cache: imported.cache,
+        key: imported.key,
+        nodes: imported.scene.nodes.len(),
+        meshes: imported.scene.meshes.len(),
+        surfaces: imported.scene.surfaces,
+        materials: mut_material_count,
+        textures: imported.scene.images.len(),
+        cameras: imported.scene.cameras.len(),
+        lights: imported.scene.lights.len(),
+        triangles: imported.scene.triangles,
+    })
+    LoadedDocument { handle: packed_handle }
+}
+
 priv fn load_image_document(
     mut loader: ResourceLoaderState,
     mut store: bloodot.core.ValueStore,
@@ -4994,6 +5518,16 @@ priv fn load_document(
     }
     if bloodot.formats.is_image_source_path(res_path) {
         return load_image_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            mut tx,
+        )?
+    }
+    if bloodot.formats.is_gltf_source_path(res_path) {
+        return load_gltf_document(
             mut loader,
             mut store,
             project_path,
@@ -5430,6 +5964,7 @@ pub fn ResourceLoaderState.load_resource(
     ensure_uid_index(mut loader, project_path)
     loader.import_reports.clear()
     loader.font_import_reports.clear()
+    loader.gltf_import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),
@@ -5489,10 +6024,11 @@ pub fn ResourceLoaderState.load_scene_node(
     res_path: str,
 ) -> bloodot.scene.Node needs { std.sys.Fs } fails { bloodot.core.Fault } {
     ensure_uid_index(mut loader, project_path)
-    if !resource_is_binary_path(res_path) && !res_path.ends_with(".tscn") {
+    let gltf_scene: bool = bloodot.formats.is_gltf_source_path(res_path)
+    if !gltf_scene && !resource_is_binary_path(res_path) && !res_path.ends_with(".tscn") {
         fail bloodot.core.Fault.new(
             "scene.unsupported",
-            "scene '$res_path' must be a .tscn, .scn, or .res file",
+            "scene '$res_path' must be a .tscn, .scn, .res, .gltf, or .glb file",
             .Unsupported,
         )
     }
@@ -5511,6 +6047,7 @@ pub fn ResourceLoaderState.load_scene_node(
     }
     loader.import_reports.clear()
     loader.font_import_reports.clear()
+    loader.gltf_import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),
