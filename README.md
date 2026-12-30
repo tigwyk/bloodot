@@ -12,7 +12,10 @@ nested composition, and `ViewportTexture` display, `Sprite2D` textured quad rend
 with inherited texture filter/repeat, clipping, and pixel snapping, root stretch
 framing/letterboxing for disabled/`canvas_items`/`viewport` modes and aspect policies,
 WAV/FLAC audio import and deterministic fixed-frame `AudioStreamPlayer` playback with
-`AudioBusLayout`/`AudioServer` named-bus mixing, and asynchronous windowed audio delivery
+`AudioBusLayout`/`AudioServer` named-bus mixing, deterministic `Animation`/`AnimationLibrary`/
+`AnimationPlayer` value, transform, and method-track playback with interpolation, loop/ping-pong,
+seeking, pause, reverse, speed scaling, signals, and deferred callbacks, and asynchronous
+windowed audio delivery
 through a host sink, keyboard/mouse/focus input queued before frame callbacks with project
 `InputMap` actions, pointer coordinate mapping, deterministic scenario input injection, and
 `Input` pressed/just-state/strength/vector/velocity queries; it emits a versioned
@@ -144,7 +147,10 @@ and unsupported-layout diagnostics; `fixtures/audio-flac` supplies a FLAC source
 sidecar; and `fixtures/audio-bad` supplies malformed, unsupported-container/format,
 limit-exceeded, and invalid sidecar diagnostics. `fixtures/movie` combines a rendered `Sprite2D`
 with an autoplaying embedded `AudioStreamWAV` resource for PNG+WAV movie capture and CLI
-`--write-movie` parity checks.
+`--write-movie` parity checks. `fixtures/stage4-animation` supplies an `AnimationLibrary` with
+linear value, method, ping-pong, and autoplay `Animation` resources for playback and API
+conformance; `fixtures/stage4-animation-invalid` supplies unsupported track/interpolation/update
+and malformed key, library, and limit resources for stable diagnostics.
 `fixtures/input` supplies a 64x64 `canvas_items`/`keep` project with `move_right`
 (`D` physical + left mouse, deadzone `0.25`), `move_left` (`A` physical, deadzone `0.25`),
 `sprint` (`A` keycode + Shift, deadzone `0.2`), and `fire` (right mouse) actions for
@@ -761,14 +767,15 @@ runtime, CLI, capture, and resource codes:
 - `.tres` documents use `[gd_resource type="..." format=3|4]` (format 3 and 4 are accepted;
   other versions report `resource.format_unsupported`). The resource type must be non-empty and
   supported; supported resource classes include `Resource`, `Gradient`, `PackedScene`,
-  `ViewportTexture`, images/textures, and audio stream/layout resources. Header `uid="..."` values are
+  `ViewportTexture`, images/textures, audio stream/layout resources, `Animation`, and
+  `AnimationLibrary`. Header `uid="..."` values are
   canonicalized with Godot's historical base-34 UID encoding (including the `z`/`9` digit
   overlap); malformed UID text is ignored as absent for fallback purposes.
 - `.tscn` documents use `[gd_scene format=3|4]`, a root `[node name="..." type="Node"]` section,
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
   `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, `Sprite2D`,
-  `Camera2D`, `CanvasLayer`, `SubViewport`, `Timer`, and `AudioStreamPlayer`.
+  `Camera2D`, `CanvasLayer`, `SubViewport`, `Timer`, `AudioStreamPlayer`, and `AnimationPlayer`.
   Supported audio stream properties and methods are listed under "Audio streams" below.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
@@ -782,7 +789,12 @@ runtime, CLI, capture, and resource codes:
   `render_target_update_mode` properties, the `Timer`
   wait_time/autostart/one_shot/paused/process_callback/ignore_time_scale properties, and the
   `AudioStreamPlayer` stream/volume_db/volume_linear/pitch_scale/playing/autoplay/stream_paused/
-  bus/max_polyphony/mix_target/playback_type properties. Numeric and vector node values are
+  bus/max_polyphony/mix_target/playback_type properties, and the `AnimationPlayer` /
+  `AnimationMixer` animation properties (active, deterministic, reset_on_save, root_node,
+  root_motion_track, root_motion_local, audio_max_polyphony, callback_mode_*,
+  current_animation, assigned_animation, autoplay, current_animation_length,
+  current_animation_position, playback_auto_capture*, playback_default_blend_time, speed_scale,
+  movie_quit_on_finish, clear_cache_on_stop, and dynamic `libraries/<name>`). Numeric and vector node values are
   quantized to Godot's f32 `real_t` precision. Embedded
   `Image.data` dictionaries and `ImageTexture.image` resources load and save through
   resource property reflection. Nested scenes
@@ -1036,7 +1048,7 @@ the fixture tree is byte-for-byte unchanged.
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -1271,6 +1283,17 @@ Value conventions:
   stop. Tree pause and per-node process modes are honored through `can_process`; paused timers
   do not advance. `timeout` and visibility signals use the standard signal delivery/connection
   path, including stored `.tscn` connections.
+- `Animation`, `AnimationLibrary`, and `AnimationPlayer` support value, position/rotation/scale
+  3D, blend-shape, and method tracks with nearest, linear, cubic (smoothstep), linear-angle, and
+  cubic-angle interpolation, transition curves, discrete update mode, markers, lengths, loop
+  modes (`none`, `linear`, `ping_pong`), seeking, speed scale, pause/resume, reverse,
+  queue/next/blend settings, autoplay, and dynamic libraries. Track paths resolve relative to the
+  player's `root_node` (default `..`); value tracks apply in track order and method tracks dispatch
+  through the shared binding/script path with deferred or immediate callbacks, freed-target
+  safety, and `animation_started`/`animation_finished`/`current_animation_changed`/
+  `animation_libraries_updated`/`animation_list_changed`/`caches_cleared` signals. Unsupported
+  track types, interpolation/update modes, malformed keys/libraries, and length/key/marker/
+  library limits fail with stable `animation.*` diagnostics without partial playback state.
 - Node add/remove/reparent/free ordering follows Godot: adding enters the subtree forward,
   emits `tree_entered`/`node_added`/`child_entered_tree`, propagates ready only on first ready
   (post-enter notifications and `ready` signal), then `tree_changed` and parent
@@ -1866,6 +1889,28 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   flags); `bloodot-conformance --generate-surface` regenerates it from the manifest and baseline
   dumps, failing if the manifest baseline hashes/digests are stale.
   `bloodot capabilities` prints that report without reading host metadata files.
+- Stage 4 3D rendering slice: supports `Node3D`, `VisualInstance3D`,
+  `GeometryInstance3D`, `MeshInstance3D`, `Camera3D`, `Mesh`, `PrimitiveMesh`, `BoxMesh`,
+  `SphereMesh`, `PlaneMesh`, `QuadMesh`, `CapsuleMesh`, `CylinderMesh`, `ArrayMesh`,
+  `BaseMaterial3D`, and `StandardMaterial3D` with transform composition/quaternion/basis
+  decomposition, Camera3D perspective/orthogonal projection and ray queries, primitive mesh
+  generation, `ArrayMesh.add_surface_from_arrays` (triangles only), material property
+  reflection, binary `.res`/`.scn` loading of these classes, and deterministic scenario property,
+  method, and resource lifecycles. `fixtures/stage4-scene3d` covers the slice; the
+  oracle-derived structural scenario `stage4-scene3d` matches the pinned oracle trace, while
+  `stage4-scene3d-runtime`, `stage4-scene3d-binary`, and `stage4-scene3d-diagnostics` are
+  explicitly Bloodot-only (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel
+  parity claim. The reference renderer is an unlit deterministic model: albedo multiplied by a
+  bilinear, repeating RGBA8 texture; clockwise front-face culling and `cull_mode`; depth buffer
+  with `no_depth_test`; transparent (`transparency` 1 alpha blend, 2 alpha scissor) far-to-near
+  ordering and `render_priority`; no gamma conversion, tone mapping, lighting, shadows, or
+  environment. Deterministic limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16
+  subdivisions, 128 radial segments, 64 rings, 4,096 instances, and 250,000 triangles; violations
+  report `render3d.mesh_limit_exceeded`, `render3d.property_invalid`,
+  `render3d.resource_invalid`, `render3d.mesh_invalid`, `render3d.mesh_unsupported`,
+  `render3d.material_unsupported`, or `render3d.unsupported`. Frustum projection,
+  `ShaderMaterial`, ArrayMesh text `.tres` authoring, lighting, shadows, and environments remain
+  explicit unsupported diagnostics or later-stage work.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
   `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
   `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
@@ -1995,8 +2040,9 @@ rejected with explicit diagnostics rather than silently succeeding.
   parsed/validated and reflected only), threads/workers, audio effects, and networking.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
-- Native classes/members outside the supported surface and gameplay/3D/UI/physics/animation/
-  tilemap/navigation/particle/shader/font/glTF subsystems belonging to later stages; script
+- Native classes/members outside the supported surface and gameplay/UI/animation/tilemap/
+  particle/glTF, 3D lighting/shadows/environments, and other subsystems belonging to later
+  stages; script
   access to these fails explicitly.
 - Custom main-loop script execution replacing the engine main loop, script-defined export
   templates, real-display smoke runs in the gating tier-one lane (documented above as optional

@@ -1,0 +1,775 @@
+namespace bloodot.presentation
+
+/// Straight-alpha RGBA8 texture pixels sampled by the reference 3D renderer.
+pub struct RenderTexture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Material snapshot consumed by the Stage 4 deterministic reference 3D renderer.
+pub struct RenderMaterial {
+    pub albedo: bloodot.core.Color,
+    pub texture: Option<RenderTexture>,
+    pub transparency: i64,
+    pub cull_mode: i64,
+    pub no_depth_test: bool,
+    pub render_priority: i64,
+}
+
+/// One indexed triangle mesh surface with its resolved material.
+pub struct RenderSurface {
+    pub vertices: Vec<bloodot.core.Vector3>,
+    pub normals: Vec<bloodot.core.Vector3>,
+    pub uvs: Vec<bloodot.core.Vector2>,
+    pub indices: Vec<i64>,
+    pub material: RenderMaterial,
+}
+
+/// One visible mesh instance in world space.
+pub struct RenderMeshInstance {
+    pub transform: bloodot.core.Transform3D,
+    pub surfaces: Vec<RenderSurface>,
+    pub layers: i64,
+}
+
+/// Resolved Camera3D state for one render pass.
+pub struct RenderCamera {
+    /// Camera world pose (camera looks along local -Z).
+    pub transform: bloodot.core.Transform3D,
+    pub projection: bloodot.core.Projection,
+    pub near: f64,
+    pub far: f64,
+    pub cull_mask: i64,
+}
+
+/// Minimal scene snapshot rendered by `scene3d_render_into`.
+pub struct Scene3D {
+    pub camera: Option<RenderCamera>,
+    pub instances: Vec<RenderMeshInstance>,
+}
+
+@derive(Copy)
+priv struct ClipVertex {
+    pos: bloodot.core.Vector4,
+    uv: bloodot.core.Vector2,
+}
+
+@derive(Copy)
+priv struct ProjectedVertex {
+    x: f64,
+    y: f64,
+    z: f64,
+    iw: f64,
+    u: f64,
+    v: f64,
+}
+
+@derive(Copy)
+priv struct Scene3DDrawKey {
+    tri_index: u64,
+    priority: i64,
+    inst_index: u64,
+    surface_index: u64,
+    seq: u64,
+    depth_sort: f64,
+}
+
+priv struct Scene3DDrawTri {
+    inst_index: u64,
+    surface_index: u64,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    iw0: f64,
+    u0: f64,
+    v0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    iw1: f64,
+    u1: f64,
+    v1: f64,
+    x2: f64,
+    y2: f64,
+    z2: f64,
+    iw2: f64,
+    u2: f64,
+    v2: f64,
+    depth_sort: f64,
+    priority: i64,
+    seq: u64,
+}
+
+priv fn scene3d_clip_distance(v: view ClipVertex, plane: i64) -> f64 {
+    if plane == 0i64 {
+        return v.pos.w + v.pos.x
+    }
+    if plane == 1i64 {
+        return v.pos.w - v.pos.x
+    }
+    if plane == 2i64 {
+        return v.pos.w + v.pos.y
+    }
+    if plane == 3i64 {
+        return v.pos.w - v.pos.y
+    }
+    if plane == 4i64 {
+        return v.pos.w + v.pos.z
+    }
+    v.pos.w - v.pos.z
+}
+
+priv fn scene3d_lerp_clip(a: view ClipVertex, b: view ClipVertex, t: f64) -> ClipVertex {
+    ClipVertex {
+        pos: bloodot.core.Vector4.new(
+            a.pos.x + (b.pos.x - a.pos.x) * t,
+            a.pos.y + (b.pos.y - a.pos.y) * t,
+            a.pos.z + (b.pos.z - a.pos.z) * t,
+            a.pos.w + (b.pos.w - a.pos.w) * t,
+        ),
+        uv: bloodot.core.Vector2.new(
+            a.uv.x + (b.uv.x - a.uv.x) * t,
+            a.uv.y + (b.uv.y - a.uv.y) * t,
+        ),
+    }
+}
+
+priv fn scene3d_clip_polygon(
+    input: Vec<ClipVertex>,
+    plane: i64,
+) -> Vec<ClipVertex> {
+    let out: Vec<ClipVertex> = Vec.new()
+    let count: u64 = input.len()
+    if count < 3u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let a: view ClipVertex = input[i]
+        let b: view ClipVertex = input[(i + 1u64) % count]
+        let da: f64 = scene3d_clip_distance(a, plane)
+        let db: f64 = scene3d_clip_distance(b, plane)
+        if da >= 0.0f64 {
+            out.push(ClipVertex { pos: a.pos, uv: a.uv })
+        }
+        if (da >= 0.0f64 && db < 0.0f64) || (da < 0.0f64 && db >= 0.0f64) {
+            let denom: f64 = da - db
+            let t: f64 = if denom != 0.0f64 { da / denom } else { 0.0f64 }
+            out.push(scene3d_lerp_clip(a, b, t))
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn scene3d_clip_to_frustum(poly: Vec<ClipVertex>) -> Vec<ClipVertex> {
+    let current: Vec<ClipVertex> = Vec.new()
+    let copy_i: u64 = 0u64
+    while copy_i < poly.len() {
+        current.push(ClipVertex { pos: poly[copy_i].pos, uv: poly[copy_i].uv })
+        copy_i += 1u64
+    }
+    let plane: i64 = 0i64
+    while plane < 6i64 {
+        let clipped: Vec<ClipVertex> = scene3d_clip_polygon(current, plane)
+        if clipped.len() < 3u64 {
+            return Vec.new()
+        }
+        current.clear()
+        let ci: u64 = 0u64
+        while ci < clipped.len() {
+            current.push(ClipVertex { pos: clipped[ci].pos, uv: clipped[ci].uv })
+            ci += 1u64
+        }
+        plane += 1i64
+    }
+    current
+}
+
+priv fn scene3d_project_vertex(
+    clip: view ClipVertex,
+    width: f64,
+    height: f64,
+) -> ProjectedVertex {
+    let w: f64 = clip.pos.w
+    let inv_w: f64 = if w != 0.0f64 { 1.0f64 / w } else { 0.0f64 }
+    let ndc_x: f64 = clip.pos.x * inv_w
+    let ndc_y: f64 = clip.pos.y * inv_w
+    let ndc_z: f64 = clip.pos.z * inv_w
+    ProjectedVertex {
+        x: (ndc_x * 0.5f64 + 0.5f64) * width,
+        y: (1.0f64 - (ndc_y * 0.5f64 + 0.5f64)) * height,
+        z: ndc_z,
+        iw: inv_w,
+        u: clip.uv.x,
+        v: clip.uv.y,
+    }
+}
+
+priv fn scene3d_make_tri(
+    a: view ProjectedVertex,
+    b: view ProjectedVertex,
+    c: view ProjectedVertex,
+    inst_index: u64,
+    surface_index: u64,
+    depth_sort: f64,
+    priority: i64,
+    seq: u64,
+) -> Scene3DDrawTri {
+    Scene3DDrawTri {
+        inst_index,
+        surface_index,
+        x0: a.x,
+        y0: a.y,
+        z0: a.z,
+        iw0: a.iw,
+        u0: a.u,
+        v0: a.v,
+        x1: b.x,
+        y1: b.y,
+        z1: b.z,
+        iw1: b.iw,
+        u1: b.u,
+        v1: b.v,
+        x2: c.x,
+        y2: c.y,
+        z2: c.z,
+        iw2: c.iw,
+        u2: c.u,
+        v2: c.v,
+        depth_sort,
+        priority,
+        seq,
+    }
+}
+
+priv fn scene3d_wrap_index(index: i64, size: i64) -> i64 {
+    let m: i64 = index % size
+    if m < 0i64 {
+        m + size
+    } else {
+        m
+    }
+}
+
+priv fn scene3d_texel(
+    pixels: view Vec<u8>,
+    width: i64,
+    height: i64,
+    x: i64,
+    y: i64,
+) -> [f64; 4] {
+    let ix: i64 = scene3d_wrap_index(x, width)
+    let iy: i64 = scene3d_wrap_index(y, height)
+    let at: u64 = (iy.to_u64() * width.to_u64() + ix.to_u64()) * 4u64
+    [
+        pixels[at].to_f64(),
+        pixels[at + 1u64].to_f64(),
+        pixels[at + 2u64].to_f64(),
+        pixels[at + 3u64].to_f64(),
+    ]
+}
+
+/// Deterministic repeat-wrapped bilinear texture sample in straight RGBA8.
+priv fn scene3d_sample_texture(
+    tex: view RenderTexture,
+    u: f64,
+    v: f64,
+) -> [f64; 4] {
+    let width: i64 = tex.width.to_i64()
+    let height: i64 = tex.height.to_i64()
+    if width <= 0i64 || height <= 0i64
+        || tex.pixels.len() < (width * height * 4i64).to_u64()
+    {
+        return [255.0, 255.0, 255.0, 255.0]
+    }
+    let x: f64 = u * width.to_f64() - 0.5f64
+    let y: f64 = v * height.to_f64() - 0.5f64
+    let x0f: f64 = std.f64.floor(x)
+    let y0f: f64 = std.f64.floor(y)
+    let fx: f64 = x - x0f
+    let fy: f64 = y - y0f
+    let x0: i64 = x0f.to_i64()
+    let y0: i64 = y0f.to_i64()
+    let c00: [f64; 4] = scene3d_texel(tex.pixels, width, height, x0, y0)
+    let c10: [f64; 4] = scene3d_texel(tex.pixels, width, height, x0 + 1i64, y0)
+    let c01: [f64; 4] = scene3d_texel(tex.pixels, width, height, x0, y0 + 1i64)
+    let c11: [f64; 4] = scene3d_texel(tex.pixels, width, height, x0 + 1i64, y0 + 1i64)
+    let w00: f64 = (1.0f64 - fx) * (1.0f64 - fy)
+    let w10: f64 = fx * (1.0f64 - fy)
+    let w01: f64 = (1.0f64 - fx) * fy
+    let w11: f64 = fx * fy
+    [
+        c00[0u64] * w00 + c10[0u64] * w10 + c01[0u64] * w01 + c11[0u64] * w11,
+        c00[1u64] * w00 + c10[1u64] * w10 + c01[1u64] * w01 + c11[1u64] * w11,
+        c00[2u64] * w00 + c10[2u64] * w10 + c01[2u64] * w01 + c11[2u64] * w11,
+        c00[3u64] * w00 + c10[3u64] * w10 + c01[3u64] * w01 + c11[3u64] * w11,
+    ]
+}
+
+priv fn scene3d_channel_u8(value: f64) -> u8 {
+    if value <= 0.0f64 {
+        return 0u8
+    }
+    if value >= 255.0f64 {
+        return 255u8
+    }
+    std.f64.floor(value + 0.5f64).to_u8()
+}
+
+priv fn scene3d_edge(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    px: f64,
+    py: f64,
+) -> f64 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+priv fn scene3d_edge_is_top_left(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> bool {
+    let dy: f64 = by - ay
+    let dx: f64 = bx - ax
+    dy < 0.0f64 || (dy == 0.0f64 && dx > 0.0f64)
+}
+
+priv fn scene3d_rasterize_tri(
+    frame: view Frame,
+    mut pixels: Vec<u8>,
+    mut depth_buf: Vec<f64>,
+    scene: view Scene3D,
+    tri: view Scene3DDrawTri,
+) {
+    let surface: view RenderSurface = scene.instances[tri.inst_index].surfaces[tri.surface_index]
+    let mat: view RenderMaterial = surface.material
+    let mut_x0: f64 = tri.x0
+    let mut_y0: f64 = tri.y0
+    let mut_z0: f64 = tri.z0
+    let mut_iw0: f64 = tri.iw0
+    let mut_u0: f64 = tri.u0
+    let mut_v0: f64 = tri.v0
+    let mut_x1: f64 = tri.x1
+    let mut_y1: f64 = tri.y1
+    let mut_z1: f64 = tri.z1
+    let mut_iw1: f64 = tri.iw1
+    let mut_u1: f64 = tri.u1
+    let mut_v1: f64 = tri.v1
+    let mut_x2: f64 = tri.x2
+    let mut_y2: f64 = tri.y2
+    let mut_z2: f64 = tri.z2
+    let mut_iw2: f64 = tri.iw2
+    let mut_u2: f64 = tri.u2
+    let mut_v2: f64 = tri.v2
+    let mut_area: f64 = scene3d_edge(
+        mut_x0,
+        mut_y0,
+        mut_x1,
+        mut_y1,
+        mut_x2,
+        mut_y2,
+    )
+    if mut_area == 0.0f64 {
+        return
+    }
+    if mut_area < 0.0f64 {
+        let tx: f64 = mut_x1
+        let ty: f64 = mut_y1
+        let tz: f64 = mut_z1
+        let tiw: f64 = mut_iw1
+        let tu: f64 = mut_u1
+        let tv: f64 = mut_v1
+        mut_x1 = mut_x2
+        mut_y1 = mut_y2
+        mut_z1 = mut_z2
+        mut_iw1 = mut_iw2
+        mut_u1 = mut_u2
+        mut_v1 = mut_v2
+        mut_x2 = tx
+        mut_y2 = ty
+        mut_z2 = tz
+        mut_iw2 = tiw
+        mut_u2 = tu
+        mut_v2 = tv
+        mut_area = -mut_area
+    }
+    let min_x: f64 = std.f64.min(std.f64.min(mut_x0, mut_x1), mut_x2)
+    let max_x: f64 = std.f64.max(std.f64.max(mut_x0, mut_x1), mut_x2)
+    let min_y: f64 = std.f64.min(std.f64.min(mut_y0, mut_y1), mut_y2)
+    let max_y: f64 = std.f64.max(std.f64.max(mut_y0, mut_y1), mut_y2)
+    let width: i64 = frame.width.to_i64()
+    let height: i64 = frame.height.to_i64()
+    let start_x: i64 = std.f64.floor(min_x).to_i64()
+    let end_x: i64 = std.f64.ceil(max_x).to_i64()
+    let start_y: i64 = std.f64.floor(min_y).to_i64()
+    let end_y: i64 = std.f64.ceil(max_y).to_i64()
+    let sx0: i64 = if start_x < 0i64 { 0i64 } else { start_x }
+    let sy0: i64 = if start_y < 0i64 { 0i64 } else { start_y }
+    let sx1: i64 = if end_x > width { width } else { end_x }
+    let sy1: i64 = if end_y > height { height } else { end_y }
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return
+    }
+    let inv_area: f64 = 1.0f64 / mut_area
+    let top_left_a: bool = scene3d_edge_is_top_left(mut_x1, mut_y1, mut_x2, mut_y2)
+    let top_left_b: bool = scene3d_edge_is_top_left(mut_x2, mut_y2, mut_x0, mut_y0)
+    let top_left_c: bool = scene3d_edge_is_top_left(mut_x0, mut_y0, mut_x1, mut_y1)
+    let has_texture: bool = match mat.texture {
+        .Some(tex) => tex.width > 0u32 && tex.height > 0u32
+            && tex.pixels.len() >= (tex.width.to_u64() * tex.height.to_u64() * 4u64),
+        .None => false,
+    }
+    let py: i64 = sy0
+    while py < sy1 {
+        let pyc: f64 = py.to_f64() + 0.5f64
+        let px: i64 = sx0
+        while px < sx1 {
+            let pxc: f64 = px.to_f64() + 0.5f64
+            let wa_raw: f64 = scene3d_edge(
+                mut_x1,
+                mut_y1,
+                mut_x2,
+                mut_y2,
+                pxc,
+                pyc,
+            )
+            let wb_raw: f64 = scene3d_edge(
+                mut_x2,
+                mut_y2,
+                mut_x0,
+                mut_y0,
+                pxc,
+                pyc,
+            )
+            let wc_raw: f64 = scene3d_edge(
+                mut_x0,
+                mut_y0,
+                mut_x1,
+                mut_y1,
+                pxc,
+                pyc,
+            )
+            let inside: bool = (wa_raw > 0.0f64 || (wa_raw == 0.0f64 && top_left_a))
+                && (wb_raw > 0.0f64 || (wb_raw == 0.0f64 && top_left_b))
+                && (wc_raw > 0.0f64 || (wc_raw == 0.0f64 && top_left_c))
+            if inside {
+                let wa: f64 = wa_raw * inv_area
+                let wb: f64 = wb_raw * inv_area
+                let wc: f64 = wc_raw * inv_area
+                let depth: f64 = wa * mut_z0 + wb * mut_z1 + wc * mut_z2
+                let buffer_at: u64 = py.to_u64() * width.to_u64() + px.to_u64()
+                let pass_depth: bool = mat.no_depth_test || depth < depth_buf[buffer_at]
+                if pass_depth {
+                    let inv_w: f64 = wa * mut_iw0 + wb * mut_iw1 + wc * mut_iw2
+                    let u: f64 = if inv_w != 0.0f64 {
+                        (wa * mut_u0 * mut_iw0 + wb * mut_u1 * mut_iw1
+                            + wc * mut_u2 * mut_iw2) / inv_w
+                    } else {
+                        0.0f64
+                    }
+                    let v: f64 = if inv_w != 0.0f64 {
+                        (wa * mut_v0 * mut_iw0 + wb * mut_v1 * mut_iw1
+                            + wc * mut_v2 * mut_iw2) / inv_w
+                    } else {
+                        0.0f64
+                    }
+                    let texel: [f64; 4] = if has_texture {
+                        match mat.texture {
+                            .Some(tex) => scene3d_sample_texture(tex, u, v),
+                            .None => [255.0, 255.0, 255.0, 255.0],
+                        }
+                    } else {
+                        [255.0, 255.0, 255.0, 255.0]
+                    }
+                    let src_r: f64 = mat.albedo.r * texel[0u64]
+                    let src_g: f64 = mat.albedo.g * texel[1u64]
+                    let src_b: f64 = mat.albedo.b * texel[2u64]
+                    let src_a: f64 = mat.albedo.a * (texel[3u64] / 255.0f64)
+                    let at: u64 = buffer_at * 4u64
+                    if mat.transparency == 2i64 {
+                        if src_a >= 0.5f64 {
+                            pixels[at] = scene3d_channel_u8(src_r)
+                            pixels[at + 1u64] = scene3d_channel_u8(src_g)
+                            pixels[at + 2u64] = scene3d_channel_u8(src_b)
+                            pixels[at + 3u64] = 255u8
+                            depth_buf[buffer_at] = depth
+                        }
+                    } else if mat.transparency == 1i64 {
+                        if src_a > 0.0f64 {
+                            let dr: f64 = pixels[at].to_f64()
+                            let dg: f64 = pixels[at + 1u64].to_f64()
+                            let db: f64 = pixels[at + 2u64].to_f64()
+                            let da: f64 = pixels[at + 3u64].to_f64()
+                            let inv: f64 = 1.0f64 - src_a
+                            pixels[at] = scene3d_channel_u8(src_r * src_a + dr * inv)
+                            pixels[at + 1u64] = scene3d_channel_u8(src_g * src_a + dg * inv)
+                            pixels[at + 2u64] = scene3d_channel_u8(src_b * src_a + db * inv)
+                            pixels[at + 3u64] = scene3d_channel_u8(
+                                src_a * 255.0f64 + da * inv,
+                            )
+                        }
+                    } else {
+                        pixels[at] = scene3d_channel_u8(src_r)
+                        pixels[at + 1u64] = scene3d_channel_u8(src_g)
+                        pixels[at + 2u64] = scene3d_channel_u8(src_b)
+                        pixels[at + 3u64] = 255u8
+                        depth_buf[buffer_at] = depth
+                    }
+                }
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn scene3d_opaque_order(
+    a: Scene3DDrawKey,
+    b: Scene3DDrawKey,
+) -> std.Ordering {
+    let priority_order: std.Ordering = a.priority.cmp(b.priority)
+    let inst_order: std.Ordering = priority_order.then(a.inst_index.cmp(b.inst_index))
+    let surf_order: std.Ordering = inst_order.then(a.surface_index.cmp(b.surface_index))
+    surf_order.then(a.seq.cmp(b.seq))
+}
+
+priv fn scene3d_transparent_order(
+    a: Scene3DDrawKey,
+    b: Scene3DDrawKey,
+) -> std.Ordering {
+    let priority_order: std.Ordering = a.priority.cmp(b.priority)
+    let depth_order: std.Ordering = priority_order.then(a.depth_sort.cmp(b.depth_sort))
+    let inst_order: std.Ordering = depth_order.then(a.inst_index.cmp(b.inst_index))
+    let surf_order: std.Ordering = inst_order.then(a.surface_index.cmp(b.surface_index))
+    surf_order.then(a.seq.cmp(b.seq))
+}
+
+priv fn scene3d_draw_keys(tris: view Vec<Scene3DDrawTri>) -> Vec<Scene3DDrawKey> {
+    let keys: Vec<Scene3DDrawKey> = Vec.new()
+    let i: u64 = 0u64
+    while i < tris.len() {
+        let tri: view Scene3DDrawTri = tris[i]
+        keys.push(Scene3DDrawKey {
+            tri_index: i,
+            priority: tri.priority,
+            inst_index: tri.inst_index,
+            surface_index: tri.surface_index,
+            seq: tri.seq,
+            depth_sort: tri.depth_sort,
+        })
+        i += 1u64
+    }
+    keys
+}
+
+/// Renders `scene` over the existing pixels of `frame`. The caller provides the cleared frame.
+/// Deterministic reference behavior: unlit albedo times albedo texture, perspective-correct
+/// interpolation, depth buffer, Godot clockwise front-face culling, and stable ordering.
+pub fn scene3d_render_into(
+    frame: view Frame,
+    mut pixels: Vec<u8>,
+    scene: view Scene3D,
+) {
+    let camera: RenderCamera = match scene.camera {
+        .Some(found) => found,
+        .None => return,
+    }
+    let width_u32: u32 = frame.width
+    let height_u32: u32 = frame.height
+    let width: f64 = width_u32.to_f64()
+    let height: f64 = height_u32.to_f64()
+    if width <= 0.0f64 || height <= 0.0f64 {
+        return
+    }
+    let view_matrix: bloodot.core.Transform3D = bloodot.core.Transform3D.affine_inverse(
+        camera.transform,
+    )
+    let opaque: Vec<Scene3DDrawTri> = Vec.new()
+    let transparent: Vec<Scene3DDrawTri> = Vec.new()
+    let mut_seq: u64 = 0u64
+    let inst_index: u64 = 0u64
+    while inst_index < scene.instances.len() {
+        let inst: view RenderMeshInstance = scene.instances[inst_index]
+        let layer_visible: bool = (inst.layers & camera.cull_mask) != 0i64
+        if layer_visible {
+            let surf_index: u64 = 0u64
+            while surf_index < inst.surfaces.len() {
+                let surf: view RenderSurface = inst.surfaces[surf_index]
+                let mat: view RenderMaterial = surf.material
+                let is_transparent: bool = mat.transparency != 0i64
+                let cull_mode: i64 = mat.cull_mode
+                let priority: i64 = mat.render_priority
+                let tri_count: u64 = surf.indices.len() / 3u64
+                let tri_i: u64 = 0u64
+                while tri_i < tri_count {
+                    let i0: i64 = surf.indices[tri_i * 3u64]
+                    let i1: i64 = surf.indices[tri_i * 3u64 + 1u64]
+                    let i2: i64 = surf.indices[tri_i * 3u64 + 2u64]
+                    if i0 >= 0i64 && i1 >= 0i64 && i2 >= 0i64
+                        && i0.to_u64() < surf.vertices.len()
+                        && i1.to_u64() < surf.vertices.len()
+                        && i2.to_u64() < surf.vertices.len()
+                    {
+                        let w0: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(
+                            inst.transform,
+                            surf.vertices[i0.to_u64()],
+                        )
+                        let w1: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(
+                            inst.transform,
+                            surf.vertices[i1.to_u64()],
+                        )
+                        let w2: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(
+                            inst.transform,
+                            surf.vertices[i2.to_u64()],
+                        )
+                        let v0: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(
+                            view_matrix,
+                            w0,
+                        )
+                        let v1: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(
+                            view_matrix,
+                            w1,
+                        )
+                        let v2: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(
+                            view_matrix,
+                            w2,
+                        )
+                        let uv0: bloodot.core.Vector2 = if surf.uvs.len() == surf.vertices.len() {
+                            surf.uvs[i0.to_u64()]
+                        } else {
+                            bloodot.core.Vector2.new(0.0f64, 0.0f64)
+                        }
+                        let uv1: bloodot.core.Vector2 = if surf.uvs.len() == surf.vertices.len() {
+                            surf.uvs[i1.to_u64()]
+                        } else {
+                            bloodot.core.Vector2.new(0.0f64, 0.0f64)
+                        }
+                        let uv2: bloodot.core.Vector2 = if surf.uvs.len() == surf.vertices.len() {
+                            surf.uvs[i2.to_u64()]
+                        } else {
+                            bloodot.core.Vector2.new(0.0f64, 0.0f64)
+                        }
+                        let c0: bloodot.core.Vector4 = bloodot.core.Projection.multiply_vector4(
+                            camera.projection,
+                            bloodot.core.Vector4.new(v0.x, v0.y, v0.z, 1.0f64),
+                        )
+                        let c1: bloodot.core.Vector4 = bloodot.core.Projection.multiply_vector4(
+                            camera.projection,
+                            bloodot.core.Vector4.new(v1.x, v1.y, v1.z, 1.0f64),
+                        )
+                        let c2: bloodot.core.Vector4 = bloodot.core.Projection.multiply_vector4(
+                            camera.projection,
+                            bloodot.core.Vector4.new(v2.x, v2.y, v2.z, 1.0f64),
+                        )
+                        // Cheap same-side rejection before full frustum clipping.
+                        let reject: bool = (c0.w <= 0.0f64 && c1.w <= 0.0f64 && c2.w <= 0.0f64)
+                        if !reject {
+                            let poly_in: Vec<ClipVertex> = Vec.new()
+                            poly_in.push(ClipVertex { pos: c0, uv: uv0 })
+                            poly_in.push(ClipVertex { pos: c1, uv: uv1 })
+                            poly_in.push(ClipVertex { pos: c2, uv: uv2 })
+                            let poly: Vec<ClipVertex> = scene3d_clip_to_frustum(poly_in)
+                            if poly.len() >= 3u64 {
+                                let projected: Vec<ProjectedVertex> = Vec.new()
+                                let pi: u64 = 0u64
+                                while pi < poly.len() {
+                                    projected.push(scene3d_project_vertex(
+                                        poly[pi],
+                                        width,
+                                        height,
+                                    ))
+                                    pi += 1u64
+                                }
+                                let depth_sort: f64 = (v0.z + v1.z + v2.z) / 3.0f64
+                                let k: u64 = 1u64
+                                while k + 1u64 < projected.len() {
+                                    let a: view ProjectedVertex = projected[0u64]
+                                    let b: view ProjectedVertex = projected[k]
+                                    let c: view ProjectedVertex = projected[k + 1u64]
+                                    let area: f64 = scene3d_edge(
+                                        a.x,
+                                        a.y,
+                                        b.x,
+                                        b.y,
+                                        c.x,
+                                        c.y,
+                                    )
+                                    let keep: bool = if area == 0.0f64 {
+                                        false
+                                    } else if cull_mode == 2i64 {
+                                        true
+                                    } else if cull_mode == 1i64 {
+                                        area < 0.0f64
+                                    } else {
+                                        area > 0.0f64
+                                    }
+                                    if keep {
+                                        let draw_tri: Scene3DDrawTri = scene3d_make_tri(
+                                            a,
+                                            b,
+                                            c,
+                                            inst_index,
+                                            surf_index,
+                                            depth_sort,
+                                            priority,
+                                            mut_seq,
+                                        )
+                                        if is_transparent {
+                                            transparent.push(draw_tri)
+                                        } else {
+                                            opaque.push(draw_tri)
+                                        }
+                                        mut_seq += 1u64
+                                    }
+                                    k += 1u64
+                                }
+                            }
+                        }
+                    }
+                    tri_i += 1u64
+                }
+                surf_index += 1u64
+            }
+        }
+        inst_index += 1u64
+    }
+    let depth_pixels: u64 = width_u32.to_u64() * height_u32.to_u64()
+    let mut_depth: Vec<f64> = Vec.new()
+    let di: u64 = 0u64
+    while di < depth_pixels {
+        mut_depth.push(1.0f64)
+        di += 1u64
+    }
+    let opaque_keys: Vec<Scene3DDrawKey> = scene3d_draw_keys(opaque)
+    opaque_keys.sort_by(scene3d_opaque_order)
+    let transparent_keys: Vec<Scene3DDrawKey> = scene3d_draw_keys(transparent)
+    transparent_keys.sort_by(scene3d_transparent_order)
+    let oi: u64 = 0u64
+    while oi < opaque_keys.len() {
+        scene3d_rasterize_tri(
+            frame,
+            mut pixels,
+            mut mut_depth,
+            scene,
+            opaque[opaque_keys[oi].tri_index],
+        )
+        oi += 1u64
+    }
+    let ti: u64 = 0u64
+    while ti < transparent_keys.len() {
+        scene3d_rasterize_tri(
+            frame,
+            mut pixels,
+            mut mut_depth,
+            scene,
+            transparent[transparent_keys[ti].tri_index],
+        )
+        ti += 1u64
+    }
+}

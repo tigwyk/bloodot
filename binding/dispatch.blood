@@ -189,7 +189,15 @@ pub fn node_property_variant(
             .None => bloodot.core.Variant.nil(),
         }
     }
+    match animation_node_property_mut(mut state, node, property) {
+        .Some(value) => return value,
+        .None => (),
+    }
     match navigation_node_property(mut state, node, property) {
+        .Some(value) => return value,
+        .None => (),
+    }
+    match scene3d_node_property(state, node, property) {
         .Some(value) => return value,
         .None => (),
     }
@@ -360,13 +368,6 @@ pub fn node_property_variant(
             return bloodot.core.Variant.from_float(
                 bloodot.scene.node2d_get_global_skew(node, parent_matrix),
             )
-        }
-    }
-    if bloodot.core.surface_class_inherits(node.class, "Node3D") {
-        let parent_3d: Option<bloodot.core.Transform3D> = node3d_parent_transform(state, node)
-        match bloodot.scene.node3d_property_variant(node, property, parent_3d) {
-            .Some(value) => return value,
-            .None => (),
         }
     }
     if bloodot.core.surface_class_inherits(node.class, "CollisionObject3D") {
@@ -2106,8 +2107,8 @@ priv fn object_method(
             return shader_material_method(mut state, id, method, args)?
         } else if class_name == "Shader" {
             return shader_resource_method(mut state, id, method, args)?
-        } else if bloodot.core.surface_class_inherits(class_name, "Material") {
-            return material_resource_method(mut state, id, class_name, method, args)?
+        } else if bloodot.scene.scene3d_resource_class(class_name) {
+            return scene3d_resource_method(mut state, id, class_name, method, args)?
         } else if bloodot.core.surface_class_inherits(class_name, "AudioStream") {
             return audio_stream_method(mut state, id, method, args)?
         } else if class_name == "Gradient" && method == "get_offsets" {
@@ -2181,6 +2182,8 @@ priv fn object_method(
             return bloodot.scene.curve2d_method(mut state.store, id, method, args)?
         } else if class_name == "Curve3D" {
             return bloodot.scene.curve3d_method(mut state.store, id, method, args)?
+        } else if class_name == "Animation" || class_name == "AnimationLibrary" {
+            return animation_resource_method(mut state, id, class_name, method, args)?
         } else if bloodot.core.surface_class_inherits(class_name, "Texture2D") {
             return texture_method(
                 mut state.store,
@@ -2838,6 +2841,16 @@ priv fn reflection_set_property(
         let _ = set_shader_material_parameter(mut state, id, param_name, value)
         return bloodot.core.Variant.nil()
     }
+    match scene3d_validate_resource_set(
+        mut state,
+        id,
+        class_name,
+        property,
+        value,
+    )? {
+        .Some(_) => return bloodot.core.Variant.nil(),
+        .None => (),
+    }
     match bloodot.scene.resource_convert_value(
         mut state.store,
         class_name,
@@ -3160,7 +3173,19 @@ priv fn refresh_root_viewport(mut state: NativeState) fails { bloodot.core.Fault
     let frame: bloodot.presentation.Frame = try {
         if state.loaded {
             let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(mut state)
-            bloodot.presentation.render_root_viewport_scene_draws_with_shaders(state.viewport, draws, state.shader_programs)?
+            let scene3d: Option<bloodot.presentation.Scene3D> =
+                scene_render_scene3d_for(
+                    state,
+                    0u64,
+                    state.viewport.width,
+                    state.viewport.height,
+                )?
+            bloodot.presentation.render_root_viewport_scene3d_draws_with_shaders(
+                state.viewport,
+                draws,
+                state.shader_programs,
+                scene3d,
+            )?
         } else {
             bloodot.presentation.initial_root_viewport_frame(state.viewport)?
         }
@@ -3346,6 +3371,14 @@ priv fn node_apply_class_property(
     value: bloodot.core.Variant,
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
     let class_name: str = node.class.clone()
+    if bloodot.core.surface_class_inherits(class_name, "AnimationMixer")
+        && property.starts_with("libraries/")
+    {
+        match animation_apply_node_property(mut state, node, property, value)? {
+            .Some(handled) => return handled,
+            .None => (),
+        }
+    }
     let .Some(spec) = bloodot.core.surface_property_spec(class_name, property) else {
         fail bloodot.core.Fault.new(
             "scenario.property_unsupported",
@@ -3385,6 +3418,16 @@ priv fn node_apply_class_property(
                 .Cli,
             )
         },
+    }
+    if bloodot.core.surface_class_inherits(class_name, "AnimationMixer") {
+        match animation_apply_node_property(mut state, node, property, value)? {
+            .Some(handled) => return handled,
+            .None => (),
+        }
+    }
+    match scene3d_apply_node_property(mut state, node, property, value)? {
+        .Some(handled) => return handled,
+        .None => (),
     }
     match navigation_apply_node_property(mut state, node, property, value)? {
         .Some(handled) => return handled,
@@ -3591,78 +3634,10 @@ priv fn node_apply_class_property(
         }
         return read_fresh_node_property(mut state, node.id, property)?
     }
-    if bloodot.core.surface_class_inherits(class_name, "CollisionObject2D")
-        || bloodot.core.surface_class_inherits(class_name, "CollisionShape2D")
-        || bloodot.core.surface_class_inherits(class_name, "CollisionObject3D")
+    if bloodot.core.surface_class_inherits(class_name, "CollisionObject3D")
         || bloodot.core.surface_class_inherits(class_name, "CollisionShape3D")
-        || bloodot.core.surface_class_inherits(class_name, "Node3D")
         || bloodot.core.surface_class_inherits(class_name, "Joint3D")
     {
-        if bloodot.core.surface_class_inherits(class_name, "Node3D")
-            && (property == "global_transform" || property == "global_position"
-                || property == "global_basis" || property == "global_rotation"
-                || property == "global_rotation_degrees")
-        {
-            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
-            let parent_3d: Option<bloodot.core.Transform3D> = node3d_parent_transform(state, node)
-            if property == "global_transform" {
-                match value {
-                    .Transform3D { value: t } => {
-                        bloodot.scene.node3d_set_global_transform(
-                            mut updated,
-                            parent_3d,
-                            t,
-                        )
-                    },
-                    _ => (),
-                }
-            } else if property == "global_position" {
-                match value {
-                    .Vector3 { value: vec } => bloodot.scene.node3d_set_global_position(
-                        mut updated,
-                        parent_3d,
-                        vec,
-                    ),
-                    _ => (),
-                }
-            } else if property == "global_basis" {
-                match value {
-                    .Basis { value: b } => bloodot.scene.node3d_set_global_basis(
-                        mut updated,
-                        parent_3d,
-                        b,
-                    ),
-                    _ => (),
-                }
-            } else if property == "global_rotation" {
-                match value {
-                    .Vector3 { value: vec } => bloodot.scene.node3d_set_global_rotation(
-                        mut updated,
-                        parent_3d,
-                        vec,
-                    ),
-                    _ => (),
-                }
-            } else {
-                match value {
-                    .Vector3 { value: vec } => {
-                        let rad: bloodot.core.Vector3 = bloodot.core.Vector3.new(
-                            bloodot.core.deg_to_rad(vec.x),
-                            bloodot.core.deg_to_rad(vec.y),
-                            bloodot.core.deg_to_rad(vec.z),
-                        )
-                        bloodot.scene.node3d_set_global_rotation(
-                            mut updated,
-                            parent_3d,
-                            rad,
-                        )
-                    },
-                    _ => (),
-                }
-            }
-            let _ = install_node_update(mut state, updated)
-            return read_fresh_node_property(mut state, node.id, property)?
-        }
         let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
         updated.apply_property(property, value)
         let _ = install_node_update(mut state, updated)
@@ -6827,6 +6802,16 @@ pub fn node_method(
         .Some(value) => return value,
         .None => (),
     }
+    match scene3d_node_method(
+        mut state,
+        path,
+        node,
+        method,
+        args,
+    )? {
+        .Some(value) => return value,
+        .None => (),
+    }
     if bloodot.core.surface_class_inherits(node.class, "Node3D") {
         match node3d_method_dispatch(mut state, path, node, method, args)? {
             .Some(value) => return value,
@@ -6889,6 +6874,12 @@ pub fn node_method(
     if bloodot.core.surface_class_inherits(node.class, "Viewport") {
         match viewport_node_method(mut state, node, method, args)? {
             .Some(value) => return value,
+            .None => (),
+        }
+    }
+    if bloodot.core.surface_class_inherits(node.class, "AnimationMixer") {
+        match animation_player_call(mut state, node.id, method, args)? {
+            .Some(outcome) => return outcome.value,
             .None => (),
         }
     }
