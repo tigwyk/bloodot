@@ -475,6 +475,26 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Gradient.new()
 			return null
+		if cls_name == "Curve":
+			if into != null:
+				_vars[str(into)] = Curve.new()
+			return null
+		if cls_name == "Curve2D":
+			if into != null:
+				_vars[str(into)] = Curve2D.new()
+			return null
+		if cls_name == "Curve3D":
+			if into != null:
+				_vars[str(into)] = Curve3D.new()
+			return null
+		if cls_name == "CurveTexture":
+			if into != null:
+				_vars[str(into)] = CurveTexture.new()
+			return null
+		if cls_name == "CurveXYZTexture":
+			if into != null:
+				_vars[str(into)] = CurveXYZTexture.new()
+			return null
 		if cls_name == "Resource":
 			if into != null:
 				_vars[str(into)] = Resource.new()
@@ -2019,6 +2039,19 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 	if cls_name == "Gradient":
 		return prop == "interpolation_mode" or prop == "interpolation_color_space" \
 			or prop == "offsets" or prop == "colors"
+	if cls_name == "Curve":
+		return prop == "min_domain" or prop == "max_domain" or prop == "min_value" \
+			or prop == "max_value" or prop == "bake_resolution" or prop == "point_count" \
+			or prop == "_data"
+	if cls_name == "Curve2D":
+		return prop == "bake_interval" or prop == "point_count" or prop == "_data"
+	if cls_name == "Curve3D":
+		return prop == "closed" or prop == "bake_interval" or prop == "point_count" \
+			or prop == "up_vector_enabled" or prop == "_data"
+	if cls_name == "CurveTexture":
+		return prop == "width" or prop == "texture_mode" or prop == "curve"
+	if cls_name == "CurveXYZTexture":
+		return prop == "width" or prop == "curve_x" or prop == "curve_y" or prop == "curve_z"
 	if cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC":
 		return prop == "data" or prop == "format" or prop == "loop_begin" \
 			or prop == "loop_end" or prop == "loop_mode" \
@@ -2049,7 +2082,9 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "AudioBusLayout" or cls_name == "ViewportTexture" \
 		or cls_name == "Image" or cls_name == "Texture" or cls_name == "Texture2D" \
 		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D" \
-		or cls_name == "GDScript" or cls_name == "Script"
+		or cls_name == "GDScript" or cls_name == "Script" \
+		or cls_name == "Curve" or cls_name == "Curve2D" or cls_name == "Curve3D" \
+		or cls_name == "CurveTexture" or cls_name == "CurveXYZTexture"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -3244,6 +3279,62 @@ func _gradient_only_method(method: String) -> bool:
 		or method == "get_interpolation_color_space" or method == "set_interpolation_color_space"
 
 
+func _curve_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Curve":
+		return method == "add_point" or method == "remove_point" or method == "clear_points" \
+			or method == "get_point_count" or method == "set_point_count" \
+			or method == "get_point_position" or method == "set_point_value" \
+			or method == "set_point_offset" or method == "sample" or method == "sample_baked" \
+			or method == "get_point_left_tangent" or method == "get_point_right_tangent" \
+			or method == "get_point_left_mode" or method == "get_point_right_mode" \
+			or method == "set_point_left_tangent" or method == "set_point_right_tangent" \
+			or method == "set_point_left_mode" or method == "set_point_right_mode" \
+			or method == "get_min_value" or method == "set_min_value" \
+			or method == "get_max_value" or method == "set_max_value" \
+			or method == "get_value_range" or method == "get_min_domain" \
+			or method == "set_min_domain" or method == "get_max_domain" \
+			or method == "set_max_domain" or method == "get_domain_range" \
+			or method == "clean_dupes" or method == "bake" \
+			or method == "get_bake_resolution" or method == "set_bake_resolution" \
+			or method == "_get_data" or method == "_set_data"
+	if cls_name == "Curve2D":
+		return method == "add_point" or method == "remove_point" or method == "clear_points" \
+			or method == "get_point_count" or method == "set_point_count" \
+			or method == "get_point_position" or method == "set_point_position" \
+			or method == "get_point_in" or method == "set_point_in" \
+			or method == "get_point_out" or method == "set_point_out" \
+			or method == "sample" or method == "samplef" or method == "sample_baked" \
+			or method == "sample_baked_with_rotation" or method == "get_baked_length" \
+			or method == "get_baked_points" or method == "get_closest_point" \
+			or method == "get_closest_offset" or method == "tessellate" \
+			or method == "tessellate_even_length" or method == "get_bake_interval" \
+			or method == "set_bake_interval" or method == "_get_data" or method == "_set_data"
+	if cls_name == "Curve3D":
+		return method == "add_point" or method == "remove_point" or method == "clear_points" \
+			or method == "get_point_count" or method == "set_point_count" \
+			or method == "get_point_position" or method == "set_point_position" \
+			or method == "get_point_in" or method == "set_point_in" \
+			or method == "get_point_out" or method == "set_point_out" \
+			or method == "get_point_tilt" or method == "set_point_tilt" \
+			or method == "sample" or method == "samplef" or method == "sample_baked" \
+			or method == "sample_baked_with_rotation" or method == "get_baked_length" \
+			or method == "get_baked_points" or method == "get_baked_tilts" \
+			or method == "get_baked_up_vectors" or method == "get_closest_point" \
+			or method == "get_closest_offset" or method == "tessellate" \
+			or method == "tessellate_even_length" or method == "get_bake_interval" \
+			or method == "set_bake_interval" or method == "set_closed" or method == "is_closed" \
+			or method == "set_up_vector_enabled" or method == "is_up_vector_enabled" \
+			or method == "_get_data" or method == "_set_data"
+	if cls_name == "CurveTexture":
+		return method == "set_width" or method == "set_texture_mode" or method == "get_texture_mode" \
+			or method == "set_curve" or method == "get_curve"
+	if cls_name == "CurveXYZTexture":
+		return method == "set_width" or method == "set_curve_x" or method == "get_curve_x" \
+			or method == "set_curve_y" or method == "get_curve_y" \
+			or method == "set_curve_z" or method == "get_curve_z"
+	return false
+
+
 func _scene_tree_only_method(method: String) -> bool:
 	return method == "set_pause" or method == "is_paused" \
 		or method == "get_frame" or method == "get_node_count" \
@@ -3300,6 +3391,12 @@ func _object_method_args_ok(target, method: String, args: Array):
 		if args.size() != 1 or (typeof(args[0]) != TYPE_NODE_PATH and typeof(args[0]) != TYPE_STRING):
 			return {"error": _err("scenario.argument_invalid", "ViewportTexture.set_viewport_path_in_scene requires a NodePath argument")}
 	elif target is Resource and resource_only:
+		pass
+	elif (target is Curve or target is Curve2D or target is Curve3D) \
+			and _curve_method_supported(str(target.get_class()), method):
+		pass
+	elif (target is CurveTexture or target is CurveXYZTexture) \
+			and _curve_method_supported(str(target.get_class()), method):
 		pass
 	elif target is AudioStream and _audio_stream_method_supported(method):
 		pass
@@ -3579,6 +3676,94 @@ func _container_call(target_value, method: String, args: Array):
 			or target_type == TYPE_PACKED_VECTOR2_ARRAY or target_type == TYPE_PACKED_VECTOR3_ARRAY \
 			or target_type == TYPE_PACKED_VECTOR4_ARRAY or target_type == TYPE_PACKED_COLOR_ARRAY:
 		return _call_packed(target_value, target_type, method, args)
+	if target_type == TYPE_BASIS or target_type == TYPE_QUATERNION \
+			or target_type == TYPE_PROJECTION or target_type == TYPE_TRANSFORM3D \
+			or target_type == TYPE_PLANE or target_type == TYPE_AABB \
+			or target_type == TYPE_VECTOR3:
+		return _call_math_value(target_value, method, args)
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this scenario value")}
+
+
+func _call_math_value(target_value, method: String, args: Array):
+	var t := typeof(target_value)
+	if t == TYPE_BASIS:
+		if method == "get_euler" and (args.size() == 0 or args.size() == 1):
+			return {"value": target_value.get_euler() if args.size() == 0 else target_value.get_euler(int(args[0]))}
+		if method == "scaled" and args.size() == 1:
+			return {"value": target_value.scaled(args[0])}
+		if method == "scaled_local" and args.size() == 1:
+			return {"value": target_value.scaled_local(args[0])}
+		if method == "get_rotation_quaternion" and args.size() == 0:
+			return {"value": target_value.get_rotation_quaternion()}
+		if method == "xform" and args.size() == 1:
+			return {"value": target_value.xform(args[0])}
+		if method == "determinant" and args.size() == 0:
+			return {"value": target_value.determinant()}
+		if method == "inverse" and args.size() == 0:
+			return {"value": target_value.inverse()}
+		if method == "transposed" and args.size() == 0:
+			return {"value": target_value.transposed()}
+		if method == "orthonormalized" and args.size() == 0:
+			return {"value": target_value.orthonormalized()}
+	if t == TYPE_QUATERNION:
+		if method == "get_euler" and (args.size() == 0 or args.size() == 1):
+			return {"value": target_value.get_euler() if args.size() == 0 else target_value.get_euler(int(args[0]))}
+		if method == "get_axis" and args.size() == 0:
+			return {"value": target_value.get_axis()}
+		if method == "get_angle" and args.size() == 0:
+			return {"value": target_value.get_angle()}
+		if method == "slerp" and args.size() == 2:
+			return {"value": target_value.slerp(args[0], float(args[1]))}
+		if method == "slerpni" and args.size() == 2:
+			return {"value": target_value.slerpni(args[0], float(args[1]))}
+		if method == "angle_to" and args.size() == 1:
+			return {"value": target_value.angle_to(args[0])}
+		if method == "normalized" and args.size() == 0:
+			return {"value": target_value.normalized()}
+		if method == "inverse" and args.size() == 0:
+			return {"value": target_value.inverse()}
+		if method == "dot" and args.size() == 1:
+			return {"value": target_value.dot(args[0])}
+	if t == TYPE_PROJECTION:
+		if method == "get_viewport_half_extents" and args.size() == 0:
+			return {"value": target_value.get_viewport_half_extents()}
+		if method == "get_far_plane_half_extents" and args.size() == 0:
+			return {"value": target_value.get_far_plane_half_extents()}
+		if method == "get_aspect" and args.size() == 0:
+			return {"value": target_value.get_aspect()}
+		if method == "get_z_near" and args.size() == 0:
+			return {"value": target_value.get_z_near()}
+		if method == "get_z_far" and args.size() == 0:
+			return {"value": target_value.get_z_far()}
+		if method == "get_fovy" and args.size() == 2:
+			return {"value": target_value.get_fovy(float(args[0]), float(args[1]))}
+		if method == "determinant" and args.size() == 0:
+			return {"value": target_value.determinant()}
+		if method == "inverse" and args.size() == 0:
+			return {"value": target_value.inverse()}
+	if t == TYPE_AABB:
+		if method == "intersects_plane" and args.size() == 1:
+			return {"value": target_value.intersects_plane(args[0])}
+		if method == "get_center" and args.size() == 0:
+			return {"value": target_value.get_center()}
+		if method == "has_point" and args.size() == 1:
+			return {"value": target_value.has_point(args[0])}
+	if t == TYPE_PLANE:
+		if method == "distance_to" and args.size() == 1:
+			return {"value": target_value.distance_to(args[0])}
+		if method == "project" and args.size() == 1:
+			return {"value": target_value.project(args[0])}
+		if method == "get_center" and args.size() == 0:
+			return {"value": target_value.get_center()}
+	if t == TYPE_VECTOR3:
+		if method == "dot" and args.size() == 1:
+			return {"value": target_value.dot(args[0])}
+		if method == "cross" and args.size() == 1:
+			return {"value": target_value.cross(args[0])}
+		if method == "normalized" and args.size() == 0:
+			return {"value": target_value.normalized()}
+		if method == "length" and args.size() == 0:
+			return {"value": target_value.length()}
 	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this scenario value")}
 
 

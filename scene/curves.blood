@@ -817,6 +817,65 @@ pub fn curve2d_samplef(store: view bloodot.core.ValueStore, id: u64, offset: f64
     curve2d_sample_segment(points, seg, local, false)
 }
 
+priv struct Curve2DBakeStep {
+    t0: f64,
+    t1: f64,
+    start: bloodot.core.Vector2,
+    end: bloodot.core.Vector2,
+    depth: u64,
+}
+
+priv struct Curve3DBakeStep {
+    t0: f64,
+    t1: f64,
+    start: bloodot.core.Vector3,
+    end: bloodot.core.Vector3,
+    depth: u64,
+}
+
+priv fn curve2d_bake_segment(
+    p0: bloodot.core.Vector2,
+    c1: bloodot.core.Vector2,
+    c2: bloodot.core.Vector2,
+    p3: bloodot.core.Vector2,
+    interval: f64,
+    mut out: Vec<bloodot.core.Vector2>,
+) {
+    if interval <= 0.0 || vec2_dist(p0, p3) <= interval {
+        out.push(p3)
+        return
+    }
+    let stack: Vec<Curve2DBakeStep> = Vec.new()
+    stack.push(Curve2DBakeStep { t0: 0.0, t1: 1.0, start: p0, end: p3, depth: 0u64 })
+    while stack.len() > 0u64 {
+        let step: Curve2DBakeStep = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => continue
+        }
+        if step.depth < 16u64 && vec2_dist(step.start, step.end) > interval {
+            let tm: f64 = (step.t0 + step.t1) * 0.5
+            let pm: bloodot.core.Vector2 = bezier2(p0, c1, c2, p3, tm)
+            stack.push(Curve2DBakeStep {
+                t0: tm,
+                t1: step.t1,
+                start: pm,
+                end: step.end,
+                depth: step.depth + 1u64,
+            })
+            stack.push(Curve2DBakeStep {
+                t0: step.t0,
+                t1: tm,
+                start: step.start,
+                end: pm,
+                depth: step.depth + 1u64,
+            })
+        } else {
+            out.push(step.end)
+        }
+    }
+}
+
 pub fn curve2d_baked_points(store: view bloodot.core.ValueStore, id: u64) -> Vec<bloodot.core.Vector2> {
     let points: Vec<Curve2DPoint> = curve2d_points(store, id)
     let baked: Vec<bloodot.core.Vector2> = Vec.new()
@@ -835,20 +894,7 @@ pub fn curve2d_baked_points(store: view bloodot.core.ValueStore, id: u64) -> Vec
         let p1: Curve2DPoint = points[i + 1u64]
         let c1: bloodot.core.Vector2 = vec2_add(p0.position, p0.out_tangent)
         let c2: bloodot.core.Vector2 = vec2_add(p1.position, p1.in_tangent)
-        let approx_len: f64 = curve_bezier2_approx_length(p0.position, c1, c2, p1.position)
-        let steps: u64 = if interval <= 0.0 {
-            1u64
-        } else {
-            let raw: f64 = approx_len / interval
-            let rounded: i64 = std.f64.ceil(raw).to_i64()
-            if rounded < 1i64 { 1u64 } else { rounded.to_u64() }
-        }
-        let j: u64 = 1u64
-        while j <= steps {
-            let t: f64 = j.to_f64() / steps.to_f64()
-            baked.push(bezier2(p0.position, c1, c2, p1.position, t))
-            j += 1u64
-        }
+        curve2d_bake_segment(p0.position, c1, c2, p1.position, interval, mut baked)
         i += 1u64
     }
     baked
@@ -917,6 +963,113 @@ pub fn curve2d_sample_baked(store: view bloodot.core.ValueStore, id: u64, offset
     baked[baked.len() - 1u64]
 }
 
+priv fn point_to_line_dist2(p: bloodot.core.Vector2, a: bloodot.core.Vector2, b: bloodot.core.Vector2) -> f64 {
+    let abx: f64 = b.x - a.x
+    let aby: f64 = b.y - a.y
+    let len2: f64 = abx * abx + aby * aby
+    if len2 == 0.0 {
+        return vec2_dist(p, a)
+    }
+    let t: f64 = ((p.x - a.x) * abx + (p.y - a.y) * aby) / len2
+    let clamped: f64 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let proj: bloodot.core.Vector2 = bloodot.core.Vector2.new(a.x + abx * clamped, a.y + aby * clamped)
+    vec2_dist(p, proj)
+}
+
+priv fn point_to_line_dist3(p: bloodot.core.Vector3, a: bloodot.core.Vector3, b: bloodot.core.Vector3) -> f64 {
+    let abx: f64 = b.x - a.x
+    let aby: f64 = b.y - a.y
+    let abz: f64 = b.z - a.z
+    let len2: f64 = abx * abx + aby * aby + abz * abz
+    if len2 == 0.0 {
+        return vec3_dist(p, a)
+    }
+    let t: f64 = ((p.x - a.x) * abx + (p.y - a.y) * aby + (p.z - a.z) * abz) / len2
+    let clamped: f64 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    let proj: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        a.x + abx * clamped,
+        a.y + aby * clamped,
+        a.z + abz * clamped,
+    )
+    vec3_dist(p, proj)
+}
+
+priv fn curve2d_tessellate_segment(
+    p0: bloodot.core.Vector2,
+    c1: bloodot.core.Vector2,
+    c2: bloodot.core.Vector2,
+    p3: bloodot.core.Vector2,
+    max_stages: u64,
+    tolerance: f64,
+    depth: u64,
+    mut out: Vec<bloodot.core.Vector2>,
+) {
+    if depth >= max_stages || (point_to_line_dist2(c1, p0, p3) <= tolerance
+        && point_to_line_dist2(c2, p0, p3) <= tolerance)
+    {
+        out.push(p3)
+        return
+    }
+    let p01: bloodot.core.Vector2 = bloodot.core.Vector2.new((p0.x + c1.x) * 0.5, (p0.y + c1.y) * 0.5)
+    let p12: bloodot.core.Vector2 = bloodot.core.Vector2.new((c1.x + c2.x) * 0.5, (c1.y + c2.y) * 0.5)
+    let p23: bloodot.core.Vector2 = bloodot.core.Vector2.new((c2.x + p3.x) * 0.5, (c2.y + p3.y) * 0.5)
+    let p012: bloodot.core.Vector2 = bloodot.core.Vector2.new((p01.x + p12.x) * 0.5, (p01.y + p12.y) * 0.5)
+    let p123: bloodot.core.Vector2 = bloodot.core.Vector2.new((p12.x + p23.x) * 0.5, (p12.y + p23.y) * 0.5)
+    let mid: bloodot.core.Vector2 = bloodot.core.Vector2.new((p012.x + p123.x) * 0.5, (p012.y + p123.y) * 0.5)
+    curve2d_tessellate_segment(p0, p01, p012, mid, max_stages, tolerance, depth + 1u64, mut out)
+    curve2d_tessellate_segment(mid, p123, p23, p3, max_stages, tolerance, depth + 1u64, mut out)
+}
+
+priv fn curve3d_tessellate_segment(
+    p0: bloodot.core.Vector3,
+    c1: bloodot.core.Vector3,
+    c2: bloodot.core.Vector3,
+    p3: bloodot.core.Vector3,
+    max_stages: u64,
+    tolerance: f64,
+    depth: u64,
+    mut out: Vec<bloodot.core.Vector3>,
+) {
+    if depth >= max_stages || (point_to_line_dist3(c1, p0, p3) <= tolerance
+        && point_to_line_dist3(c2, p0, p3) <= tolerance)
+    {
+        out.push(p3)
+        return
+    }
+    let p01: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        (p0.x + c1.x) * 0.5,
+        (p0.y + c1.y) * 0.5,
+        (p0.z + c1.z) * 0.5,
+    )
+    let p12: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        (c1.x + c2.x) * 0.5,
+        (c1.y + c2.y) * 0.5,
+        (c1.z + c2.z) * 0.5,
+    )
+    let p23: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        (c2.x + p3.x) * 0.5,
+        (c2.y + p3.y) * 0.5,
+        (c2.z + p3.z) * 0.5,
+    )
+    let p012: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        (p01.x + p12.x) * 0.5,
+        (p01.y + p12.y) * 0.5,
+        (p01.z + p12.z) * 0.5,
+    )
+    let p123: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        (p12.x + p23.x) * 0.5,
+        (p12.y + p23.y) * 0.5,
+        (p12.z + p23.z) * 0.5,
+    )
+    let mid: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        (p012.x + p123.x) * 0.5,
+        (p012.y + p123.y) * 0.5,
+        (p012.z + p123.z) * 0.5,
+    )
+    curve3d_tessellate_segment(p0, p01, p012, mid, max_stages, tolerance, depth + 1u64, mut out)
+    curve3d_tessellate_segment(mid, p123, p23, p3, max_stages, tolerance, depth + 1u64, mut out)
+}
+
 pub fn curve2d_method(
     mut store: bloodot.core.ValueStore,
     id: u64,
@@ -968,14 +1121,14 @@ pub fn curve2d_method(
             bloodot.core.Vector2.new(0.0, 0.0)
         }
         let mut_points: Vec<Curve2DPoint> = curve2d_points(store, id)
-        let index: u64 = mut_points.len()
+        let _index: u64 = mut_points.len()
         mut_points.push(Curve2DPoint {
             position: position,
             in_tangent: in_tangent,
             out_tangent: out_tangent,
         })
         curve2d_store_points(mut store, id, mut_points)
-        return bloodot.core.Variant.from_int(index.to_i64())
+        return bloodot.core.Variant.nil()
     }
     if method == "set_point_position" || method == "set_point_in" || method == "set_point_out" {
         curve_arg_count(args, 2u64, 2u64, "Curve2D.${method}")?
@@ -1100,10 +1253,22 @@ pub fn curve2d_method(
         let mut_best_dist: f64 = vec2_dist(to_point, mut_best)
         let i: u64 = 1u64
         while i < baked.len() {
-            let d: f64 = vec2_dist(to_point, baked[i])
+            let a: bloodot.core.Vector2 = baked[i - 1u64]
+            let b: bloodot.core.Vector2 = baked[i]
+            let abx: f64 = b.x - a.x
+            let aby: f64 = b.y - a.y
+            let len2: f64 = abx * abx + aby * aby
+            let t: f64 = if len2 > 0.0 {
+                let raw: f64 = ((to_point.x - a.x) * abx + (to_point.y - a.y) * aby) / len2
+                if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+            } else {
+                0.0
+            }
+            let point: bloodot.core.Vector2 = bloodot.core.Vector2.new(a.x + abx * t, a.y + aby * t)
+            let d: f64 = vec2_dist(to_point, point)
             if d < mut_best_dist {
                 mut_best_dist = d
-                mut_best = baked[i]
+                mut_best = point
             }
             i += 1u64
         }
@@ -1121,25 +1286,57 @@ pub fn curve2d_method(
         let mut_length: f64 = 0.0
         let i: u64 = 1u64
         while i < baked.len() {
-            mut_length += vec2_dist(baked[i - 1u64], baked[i])
-            let d: f64 = vec2_dist(to_point, baked[i])
+            let a: bloodot.core.Vector2 = baked[i - 1u64]
+            let b: bloodot.core.Vector2 = baked[i]
+            let abx: f64 = b.x - a.x
+            let aby: f64 = b.y - a.y
+            let len2: f64 = abx * abx + aby * aby
+            let seg_len: f64 = std.f64.sqrt(len2)
+            let t: f64 = if len2 > 0.0 {
+                let raw: f64 = ((to_point.x - a.x) * abx + (to_point.y - a.y) * aby) / len2
+                if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+            } else {
+                0.0
+            }
+            let point: bloodot.core.Vector2 = bloodot.core.Vector2.new(a.x + abx * t, a.y + aby * t)
+            let d: f64 = vec2_dist(to_point, point)
             if d < mut_best_dist {
                 mut_best_dist = d
-                mut_best = mut_length
+                mut_best = mut_length + seg_len * t
             }
+            mut_length += seg_len
             i += 1u64
         }
         return bloodot.core.Variant.from_float(bloodot.core.real32(mut_best))
     }
-    if method == "tessellate" {
-        curve_arg_count(args, 0u64, 2u64, "Curve2D.tessellate")?
-        let baked: Vec<bloodot.core.Vector2> = curve2d_baked_points(store, id)
-        return store.packed_vector2_new(move baked)
-    }
-    if method == "tessellate_even_length" {
-        curve_arg_count(args, 0u64, 2u64, "Curve2D.tessellate_even_length")?
-        let baked: Vec<bloodot.core.Vector2> = curve2d_baked_points(store, id)
-        return store.packed_vector2_new(move baked)
+    if method == "tessellate" || method == "tessellate_even_length" {
+        curve_arg_count(args, 0u64, 2u64, "Curve2D.${method}")?
+        let max_stages: u64 = if args.len() >= 1u64 {
+            let value: i64 = curve_arg_int(args, 0u64, "Curve2D.${method}")?
+            if value < 1i64 { 1u64 } else { value.to_u64() }
+        } else {
+            5u64
+        }
+        let tolerance: f64 = if args.len() >= 2u64 {
+            curve_arg_float(args, 1u64, "Curve2D.${method}")?
+        } else {
+            0.1
+        }
+        let out: Vec<bloodot.core.Vector2> = Vec.new()
+        if points.len() > 0u64 {
+            out.push(points[0u64].position)
+            let segments: u64 = if points.len() > 1u64 { points.len() - 1u64 } else { 0u64 }
+            let i: u64 = 0u64
+            while i < segments {
+                let p0: Curve2DPoint = points[i]
+                let p1: Curve2DPoint = points[i + 1u64]
+                let c1: bloodot.core.Vector2 = vec2_add(p0.position, p0.out_tangent)
+                let c2: bloodot.core.Vector2 = vec2_add(p1.position, p1.in_tangent)
+                curve2d_tessellate_segment(p0.position, c1, c2, p1.position, max_stages, tolerance, 0u64, mut out)
+                i += 1u64
+            }
+        }
+        return store.packed_vector2_new(move out)
     }
     if method == "_get_data" {
         curve_arg_count(args, 0u64, 0u64, "Curve2D._get_data")?
@@ -1294,6 +1491,49 @@ pub fn curve3d_samplef(store: view bloodot.core.ValueStore, id: u64, offset: f64
     curve3d_sample_segment(points, seg, local, closed)
 }
 
+priv fn curve3d_bake_segment(
+    p0: bloodot.core.Vector3,
+    c1: bloodot.core.Vector3,
+    c2: bloodot.core.Vector3,
+    p3: bloodot.core.Vector3,
+    interval: f64,
+    mut out: Vec<bloodot.core.Vector3>,
+) {
+    if interval <= 0.0 || vec3_dist(p0, p3) <= interval {
+        out.push(p3)
+        return
+    }
+    let stack: Vec<Curve3DBakeStep> = Vec.new()
+    stack.push(Curve3DBakeStep { t0: 0.0, t1: 1.0, start: p0, end: p3, depth: 0u64 })
+    while stack.len() > 0u64 {
+        let step: Curve3DBakeStep = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => continue
+        }
+        if step.depth < 16u64 && vec3_dist(step.start, step.end) > interval {
+            let tm: f64 = (step.t0 + step.t1) * 0.5
+            let pm: bloodot.core.Vector3 = bezier3(p0, c1, c2, p3, tm)
+            stack.push(Curve3DBakeStep {
+                t0: tm,
+                t1: step.t1,
+                start: pm,
+                end: step.end,
+                depth: step.depth + 1u64,
+            })
+            stack.push(Curve3DBakeStep {
+                t0: step.t0,
+                t1: tm,
+                start: step.start,
+                end: pm,
+                depth: step.depth + 1u64,
+            })
+        } else {
+            out.push(step.end)
+        }
+    }
+}
+
 pub fn curve3d_baked_points(store: view bloodot.core.ValueStore, id: u64) -> Vec<bloodot.core.Vector3> {
     let points: Vec<Curve3DPoint> = curve3d_points(store, id)
     let baked: Vec<bloodot.core.Vector3> = Vec.new()
@@ -1314,19 +1554,7 @@ pub fn curve3d_baked_points(store: view bloodot.core.ValueStore, id: u64) -> Vec
         let p1: Curve3DPoint = points[next]
         let c1: bloodot.core.Vector3 = bloodot.core.vec3_add(p0.position, p0.out_tangent)
         let c2: bloodot.core.Vector3 = bloodot.core.vec3_add(p1.position, p1.in_tangent)
-        let approx_len: f64 = curve_bezier3_approx_length(p0.position, c1, c2, p1.position)
-        let steps: u64 = if interval <= 0.0 {
-            1u64
-        } else {
-            let rounded: i64 = std.f64.ceil(approx_len / interval).to_i64()
-            if rounded < 1i64 { 1u64 } else { rounded.to_u64() }
-        }
-        let j: u64 = 1u64
-        while j <= steps {
-            let t: f64 = j.to_f64() / steps.to_f64()
-            baked.push(bezier3(p0.position, c1, c2, p1.position, t))
-            j += 1u64
-        }
+        curve3d_bake_segment(p0.position, c1, c2, p1.position, interval, mut baked)
         i += 1u64
     }
     baked
@@ -1385,18 +1613,41 @@ fn curve3d_baked_tilts(store: view bloodot.core.ValueStore, id: u64) -> Vec<f32>
         let p1: Curve3DPoint = points[next]
         let c1: bloodot.core.Vector3 = bloodot.core.vec3_add(p0.position, p0.out_tangent)
         let c2: bloodot.core.Vector3 = bloodot.core.vec3_add(p1.position, p1.in_tangent)
-        let approx_len: f64 = curve_bezier3_approx_length(p0.position, c1, c2, p1.position)
-        let steps: u64 = if interval <= 0.0 {
-            1u64
-        } else {
-            let rounded: i64 = std.f64.ceil(approx_len / interval).to_i64()
-            if rounded < 1i64 { 1u64 } else { rounded.to_u64() }
-        }
-        let j: u64 = 1u64
-        while j <= steps {
-            let t: f64 = j.to_f64() / steps.to_f64()
-            tilts.push((p0.tilt + (p1.tilt - p0.tilt) * t).to_f32())
-            j += 1u64
+        let stack: Vec<Curve3DBakeStep> = Vec.new()
+        stack.push(Curve3DBakeStep {
+            t0: 0.0,
+            t1: 1.0,
+            start: p0.position,
+            end: p1.position,
+            depth: 0u64,
+        })
+        while stack.len() > 0u64 {
+            let step: Curve3DBakeStep = try {
+                stack.pop()?
+            } catch {
+                std.NotFound { .. } => continue
+            }
+            if step.depth < 16u64 && interval > 0.0 && vec3_dist(step.start, step.end) > interval {
+                let tm: f64 = (step.t0 + step.t1) * 0.5
+                let pm: bloodot.core.Vector3 = bezier3(p0.position, c1, c2, p1.position, tm)
+                stack.push(Curve3DBakeStep {
+                    t0: tm,
+                    t1: step.t1,
+                    start: pm,
+                    end: step.end,
+                    depth: step.depth + 1u64,
+                })
+                stack.push(Curve3DBakeStep {
+                    t0: step.t0,
+                    t1: tm,
+                    start: step.start,
+                    end: pm,
+                    depth: step.depth + 1u64,
+                })
+            } else {
+                let t: f64 = step.t1
+                tilts.push((p0.tilt + (p1.tilt - p0.tilt) * t).to_f32())
+            }
         }
         i += 1u64
     }
@@ -1486,7 +1737,7 @@ pub fn curve3d_method(
             0.0
         }
         let mut_points: Vec<Curve3DPoint> = curve3d_points(store, id)
-        let index: u64 = mut_points.len()
+        let _index: u64 = mut_points.len()
         mut_points.push(Curve3DPoint {
             position: position,
             in_tangent: in_tangent,
@@ -1494,7 +1745,7 @@ pub fn curve3d_method(
             tilt: tilt,
         })
         curve3d_store_points(mut store, id, mut_points)
-        return bloodot.core.Variant.from_int(index.to_i64())
+        return bloodot.core.Variant.nil()
     }
     if method == "set_point_position" || method == "set_point_in" || method == "set_point_out"
         || method == "set_point_tilt"
@@ -1675,10 +1926,28 @@ pub fn curve3d_method(
         let mut_best_dist: f64 = vec3_dist(to_point, mut_best)
         let i: u64 = 1u64
         while i < baked.len() {
-            let d: f64 = vec3_dist(to_point, baked[i])
+            let a: bloodot.core.Vector3 = baked[i - 1u64]
+            let b: bloodot.core.Vector3 = baked[i]
+            let abx: f64 = b.x - a.x
+            let aby: f64 = b.y - a.y
+            let abz: f64 = b.z - a.z
+            let len2: f64 = abx * abx + aby * aby + abz * abz
+            let t: f64 = if len2 > 0.0 {
+                let raw: f64 = ((to_point.x - a.x) * abx + (to_point.y - a.y) * aby
+                    + (to_point.z - a.z) * abz) / len2
+                if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+            } else {
+                0.0
+            }
+            let point: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+                a.x + abx * t,
+                a.y + aby * t,
+                a.z + abz * t,
+            )
+            let d: f64 = vec3_dist(to_point, point)
             if d < mut_best_dist {
                 mut_best_dist = d
-                mut_best = baked[i]
+                mut_best = point
             }
             i += 1u64
         }
@@ -1696,25 +1965,65 @@ pub fn curve3d_method(
         let mut_length: f64 = 0.0
         let i: u64 = 1u64
         while i < baked.len() {
-            mut_length += vec3_dist(baked[i - 1u64], baked[i])
-            let d: f64 = vec3_dist(to_point, baked[i])
+            let a: bloodot.core.Vector3 = baked[i - 1u64]
+            let b: bloodot.core.Vector3 = baked[i]
+            let abx: f64 = b.x - a.x
+            let aby: f64 = b.y - a.y
+            let abz: f64 = b.z - a.z
+            let len2: f64 = abx * abx + aby * aby + abz * abz
+            let seg_len: f64 = std.f64.sqrt(len2)
+            let t: f64 = if len2 > 0.0 {
+                let raw: f64 = ((to_point.x - a.x) * abx + (to_point.y - a.y) * aby
+                    + (to_point.z - a.z) * abz) / len2
+                if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+            } else {
+                0.0
+            }
+            let point: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+                a.x + abx * t,
+                a.y + aby * t,
+                a.z + abz * t,
+            )
+            let d: f64 = vec3_dist(to_point, point)
             if d < mut_best_dist {
                 mut_best_dist = d
-                mut_best = mut_length
+                mut_best = mut_length + seg_len * t
             }
+            mut_length += seg_len
             i += 1u64
         }
         return bloodot.core.Variant.from_float(bloodot.core.real32(mut_best))
     }
-    if method == "tessellate" {
-        curve_arg_count(args, 0u64, 2u64, "Curve3D.tessellate")?
-        let baked: Vec<bloodot.core.Vector3> = curve3d_baked_points(store, id)
-        return store.packed_vector3_new(move baked)
-    }
-    if method == "tessellate_even_length" {
-        curve_arg_count(args, 0u64, 2u64, "Curve3D.tessellate_even_length")?
-        let baked: Vec<bloodot.core.Vector3> = curve3d_baked_points(store, id)
-        return store.packed_vector3_new(move baked)
+    if method == "tessellate" || method == "tessellate_even_length" {
+        curve_arg_count(args, 0u64, 2u64, "Curve3D.${method}")?
+        let max_stages: u64 = if args.len() >= 1u64 {
+            let value: i64 = curve_arg_int(args, 0u64, "Curve3D.${method}")?
+            if value < 1i64 { 1u64 } else { value.to_u64() }
+        } else {
+            5u64
+        }
+        let tolerance: f64 = if args.len() >= 2u64 {
+            curve_arg_float(args, 1u64, "Curve3D.${method}")?
+        } else {
+            0.1
+        }
+        let out: Vec<bloodot.core.Vector3> = Vec.new()
+        let closed: bool = curve_prop_bool(store, id, "closed", false)
+        if points.len() > 0u64 {
+            out.push(points[0u64].position)
+            let segments: u64 = curve3d_segment_count(points, closed)
+            let i: u64 = 0u64
+            while i < segments {
+                let p0: Curve3DPoint = points[i]
+                let next: u64 = if i + 1u64 < points.len() { i + 1u64 } else { 0u64 }
+                let p1: Curve3DPoint = points[next]
+                let c1: bloodot.core.Vector3 = bloodot.core.vec3_add(p0.position, p0.out_tangent)
+                let c2: bloodot.core.Vector3 = bloodot.core.vec3_add(p1.position, p1.in_tangent)
+                curve3d_tessellate_segment(p0.position, c1, c2, p1.position, max_stages, tolerance, 0u64, mut out)
+                i += 1u64
+            }
+        }
+        return store.packed_vector3_new(move out)
     }
     if method == "_get_data" {
         curve_arg_count(args, 0u64, 0u64, "Curve3D._get_data")?
