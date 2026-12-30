@@ -498,6 +498,33 @@ pub fn ui_node_property_value(
         )
         return .Some(bloodot.core.Variant.from_string_name(variation_name))
     }
+    if property == "focus_mode" {
+        return .Some(bloodot.core.Variant.from_int(node.control_focus_mode))
+    }
+    if property == "mouse_filter" {
+        return .Some(bloodot.core.Variant.from_int(node.control_mouse_filter))
+    }
+    if property == "focus_neighbor_left" || property == "focus_neighbor_top"
+        || property == "focus_neighbor_right" || property == "focus_neighbor_bottom"
+        || property == "focus_next" || property == "focus_previous"
+    {
+        let raw: str = if property == "focus_neighbor_left" {
+            node.control_focus_neighbor_left.clone()
+        } else if property == "focus_neighbor_top" {
+            node.control_focus_neighbor_top.clone()
+        } else if property == "focus_neighbor_right" {
+            node.control_focus_neighbor_right.clone()
+        } else if property == "focus_neighbor_bottom" {
+            node.control_focus_neighbor_bottom.clone()
+        } else if property == "focus_next" {
+            node.control_focus_next.clone()
+        } else {
+            node.control_focus_previous.clone()
+        }
+        return .Some(bloodot.core.Variant.NodePath {
+            value: bloodot.core.NodePath.from_string(bloodot.core.GodotString.from_str(raw)),
+        })
+    }
     if property == "position" {
         let rect: bloodot.core.Rect2 = ui_local_rect_for(mut state, node)?
         return .Some(bloodot.core.Variant.Vector2 { value: bloodot.core.Vector2.new(rect.x, rect.y) })
@@ -553,7 +580,15 @@ pub fn ui_node_property_value(
             return .Some(bloodot.core.Variant.from_bool(node.button_toggle_mode))
         }
         if property == "button_pressed" {
-            return .Some(bloodot.core.Variant.from_bool(node.button_pressed))
+            let pressed: bool = if node.button_toggle_mode {
+                node.button_pressed
+            } else {
+                node.button_press_attempt
+            }
+            return .Some(bloodot.core.Variant.from_bool(pressed))
+        }
+        if property == "action_mode" {
+            return .Some(bloodot.core.Variant.from_int(node.button_action_mode))
         }
     }
     if bloodot.core.surface_class_inherits(node.class, "Button") {
@@ -880,13 +915,52 @@ pub fn ui_node_property_apply(
         return bloodot.binding.read_fresh_node_property(mut state, node.id, property)?
     }
     if property == "button_pressed" {
+        if !node.button_toggle_mode {
+            return bloodot.binding.read_fresh_node_property(mut state, node.id, property)?
+        }
         let old_pressed: bool = node.button_pressed
         updated.apply_property(property, value)
         ui_install_updated(mut state, updated)
-        if updated.button_pressed != old_pressed && updated.button_toggle_mode {
+        if updated.button_pressed != old_pressed {
             let mut_args: Vec<bloodot.core.Variant> = Vec.new()
             mut_args.push(bloodot.core.Variant.from_bool(updated.button_pressed))
             bloodot.binding.emit_node_signal_ensured(mut state, node.id, "toggled", mut_args)?
+        }
+        return bloodot.binding.read_fresh_node_property(mut state, node.id, property)?
+    }
+    if property == "toggle_mode" {
+        let old_pressed: bool = node.button_pressed
+        updated.apply_property(property, value)
+        let emit_off: bool = false
+        if !updated.button_toggle_mode && old_pressed {
+            updated.button_pressed = false
+            emit_off = true
+        }
+        ui_install_updated(mut state, updated)
+        if emit_off {
+            let mut_args: Vec<bloodot.core.Variant> = Vec.new()
+            mut_args.push(bloodot.core.Variant.from_bool(false))
+            bloodot.binding.emit_node_signal_ensured(mut state, node.id, "toggled", mut_args)?
+        }
+        return bloodot.binding.read_fresh_node_property(mut state, node.id, property)?
+    }
+    if property == "disabled" && bloodot.core.surface_class_inherits(node.class, "BaseButton") {
+        updated.apply_property(property, value)
+        let emit_up: bool = false
+        if updated.button_disabled {
+            if !updated.button_toggle_mode {
+                updated.button_pressed = false
+            }
+            updated.button_press_attempt = false
+            updated.button_pressing_inside = false
+            if updated.button_pressed_down_with_focus {
+                updated.button_pressed_down_with_focus = false
+                emit_up = true
+            }
+        }
+        ui_install_updated(mut state, updated)
+        if emit_up {
+            bloodot.binding.emit_node_signal_ensured(mut state, node.id, "button_up", Vec.new())?
         }
         return bloodot.binding.read_fresh_node_property(mut state, node.id, property)?
     }
@@ -1511,6 +1585,105 @@ fn ui_control_theme_method(
     .None
 }
 
+/// Queues one deferred LineEdit `text_changed` emission, coalescing repeated edits per node.
+pub fn ui_queue_text_changed(mut state: NativeState, node_id: u64, text: str) {
+    let kept: Vec<bloodot.binding.DeferredUiSignal> = Vec.new()
+    let found: bool = false
+    for item in state.deferred_ui_signals {
+        if item.node_id == node_id {
+            if !found {
+                kept.push(bloodot.binding.DeferredUiSignal {
+                    node_id,
+                    text: text.clone(),
+                })
+            }
+        } else {
+            kept.push(item.clone())
+        }
+    }
+    if !found {
+        kept.push(bloodot.binding.DeferredUiSignal {
+            node_id,
+            text: text.clone(),
+        })
+    }
+    state.deferred_ui_signals = kept
+}
+
+/// Computes the LineEdit caret column nearest to a local click x coordinate.
+pub fn ui_line_edit_caret_from_x(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    local_x: f64,
+) -> i64 fails { bloodot.core.Fault } {
+    let root: bloodot.scene.Node = ui_root_or_self(state, node)
+    ui_ensure_runtime(mut state)
+    let ctx: bloodot.scene.UiResolveContext = ui_context(state)
+    let stylebox_name: str = bloodot.scene.ui_line_edit_stylebox_name(node)
+    let stylebox: Option<u64> = bloodot.scene.ui_resolve_stylebox(
+        state.store,
+        root,
+        node,
+        ctx,
+        stylebox_name,
+    )?
+    let (left, _top, _right, _bottom) = bloodot.scene.ui_stylebox_margins(state.store, stylebox)
+    let font_id: u64 = match bloodot.scene.ui_resolve_font(
+        state.store,
+        root,
+        node,
+        ctx,
+        "font",
+    )? {
+        .Some(id) => id,
+        .None => return node.line_edit_caret_column,
+    }
+    let font_size: i64 = bloodot.scene.ui_resolve_font_size(
+        state.store,
+        root,
+        node,
+        ctx,
+        "font_size",
+        ctx.default_font_size,
+    )?
+    let layout: bloodot.scene.TextLayoutResult = bloodot.scene.ui_text_layout(
+        state.store,
+        font_id,
+        font_size,
+        node.line_edit_text.clone(),
+        -1.0f64,
+        0i64,
+        0i64,
+        0i64,
+        0.0f64,
+        bloodot.scene.UI_TEXT_FLAG_SINGLE_LINE,
+    )?
+    let click_x: f64 = local_x - left
+    if layout.lines.len() == 0u64 {
+        return 0i64
+    }
+    let line: bloodot.scene.TextLineResult = layout.lines[0u64].clone()
+    let caret: i64 = 0i64
+    for glyph in line.glyphs {
+        let center: f64 = glyph.pen_x + glyph.advance * 0.5f64
+        if click_x >= center {
+            caret += 1i64
+        } else {
+            break
+        }
+    }
+    let maximum: i64 = bloodot.core.GodotString.length(
+        bloodot.core.GodotString.from_str(node.line_edit_text.clone()),
+    ).to_i64()
+    if caret > maximum {
+        maximum
+    } else if caret < 0i64 {
+        0i64
+    } else {
+        caret
+    }
+}
+
 priv fn ui_line_edit_mutate(
     mut state: NativeState,
     node: view bloodot.scene.Node,
@@ -1525,10 +1698,7 @@ priv fn ui_line_edit_mutate(
     ui_install_updated(mut state, updated)
     if emit_change {
         if deferred {
-            state.deferred_ui_signals.push(bloodot.binding.DeferredUiSignal {
-                node_id: node.id,
-                text: new_text.clone(),
-            })
+            ui_queue_text_changed(mut state, node.id, new_text.clone())
         } else {
             let mut_args: Vec<bloodot.core.Variant> = Vec.new()
             mut_args.push(bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(new_text)))
