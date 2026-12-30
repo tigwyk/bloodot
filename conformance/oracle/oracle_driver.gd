@@ -4517,6 +4517,35 @@ func _norm(value):
 		return {"vector4": [_norm_float(value.x), _norm_float(value.y), _norm_float(value.z), _norm_float(value.w)]}
 	if t == TYPE_VECTOR4I:
 		return {"vector4i": [value.x, value.y, value.z, value.w]}
+	if t == TYPE_PLANE:
+		return {"plane": [_norm_float(value.normal.x), _norm_float(value.normal.y), _norm_float(value.normal.z), _norm_float(value.d)]}
+	if t == TYPE_QUATERNION:
+		return {"quaternion": [_norm_float(value.x), _norm_float(value.y), _norm_float(value.z), _norm_float(value.w)]}
+	if t == TYPE_AABB:
+		return {"aabb": [
+			_norm_float(value.position.x), _norm_float(value.position.y), _norm_float(value.position.z),
+			_norm_float(value.size.x), _norm_float(value.size.y), _norm_float(value.size.z),
+		]}
+	if t == TYPE_BASIS:
+		return {"basis": [
+			_norm_float(value.x.x), _norm_float(value.x.y), _norm_float(value.x.z),
+			_norm_float(value.y.x), _norm_float(value.y.y), _norm_float(value.y.z),
+			_norm_float(value.z.x), _norm_float(value.z.y), _norm_float(value.z.z),
+		]}
+	if t == TYPE_TRANSFORM3D:
+		return {"transform3d": [
+			_norm_float(value.basis.x.x), _norm_float(value.basis.x.y), _norm_float(value.basis.x.z),
+			_norm_float(value.basis.y.x), _norm_float(value.basis.y.y), _norm_float(value.basis.y.z),
+			_norm_float(value.basis.z.x), _norm_float(value.basis.z.y), _norm_float(value.basis.z.z),
+			_norm_float(value.origin.x), _norm_float(value.origin.y), _norm_float(value.origin.z),
+		]}
+	if t == TYPE_PROJECTION:
+		return {"projection": [
+			_norm_float(value.x.x), _norm_float(value.x.y), _norm_float(value.x.z), _norm_float(value.x.w),
+			_norm_float(value.y.x), _norm_float(value.y.y), _norm_float(value.y.z), _norm_float(value.y.w),
+			_norm_float(value.z.x), _norm_float(value.z.y), _norm_float(value.z.z), _norm_float(value.z.w),
+			_norm_float(value.w.x), _norm_float(value.w.y), _norm_float(value.w.z), _norm_float(value.w.w),
+		]}
 	if t == TYPE_COLOR:
 		return {"color": [_norm_float(value.r), _norm_float(value.g), _norm_float(value.b), _norm_float(value.a)]}
 	if t == TYPE_OBJECT:
