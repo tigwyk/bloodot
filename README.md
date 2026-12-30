@@ -7,7 +7,7 @@ free lifecycles, process modes, pause state, priorities, and idle/physics frame 
 deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
 `Node2D`/`CanvasItem` composition and draw order, `Camera2D` framing and selection,
 `CanvasLayer` layer ordering/transforms/viewport following, `Viewport`/`SubViewport` offscreen
-render targets with independent child scenes/cameras, update modes, transparent backgrounds,
+render targets with independent 2D/3D child scenes/cameras, update modes, transparent backgrounds,
 nested composition, and `ViewportTexture` display, `Sprite2D` textured quad rendering
 with inherited texture filter/repeat, clipping, and pixel snapping, root stretch
 framing/letterboxing for disabled/`canvas_items`/`viewport` modes and aspect policies,
@@ -112,7 +112,9 @@ blood build bloodot.runtime.main -o ./bloodot
 ./bloodot scenario --headless --path fixtures/root-viewport \
   --scenario conformance/scenarios/root-viewport-capture.json --capture-dir /tmp/captures
 ./bloodot scenario --headless --path fixtures/subviewport \
-  --scenario conformance/scenarios/subviewport-render.json --capture-dir /tmp/subviewport-captures
+   --scenario conformance/scenarios/subviewport-render.json --capture-dir /tmp/subviewport-captures
+./bloodot scenario --headless --path fixtures/stage4-viewport3d \
+   --scenario conformance/scenarios/stage4-viewport3d-runtime.json --capture-dir /tmp/viewport3d-captures
 ./bloodot scenario --headless --path fixtures/audio \
   --scenario conformance/scenarios/audio-capture.json --capture-dir /tmp/audio-captures
 ./bloodot run --headless --path fixtures/movie \
@@ -141,6 +143,12 @@ supply embedded `ImageTexture` resources and `Sprite2D` scene nodes for textured
 reflection conformance. `fixtures/subviewport` supplies nested and sibling `SubViewport`
 targets, `ViewportTexture` subresources, transparent and update-mode targets, and root/camera
 displays for offscreen rendering, composition, capture, and invalidation conformance.
+`fixtures/stage4-viewport3d` adds root 3D cameras/meshes, a 3D `SubViewport` with its own
+`Camera3D`, mesh, and `Panel` UI overlay, nested `ViewportTexture` composition, and a scene
+script that resizes/updates the target and binds `get_texture()`.
+`fixtures/stage4-viewport3d-diagnostics` supplies malformed SubViewport sizes, update modes,
+missing `ViewportTexture` paths, unsupported viewport properties, count/pixel budget violations,
+and a 3D composition cycle.
 `fixtures/audio` supplies stereo 44.1 kHz WAV sources and an
 `AudioStreamPlayer` scene for oracle-compared streaming, loop, volume/pitch, pause, and capture
 conformance; `fixtures/audio-buses` adds a project `audio/buses/default_bus_layout` layout and
@@ -465,6 +473,8 @@ runtime, CLI, capture, and resource codes:
   `capture.target_invalid`, `capture.path_invalid`, `capture.render_failed`,
   `capture.encode_failed`, `capture.write_failed` (shared by scenario capture sidecars and CLI movie output)
 - `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
+- `viewport.limit_exceeded` (more than 32 SubViewports or more than 64,000,000 total
+  SubViewport render-target pixels)
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
   `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
   `import.sidecar_malformed`, `import.cache_failed` (no import cache directory or an atomic
@@ -1099,12 +1109,12 @@ the fixture tree is byte-for-byte unchanged.
 | `alias` | `from`, `into` | Copies a variable handle; aliased containers share storage, with no trace event |
 | `set_var` | `name`, `value` or `value_var` | Stores a literal or variable value locally, with no trace event |
 | `snapshot` | `name`, `from_var` or `target` | Emits `snapshot` with the normalized value or node reference |
-| `particle_sample` | `label`, `target` or `target_var` (a `CPUParticles2D`/`GPUParticles2D` node), optional `limit` (integer `1..512`, default `16`) | Emits `particle_sample` with the resolved node path, class, `amount`, active count, `emitted_total`, `cycle`, simulated `time`, and up to `limit` active particles in deterministic draw order (`slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`) without mutating simulation state |
+| `particle_sample` | `label`, `target` or `target_var` (a `CPUParticles2D`/`GPUParticles2D`/`CPUParticles3D`/`GPUParticles3D` node), optional `limit` (integer `1..512`, default `16`) | Emits `particle_sample` with the resolved node path, class, `amount`, active count, `emitted_total`, `cycle`, simulated `time`, and up to `limit` active particles in deterministic draw order (`slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`; 3D entries use three components) without mutating simulation state |
 | `expect_diagnostic` | `code` | Must immediately follow a failing step; matching code emits `diagnostic` and succeeds |
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AnimationNode*"`/`"AnimationNodeStateMachineTransition"`/`"AnimationNodeStateMachinePlayback"` animation-tree resources, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`, `"AnimationTree"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AnimationNode*"`/`"AnimationNodeStateMachineTransition"`/`"AnimationNodeStateMachinePlayback"` animation-tree resources, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"CPUParticles3D"`, `"GPUParticles3D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -1289,8 +1299,14 @@ Value conventions:
   `SubViewport` owns a canonical RGBA8 render target sized by `size` (default `512x512`,
   positive dimensions within the frame pixel cap), cleared each rendered frame with the
   project's `default_clear_color` (or transparent black when `transparent_bg` is true), and
-  composed from its own descendant `CanvasItem`/`CanvasLayer` tree with its own active
-  `Camera2D` selection and viewport dimensions. Root rendering skips `SubViewport` subtrees.
+  composed from its own descendant `CanvasItem`/`CanvasLayer` tree and 3D subtree with its own
+  active `Camera2D`/`Camera3D` selection and viewport dimensions (3D projection uses the target
+  width/height aspect); 2D/UI children render over the target's 3D content. Root rendering also
+  renders its own root 3D subtree with the root active `Camera3D` and skips `SubViewport`
+  subtrees. Deterministic viewport limits require each `SubViewport` size to be positive,
+  at most `16384` per axis, and at most `32,000,000` pixels, with at most `32` SubViewports and
+  `64,000,000` total SubViewport pixels; malformed loaded sizes/update modes report
+  `scene.property_invalid` and count/pixel budget violations report `viewport.limit_exceeded`.
   `render_target_update_mode` supports `0` disabled (retain last frame), `1` once (render the
   next frame then stay unchanged until `set_update_mode(1)`/property write re-arms it), `2`
   when-visible (no automatic render without a supported container), `3` when-parent-visible
@@ -1527,7 +1543,7 @@ generation counters never appear.
 | `property_read` | `target`, `property`, `value` (normalized value) |
 | `property_written` | `target`, `property`, `value` (normalized value) |
 | `method_called` | `target`, `method`, `args` (normalized array), `value` (normalized result) |
-| `particle_sample` | `label`, `path`, `class`, `amount`, `active`, `emitted_total`, `cycle`, `time`, `particles` (deterministic active-order entries with `slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`) |
+| `particle_sample` | `label`, `path`, `class`, `amount`, `active`, `emitted_total`, `cycle`, `time`, `particles` (deterministic active-order entries with `slot`, `age`, `lifetime`, `position`, `velocity`, `angle`, `scale`, `color`; 2D entries use two components for position/velocity/scale, 3D entries use three) |
 | `snapshot` | `name`, `value` (normalized value or node reference) |
 | `signal_emitted` | `name` (label passed to `watch_signal`) |
 | `probe` | `frame`, `label`, `phase` (`parented`, `enter_tree`, `post_enter_tree`, `ready`, `exit_tree`, `process`, `physics_process`, `unparented`, `predelete`) |
@@ -2036,7 +2052,18 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   parity claim. `fixtures/stage4-lighting3d` and its oracle-derived structural scenario
   `stage4-lighting3d` match the pinned oracle trace; `stage4-lighting3d-runtime`,
   `stage4-lighting3d-diagnostics`, and `stage4-lighting3d-limits` are explicitly Bloodot-only
-  (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel parity claim. The
+  (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel parity claim.
+  `fixtures/stage4-viewport3d` covers root 3D frames, independent 3D `SubViewport`
+  cameras/aspect/resize/update modes, transparent backgrounds, nested `ViewportTexture`
+  composition, UI overlays, scripted viewport/camera/texture access, and windowed live
+  presentation with resize; its oracle-derived structural scenario `stage4-viewport3d` matches
+  the pinned oracle trace, while `stage4-viewport3d-runtime` is an explicitly Bloodot-only
+  (`generator: "bloodot-runtime"`) capture golden with no Godot pixel parity claim.
+  `fixtures/stage4-viewport3d-diagnostics` and `stage4-viewport3d-diagnostics` cover malformed
+  SubViewport size/update-mode/texture/unsupported-property diagnostics, the deterministic
+  count/pixel limits, and 3D composition cycles (Bloodot-only). Windowed `run` presents the
+  same canonical root 3D and composed `ViewportTexture` frames as headless movie output, and a
+  window resize re-renders the root 3D projection at the new viewport dimensions. The
   reference renderer preserves the exact unlit path for legacy materials, and adds a
   deterministic approximation for lit materials: `shading_mode = 1` Lambert diffuse plus
   Blinn-Phong specular from metallic/roughness, ambient from Environment sources, additive
@@ -2054,11 +2081,10 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16 subdivisions, 128 radial segments,
   64 rings, 4,096 instances, 250,000 triangles, 8 visible lights, 4 shadowed lights, and 4,096
   shadow-casting triangles; violations report `render3d.mesh_limit_exceeded`,
-  `render3d.limit_exceeded`, `render3d.property_invalid`, `render3d.resource_invalid`,
+  `render3d.limit_exceeded`,   `render3d.property_invalid`, `render3d.resource_invalid`,
   `render3d.mesh_invalid`, `render3d.mesh_unsupported`, `render3d.material_unsupported`, or
-  `render3d.unsupported`. Frustum projection, `ShaderMaterial`, ArrayMesh text `.tres`
-  authoring, sky shaders, and advanced renderer features remain explicit unsupported
-  diagnostics or later-stage work.
+  `render3d.unsupported`. Frustum projection, ArrayMesh text `.tres` authoring, and advanced
+  renderer features remain explicit unsupported diagnostics or later-stage work.
 - glTF 2.0 import: supports JSON `.gltf`, binary `.glb`, embedded data-URI buffers and
   images, external buffer/image dependencies, node hierarchy with TRS/matrix transforms,
   `TRIANGLES` primitives with `POSITION`/`NORMAL`/`TEXCOORD_0`/`JOINTS_0`/`WEIGHTS_0`
@@ -2087,6 +2113,42 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   (`generator: "bloodot-runtime"`) scenarios/goldens/captures `stage4-gltf`, `stage4-gltf-glb`,
   `stage4-gltf-diagnostics`, `stage4-gltf-skin`, and `stage4-gltf-skin-diagnostics` with no
   Godot parity claim.
+- Stage 4 shader slice: `Shader`, `ShaderMaterial`, `Sky`, `WorldEnvironment`, and `Environment`
+  integrate a shared Godot Shading Language front end for `canvas_item`, `spatial`, and `sky`
+  shaders. Supported source syntax includes uniforms (`bool`, `int`, `float`, `vec2`, `vec3`,
+  `vec4`, `sampler2D` with `source_color`, `hint_range`, and sampler filter/repeat hints),
+  sampler textures through `texture()`, varyings, constants, helper functions, `if`/`for`/
+  `while` control flow, swizzles, constructors, arithmetic, and the deterministic math subset.
+  Deterministic shader limits are 64 KiB source, 64 uniforms, 32 functions, 256 loop
+  iterations, 16,384 evaluation steps, and 16 call depth; violations report
+  `shader.limit_exceeded`. `canvas_item` retains the Stage 4 canvas behavior described above.
+  `spatial` supports `vertex()`/`fragment()` with `VERTEX`, `NORMAL`, `UV`, `UV2`, `COLOR`,
+  `VIEW`, `FRONT_FACING`, `FRAGCOORD`, `SCREEN_UV`, `SCREEN_PIXEL_SIZE`, `TIME`, `PI`, `TAU`,
+  and `E`; fragment outputs are `ALBEDO`, `ALPHA`, `METALLIC`, `ROUGHNESS`, `SPECULAR`,
+  `EMISSION`, and `NORMAL` (the reference renderer uses model-space `VERTEX`/`NORMAL` in
+  `vertex()` and world-space `VERTEX`/`NORMAL` in `fragment()`, with the interpolated normal as
+  the initial `NORMAL` output). Spatial render modes `unshaded`, `blend_mix`/`add`/`sub`/`mul`/
+  `premul_alpha`, `cull_back`/`front`/`disabled`, `depth_draw_opaque`/`always`/`never`, and
+  `depth_test_disabled` map onto the deterministic 3D renderer, reusing scene lights, shadows,
+  environment ambient/fog, alpha blending, and tone mapping. `ShaderMaterial` parameters,
+  default textures, code updates, and material sharing update rendered output deterministically.
+  `sky` supports `sky()` with `COLOR`/`ALPHA` outputs and `EYEDIR`, `SKY_COORDS`, `SCREEN_UV`,
+  `FRAGCOORD`, `TIME`, `PI`, `TAU`, and `E`; `disable_fog` is accepted. A sky shader drives the
+  environment background with background energy and tone mapping, and contributes deterministic
+  ambient sky light sampled along +Y and +X directions (average scaled by half the background
+  energy; reference semantics, no Godot pixel parity claim). Mesh-supplied `UV2` and vertex
+  color attributes are not sourced by Stage 4 meshes (inputs default to zero and opaque white;
+  the vertex stage may override them). Unsupported shader modes (`particles`, `fog`,
+  `texture_blit`), constructs (`light()`, `sky_cover`, matrix/array indexing, includes,
+  preprocessor, GPU-only texture functions, extra render modes/built-ins), and mismatched
+  shader/material contexts report stable `shader.*` or `render3d.material_unsupported`/
+  `render3d.unsupported`/`render3d.resource_invalid` diagnostics without partial material or
+  environment state; a `ShaderMaterial` with no shader renders the default material.
+  `fixtures/stage4-spatial-shader` and `fixtures/stage4-sky-shader` back the oracle-derived
+  structural scenarios `stage4-spatial-shader` and `stage4-sky-shader` (property/method/script
+  reflection) plus Bloodot-only runtime/diagnostics scenarios and captures
+  (`stage4-spatial-shader-runtime`, `stage4-sky-shader-runtime`, `stage4-shader-diagnostics`,
+  `generator: "bloodot-runtime"`) with no Godot pixel parity claim.
 - Stage 4 gameplay helper nodes: supports `Path2D`, `Path3D`, `PathFollow2D`, `PathFollow3D`,
   `RayCast2D`, `RayCast3D`, `ShapeCast2D`, `ShapeCast3D`, `SpringArm3D`, `RemoteTransform2D`,
   `RemoteTransform3D`, `CanvasModulate`, `Light2D`, `PointLight2D`, `DirectionalLight2D`,
@@ -2102,6 +2164,19 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   64 lights/occluders per scene, and 4,096 remote path bytes; violations report
   `helpers.limit_exceeded`, `helpers.invalid_resource`, `helpers.unsupported_feature`, or
   `helpers.invalid_configuration`.
+- Stage 4 3D particles: supports deterministic seeded fixed-step simulation for
+  `CPUParticles3D` and `GPUParticles3D` with shared `ParticleProcessMaterial` parameters,
+  point/sphere/box/ring emission shapes, 3D curves/color ramps/split scale, local/world
+  emitter transforms, particle flags, draw ordering, one-shot finished signals, and bounded
+  limits. 3D particles render through the deterministic reference 3D renderer using each
+  emitter's mesh/draw pass, emitter visibility/layers/cull masks, and particle colors, with
+  `fixtures/stage4-particles3d`, `fixtures/stage4-particles3d-render`, and explicit
+  Bloodot-only (`generator: "bloodot-runtime"`) goldens/captures for
+  `stage4-particles3d-surface`, `stage4-particles3d-sim`, `stage4-particles3d-render`,
+  `stage4-particles3d-capture`, and `stage4-particles3d-diagnostics`. GPU point emission
+  shapes, trails, sub-emitters, additional draw passes, rotation-3D/scale-3D process modes,
+  and advanced material features report stable `particles.unsupported_feature` or
+  `particles.limit_exceeded` diagnostics without mutating simulation state.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
   `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
   `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
