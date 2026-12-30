@@ -2713,10 +2713,10 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 			+ _js(prop)
 			+ ',"value":'
 			+ _js(_norm(target_value.get(prop)))
-			+ "}"
+				+ "}"
 		)
 		return null
-	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D):
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D) and str(target_value.get_class()) != "TileData":
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
