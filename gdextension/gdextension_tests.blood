@@ -1,0 +1,233 @@
+namespace bloodot.gdextension
+
+priv fn profile_of(tags: Vec<str>) -> FeatureProfile {
+    FeatureProfile.with_tags(tags)
+}
+
+priv fn manifest_code(text: str) -> str {
+    try {
+        let _ = parse_manifest(text, "res://ext/test.gdextension")?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+}
+
+priv fn prepare_code(text: str, profile: FeatureProfile) -> str {
+    try {
+        let source: ExtensionSource = ExtensionSource {
+            path: "res://ext/test.gdextension",
+            text: text.clone(),
+            autodetect: AutodetectListing.empty(),
+        }
+        let _ = prepare_extension(source, profile)?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+}
+
+priv fn sample_manifest() -> str {
+    "[configuration]\n\nentry_symbol = \"example_init\"\ncompatibility_minimum = \"4.1\"\ncompatibility_maximum = \"4.9\"\nreloadable = true\ninclude_tags = PackedStringArray(\"pc\")\nexclude_tags = PackedStringArray(\"web\")\ncustom/key = 42\n\n[libraries]\n\npc = \"res://ext/libexample.pc.so\"\nmacos.arm64 = \"res://ext/libexample.macos.so\"\n\n[dependencies]\n\npc = { \"res://ext/libdep.so\": \"res://ext/libdep.so\" }\n\n[icons]\n\nExample = \"res://ext/icon.svg\"\n\n[extra]\n\nflag = true\n"
+}
+
+test "feature tag expressions normalize and match whole dot-separated tags" {
+    let profile: FeatureProfile = profile_of(["macos", "arm64", "pc"])
+    assert normalize_tag_expression(" macos . arm64 ")? == "macos.arm64"
+    assert tag_expression_matches("macos.arm64", profile)
+    assert tag_expression_matches("pc", profile)
+    assert !tag_expression_matches("macos.x86_64", profile)
+    assert !tag_expression_matches("macOS.arm64", profile)
+    assert manifest_tags_allow(["pc", "web"], [], profile)
+    assert manifest_tags_allow([], ["web"], profile)
+    assert !manifest_tags_allow([], ["pc"], profile)
+    assert !manifest_tags_allow(["web"], [], profile)
+    let bad_tag: str = try {
+        let _ = normalize_tag_expression("pc..arm64")?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert bad_tag == "gdextension.tag_invalid"
+}
+
+test "manifest parse extracts Godot fields and preserves unknown entries" {
+    let manifest: ExtensionManifest = parse_manifest(sample_manifest(), "res://ext/example.gdextension")?
+    assert manifest.entry_symbol == .Some("example_init")
+    assert manifest.compatibility_minimum == .Some("4.1")
+    assert manifest.compatibility_maximum == .Some("4.9")
+    assert manifest.reloadable && manifest.reloadable_present
+    assert manifest.include_tags.len() == 1u64 && manifest.include_tags[0u64] == "pc"
+    assert manifest.exclude_tags.len() == 1u64 && manifest.exclude_tags[0u64] == "web"
+    assert manifest.libraries.len() == 2u64
+    assert manifest.libraries[0u64].tags.len() == 1u64 && manifest.libraries[0u64].tags[0u64] == "pc"
+    assert manifest.libraries[1u64].tags.len() == 2u64
+    assert manifest.dependencies.len() == 1u64
+    assert manifest.dependencies[0u64].entries[0u64].path == "res://ext/libdep.so"
+    assert manifest.icons.len() == 1u64
+    assert manifest.icons[0u64].class_name == "Example"
+    assert manifest.icons[0u64].path == "res://ext/icon.svg"
+    let written: str = write_manifest(manifest)
+    assert written.contains("custom/key = 42")
+    assert written.contains("[extra]")
+    assert written.contains("flag = true")
+    let reparsed: ExtensionManifest = parse_manifest(written, "res://ext/example.gdextension")?
+    assert write_manifest(reparsed) == written
+    assert reparsed.entry_symbol == .Some("example_init")
+    assert reparsed.icons.len() == 1u64
+}
+
+test "manifest selection resolves explicit tags, autodetect files, dependencies, and icons" {
+    let profile: FeatureProfile = profile_of(["macos", "arm64", "pc"])
+    let source: ExtensionSource = ExtensionSource {
+        path: "res://ext/example.gdextension",
+        text: sample_manifest(),
+        autodetect: AutodetectListing.empty(),
+    }
+    let prepared: PreparedExtension = prepare_extension(source, profile)?
+    assert !prepared.skipped
+    let .Some(selection) = prepared.selection else {
+        assert false
+        fail bloodot.core.Fault.new("test.failed", "expected selection", .Project)
+    }
+    assert selection.library_path == "res://ext/libexample.macos.so"
+    assert selection.library_tags.len() == 2u64
+    assert selection.dependencies.len() == 1u64
+    assert selection.dependencies[0u64].path == "res://ext/libdep.so"
+    assert selection.dependencies[0u64].target == "res://ext/libdep.so"
+    assert selection.icons.len() == 1u64
+    assert selection.icons[0u64].path == "res://ext/icon.svg"
+
+    let autodetect: str = "[configuration]\n\nentry_symbol = \"auto_init\"\ncompatibility_minimum = \"4.1\"\nautodetect_library_prefix = \"res://ext/bin/libauto\"\n"
+    let auto_source: ExtensionSource = ExtensionSource {
+        path: "res://ext/auto.gdextension",
+        text: autodetect,
+        autodetect: AutodetectListing {
+            prefix_is_dir: false,
+            folder_exists: true,
+            files: ["libauto.pc.so", "libauto.macos.arm64.so", "libauto.web.wasm"],
+        },
+    }
+    let auto_prepared: PreparedExtension = prepare_extension(auto_source, profile)?
+    let .Some(auto_selection) = auto_prepared.selection else {
+        assert false
+        fail bloodot.core.Fault.new("test.failed", "expected autodetect selection", .Project)
+    }
+    assert auto_selection.library_path == "res://ext/bin/libauto.macos.arm64.so"
+    assert auto_selection.library_tags.len() == 2u64
+}
+
+test "manifest tag gating skips before validation and selection" {
+    let web_profile: FeatureProfile = profile_of(["web", "wasm32"])
+    let text: str = "[configuration]\n\nentry_symbol = \"x\"\ninclude_tags = PackedStringArray(\"pc\")\n[libraries]\n\npc = \"res://ext/lib.so\"\n"
+    let source: ExtensionSource = ExtensionSource {
+        path: "res://ext/skipped.gdextension",
+        text,
+        autodetect: AutodetectListing.empty(),
+    }
+    let prepared: PreparedExtension = prepare_extension(source, web_profile)?
+    assert prepared.skipped
+    assert prepared.selection.is_none()
+    let broken: str = "[configuration]\n\ninclude_tags = PackedStringArray(\"pc\")\n"
+    let broken_source: ExtensionSource = ExtensionSource {
+        path: "res://ext/skipped.gdextension",
+        text: broken,
+        autodetect: AutodetectListing.empty(),
+    }
+    let broken_prepared: PreparedExtension = prepare_extension(broken_source, web_profile)?
+    assert broken_prepared.skipped
+}
+
+test "manifest validation reports stable structural and compatibility diagnostics" {
+    let profile: FeatureProfile = profile_of(["pc"])
+    assert manifest_code("[configuration\n") == "gdextension.manifest_malformed"
+    assert prepare_code("[configuration]\n\ncompatibility_minimum = \"4.1\"\n", profile) == "gdextension.manifest_invalid"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\n", profile) == "gdextension.manifest_invalid"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.0\"\n", profile) == "gdextension.manifest_invalid"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.10\"\n", profile) == "gdextension.compatibility_mismatch"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.1\"\ncompatibility_maximum = \"4.8\"\n", profile) == "gdextension.compatibility_mismatch"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.1\"\ninclude_tags = PackedStringArray(\"web\", \"pc\")\n[libraries]\n\npc = \"res://ext/lib.so\"\n", profile) == "none"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.1\"\ninclude_tags = PackedStringArray(\"a..b\")\n", profile) == "gdextension.tag_invalid"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.1\"\n[libraries]\n\nweb = \"res://ext/lib.so\"\n", profile) == "gdextension.library_missing"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.1\"\n[libraries]\n\npc = \"/abs/lib.so\"\n", profile) == "gdextension.library_path_invalid"
+    assert prepare_code("[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.1\"\n[libraries]\n\npc = \"../../../lib.so\"\n", profile) == "gdextension.library_path_invalid"
+}
+
+test "manifest path resolution stays inside the manifest root" {
+    assert resolved_manifest_reference("res://ext/a.gdextension", "../bin/lib.so")? == "res://bin/lib.so"
+    assert resolved_manifest_reference("res://ext/a.gdextension", "bin/lib.so")? == "res://ext/bin/lib.so"
+    assert resolved_manifest_reference("res://ext/a.gdextension", "res://bin/lib.so")? == "res://bin/lib.so"
+    let escaped: str = try {
+        resolved_manifest_reference("res://ext/a.gdextension", "../../../lib.so")?
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert escaped == "gdextension.library_path_invalid"
+}
+
+test "manifest limits reject oversized libraries deterministically" {
+    let text: str = "[configuration]\n\nentry_symbol = \"x\"\ncompatibility_minimum = \"4.1\"\n[libraries]\n\n"
+    let i: u64 = 0u64
+    while i < 257u64 {
+        text.push("t${i} = \"res://ext/lib.so\"\n")
+        i += 1u64
+    }
+    assert manifest_code(text) == "gdextension.limit_exceeded"
+}
+
+test "extension list parses, rejects malformed lines, formats sorted unique, and discovers" {
+    let entries: Vec<str> = parse_extension_list("res://ext/b.gdextension\n\n  res://ext/a.gdextension \r\n")?
+    assert entries.len() == 2u64
+    assert format_extension_list(entries) == "res://ext/a.gdextension\nres://ext/b.gdextension\n"
+    let bad: str = try {
+        let _ = parse_extension_list("ext/a.gdextension\n")?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert bad == "gdextension.extension_list_malformed"
+    let traversal: str = try {
+        let _ = parse_extension_list("res://../a.gdextension\n")?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+    assert traversal == "gdextension.extension_list_malformed"
+    let discovered: Vec<str> = discover_extension_paths(["ext/z.gdextension", "ext/a.gdextension", "ext/icon.svg", "ext/z.gdextension"])
+    assert discovered.len() == 2u64
+    assert discovered[0u64] == "res://ext/a.gdextension"
+    assert discovered[1u64] == "res://ext/z.gdextension"
+}
+
+test "extension manager state records attempts without pretending to load" {
+    let manager: ExtensionManagerState = ExtensionManagerState.new()
+    assert manager.loaded_extensions().len() == 0u64
+    assert !manager.is_loaded("res://ext/a.gdextension")
+    manager.record_attempt(
+        "res://ext/a.gdextension",
+        .Failed,
+        "gdextension.native_abi_unsupported",
+        "unsupported",
+        "res://ext/lib.so",
+    )
+    manager.record_attempt(
+        "res://ext/a.gdextension",
+        .NotLoaded,
+        "",
+        "",
+        "",
+    )
+    assert manager.attempts().len() == 2u64
+    let .Some(last) = manager.last_attempt("res://ext/a.gdextension") else {
+        assert false
+        fail bloodot.core.Fault.new("test.failed", "expected attempt", .Project)
+    }
+    assert last.status == .NotLoaded
+    assert LoadStatus.to_int(.Ok) == 0i64
+    assert LoadStatus.to_int(.Failed) == 1i64
+    assert LoadStatus.to_int(.AlreadyLoaded) == 2i64
+    assert LoadStatus.to_int(.NotLoaded) == 3i64
+    assert LoadStatus.to_int(.NeedsRestart) == 4i64
+    assert LoadStatus.name(.Failed) == "failed"
+    assert !manager.is_loaded("res://ext/a.gdextension")
+}

@@ -1,0 +1,288 @@
+namespace bloodot.binding
+
+/// Lazily creates the process-global GDExtensionManager singleton object handle.
+pub fn ensure_gdextension_manager_handle(mut state: NativeState) -> u64 {
+    if state.extension_manager_handle != 0u64
+        && state.store.object_is_valid(state.extension_manager_handle)
+    {
+        return state.extension_manager_handle
+    }
+    let handle: u64 = state.store.object_new("GDExtensionManager", false)
+    state.extension_manager_handle = handle
+    handle
+}
+
+/// Trace fields for one GDExtension lifecycle attempt.
+pub struct GdextensionTraceFields {
+    pub op: str,
+    pub path: str,
+    pub status: str,
+    pub code: str,
+    pub library: str,
+}
+
+/// One newline-terminated JSON trace event describing a GDExtension lifecycle attempt.
+pub fn gdextension_trace_event(fields: GdextensionTraceFields) -> str {
+    let op: str = fields.op.clone()
+    let path: str = fields.path.clone()
+    let status: str = fields.status.clone()
+    let code: str = fields.code.clone()
+    let library: str = fields.library.clone()
+    "{\"v\":${SCHEMA_VERSION},\"event\":\"gdextension\",\"op\":\"${escape_json(op)}\",\"path\":\"${escape_json(path)}\",\"status\":\"${escape_json(status)}\",\"code\":\"${escape_json(code)}\",\"library\":\"${escape_json(library)}\"}\n"
+}
+
+priv fn gd_record_failure(
+    mut state: NativeState,
+    op: str,
+    path: str,
+    status: bloodot.gdextension.LoadStatus,
+    code: str,
+    message: str,
+    library: str,
+) -> bloodot.core.Variant {
+    state.extension_manager.record_attempt(
+        path,
+        status,
+        code,
+        message,
+        library,
+    )
+    let status_name: str = bloodot.gdextension.LoadStatus.name(status)
+    state.trace.push(gdextension_trace_event(GdextensionTraceFields {
+        op: op.clone(),
+        path: path.clone(),
+        status: status_name,
+        code: code.clone(),
+        library: library.clone(),
+    }))
+    bloodot.core.Variant.from_int(bloodot.gdextension.LoadStatus.to_int(status))
+}
+
+/// Validates one manifest path against the preloaded catalog and reports either a skipped tag
+/// gate or the stable native shared-library ABI unsupported outcome. Never loads a library and
+/// never emits an extension-loaded signal.
+pub fn gdextension_attempt_manifest(
+    mut state: NativeState,
+    path: str,
+    op: str,
+) -> bloodot.core.Variant {
+    if state.extension_manager.is_loaded(path) {
+        return gd_record_failure(
+            mut state,
+            op,
+            path,
+            .AlreadyLoaded,
+            "",
+            "",
+            "",
+        )
+    }
+    let source_opt: Option<bloodot.gdextension.ExtensionSource> = bloodot.gdextension.ExtensionCatalog.find(
+        state.extension_catalog,
+        path,
+    )
+    let .Some(source) = source_opt else {
+        return gd_record_failure(
+            mut state,
+            op,
+            path,
+            .Failed,
+            "gdextension.manifest_missing",
+            "GDExtension manifest '$path' was not found in the project extension catalog",
+            "",
+        )
+    }
+    let profile: bloodot.gdextension.FeatureProfile = state.extension_catalog.profile.clone()
+    let prepared: bloodot.gdextension.PreparedExtension = try {
+        bloodot.gdextension.prepare_extension(source, profile)?
+    } catch {
+        bloodot.core.Fault { code, message, .. } => {
+            return gd_record_failure(
+                mut state,
+                op,
+                path,
+                .Failed,
+                code,
+                message,
+                "",
+            )
+        },
+    }
+    if prepared.skipped {
+        return gd_record_failure(
+            mut state,
+            op,
+            path,
+            .NotLoaded,
+            "",
+            "",
+            "",
+        )
+    }
+    let selection_opt: Option<bloodot.gdextension.ExtensionSelection> = prepared.selection
+    let .Some(selection) = selection_opt else {
+        return gd_record_failure(
+            mut state,
+            op,
+            path,
+            .Failed,
+            "gdextension.library_missing",
+            "GDExtension manifest '$path' has no selected library",
+            "",
+        )
+    }
+    let library: str = selection.library_path.clone()
+    gd_record_failure(
+        mut state,
+        op,
+        path,
+        .Failed,
+        "gdextension.native_abi_unsupported",
+        "native GDExtension shared-library ABI execution is not supported (library '$library')",
+        library,
+    )
+}
+
+/// Handles `GDExtensionManager` methods: manifest lifecycle attempts, status queries, and
+/// empty loaded-extension queries. No native shared library is ever opened.
+pub fn gdextension_manager_method(
+    mut state: NativeState,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "load_extension" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "GDExtensionManager.load_extension requires one argument",
+                .Cli,
+            )
+        }
+        let path_gs: bloodot.core.GodotString = string_arg(args, 0u64, "GDExtensionManager.load_extension")?
+        let path: str = bloodot.core.GodotString.to_str_lossy(path_gs)
+        return gdextension_attempt_manifest(mut state, path, "load")
+    }
+    if method == "load_extension_from_function" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "GDExtensionManager.load_extension_from_function requires two arguments",
+                .Cli,
+            )
+        }
+        let path_gs: bloodot.core.GodotString = string_arg(
+            args,
+            0u64,
+            "GDExtensionManager.load_extension_from_function",
+        )?
+        let path: str = bloodot.core.GodotString.to_str_lossy(path_gs)
+        let _ = int_arg(args, 1u64, "GDExtensionManager.load_extension_from_function")?
+        return gdextension_attempt_manifest(mut state, path, "load_from_function")
+    }
+    if method == "reload_extension" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "GDExtensionManager.reload_extension requires one argument",
+                .Cli,
+            )
+        }
+        let path_gs: bloodot.core.GodotString = string_arg(
+            args,
+            0u64,
+            "GDExtensionManager.reload_extension",
+        )?
+        let path: str = bloodot.core.GodotString.to_str_lossy(path_gs)
+        if state.extension_manager.is_loaded(path) {
+            return gd_record_failure(mut state, "reload", path, .Failed, "gdextension.native_abi_unsupported", "native GDExtension reload is not supported", "")
+        }
+        return gd_record_failure(mut state, "reload", path, .NotLoaded, "", "", "")
+    }
+    if method == "unload_extension" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "GDExtensionManager.unload_extension requires one argument",
+                .Cli,
+            )
+        }
+        let path_gs: bloodot.core.GodotString = string_arg(
+            args,
+            0u64,
+            "GDExtensionManager.unload_extension",
+        )?
+        let path: str = bloodot.core.GodotString.to_str_lossy(path_gs)
+        if state.extension_manager.is_loaded(path) {
+            return gd_record_failure(mut state, "unload", path, .Failed, "gdextension.native_abi_unsupported", "native GDExtension unload is not supported", "")
+        }
+        return gd_record_failure(mut state, "unload", path, .NotLoaded, "", "", "")
+    }
+    if method == "is_extension_loaded" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "GDExtensionManager.is_extension_loaded requires one argument",
+                .Cli,
+            )
+        }
+        let path_gs: bloodot.core.GodotString = string_arg(
+            args,
+            0u64,
+            "GDExtensionManager.is_extension_loaded",
+        )?
+        let path: str = bloodot.core.GodotString.to_str_lossy(path_gs)
+        return bloodot.core.Variant.from_bool(state.extension_manager.is_loaded(path))
+    }
+    if method == "get_loaded_extensions" {
+        ensure_no_args(args, "GDExtensionManager.get_loaded_extensions")?
+        let items: Vec<bloodot.core.GodotString> = Vec.new()
+        return state.store.packed_string_new(move items)
+    }
+    if method == "get_extension" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "GDExtensionManager.get_extension requires one argument",
+                .Cli,
+            )
+        }
+        let path_gs: bloodot.core.GodotString = string_arg(
+            args,
+            0u64,
+            "GDExtensionManager.get_extension",
+        )?
+        let path: str = bloodot.core.GodotString.to_str_lossy(path_gs)
+        if state.extension_manager.is_loaded(path) {
+            return bloodot.core.Variant.nil()
+        }
+        return bloodot.core.Variant.nil()
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on GDExtensionManager",
+        .Unsupported,
+    )
+}
+
+/// Handles `GDExtension` resource methods. Bloodot never opens a native extension, so every
+/// instance reports an unopened library at the core initialization level.
+pub fn gdextension_object_method(
+    mut state: NativeState,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let _ = state
+    if method == "is_library_open" {
+        ensure_no_args(args, "GDExtension.is_library_open")?
+        return bloodot.core.Variant.from_bool(false)
+    }
+    if method == "get_minimum_library_initialization_level" {
+        ensure_no_args(args, "GDExtension.get_minimum_library_initialization_level")?
+        return bloodot.core.Variant.from_int(0i64)
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on GDExtension",
+        .Unsupported,
+    )
+}
