@@ -1,0 +1,196 @@
+namespace bloodot.runtime
+
+priv fn platform_cli_refusal(args: [str]) -> (str, bloodot.core.ExitClass) {
+    try {
+        let _ = parse_command(args)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+priv fn platform_cli_run(
+    args: [str],
+) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = execute(args)
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (code, out, err)
+}
+
+test "parse_command parses platform queries and rejects conflicting flags" {
+    let defaulted = parse_command(["platform"])?
+    match defaulted {
+        .Platform { target, feature, requirement } => {
+            assert target is .None
+            assert feature is .None
+            assert requirement is .None
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+    let space_form = parse_command([
+        "platform",
+        "--target",
+        "linux-x86_64",
+        "--require-executable",
+    ])?
+    match space_form {
+        .Platform { target, feature, requirement } => {
+            assert target == .Some("linux-x86_64")
+            assert feature is .None
+            assert requirement is .Executable
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+    let equals_form = parse_command([
+        "platform",
+        "--target=macos-arm64",
+        "--require-verified",
+    ])?
+    match equals_form {
+        .Platform { target, feature, requirement } => {
+            assert target == .Some("macos-arm64")
+            assert feature is .None
+            assert requirement is .Verified
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+    let feature_form = parse_command(["platform", "--feature=arm64"])?
+    match feature_form {
+        .Platform { target, feature, .. } => {
+            assert target is .None
+            assert feature == .Some("arm64")
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+    let helped = parse_command(["platform", "--help"])?
+    assert helped is .Help
+
+    let conflict = platform_cli_refusal([
+        "platform",
+        "--target",
+        "macos-arm64",
+        "--feature",
+        "arm64",
+    ])
+    assert conflict.0 == "cli.invalid_value"
+    assert conflict.1 is .Cli
+    let requirement_without_target = platform_cli_refusal(["platform", "--require-executable"])
+    assert requirement_without_target.0 == "cli.invalid_value"
+    let missing_target = platform_cli_refusal(["platform", "--target"])
+    assert missing_target.0 == "cli.missing_value"
+    let empty_target = platform_cli_refusal(["platform", "--target="])
+    assert empty_target.0 == "cli.missing_value"
+    let unknown_option = platform_cli_refusal(["platform", "--nope"])
+    assert unknown_option.0 == "cli.unknown_option"
+    let unexpected = platform_cli_refusal(["platform", "extra"])
+    assert unexpected.0 == "cli.unexpected_argument"
+}
+
+test "platform command prints target and feature metadata and enforces honest support" {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-test")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        let profile_run = platform_cli_run(["platform", "--target", "macos-arm64"])?
+        assert profile_run.0 == 0u8
+        assert profile_run.2 == ""
+        let macos: bloodot.platform.TargetProfile = bloodot.platform.resolve_target("macos-arm64")?
+        assert profile_run.1.trim() == bloodot.platform.target_profile_json(macos)
+
+        let verified_run = platform_cli_run([
+            "platform",
+            "--target",
+            "macos-arm64",
+            "--require-verified",
+        ])?
+        assert verified_run.0 == 0u8
+        assert verified_run.2 == ""
+
+        let metadata_run = platform_cli_run(["platform", "--target", "linux-arm64"])?
+        assert metadata_run.0 == 0u8
+        assert metadata_run.1.contains("\"support\":\"metadata_only\"")
+
+        let unverified_executable = platform_cli_run([
+            "platform",
+            "--target",
+            "linux-x86_64",
+            "--require-executable",
+        ])?
+        assert unverified_executable.0 == 0u8
+        let unverified_rejected = platform_cli_run([
+            "platform",
+            "--target",
+            "linux-x86_64",
+            "--require-verified",
+        ])?
+        assert unverified_rejected.0 == 3u8
+        assert unverified_rejected.1 == ""
+        assert unverified_rejected.2.contains("platform.unverified_target")
+
+        let unsupported = platform_cli_run([
+            "platform",
+            "--target",
+            "linux-arm64",
+            "--require-executable",
+        ])?
+        assert unsupported.0 == 3u8
+        assert unsupported.1 == ""
+        assert unsupported.2.contains("platform.unsupported_target")
+
+        let unknown_target = platform_cli_run(["platform", "--target", "ios-arm64"])?
+        assert unknown_target.0 == 2u8
+        assert unknown_target.2.contains("platform.unknown_target")
+        let malformed_target = platform_cli_run(["platform", "--target", "bad target"])?
+        assert malformed_target.0 == 2u8
+        assert malformed_target.2.contains("platform.invalid_target")
+
+        let feature_run = platform_cli_run(["platform", "--feature", "arm64"])?
+        assert feature_run.0 == 0u8
+        assert feature_run.2 == ""
+        let feature_report: std.json.Value = std.json.Value.parse(feature_run.1)?
+        assert feature_report.get("tag")?.as_str() == .Some("arm64")
+        let feature_targets = feature_report.get("targets")?
+        match feature_targets {
+            .List { items } => assert items.len() == 3u64,
+            _ => assert false,
+        }
+        let unknown_feature = platform_cli_run(["platform", "--feature", "x64"])?
+        assert unknown_feature.0 == 2u8
+        assert unknown_feature.2.contains("platform.unknown_tag")
+        let malformed_feature = platform_cli_run(["platform", "--feature", "bad tag"])?
+        assert malformed_feature.0 == 2u8
+        assert malformed_feature.2.contains("platform.invalid_tag")
+
+        let default_run = platform_cli_run(["platform"])?
+        assert default_run.0 == 0u8
+        assert default_run.2 == ""
+        let report: std.json.Value = std.json.Value.parse(default_run.1)?
+        assert report.get("schema")?.as_u64() == .Some(1u64)
+        assert report.get("implementation")?.as_str() == .Some("bloodot")
+        let host: std.json.Value = report.get("host")?
+        let host_target: Option<str> = host.get("target")?.as_str()
+        let host_info: Option<bloodot.platform.HostTargetInfo> = host_target_info()
+        match (host_info, host_target) {
+            (.Some(info), .Some(reported)) => {
+                assert reported == info.target_id
+                assert host.get("verified")?.as_bool() == .Some(info.verified)
+            },
+            (.None, .None) => (),
+            (.None, .Some(_)) | (.Some(_), .None) => assert false,
+        }
+        let verified = report.get("verified_executable_targets")?
+        match verified {
+            .List { items } => {
+                assert items.len() == 1u64
+                assert items.get(0u64).as_str() == .Some("macos-arm64")
+            },
+            _ => assert false,
+        }
+        let metadata_only = report.get("metadata_only_targets")?
+        match metadata_only {
+            .List { items } => assert items.len() == 5u64,
+            _ => assert false,
+        }
+    }
+}
