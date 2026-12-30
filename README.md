@@ -1957,6 +1957,15 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   content-addressed compilation cache entries, external/resource dependency tracking, and
   transactional load/compile diagnostics; `.gd` files are executable script fixtures and
   scripted project resources as documented under "GDScript scripting".
+- Text BMFont fonts (`.fnt`/`.font`) with optional `.fnt.import` sidecars (`importer="font_data_bmfont"`,
+  `type="FontFile"`, `scaling_mode` 0-2, `compress` boolean, empty import-time `fallbacks`) and
+  RGBA8 PNG atlas pages. Text BMFont binary files, packed/outline/OEM encodings, dynamic fonts
+  (`.ttf`, `.otf`, `.woff*`, `.pfb`, `.pfm`, `.ttc`), complex shaping/ligatures, bidirectional or
+  RTL text, combining sequences, color emoji, tabs/control characters, and host system fonts are
+  rejected with explicit `font.*`/`text.*` diagnostics. Supported `Font`/`FontFile`/`LabelSettings`
+  metrics, glyph/kerning queries, `Font.fallbacks`, deterministic horizontal layout (alignment,
+  word/arbitrary wrapping, overrun/ellipsis, line spacing, `max_lines`, clipping), and canonical
+  text/atlas PNG captures use the runtime font cache and isolated project sandbox.
 - Global script class cache (`.godot/global_script_class_cache.cfg`): the single permitted
   read-only `.godot` input, parsed into `class_name` globals; missing/malformed caches leave the
   registry empty and stale entries are trusted/failed as Godot does. Bloodot never writes
