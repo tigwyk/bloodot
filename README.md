@@ -286,7 +286,9 @@ limit matches its manifest/capability value and implemented constant spot checks
 checked-in golden is registered in `conformance/cases.json` and carries the pinned Godot
 commit/version and matching oracle version (or runtime-only `bloodot-runtime` provenance), and
 recomputes scenario and fixture BLAKE3 hashes, compares Bloodot's trace byte-for-byte with each
-golden, and requires every fixture to remain unchanged after a run. The same assertions fail if
+golden (except explicit per-case `normalize_events` entries in `conformance/cases.json`;
+`font_imported` is filtered only for `ui-layout`, `ui-captures`, and `ui-input`, with no global
+event stripping), and requires every fixture to remain unchanged after a run. The same assertions fail if
 an evidence file is missing or unsafe, if a manifest entry or limit/evidence path is
 missing/duplicate/stale, if a runtime-only golden carries a Godot oracle block, or if a golden
 lacks pinned upstream provenance.
@@ -1042,7 +1044,11 @@ runtime, CLI, capture, and resource codes:
   text resources, and external resources/subresources share dependency resolution, cycles,
   class validation, cache identity (`res://path` and `res://path::scene_unique_id`), and
   transactional rollback with text loading. Binary main scenes run through the same project,
-  scenario, and cache paths, with raw binary bytes included in source hashes.
+  scenario, and cache paths, with raw binary bytes included in source hashes. Compatibility
+  note: Stage 4 made `Animation` and `Vector4i` supported, so the Stage 1 binary diagnostic
+  fixtures `unsupported_class.res` and `unsupported_variant.res` were retargeted to
+  `Texture3D` and `Callable`; diagnostic codes and trace structure are unchanged, but those two
+  fixture digests (and the four `binary-*` golden fixture-hash lists) differ from Stage 3.
 - Binary PackedScene `_bundled` data decodes into the same node/property/connection template
   surface as `.tscn`: node classes, properties, nested instances, overrides, owners, groups,
   unique names, index ordering, stored connections and binds. Binary resources support the same
@@ -1236,7 +1242,11 @@ classes/members and limit violations report the stable codes listed under Diagno
   `CapsuleShape2D`, `SegmentShape2D`, and `WorldBoundaryShape2D`; 3D shapes are
   `SphereShape3D`, `BoxShape3D`, `CapsuleShape3D`, `CylinderShape3D`, and
   `WorldBoundaryShape3D`; 3D joint nodes are `PinJoint3D`, `HingeJoint3D`, `SliderJoint3D`,
-  and `ConeTwistJoint3D` with deterministic point-anchor correction. Reflection/binding covers
+  and `ConeTwistJoint3D` with deterministic point-anchor correction. Joint `set_param`/
+  `set_flag` limit/motor/softness configuration is explicitly rejected with
+  `physics.joint_param_unsupported` rather than silently ignored; `CylinderShape3D` analytic
+  contacts cover supported boundary/cylinder pairs, while overlapping unsupported shape pairs
+  report `physics.unsupported_shape_pair` explicitly. Reflection/binding covers
   collision layers/masks, shapes and disabled flags, `Area2D`/`Area3D`
   `monitoring`/`monitorable`/`priority`/gravity and space override properties,
   `RigidBody2D`/`RigidBody3D` mass/gravity-scale/freeze/freeze-mode/lock-rotation/damping and
@@ -1257,19 +1267,23 @@ classes/members and limit violations report the stable codes listed under Diagno
   the other node path.
 - Deterministic limits: 512 bodies, 32 shapes per body, 64 convex polygon points, 128 query
   results, shape dimension `1,000,000`, and 256 joints; invalid/over-limit values report
-  `physics.body_invalid`, `physics.joint_invalid`, `physics.shape_invalid`,
-  `physics.unsupported_shape`, `physics.property_invalid`, or `physics.limit_exceeded`.
+  `physics.body_invalid`, `physics.joint_invalid`, `physics.joint_param_unsupported`,
+  `physics.shape_invalid`, `physics.unsupported_shape`, `physics.unsupported_shape_pair`,
+  `physics.property_invalid`, or `physics.limit_exceeded`.
 - Evidence: oracle-derived `physics-queries`, `physics-properties`, `physics-signals`,
   `physics-freefall`, `physics-character`, `physics-timing`, `physics-script`,
   `physics3d-queries`, `physics3d-properties`, `physics3d-signals`, `physics3d-freefall`,
   `physics3d-character`, and `physics3d-script`; Bloodot-only `physics-diagnostics`,
   `physics-signals-dynamic`, `physics-surface`, `physics-settings-engine`,
-  `physics-settings-invalid`, `physics-settings-unsupported`, and
-  `stage4-physics-query-surface`. Known divergences: the deterministic solver implements the
-  covered shapes/contacts/sweeps/queries rather than the full Godot PhysicsServer; 2D joints
-  and full 3D constraint/softness behavior are not claimed, `cast_motion`/`*_into` direct-space
-  variants and members listed as unsupported in the capability report fail explicitly, and
-  physics interpolation/Jolt are rejected.
+  `physics-settings-invalid`, `physics-settings-unsupported`,
+  `stage4-physics-query-surface`, and `physics3d-diagnostics`. Known divergences: the
+  deterministic solver implements the covered
+  shapes/contacts/sweeps/queries rather than the full Godot PhysicsServer; 2D joints and full
+  3D constraint/softness behavior are not claimed (joint `set_param`/`set_flag` configuration
+  fails explicitly with `physics.joint_param_unsupported`; unsupported cylinder shape pairs
+  fail with `physics.unsupported_shape_pair`), `cast_motion`/`*_into` direct-space variants and
+  members listed as unsupported in the capability report fail explicitly, and physics
+  interpolation/Jolt are rejected.
 
 ### Navigation 2D and 3D
 
@@ -1283,9 +1297,11 @@ classes/members and limit violations report the stable codes listed under Diagno
   Polygon/mesh validation checks convexity, vertex/polygon/edge indices, and limits;
   pathfinding crosses shared convex polygon edges on matching layers, honors directed/bidirectional
   links and layer masks, returns closest-point/owner metadata, and reports unreachable targets or
-  snap-radius misses deterministically. Avoidance steers deterministically around bounded
-  obstacles/neighbors. 3D baking consumes `NavigationMeshSourceGeometryData3D` on a bounded grid
-  with deterministic polygons and bounds validation.
+  snap-radius misses deterministically. Query result `path_rids`/owner arrays are populated with
+  deterministic map/region/link RIDs when requested by metadata flags. Avoidance steers
+  deterministically around bounded obstacles/neighbors. 3D baking consumes
+  `NavigationMeshSourceGeometryData3D` on a bounded grid with deterministic polygons and bounds
+  validation.
 - Deterministic limits: 2D and 3D share 4096 vertices, 2048 polygons, 16384 edges, 4096 graph
   polygons, 256 links, 4096 path points, 64 obstacle vertices, 256 avoidance agents/obstacles,
   and 64 avoidance neighbors; 3D adds 65536 source vertices, 196608 source indices, 4096 baked
@@ -1355,8 +1371,9 @@ classes/members and limit violations report the stable codes listed under Diagno
   `font.limit_exceeded` or `text.limit_exceeded`; malformed/unsupported inputs report the
   `font.*`/`text.*`/`capture.limit_exceeded` codes listed above.
 - Evidence: Bloodot-only `fonts-text`, `fonts-diagnostics-bloodot`, `ui-project-font`,
-  `ui-diagnostics-missing-font`, and text/atlas capture cases with fixtures `fixtures/fonts`,
-  `fixtures/fonts-bad`, and the UI fixtures. Known divergences: binary BMFont, packed/outline/
+  `ui-diagnostics-missing-font`, and `fonts-captures` (text and font-atlas PNG captures with
+  sidecar policy) with fixtures `fixtures/fonts`, `fixtures/fonts-bad`, and the UI fixtures.
+  Known divergences: binary BMFont, packed/outline/
   OEM encodings, dynamic fonts (`.ttf`, `.otf`, `.woff*`, `.pfb`, `.pfm`, `.ttc`), complex
   shaping/ligatures, RTL/bidi, combining sequences, color emoji, tabs/control characters, host
   system fonts, and GPU glyph editors/caches are unsupported and rejected explicitly; text and
