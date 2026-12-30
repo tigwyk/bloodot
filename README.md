@@ -1954,25 +1954,42 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
 - Stage 4 3D rendering slice: supports `Node3D`, `VisualInstance3D`,
   `GeometryInstance3D`, `MeshInstance3D`, `Camera3D`, `Mesh`, `PrimitiveMesh`, `BoxMesh`,
   `SphereMesh`, `PlaneMesh`, `QuadMesh`, `CapsuleMesh`, `CylinderMesh`, `ArrayMesh`,
-  `BaseMaterial3D`, and `StandardMaterial3D` with transform composition/quaternion/basis
-  decomposition, Camera3D perspective/orthogonal projection and ray queries, primitive mesh
-  generation, `ArrayMesh.add_surface_from_arrays` (triangles only), material property
-  reflection, binary `.res`/`.scn` loading of these classes, and deterministic scenario property,
-  method, and resource lifecycles. `fixtures/stage4-scene3d` covers the slice; the
-  oracle-derived structural scenario `stage4-scene3d` matches the pinned oracle trace, while
+  `BaseMaterial3D`, `StandardMaterial3D`, `Light3D`, `DirectionalLight3D`, `OmniLight3D`,
+  `SpotLight3D`, `WorldEnvironment`, `Environment`, `Sky`, and `ProceduralSkyMaterial` with
+  transform composition/quaternion/basis decomposition, Camera3D perspective/orthogonal
+  projection and ray queries, primitive mesh generation, `ArrayMesh.add_surface_from_arrays`
+  (triangles only), material/light/environment property and method reflection, binary
+  `.res`/`.scn` loading of these classes, and deterministic scenario property, method, and
+  resource lifecycles. `fixtures/stage4-scene3d` covers the unlit slice; the oracle-derived
+  structural scenario `stage4-scene3d` matches the pinned oracle trace, while
   `stage4-scene3d-runtime`, `stage4-scene3d-binary`, and `stage4-scene3d-diagnostics` are
   explicitly Bloodot-only (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel
-  parity claim. The reference renderer is an unlit deterministic model: albedo multiplied by a
-  bilinear, repeating RGBA8 texture; clockwise front-face culling and `cull_mode`; depth buffer
-  with `no_depth_test`; transparent (`transparency` 1 alpha blend, 2 alpha scissor) far-to-near
-  ordering and `render_priority`; no gamma conversion, tone mapping, lighting, shadows, or
-  environment. Deterministic limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16
-  subdivisions, 128 radial segments, 64 rings, 4,096 instances, and 250,000 triangles; violations
-  report `render3d.mesh_limit_exceeded`, `render3d.property_invalid`,
-  `render3d.resource_invalid`, `render3d.mesh_invalid`, `render3d.mesh_unsupported`,
-  `render3d.material_unsupported`, or `render3d.unsupported`. Frustum projection,
-  `ShaderMaterial`, ArrayMesh text `.tres` authoring, lighting, shadows, and environments remain
-  explicit unsupported diagnostics or later-stage work.
+  parity claim. `fixtures/stage4-lighting3d` and its oracle-derived structural scenario
+  `stage4-lighting3d` match the pinned oracle trace; `stage4-lighting3d-runtime`,
+  `stage4-lighting3d-diagnostics`, and `stage4-lighting3d-limits` are explicitly Bloodot-only
+  (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel parity claim. The
+  reference renderer preserves the exact unlit path for legacy materials, and adds a
+  deterministic approximation for lit materials: `shading_mode = 1` Lambert diffuse plus
+  Blinn-Phong specular from metallic/roughness, ambient from Environment sources, additive
+  emission with optional textures, and roughness/metallic/emission texture red-channel
+  modulation. Directional, omni, and spot lights use color, energy, cull masks, range
+  attenuation, spot cones, and optional 64×64 deterministic shadow maps (directional
+  orthographic auto-bounds, omni 6-face cube, spot perspective; bias `0.003`; shadow opacity
+  multiplier). Environment supports background clear/color/procedural sky gradients, ambient
+  sources, exponential/depth fog, and linear/Reinhard/filmic/ACES tone mapping with exposure and
+  white point; unsupported material features (`normal_enabled`, rim, clearcoat, anisotropy, AO,
+  heightmap, backlight, refraction, detail, billboard, BlendMode/DiffuseMode/SpecularMode
+  overrides, emission operators, transparency 3/4, shading_mode 2) and advanced environment
+  modes (background 3/4/5, AgX tonemap, glow/SSR/SSAO/SSIL/SDFGI/volumetric fog/adjustments)
+  report stable `render3d.material_unsupported`/`render3d.unsupported` diagnostics. Deterministic
+  limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16 subdivisions, 128 radial segments,
+  64 rings, 4,096 instances, 250,000 triangles, 8 visible lights, 4 shadowed lights, and 4,096
+  shadow-casting triangles; violations report `render3d.mesh_limit_exceeded`,
+  `render3d.limit_exceeded`, `render3d.property_invalid`, `render3d.resource_invalid`,
+  `render3d.mesh_invalid`, `render3d.mesh_unsupported`, `render3d.material_unsupported`, or
+  `render3d.unsupported`. Frustum projection, `ShaderMaterial`, ArrayMesh text `.tres`
+  authoring, sky shaders, and advanced renderer features remain explicit unsupported
+  diagnostics or later-stage work.
 - Stage 4 gameplay helper nodes: supports `Path2D`, `Path3D`, `PathFollow2D`, `PathFollow3D`,
   `RayCast2D`, `RayCast3D`, `ShapeCast2D`, `ShapeCast3D`, `SpringArm3D`, `RemoteTransform2D`,
   `RemoteTransform3D`, `CanvasModulate`, `Light2D`, `PointLight2D`, `DirectionalLight2D`,
