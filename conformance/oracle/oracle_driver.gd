@@ -511,6 +511,10 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = ConfigFile.new()
 			return null
+		if cls_name == "PCKPacker":
+			if into != null:
+				_vars[str(into)] = ClassDB.instantiate("PCKPacker")
+			return null
 		if cls_name == "Gradient":
 			if into != null:
 				_vars[str(into)] = Gradient.new()
@@ -6284,6 +6288,11 @@ func _object_method_args_ok(target, method: String, args: Array):
 			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
 	elif target is ConfigFile:
 		pass
+	elif str(target.get_class()) == "PCKPacker":
+		if method in ["pck_start", "add_file", "add_file_from_buffer", "add_file_removal", "flush"]:
+			pass
+		else:
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on PCKPacker")}
 	elif target is WeakRef and weak_only:
 		pass
 	elif target is Window and _window_method_allowed(method):
