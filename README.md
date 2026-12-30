@@ -323,21 +323,24 @@ repair of corrupted metadata and Stage 4 import cache entries; isolated cache co
 Stage 4 unsupported/invalid/limit diagnostics and exit status probes; Stage 5 repeated-run
 networking transport/script determinism checks; and a fixture/conformance tree immutability
 check. It requires no Godot binary, display server, audio device, or network access.
-Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 (Stage 5 networking branch):
+Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 (Stage 5 integration branch):
 `blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
-(508 cases: 507 passed; the unrelated default-timeout `ui-diagnostics-count` case hit its
-30-second limit under host load on isolated rerun and is reported as a known local gap),
-release builds, generated ClassDB/extension-API/surface/provenance freshness,
-pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 259
+(600/600 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
+pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 269
 registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
-shared-cache/import-cache concurrency and corruption recovery, isolated caches, and
-CLI/diagnostic exit-status probes. Net conformance verification covers the oracle-derived
-`stage5-net-stream-oracle` case against pinned Godot `4.9.dev.custom_build.b729a56c8` and the
-five Bloodot-only runtime net goldens against the release runtime. Linux x64 was **not
-executed** in this environment and remains **unverified**; the same offline script is
-documented for Linux x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not
-bundled in the macOS development environment). Release binaries link only the platform C
-runtime (macOS `libSystem`, Linux `libc`); no upstream Godot C++ is linked.
+shared-cache/import-cache concurrency and corruption recovery, isolated caches,
+CLI/diagnostic exit-status probes, and `scripts/tier-one.sh` passed (`tier-one: ok
+(Darwin arm64)`). Pinned-oracle verification on the same tip verified 160 oracle-derived
+cases against Godot `4.9.dev.custom_build.b729a56c8` and 109 Bloodot-only runtime goldens
+against the release runtime (`160 oracle`, `109 bloodot-only`). Known Partial slices: ticket 04
+editor CLI/scenario actions, ticket 07 PCK mount/templates, and ticket 11 multiplayer/RPC/
+replication have compile-clean implementations but no registered conformance fixtures/goldens/
+cases or supported-surface manifest evidence yet; their oracle-vs-runtime evidence remains
+absent until that work lands. Linux x64 was **not executed** in this environment and remains
+**unverified**; the same offline script is documented for Linux x64 with Blood `0.0.23` and
+Clang 16 or newer (the Linux toolchain is not bundled in the macOS development environment).
+Release binaries link only the platform C runtime (macOS `libSystem`, Linux `libc`); no
+upstream Godot C++ is linked.
 
 `blood test` is the offline conformance gate: it verifies every supported-surface manifest
 class/member/builtin/format/flag/diagnostic/limit has existing linked evidence, every supported
@@ -3305,6 +3308,32 @@ The registered `stage5-import-pipeline` and `stage5-import-diagnostics` cases us
 `bloodot-runtime` generator (Bloodot-only golden labels, not oracle outputs) over
 `fixtures/stage5-import/` and `fixtures/stage5-import-bad/`.
 
+## Stage 5 export PCK mount, templates, and bundles (Partial)
+
+`runtime/pack_mount.blood` implements read-only PCK v4 mounting through `bloodot run --main-pack
+<pck>` and `bloodot scenario --main-pack <pck>` with isolated cache/capture/trace paths and
+pack/project immutability checks. `export/templates.blood` adds template descriptor/archive
+validation and deterministic bundle assembly through
+`bloodot export --path <project> --template <template> --bundle <file> [--build debug|release]`,
+including manifest/pack verification and transactional output. The CLI parser and runtime wiring
+are compile/lint clean, but the ticket is **Partial**: conformance fixtures/goldens/cases,
+`schema` metadata entries for template/bundle formats and `template.*` diagnostics, and focused
+runtime tests for pack mounting and template validation are not yet registered.
+
+## Stage 5 multiplayer, RPC, and replication (Partial)
+
+`net/multiplayer.blood`, `binding/multiplayer.blood`, and `runtime/multiplayer.blood` add
+deterministic peer/authority/RPC state, `MultiplayerAPI`/`SceneMultiplayer`/
+`OfflineMultiplayerPeer` binding and reflection, `@rpc` metadata and `rpc`/`rpc_id` dispatch,
+`MultiplayerSpawner`/`MultiplayerSynchronizer` replication, fixed-frame polling hooks, and
+additive scenario actions (`multiplayer_set_peer`, `multiplayer_poll`, `multiplayer_step`,
+`multiplayer_rpc`, `multiplayer_state`, `multiplayer_replica_state`, `multiplayer_spawn`,
+`multiplayer_despawn`, `multiplayer_sync`, `multiplayer_visibility`). The ticket is **Partial**:
+the implementation compiles and lints cleanly, but multiplayer conformance fixtures, goldens,
+registered cases, focused tests, and `metadata/supported_surface.json` entries/evidence for the
+new classes and `multiplayer.*` diagnostics are not yet registered. All oracle-vs-runtime labels
+for this slice remain honest Bloodot-only until those fixtures land.
+
 ## Out of scope
 
 - Full interactive GUI editor shell (docks, 2D/3D viewport editing and gizmos, script
@@ -3319,14 +3348,17 @@ The registered `stage5-import-pipeline` and `stage5-import-diagnostics` cases us
   `.wasm` code is never opened; manifest/list/reflection/lifecycle/status support is in scope and
   returns honest `gdextension.native_abi_unsupported` diagnostics), other scripting languages,
   binary compiled script formats, embedded scripts in binary resources, script encryption, and
-  export pipelines.
+  advanced export features (AES/encryption key management, delta/sparse packs, code signing,
+  notarization, installers, and platform SDK packaging).
 - GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler
   output, Godot C++ test harness internals, and requiring a tests/editor-capable oracle build
   or `gdscript_test_runner`.
 - Script-facing OS/Logger/FileAccess/DirAccess APIs, source scanning to synthesize global class
   names, and host I/O/process/environment APIs from scripts.
-- Multiplayer/RPC transport and networking (`rpc`/`rpc_id` execution; `@rpc` metadata is
-  parsed/validated and reflected only), threads/workers, audio effects, and networking.
+- Real network sockets/ENet/WebSocket/TCP/UDP/TLS/HTTP transports and live cross-machine
+  networking; deterministic virtual transport and the Stage 5 multiplayer/RPC/spawner surface
+  are implemented as a Partial slice described above. Threads/workers and audio effects remain
+  out of scope.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
 - Native classes/members outside the supported surface and Stage 4 subsets explicitly excluded
