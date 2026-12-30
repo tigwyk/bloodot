@@ -409,11 +409,18 @@ bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [
   [--rendering-driver software] [--audio-driver dummy|system]
   [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
+bloodot gdextension list --path <project> [--write]
+bloodot gdextension validate --path <project>
 bloodot capabilities
 ```
 
-- `--path <project>` or `--path=<project>` is required by `run` and `scenario` and names the
-  directory containing `project.godot`.
+- `--path <project>` or `--path=<project>` is required by `run`, `scenario`, and
+  `gdextension` and names the directory containing `project.godot`.
+- `gdextension list` prints a deterministic JSON discovery report and is read-only unless
+  `--write` atomically rewrites `.godot/extension_list.cfg` with sorted unique discovered
+  `res://...gdextension` paths (removing the file when empty). `gdextension validate` prints a
+  JSON manifest report and exits `1` for invalid manifests/lists or `3` when a valid native
+  library selection is rejected as unsupported ABI.
 - `--scenario <file>` or `--scenario=<file>` is required by the `scenario` command and rejected
   by `run`.
 - `--scene <path>` or `--scene=<path>` overrides the effective main scene accepted by
@@ -1456,6 +1463,20 @@ classes/members and limit violations report the stable codes listed under Diagno
   64 lights/occluders per scene, 4096 remote path bytes. Evidence: oracle-derived
   `stage4-helpers` and Bloodot-only `stage4-helpers-runtime`; violations/diagnostics use
   `helpers.*` codes and the detailed helper paragraph below.
+- **GDExtension manifests and lifecycle:** `.gdextension` ConfigFile manifests are parsed,
+  validated, tag-gated, and selected in the pure `bloodot.gdextension` package: Godot 4.1–4.9
+  compatibility bounds, `include_tags`/`exclude_tags`, explicit `[libraries]` specificity,
+  `autodetect_library_prefix` file-tag matching, `[dependencies]` first-matching group, `[icons]`
+  resolution, and preserved unknown keys/sections for canonical round-trip writing. `.godot/extension_list.cfg`
+  is parsed, validated, discovered, and written transactionally. `GDExtensionManager` and
+  `GDExtension` are supported for reflection, constants, startup load attempts, status queries,
+  and signals (`extensions_reloaded`, `extension_loaded`, `extension_unloading`); native shared
+  libraries are never opened, so load/reload/unload return failed/not-loaded statuses with
+  `gdextension.native_abi_unsupported` and no load/unload signals fire. Evidence: Bloodot-only
+  `stage5-gdextension`, `stage5-gdextension-diagnostics`, and
+  `stage5-gdextension-malformed-list`; diagnostics use `gdextension.*` codes and limits cover
+  manifest bytes, libraries/dependency groups/dependencies/icons/tags, value depth, and
+  extension-list entries.
 
 ## Scenario schema v1
 
@@ -1471,6 +1492,11 @@ the fixture tree is byte-for-byte unchanged.
 
 | Action | Fields | Behavior |
 | --- | --- | --- |
+| `gdextension_manifest` | `path` (`res://...`), optional `into` | Parses, tag-gates, validates, and selects one preloaded manifest, storing its metadata/selection/outcome dictionary; faults use `gdextension.*` diagnostics |
+| `gdextension_discover` | optional `into` | Stores `{discovered, extension_list, extension_list_present}` from the project catalog |
+| `gdextension_manager` | optional `into` | Stores the `GDExtensionManager` singleton object handle |
+| `gdextension_load` / `gdextension_unload` / `gdextension_reload` | `path`, optional `into` | Runs one lifecycle attempt through the manager and stores its integer `LoadStatus` (never loading native code) |
+| `gdextension_status` | optional `path`, optional `into` | Stores the last attempt dictionary for `path` or an array of all recorded attempts |
 | `load_scene` | `scene` (`res://...`) | Loads a composed text or binary scene, attaches stored connections, emits enter/ready lifecycle signals for the subtree, emits `node_added` for each node in the new tree, and starts it |
 | `load_main_scene` | none | Loads the effective main scene (project setting or `--scene` override) with the same stored-connection/lifecycle/node_added ordering as `load_scene`; missing selection fails with `project.main_scene_missing` |
 | `load_resource` | `path` (`res://...`), optional `into` | Loads a supported `.tres`/`.tscn`/`.res`/`.scn` resource, `.wav`/`.flac` audio source, `.fnt` text BMFont (with `.fnt.import` sidecar and PNG atlas pages), image source, or `.gltf`/`.glb` glTF 2.0 source through the transactional/import-cache loader, stores an object handle, and emits any `asset_imported`/`font_imported`/`gltf_imported` import trace events |
@@ -2691,9 +2717,11 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   ```sh
   /path/to/pinned-godot --headless --path fixtures/hello --quit-after 1
   ```
-  Normal fixture runs only read `project.godot`, `.tscn`, `.tres`, `.res`, `.scn`, `.gd`, and
-  the read-only `.godot/global_script_class_cache.cfg` files, and write their isolated cache and
-  requested trace output outside the project tree.
+  Normal fixture runs only read `project.godot`, `.tscn`, `.tres`, `.res`, `.scn`, `.gd`,
+  `.gdextension` manifests, and the read-only `.godot/global_script_class_cache.cfg` and
+  `.godot/extension_list.cfg` files, and write their isolated cache and requested trace output
+  outside the project tree; only explicit `bloodot gdextension list --write` writes
+  `.godot/extension_list.cfg`.
 
 ## Formats accepted
 
@@ -2751,10 +2779,16 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   extensions/compression (Draco/KTX2/BasisU/meshopt), sparse accessors, morph targets, and
   unsupported animation forms are rejected with `gltf.*`/`import.*` diagnostics as documented in
   the Stage 4 glTF paragraph.
-- Global script class cache (`.godot/global_script_class_cache.cfg`): the single permitted
-  read-only `.godot` input, parsed into `class_name` globals; missing/malformed caches leave the
-  registry empty and stale entries are trusted/failed as Godot does. Bloodot never writes
-  `.godot` and never reads editor/import/UID caches.
+- GDExtension manifests (`.gdextension`) and `.godot/extension_list.cfg`: Godot ConfigFile
+  manifests with `[configuration]` (`entry_symbol`, `compatibility_minimum`,
+  `compatibility_maximum`, `reloadable`, `include_tags`, `exclude_tags`,
+  `autodetect_library_prefix`), `[libraries]` tag/path maps, `[dependencies]` tag dictionaries,
+  `[icons]` class/path maps, and preserved unknown keys/sections; extension lists with one
+  `res://...gdextension` path per line. Canonical writes are deterministic and sorted unique.
+- Global script class cache (`.godot/global_script_class_cache.cfg`): parsed into `class_name`
+  globals; missing/malformed caches leave the registry empty and stale entries are trusted/failed
+  as Godot does. `.godot/extension_list.cfg` is also read; Bloodot writes `.godot` only through
+  explicit `bloodot gdextension list --write` and never reads editor/import/UID caches.
 
 Compressed/encrypted binary resources, binary format versions or flags outside the documented
 set, additional native node or resource classes, presentation node/resource members outside the
@@ -2769,8 +2803,11 @@ rejected with explicit diagnostics rather than silently succeeding.
   templates, and editor-only resource tools.
 - Live script hot reload/file watchers, editor `@tool` execution, and editor-side scene
   editing; `@tool` metadata is parsed/reflected only and runtime editor hint is false.
-- C#/.NET, GDExtension, other scripting languages, binary compiled script formats, embedded
-  scripts in binary resources, script encryption, and export pipelines.
+- C#/.NET, native GDExtension shared-library ABI loading/execution (`.dylib`/`.so`/`.dll`/
+  `.wasm` code is never opened; manifest/list/reflection/lifecycle/status support is in scope and
+  returns honest `gdextension.native_abi_unsupported` diagnostics), other scripting languages,
+  binary compiled script formats, embedded scripts in binary resources, script encryption, and
+  export pipelines.
 - GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler
   output, Godot C++ test harness internals, and requiring a tests/editor-capable oracle build
   or `gdscript_test_runner`.
