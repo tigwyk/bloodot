@@ -1,0 +1,1849 @@
+namespace bloodot.editor
+
+/// Which document property container a property/script command addresses.
+pub enum PropertyTarget {
+    Node { path: str },
+    Resource,
+    SubResource { id: str },
+}
+
+/// One deterministic editor mutation command. Commands validate before applying; failures leave
+/// the target document unchanged.
+pub enum EditorCommand {
+    CreateScene {
+        path: str,
+        root_name: str,
+        root_class: str,
+        uid: Option<str>,
+    },
+    AddNode {
+        parent: str,
+        name: str,
+        class_name: Option<str>,
+        instance_id: Option<str>,
+    },
+    RemoveNode {
+        path: str,
+    },
+    RenameNode {
+        path: str,
+        name: str,
+    },
+    SetNodeType {
+        path: str,
+        class_name: str,
+    },
+    SetNodeOwner {
+        path: str,
+        owner: Option<str>,
+    },
+    SetNodeUniqueName {
+        path: str,
+        unique: bool,
+    },
+    SetNodeGroups {
+        path: str,
+        groups: Vec<str>,
+    },
+    ReparentNode {
+        path: str,
+        new_parent: str,
+        index: Option<u64>,
+    },
+    ReorderNode {
+        path: str,
+        index: u64,
+    },
+    SetProperty {
+        target: PropertyTarget,
+        name: str,
+        value_text: str,
+    },
+    ClearProperty {
+        target: PropertyTarget,
+        name: str,
+    },
+    AddExtResource {
+        id: Option<str>,
+        type_name: str,
+        path: str,
+        uid: Option<str>,
+    },
+    RemoveExtResource {
+        id: str,
+    },
+    UpdateExtResource {
+        id: str,
+        type_name: str,
+        path: str,
+        uid: Option<str>,
+    },
+    AddSubResource {
+        id: Option<str>,
+        type_name: str,
+        properties: Vec<EditorProperty>,
+    },
+    RemoveSubResource {
+        id: str,
+    },
+    UpdateSubResource {
+        id: str,
+        type_name: str,
+        properties: Vec<EditorProperty>,
+    },
+    AddConnection {
+        signal: str,
+        from: str,
+        to: str,
+        method: str,
+        flags: i64,
+        binds: Option<str>,
+        unbinds: u64,
+    },
+    RemoveConnection {
+        signal: str,
+        from: str,
+        to: str,
+        method: str,
+    },
+    AttachScript {
+        target: PropertyTarget,
+        script_path: str,
+        script_uid: Option<str>,
+    },
+    ClearScript {
+        target: PropertyTarget,
+    },
+    SetProjectSetting {
+        section: str,
+        key: str,
+        value_text: str,
+    },
+    ClearProjectSetting {
+        section: str,
+        key: str,
+    },
+}
+
+/// Stable command label used in deterministic history and trace output.
+pub fn EditorCommand.kind_name(command: view EditorCommand) -> str {
+    match command {
+        .CreateScene { .. } => "create_scene",
+        .AddNode { .. } => "add_node",
+        .RemoveNode { .. } => "remove_node",
+        .RenameNode { .. } => "rename_node",
+        .SetNodeType { .. } => "set_node_type",
+        .SetNodeOwner { .. } => "set_node_owner",
+        .SetNodeUniqueName { .. } => "set_node_unique_name",
+        .SetNodeGroups { .. } => "set_node_groups",
+        .ReparentNode { .. } => "reparent_node",
+        .ReorderNode { .. } => "reorder_node",
+        .SetProperty { .. } => "set_property",
+        .ClearProperty { .. } => "clear_property",
+        .AddExtResource { .. } => "add_ext_resource",
+        .RemoveExtResource { .. } => "remove_ext_resource",
+        .UpdateExtResource { .. } => "update_ext_resource",
+        .AddSubResource { .. } => "add_sub_resource",
+        .RemoveSubResource { .. } => "remove_sub_resource",
+        .UpdateSubResource { .. } => "update_sub_resource",
+        .AddConnection { .. } => "add_connection",
+        .RemoveConnection { .. } => "remove_connection",
+        .AttachScript { .. } => "attach_script",
+        .ClearScript { .. } => "clear_script",
+        .SetProjectSetting { .. } => "set_project_setting",
+        .ClearProjectSetting { .. } => "clear_project_setting",
+    }
+}
+
+priv fn mutation_fault(code: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, .Project)
+}
+
+priv fn property_list_index(props: view Vec<EditorProperty>, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < props.len() {
+        if props[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn set_property_in_list(mut props: Vec<EditorProperty>, name: str, raw_value: str) {
+    match property_list_index(props, name) {
+        .Some(index) => props[index].raw_value = raw_value.clone(),
+        .None => props.push(EditorProperty { name: name.clone(), raw_value: raw_value.clone() }),
+    }
+}
+
+priv fn remove_property_from_list(mut props: Vec<EditorProperty>, name: str) -> bool {
+    match property_list_index(props, name) {
+        .Some(index) => {
+            let kept: Vec<EditorProperty> = Vec.new()
+            let i: u64 = 0u64
+            while i < props.len() {
+                if i != index {
+                    kept.push(props[i].clone())
+                }
+                i += 1u64
+            }
+            props = kept
+            true
+        },
+        .None => false,
+    }
+}
+
+priv fn value_contains_object(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    depth: u64,
+) -> bool {
+    if depth > bloodot.formats.FORMAT_MAX_VALUE_DEPTH {
+        return false
+    }
+    match value {
+        .Object { .. } => true,
+        .Array { id } => {
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            for item in items {
+                if value_contains_object(store, item, depth + 1u64) {
+                    return true
+                }
+            }
+            false
+        },
+        .Dictionary { id } => {
+            let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+            for entry in entries {
+                if value_contains_object(store, entry.key, depth + 1u64)
+                    || value_contains_object(store, entry.value, depth + 1u64)
+                {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv struct SortedDictEntry {
+    key_text: str,
+    value: bloodot.core.Variant,
+}
+
+priv fn value_to_property_text(
+    store: view bloodot.core.ValueStore,
+    doc: view EditorDocument,
+    value: bloodot.core.Variant,
+    depth: u64,
+) -> str fails { bloodot.core.Fault } {
+    if depth > bloodot.formats.FORMAT_MAX_VALUE_DEPTH {
+        fail mutation_fault(
+            "editor.property_value_invalid",
+            "property value nesting exceeds ${bloodot.formats.FORMAT_MAX_VALUE_DEPTH}",
+        )
+    }
+    if value_contains_object(store, value, depth) {
+        return value_with_object_refs(store, doc, value, depth)?
+    }
+    try {
+        bloodot.formats.write_variant(store, value)?
+    } catch {
+        bloodot.core.Fault { code, message, class, .. } => fail bloodot.core.Fault.new(
+            "editor.property_value_invalid",
+            "property value cannot be serialized as Godot text: ${message} (${code})",
+            if code == "format.limit_exceeded" { .Project } else { class },
+        ),
+    }
+}
+
+priv fn value_with_object_refs(
+    store: view bloodot.core.ValueStore,
+    doc: view EditorDocument,
+    value: bloodot.core.Variant,
+    depth: u64,
+) -> str fails { bloodot.core.Fault } {
+    match value {
+        .Object { id } => match object_ref_text(doc, id) {
+            .Some(text) => text,
+            .None => fail mutation_fault(
+                "editor.property_value_invalid",
+                "object value must reference a declared ExtResource or SubResource",
+            ),
+        },
+        .Array { id } => {
+            if store.array_is_typed(id) {
+                fail mutation_fault(
+                    "editor.property_value_invalid",
+                    "typed arrays containing resource references are not supported",
+                )
+            }
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            let out: str = "["
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(", ")
+                }
+                let item_text: str = value_to_property_text(
+                    store,
+                    doc,
+                    items[i].clone(),
+                    depth + 1u64,
+                )?
+                out.push(item_text)
+                i += 1u64
+            }
+            out.push("]")
+            out
+        },
+        .Dictionary { id } => {
+            if store.dict_is_typed(id) {
+                fail mutation_fault(
+                    "editor.property_value_invalid",
+                    "typed dictionaries containing resource references are not supported",
+                )
+            }
+            let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+            let sorted: Vec<SortedDictEntry> = Vec.new()
+            let e: u64 = 0u64
+            while e < entries.len() {
+                let key_text: str = value_to_property_text(
+                    store,
+                    doc,
+                    entries[e].key.clone(),
+                    depth + 1u64,
+                )?
+                sorted.push(SortedDictEntry { key_text, value: entries[e].value.clone() })
+                e += 1u64
+            }
+            sorted.sort_by(|a: SortedDictEntry, b: SortedDictEntry| -> std.Ordering {
+                a.key_text.cmp(b.key_text)
+            })
+            let out: str = "{\n"
+            let s: u64 = 0u64
+            while s < sorted.len() {
+                out.push(sorted[s].key_text.clone())
+                out.push(": ")
+                let item_text: str = value_to_property_text(
+                    store,
+                    doc,
+                    sorted[s].value.clone(),
+                    depth + 1u64,
+                )?
+                out.push(item_text)
+                if s + 1u64 < sorted.len() {
+                    out.push(",\n")
+                } else {
+                    out.push("\n")
+                }
+                s += 1u64
+            }
+            out.push("}")
+            out
+        },
+        _ => fail mutation_fault(
+            "editor.property_value_invalid",
+            "property value contains an unsupported resource reference shape",
+        ),
+    }
+}
+
+priv fn parse_property_value(
+    mut store: bloodot.core.ValueStore,
+    doc: view EditorDocument,
+    raw: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if raw.len() == 0u64 {
+        fail mutation_fault("editor.property_value_invalid", "property value must be non-empty")
+    }
+    let refs: bloodot.formats.ResourceReferences = document_references(doc)
+    try {
+        bloodot.formats.parse_variant_with_refs(
+            mut store,
+            editor_gs(raw),
+            refs,
+            "editor.property_value_invalid",
+        )?
+    } catch {
+        bloodot.core.Fault { code, message, .. } => fail mutation_fault(
+            "editor.property_value_invalid",
+            "${message} (${code})",
+        ),
+    }
+}
+
+/// Converts `value_text` to the existing property's Godot Variant type when one is present.
+/// Scalars, vectors, and object references follow Godot conversion rules; incompatible
+/// conversions fail with `editor.property_type_mismatch`.
+pub fn convert_property_value_text(
+    doc: view EditorDocument,
+    existing_raw: Option<str>,
+    value_text: str,
+) -> str fails { bloodot.core.Fault } {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let new_value: bloodot.core.Variant = parse_property_value(
+        mut store,
+        doc,
+        value_text,
+    )?
+    match existing_raw {
+        .None => value_to_property_text(store, doc, new_value, 0u64)?,
+        .Some(existing_text) => {
+            let existing_value: bloodot.core.Variant = parse_property_value(
+                mut store,
+                doc,
+                existing_text,
+            )?
+            let target: bloodot.core.VariantType = bloodot.core.Variant.type_of(existing_value)
+            let source: bloodot.core.VariantType = bloodot.core.Variant.type_of(new_value)
+            let converted: bloodot.core.Variant = if source == target {
+                new_value.clone()
+            } else if target == .Object {
+                match new_value {
+                    .Null => bloodot.core.Variant.nil(),
+                    .Object { .. } => new_value.clone(),
+                    _ => fail mutation_fault(
+                        "editor.property_type_mismatch",
+                        "cannot convert '${bloodot.core.VariantType.name(source)}' to an object resource property",
+                    ),
+                }
+            } else {
+                try {
+                    bloodot.core.variant_type_convert(
+                        mut store,
+                        new_value,
+                        target,
+                    )?
+                } catch {
+                    bloodot.core.Fault { message, .. } => fail mutation_fault(
+                        "editor.property_type_mismatch",
+                        "cannot convert '${bloodot.core.VariantType.name(source)}' to '${bloodot.core.VariantType.name(target)}': ${message}",
+                    ),
+                }
+            }
+            value_to_property_text(store, doc, converted, 0u64)?
+        },
+    }
+}
+
+priv fn target_parts(
+    doc: view EditorDocument,
+    target: view PropertyTarget,
+) -> (u64, u64) fails { bloodot.core.Fault } {
+    // Returns (kind: 0 node / 1 resource / 2 subresource, index).
+    match target {
+        .Node { path } => {
+            if doc.kind != .Scene {
+                fail mutation_fault("editor.command_invalid", "node property target requires a scene document")
+            }
+            match find_node_id(doc, path) {
+                .Some(id) => match node_index_by_id(doc, id) {
+                    .Some(index) => (0u64, index),
+                    .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+                },
+                .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+            }
+        },
+        .Resource => {
+            if doc.kind != .Resource {
+                fail mutation_fault(
+                    "editor.command_invalid",
+                    "resource property target requires a resource document",
+                )
+            }
+            (1u64, 0u64)
+        },
+        .SubResource { id } => {
+            let mut_found: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < doc.sub_resources.len() {
+                if doc.sub_resources[i].id == id {
+                    mut_found = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+            match mut_found {
+                .Some(index) => (2u64, index),
+                .None => fail mutation_fault(
+                    "editor.resource_not_found",
+                    "sub_resource '$id' was not found",
+                ),
+            }
+        },
+    }
+}
+
+priv fn target_property_list(
+    doc: view EditorDocument,
+    kind: u64,
+    index: u64,
+) -> Vec<EditorProperty> {
+    match kind {
+        0u64 => doc.nodes[index].properties.clone(),
+        1u64 => doc.resource_properties.clone(),
+        _ => doc.sub_resources[index].properties.clone(),
+    }
+}
+
+priv fn set_target_properties(
+    mut doc: EditorDocument,
+    kind: u64,
+    index: u64,
+    props: Vec<EditorProperty>,
+) {
+    match kind {
+        0u64 => doc.nodes[index].properties = props.clone(),
+        1u64 => doc.resource_properties = props.clone(),
+        _ => doc.sub_resources[index].properties = props.clone(),
+    }
+}
+
+priv fn node_ref_count(doc: view EditorDocument, prop: view EditorProperty, handle: u64) -> u64 {
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let value: Option<bloodot.core.Variant> = try_parse_for_ref(
+        mut store,
+        doc,
+        prop.raw_value,
+    )
+    match value {
+        .Some(parsed) => if value_contains_handle(store, parsed, handle, 0u64) { 1u64 } else { 0u64 },
+        .None => 1u64,
+    }
+}
+
+priv fn value_contains_handle(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    handle: u64,
+    depth: u64,
+) -> bool {
+    if depth > bloodot.formats.FORMAT_MAX_VALUE_DEPTH {
+        return false
+    }
+    match value {
+        .Object { id } => id == handle,
+        .Array { id } => {
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            for item in items {
+                if value_contains_handle(store, item, handle, depth + 1u64) {
+                    return true
+                }
+            }
+            false
+        },
+        .Dictionary { id } => {
+            let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+            for entry in entries {
+                if value_contains_handle(store, entry.key, handle, depth + 1u64)
+                    || value_contains_handle(store, entry.value, handle, depth + 1u64)
+                {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn try_parse_for_ref(
+    mut store: bloodot.core.ValueStore,
+    doc: view EditorDocument,
+    raw: str,
+) -> Option<bloodot.core.Variant> {
+    let refs: bloodot.formats.ResourceReferences = document_references(doc)
+    try {
+        let value: bloodot.core.Variant = bloodot.formats.parse_variant_with_refs(
+            mut store,
+            editor_gs(raw),
+            refs,
+            "editor.property_value_invalid",
+        )?
+        .Some(value)
+    } catch {
+        bloodot.core.Fault { .. } => .None,
+    }
+}
+
+priv fn resource_handle_in_use(doc: view EditorDocument, handle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < doc.resource_properties.len() {
+        if node_ref_count(doc, doc.resource_properties[i], handle) > 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    let n: u64 = 0u64
+    while n < doc.nodes.len() {
+        let j: u64 = 0u64
+        while j < doc.nodes[n].properties.len() {
+            if node_ref_count(doc, doc.nodes[n].properties[j], handle) > 0u64 {
+                return true
+            }
+            j += 1u64
+        }
+        n += 1u64
+    }
+    let s: u64 = 0u64
+    while s < doc.sub_resources.len() {
+        let k: u64 = 0u64
+        while k < doc.sub_resources[s].properties.len() {
+            if node_ref_count(doc, doc.sub_resources[s].properties[k], handle) > 0u64 {
+                return true
+            }
+            k += 1u64
+        }
+        s += 1u64
+    }
+    let c: u64 = 0u64
+    while c < doc.connections.len() {
+        match doc.connections[c].binds {
+            .Some(raw) => {
+                let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+                match try_parse_for_ref(mut store, doc, raw) {
+                    .Some(parsed) => if value_contains_handle(store, parsed, handle, 0u64) {
+                        return true
+                    },
+                    .None => return true,
+                }
+            },
+            .None => (),
+        }
+        c += 1u64
+    }
+    false
+}
+
+priv fn next_resource_id(doc: view EditorDocument, sub: bool) -> str {
+    let n: u64 = 1u64
+    while n < 1_000_000u64 {
+        let candidate: str = "${n}"
+        let used: bool = if sub {
+            let i: u64 = 0u64
+            let found: bool = false
+            while i < doc.sub_resources.len() {
+                if doc.sub_resources[i].id == candidate {
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            found
+        } else {
+            let i: u64 = 0u64
+            let found: bool = false
+            while i < doc.ext_resources.len() {
+                if doc.ext_resources[i].id == candidate {
+                    found = true
+                    break
+                }
+                i += 1u64
+            }
+            found
+        }
+        if !used {
+            return candidate
+        }
+        n += 1u64
+    }
+    "1"
+}
+
+priv fn canonical_uid_for_command(raw: Option<str>) -> Option<str> fails { bloodot.core.Fault } {
+    match raw {
+        .None => .None,
+        .Some(text) => match bloodot.formats.canonical_uid(text) {
+            .Some(canonical) => .Some(canonical),
+            .None => fail mutation_fault(
+                "editor.invalid_uid",
+                "'$text' is not a valid uid:// value",
+            ),
+        },
+    }
+}
+
+priv fn validate_node_type_fields(
+    doc: view EditorDocument,
+    class_name: Option<str>,
+    instance_id: Option<str>,
+) fails { bloodot.core.Fault } {
+    match (class_name, instance_id) {
+        (.Some(_), .Some(_)) => fail mutation_fault(
+            "editor.node_type_invalid",
+            "a node cannot declare both a type and an instance",
+        ),
+        (.None, .None) => fail mutation_fault(
+            "editor.node_type_invalid",
+            "a node requires a type or an instance",
+        ),
+        (.Some(class_text), .None) => {
+            if !identifier_valid(class_text) {
+                fail mutation_fault(
+                    "editor.node_type_invalid",
+                    "node type '$class_text' must be a Godot identifier",
+                )
+            }
+        },
+        (.None, .Some(ext_id)) => {
+            let ext: EditorExtResource = match ext_resource_by_id(doc, ext_id) {
+                .Some(value) => value,
+                .None => fail mutation_fault(
+                    "editor.node_type_invalid",
+                    "node instance references unknown ext_resource '$ext_id'",
+                ),
+            }
+            if ext.type_name != "PackedScene" {
+                fail mutation_fault(
+                    "editor.node_type_invalid",
+                    "node instance ext_resource '$ext_id' has type '${ext.type_name}' (expected PackedScene)",
+                )
+            }
+        },
+    }
+}
+
+priv fn node_has_ancestor(doc: view EditorDocument, ancestor: u64, node: u64) -> bool {
+    let current: u64 = node
+    let steps: u64 = 0u64
+    while steps <= doc.nodes.len() {
+        let index: Option<u64> = node_index_by_id(doc, current)
+        match index {
+            .Some(value) => match doc.nodes[value].parent {
+                .Some(parent_id) => {
+                    if parent_id == ancestor {
+                        return true
+                    }
+                    current = parent_id
+                },
+                .None => return false,
+            },
+            .None => return false,
+        }
+        steps += 1u64
+    }
+    false
+}
+
+priv fn mutate_add_node(
+    mut doc: EditorDocument,
+    parent_path: str,
+    name: str,
+    class_name: Option<str>,
+    instance_id: Option<str>,
+) fails { bloodot.core.Fault } {
+    if doc.kind != .Scene {
+        fail mutation_fault("editor.command_invalid", "add_node requires a scene document")
+    }
+    let parent_id: u64 = match find_node_id(doc, parent_path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_parent_invalid", "parent node '$parent_path' was not found"),
+    }
+    if !node_name_valid(name) {
+        fail mutation_fault("editor.node_name_invalid", "node name '$name' is not a valid Godot node name")
+    }
+    if doc.nodes.len() >= EDITOR_MAX_NODES {
+        fail mutation_fault("editor.limit_exceeded", "node count exceeds ${EDITOR_MAX_NODES}")
+    }
+    let parent_index: u64 = node_index_by_id(doc, parent_id).get() ?? 0u64
+    let siblings: Vec<u64> = doc.nodes[parent_index].children.clone()
+    for child_id in siblings {
+        let ci: Option<u64> = node_index_by_id(doc, child_id)
+        match ci {
+            .Some(index) => if doc.nodes[index].name == name {
+                fail mutation_fault(
+                    "editor.node_exists",
+                    "sibling node '$name' already exists",
+                )
+            },
+            .None => (),
+        }
+    }
+    validate_node_type_fields(doc, class_name, instance_id)?
+    let mut_next_id: u64 = 1u64
+    let i: u64 = 0u64
+    while i < doc.nodes.len() {
+        if doc.nodes[i].id >= mut_next_id {
+            mut_next_id = doc.nodes[i].id + 1u64
+        }
+        i += 1u64
+    }
+    let node: EditorNode = EditorNode {
+        id: mut_next_id,
+        name: name.clone(),
+        class: class_name.clone(),
+        parent: .Some(parent_id),
+        owner: .None,
+        index: .None,
+        groups: Vec.new(),
+        instance_id: instance_id.clone(),
+        properties: Vec.new(),
+        children: Vec.new(),
+    }
+    doc.nodes.push(node)
+    doc.nodes[parent_index].children.push(mut_next_id)
+}
+
+priv fn mutate_remove_node(mut doc: EditorDocument, path: str) fails { bloodot.core.Fault } {
+    if doc.kind != .Scene {
+        fail mutation_fault("editor.command_invalid", "remove_node requires a scene document")
+    }
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    let root_id: u64 = match node_root_id(doc) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.command_invalid", "scene has no root node"),
+    }
+    if node_id == root_id {
+        fail mutation_fault("editor.node_immutable", "the root node cannot be removed")
+    }
+    let subtree: Vec<u64> = Vec.new()
+    subtree.push(node_id)
+    let stack: Vec<u64> = Vec.new()
+    stack.push(node_id)
+    let guard: u64 = 0u64
+    while stack.len() > 0u64 && guard <= doc.nodes.len() {
+        let current: u64 = stack[stack.len() - 1u64]
+        let _ = stack.pop() ?? current
+        let index: Option<u64> = node_index_by_id(doc, current)
+        match index {
+            .Some(value) => {
+                let children: Vec<u64> = doc.nodes[value].children.clone()
+                for child in children {
+                    subtree.push(child)
+                    stack.push(child)
+                }
+            },
+            .None => (),
+        }
+    }
+    let removed_paths: Vec<str> = Vec.new()
+    for id in subtree {
+        match node_path(doc, id) {
+            .Some(text) => removed_paths.push(text),
+            .None => (),
+        }
+    }
+    // Remove the subtree from its parent's children list.
+    let node_index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    match doc.nodes[node_index].parent {
+        .Some(parent_id) => match node_index_by_id(doc, parent_id) {
+            .Some(parent_index) => {
+                let kept_children: Vec<u64> = Vec.new()
+                let children: Vec<u64> = doc.nodes[parent_index].children.clone()
+                for child in children {
+                    if child != node_id {
+                        kept_children.push(child)
+                    }
+                }
+                doc.nodes[parent_index].children = kept_children
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    let kept_nodes: Vec<EditorNode> = Vec.new()
+    let n: u64 = 0u64
+    while n < doc.nodes.len() {
+        let node: EditorNode = doc.nodes[n].clone()
+        let mut_remove: bool = false
+        mut_remove = subtree.contains(node.id)
+        if !mut_remove {
+            kept_nodes.push(node)
+        }
+        n += 1u64
+    }
+    doc.nodes = kept_nodes
+    let kept_connections: Vec<EditorConnection> = Vec.new()
+    let c: u64 = 0u64
+    while c < doc.connections.len() {
+        let conn: EditorConnection = doc.connections[c].clone()
+        let mut_remove: bool = removed_paths.contains(conn.from) || removed_paths.contains(conn.to)
+        if !mut_remove {
+            kept_connections.push(conn)
+        }
+        c += 1u64
+    }
+    doc.connections = kept_connections
+}
+
+priv fn rebased_node_path(path: str, old_path: str, new_path: str) -> str {
+    if old_path == "." || new_path == "." {
+        return path.clone()
+    }
+    if path == old_path {
+        return new_path.clone()
+    }
+    let prefix: str = "${old_path}/"
+    if path.starts_with(prefix) {
+        let suffix: str = path[old_path.len() + 1u64..].clone()
+        return "${new_path}/${suffix}"
+    }
+    path.clone()
+}
+
+priv fn rebase_connection_paths(
+    mut doc: EditorDocument,
+    old_path: str,
+    new_path: str,
+) {
+    if old_path == new_path {
+        return
+    }
+    let c: u64 = 0u64
+    while c < doc.connections.len() {
+        let from_path: str = rebased_node_path(doc.connections[c].from.clone(), old_path, new_path)
+        let to_path: str = rebased_node_path(doc.connections[c].to.clone(), old_path, new_path)
+        doc.connections[c].from = from_path
+        doc.connections[c].to = to_path
+        c += 1u64
+    }
+}
+
+priv fn mutate_rename_node(mut doc: EditorDocument, path: str, new_name: str) fails { bloodot.core.Fault } {
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    if !node_name_valid(new_name) {
+        fail mutation_fault(
+            "editor.node_name_invalid",
+            "node name '$new_name' is not a valid Godot node name",
+        )
+    }
+    let index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    let old_path: str = node_path(doc, node_id).get() ?? path.clone()
+    let mut_new_path: str = "."
+    match doc.nodes[index].parent {
+        .Some(parent_id) => match node_index_by_id(doc, parent_id) {
+            .Some(parent_index) => {
+                let siblings: Vec<u64> = doc.nodes[parent_index].children.clone()
+                for child_id in siblings {
+                    if child_id != node_id {
+                        let ci: Option<u64> = node_index_by_id(doc, child_id)
+                        match ci {
+                            .Some(child_index) => if doc.nodes[child_index].name == new_name {
+                                fail mutation_fault(
+                                    "editor.node_exists",
+                                    "sibling node '$new_name' already exists",
+                                )
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+                match node_path(doc, parent_id) {
+                    .Some(parent_path) => if parent_path == "." {
+                        mut_new_path = new_name.clone()
+                    } else {
+                        mut_new_path = "${parent_path}/${new_name}"
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        },
+        .None => mut_new_path = ".",
+    }
+    doc.nodes[index].name = new_name.clone()
+    rebase_connection_paths(mut doc, old_path, mut_new_path)
+}
+
+priv fn mutate_set_node_type(mut doc: EditorDocument, path: str, class_name: str) fails { bloodot.core.Fault } {
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    let index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    if doc.nodes[index].instance_id is .Some(_) {
+        fail mutation_fault(
+            "editor.node_immutable",
+            "the type of instanced node '$path' cannot be changed",
+        )
+    }
+    if !identifier_valid(class_name) {
+        fail mutation_fault(
+            "editor.node_type_invalid",
+            "node type '$class_name' must be a Godot identifier",
+        )
+    }
+    doc.nodes[index].class = .Some(class_name.clone())
+}
+
+priv fn mutate_set_node_owner(
+    mut doc: EditorDocument,
+    path: str,
+    owner_path: Option<str>,
+) fails { bloodot.core.Fault } {
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    let index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    match owner_path {
+        .None => doc.nodes[index].owner = .None,
+        .Some(text) => {
+            let root_id: u64 = match node_root_id(doc) {
+                .Some(value) => value,
+                .None => fail mutation_fault("editor.command_invalid", "scene has no root node"),
+            }
+            if node_id == root_id {
+                fail mutation_fault("editor.owner_invalid", "the root node cannot have an owner")
+            }
+            let owner_id: u64 = match find_node_id(doc, text) {
+                .Some(value) => value,
+                .None => fail mutation_fault("editor.owner_invalid", "owner node '$text' was not found"),
+            }
+            if owner_id == node_id || !node_has_ancestor(doc, owner_id, node_id) {
+                fail mutation_fault(
+                    "editor.owner_invalid",
+                    "owner node '$text' must be an ancestor of '$path'",
+                )
+            }
+            doc.nodes[index].owner = .Some(owner_id)
+        },
+    }
+}
+
+priv fn mutate_set_node_unique(mut doc: EditorDocument, path: str, unique: bool) fails { bloodot.core.Fault } {
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    let index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    let props: Vec<EditorProperty> = doc.nodes[index].properties.clone()
+    if unique {
+        set_property_in_list(mut props, "unique_name_in_owner", "true")
+    } else {
+        let _ = remove_property_from_list(mut props, "unique_name_in_owner")
+    }
+    doc.nodes[index].properties = props
+}
+
+priv fn mutate_set_node_groups(mut doc: EditorDocument, path: str, groups: Vec<str>) fails { bloodot.core.Fault } {
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    let index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    for group in groups.clone() {
+        if !plain_text_valid(group) {
+            fail mutation_fault("editor.group_invalid", "node group names must be non-empty plain text")
+        }
+    }
+    doc.nodes[index].groups = groups.clone()
+}
+
+priv fn mutate_reparent_node(
+    mut doc: EditorDocument,
+    path: str,
+    new_parent_path: str,
+    position: Option<u64>,
+) fails { bloodot.core.Fault } {
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    let root_id: u64 = match node_root_id(doc) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.command_invalid", "scene has no root node"),
+    }
+    if node_id == root_id {
+        fail mutation_fault("editor.node_immutable", "the root node cannot be reparented")
+    }
+    let new_parent_id: u64 = match find_node_id(doc, new_parent_path) {
+        .Some(value) => value,
+        .None => fail mutation_fault(
+            "editor.node_parent_invalid",
+            "new parent '$new_parent_path' was not found",
+        ),
+    }
+    if new_parent_id == node_id || node_has_ancestor(doc, node_id, new_parent_id) {
+        fail mutation_fault(
+            "editor.node_parent_invalid",
+            "node '$path' cannot be reparented under itself or one of its descendants",
+        )
+    }
+    let node_index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    let old_path: str = node_path(doc, node_id).get() ?? path.clone()
+    let node_name: str = doc.nodes[node_index].name.clone()
+    let mut_new_path: str = if new_parent_path == "." {
+        node_name.clone()
+    } else {
+        "${new_parent_path}/${node_name}"
+    }
+    match doc.nodes[node_index].parent {
+        .Some(old_parent_id) => match node_index_by_id(doc, old_parent_id) {
+            .Some(old_parent_index) => {
+                let kept: Vec<u64> = Vec.new()
+                let children: Vec<u64> = doc.nodes[old_parent_index].children.clone()
+                for child in children {
+                    if child != node_id {
+                        kept.push(child)
+                    }
+                }
+                doc.nodes[old_parent_index].children = kept
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    doc.nodes[node_index].parent = .Some(new_parent_id)
+    let new_parent_index: u64 = node_index_by_id(doc, new_parent_id).get() ?? 0u64
+    let current_children: Vec<u64> = doc.nodes[new_parent_index].children.clone()
+    match position {
+        .None => doc.nodes[new_parent_index].children.push(node_id),
+        .Some(index) => {
+            if index > current_children.len() {
+                fail mutation_fault(
+                    "editor.node_index_invalid",
+                    "reparent index ${index} exceeds child count ${current_children.len()}",
+                )
+            }
+            let rebuilt: Vec<u64> = Vec.new()
+            let i: u64 = 0u64
+            let placed: bool = false
+            while i < current_children.len() {
+                if i == index {
+                    rebuilt.push(node_id)
+                    placed = true
+                }
+                rebuilt.push(current_children[i])
+                i += 1u64
+            }
+            if !placed {
+                rebuilt.push(node_id)
+            }
+            doc.nodes[new_parent_index].children = rebuilt
+        },
+    }
+    rebase_connection_paths(mut doc, old_path, mut_new_path)
+}
+
+priv fn mutate_reorder_node(mut doc: EditorDocument, path: str, index: u64) fails { bloodot.core.Fault } {
+    let node_id: u64 = match find_node_id(doc, path) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_not_found", "node '$path' was not found"),
+    }
+    let root_id: u64 = match node_root_id(doc) {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.command_invalid", "scene has no root node"),
+    }
+    if node_id == root_id {
+        fail mutation_fault("editor.node_immutable", "the root node cannot be reordered")
+    }
+    let node_index: u64 = node_index_by_id(doc, node_id).get() ?? 0u64
+    let parent_id: u64 = match doc.nodes[node_index].parent {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.node_immutable", "node '$path' has no parent"),
+    }
+    let parent_index: u64 = node_index_by_id(doc, parent_id).get() ?? 0u64
+    let children: Vec<u64> = doc.nodes[parent_index].children.clone()
+    if index >= children.len() {
+        fail mutation_fault(
+            "editor.node_index_invalid",
+            "reorder index ${index} is out of range for ${children.len()} siblings",
+        )
+    }
+    let remaining: Vec<u64> = Vec.new()
+    for child in children.clone() {
+        if child != node_id {
+            remaining.push(child)
+        }
+    }
+    let insert_at: u64 = if index > remaining.len() { remaining.len() } else { index }
+    let rebuilt: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    let placed: bool = false
+    while i < remaining.len() {
+        if i == insert_at {
+            rebuilt.push(node_id)
+            placed = true
+        }
+        rebuilt.push(remaining[i])
+        i += 1u64
+    }
+    if !placed {
+        rebuilt.push(node_id)
+    }
+    doc.nodes[parent_index].children = rebuilt
+}
+
+priv fn mutate_set_property(
+    mut doc: EditorDocument,
+    mut store: bloodot.core.ValueStore,
+    target: view PropertyTarget,
+    name: str,
+    value_text: str,
+) fails { bloodot.core.Fault } {
+    if !property_name_valid(name) {
+        fail mutation_fault("editor.property_name_invalid", "property name must be non-empty plain text")
+    }
+    let parts: (u64, u64) = target_parts(doc, target)?
+    let kind: u64 = parts.0
+    let index: u64 = parts.1
+    let props: Vec<EditorProperty> = target_property_list(doc, kind, index)
+    let existing: Option<str> = match property_list_index(props, name) {
+        .Some(prop_index) => .Some(props[prop_index].raw_value.clone()),
+        .None => .None,
+    }
+    let converted: str = convert_property_value_text(doc, existing, value_text)?
+    set_property_in_list(mut props, name, converted)
+    set_target_properties(mut doc, kind, index, props)
+}
+
+priv fn mutate_clear_property(
+    mut doc: EditorDocument,
+    target: view PropertyTarget,
+    name: str,
+) fails { bloodot.core.Fault } {
+    let parts: (u64, u64) = target_parts(doc, target)?
+    let kind: u64 = parts.0
+    let index: u64 = parts.1
+    let props: Vec<EditorProperty> = target_property_list(doc, kind, index)
+    if !remove_property_from_list(mut props, name) {
+        fail mutation_fault(
+            "editor.property_not_found",
+            "property '$name' was not found on the target",
+        )
+    }
+    set_target_properties(mut doc, kind, index, props)
+}
+
+priv fn mutate_add_ext_resource(
+    mut doc: EditorDocument,
+    id: Option<str>,
+    type_name: str,
+    path: str,
+    uid: Option<str>,
+) fails { bloodot.core.Fault } {
+    if doc.kind is .Project {
+        fail mutation_fault("editor.command_invalid", "project documents cannot declare ext_resources")
+    }
+    if doc.ext_resources.len() >= EDITOR_MAX_RESOURCES {
+        fail mutation_fault("editor.limit_exceeded", "ext_resource count exceeds ${EDITOR_MAX_RESOURCES}")
+    }
+    if !identifier_valid(type_name) {
+        fail mutation_fault(
+            "editor.resource_type_invalid",
+            "ext_resource type '$type_name' must be a Godot identifier",
+        )
+    }
+    if !plain_text_valid(path) {
+        fail mutation_fault("editor.resource_path_invalid", "ext_resource path must be non-empty plain text")
+    }
+    let ext_id: str = match id {
+        .Some(value) => {
+            if !resource_id_valid(value) {
+                fail mutation_fault(
+                    "editor.invalid_identifier",
+                    "ext_resource id '$value' contains an unsupported character",
+                )
+            }
+            if ext_resource_by_id(doc, value) is .Some(_) {
+                fail mutation_fault(
+                    "editor.resource_exists",
+                    "ext_resource id '$value' already exists",
+                )
+            }
+            value.clone()
+        },
+        .None => next_resource_id(doc, false),
+    }
+    let canonical: Option<str> = canonical_uid_for_command(uid)?
+    doc.ext_resources.push(EditorExtResource {
+        id: ext_id,
+        type_name: type_name.clone(),
+        path: path.clone(),
+        uid: canonical,
+    })
+}
+
+priv fn mutate_remove_ext_resource(mut doc: EditorDocument, id: str) fails { bloodot.core.Fault } {
+    let mut_found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < doc.ext_resources.len() {
+        if doc.ext_resources[i].id == id {
+            mut_found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let index: u64 = match mut_found {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.resource_not_found", "ext_resource '$id' was not found"),
+    }
+    let n: u64 = 0u64
+    while n < doc.nodes.len() {
+        if doc.nodes[n].instance_id is .Some(instance_id) {
+            if instance_id == id {
+                fail mutation_fault(
+                    "editor.resource_in_use",
+                    "ext_resource '$id' is referenced by node '${doc.nodes[n].name}'",
+                )
+            }
+        }
+        n += 1u64
+    }
+    if resource_handle_in_use(doc, index + 1u64) {
+        fail mutation_fault(
+            "editor.resource_in_use",
+            "ext_resource '$id' is referenced by a document property",
+        )
+    }
+    let kept: Vec<EditorExtResource> = Vec.new()
+    let j: u64 = 0u64
+    while j < doc.ext_resources.len() {
+        if j != index {
+            kept.push(doc.ext_resources[j].clone())
+        }
+        j += 1u64
+    }
+    doc.ext_resources = kept
+}
+
+priv fn mutate_update_ext_resource(
+    mut doc: EditorDocument,
+    id: str,
+    type_name: str,
+    path: str,
+    uid: Option<str>,
+) fails { bloodot.core.Fault } {
+    let mut_found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < doc.ext_resources.len() {
+        if doc.ext_resources[i].id == id {
+            mut_found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let index: u64 = match mut_found {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.resource_not_found", "ext_resource '$id' was not found"),
+    }
+    if !identifier_valid(type_name) {
+        fail mutation_fault(
+            "editor.resource_type_invalid",
+            "ext_resource type '$type_name' must be a Godot identifier",
+        )
+    }
+    if !plain_text_valid(path) {
+        fail mutation_fault("editor.resource_path_invalid", "ext_resource path must be non-empty plain text")
+    }
+    let canonical: Option<str> = canonical_uid_for_command(uid)?
+    doc.ext_resources[index].type_name = type_name.clone()
+    doc.ext_resources[index].path = path.clone()
+    doc.ext_resources[index].uid = canonical
+}
+
+priv fn mutate_add_sub_resource(
+    mut doc: EditorDocument,
+    id: Option<str>,
+    type_name: str,
+    properties: Vec<EditorProperty>,
+) fails { bloodot.core.Fault } {
+    if doc.kind is .Project {
+        fail mutation_fault("editor.command_invalid", "project documents cannot declare sub_resources")
+    }
+    if doc.sub_resources.len() >= EDITOR_MAX_RESOURCES {
+        fail mutation_fault("editor.limit_exceeded", "sub_resource count exceeds ${EDITOR_MAX_RESOURCES}")
+    }
+    if !identifier_valid(type_name) {
+        fail mutation_fault(
+            "editor.resource_type_invalid",
+            "sub_resource type '$type_name' must be a Godot identifier",
+        )
+    }
+    let sub_id: str = match id {
+        .Some(value) => {
+            if !resource_id_valid(value) {
+                fail mutation_fault(
+                    "editor.invalid_identifier",
+                    "sub_resource id '$value' contains an unsupported character",
+                )
+            }
+            if sub_resource_by_id(doc, value) is .Some(_) {
+                fail mutation_fault(
+                    "editor.resource_exists",
+                    "sub_resource id '$value' already exists",
+                )
+            }
+            value.clone()
+        },
+        .None => next_resource_id(doc, true),
+    }
+    doc.sub_resources.push(EditorSubResource {
+        id: sub_id,
+        type_name: type_name.clone(),
+        properties: properties.clone(),
+    })
+}
+
+priv fn mutate_remove_sub_resource(mut doc: EditorDocument, id: str) fails { bloodot.core.Fault } {
+    let mut_found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < doc.sub_resources.len() {
+        if doc.sub_resources[i].id == id {
+            mut_found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let index: u64 = match mut_found {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.resource_not_found", "sub_resource '$id' was not found"),
+    }
+    let handle: u64 = doc.ext_resources.len() + index + 1u64
+    if resource_handle_in_use(doc, handle) {
+        fail mutation_fault(
+            "editor.resource_in_use",
+            "sub_resource '$id' is referenced by a document property",
+        )
+    }
+    let kept: Vec<EditorSubResource> = Vec.new()
+    let j: u64 = 0u64
+    while j < doc.sub_resources.len() {
+        if j != index {
+            kept.push(doc.sub_resources[j].clone())
+        }
+        j += 1u64
+    }
+    doc.sub_resources = kept
+}
+
+priv fn mutate_update_sub_resource(
+    mut doc: EditorDocument,
+    id: str,
+    type_name: str,
+    properties: Vec<EditorProperty>,
+) fails { bloodot.core.Fault } {
+    let mut_found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < doc.sub_resources.len() {
+        if doc.sub_resources[i].id == id {
+            mut_found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let index: u64 = match mut_found {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.resource_not_found", "sub_resource '$id' was not found"),
+    }
+    if !identifier_valid(type_name) {
+        fail mutation_fault(
+            "editor.resource_type_invalid",
+            "sub_resource type '$type_name' must be a Godot identifier",
+        )
+    }
+    doc.sub_resources[index].type_name = type_name.clone()
+    doc.sub_resources[index].properties = properties.clone()
+}
+
+priv fn mutate_add_connection(
+    mut doc: EditorDocument,
+    connection: EditorConnection,
+) fails { bloodot.core.Fault } {
+    let signal: str = connection.signal.clone()
+    let from: str = connection.from.clone()
+    let to: str = connection.to.clone()
+    let method: str = connection.method.clone()
+    let flags: i64 = connection.flags
+    let binds: Option<str> = connection.binds.clone()
+    let unbinds: u64 = connection.unbinds
+    if doc.kind != .Scene {
+        fail mutation_fault("editor.command_invalid", "add_connection requires a scene document")
+    }
+    if !plain_text_valid(signal) || !plain_text_valid(method) {
+        fail mutation_fault(
+            "editor.connection_invalid",
+            "connection signal and method must be non-empty plain text",
+        )
+    }
+    if find_node_id(doc, from) is .None {
+        fail mutation_fault("editor.node_not_found", "connection source node '$from' was not found")
+    }
+    if find_node_id(doc, to) is .None {
+        fail mutation_fault("editor.node_not_found", "connection target node '$to' was not found")
+    }
+    let canonical_binds: Option<str> = match binds {
+        .None => .None,
+        .Some(raw) => {
+            let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+            let value: bloodot.core.Variant = parse_property_value(mut store, doc, raw)?
+            match value {
+                .Array { .. } => (),
+                _ => fail mutation_fault(
+                    "editor.connection_invalid",
+                    "connection binds must be an array",
+                ),
+            }
+            .Some(value_to_property_text(store, doc, value, 0u64)?)
+        },
+    }
+    let candidate: EditorConnection = EditorConnection {
+        signal: signal.clone(),
+        from: from.clone(),
+        to: to.clone(),
+        method: method.clone(),
+        flags,
+        binds: canonical_binds.clone(),
+        unbinds,
+    }
+    let c: u64 = 0u64
+    while c < doc.connections.len() {
+        if connection_equal(doc.connections[c], candidate) {
+            fail mutation_fault(
+                "editor.connection_exists",
+                "connection '${signal}' from '$from' to '$to' method '$method' already exists",
+            )
+        }
+        c += 1u64
+    }
+    doc.connections.push(candidate)
+}
+
+priv struct ConnectionKey {
+    signal: str,
+    from: str,
+    to: str,
+    method: str,
+}
+
+priv fn mutate_remove_connection(
+    mut doc: EditorDocument,
+    key: ConnectionKey,
+) fails { bloodot.core.Fault } {
+    let signal: str = key.signal.clone()
+    let from: str = key.from.clone()
+    let to: str = key.to.clone()
+    let method: str = key.method.clone()
+    let mut_found: Option<u64> = .None
+    let c: u64 = 0u64
+    while c < doc.connections.len() {
+        let conn: EditorConnection = doc.connections[c].clone()
+        if conn.signal == signal && conn.from == from && conn.to == to && conn.method == method {
+            mut_found = .Some(c)
+            break
+        }
+        c += 1u64
+    }
+    let index: u64 = match mut_found {
+        .Some(value) => value,
+        .None => fail mutation_fault(
+            "editor.connection_not_found",
+            "connection '${signal}' from '$from' to '$to' method '$method' was not found",
+        ),
+    }
+    let kept: Vec<EditorConnection> = Vec.new()
+    let i: u64 = 0u64
+    while i < doc.connections.len() {
+        if i != index {
+            kept.push(doc.connections[i].clone())
+        }
+        i += 1u64
+    }
+    doc.connections = kept
+}
+
+priv fn mutate_attach_script(
+    mut doc: EditorDocument,
+    target: view PropertyTarget,
+    script_path: str,
+    script_uid: Option<str>,
+) fails { bloodot.core.Fault } {
+    match bloodot.formats.res_file_path(script_path) {
+        .Some(relative) => if !relative.ends_with(".gd") {
+            fail mutation_fault(
+                "editor.script_invalid",
+                "script path '$script_path' must name a .gd script under res://",
+            )
+        },
+        .None => fail mutation_fault(
+            "editor.script_invalid",
+            "script path '$script_path' must be a safe res:// path",
+        ),
+    }
+    let parts: (u64, u64) = target_parts(doc, target)?
+    let canonical_uid: Option<str> = canonical_uid_for_command(script_uid)?
+    // Reuse a matching Script ext_resource when present; otherwise add one.
+    let mut_ext_id: Option<str> = .None
+    let e: u64 = 0u64
+    while e < doc.ext_resources.len() {
+        if doc.ext_resources[e].type_name == "Script" && doc.ext_resources[e].path == script_path {
+            mut_ext_id = .Some(doc.ext_resources[e].id.clone())
+            break
+        }
+        e += 1u64
+    }
+    let ext_id: str = match mut_ext_id {
+        .Some(value) => value,
+        .None => {
+            let new_id: str = next_resource_id(doc, false)
+            doc.ext_resources.push(EditorExtResource {
+                id: new_id.clone(),
+                type_name: "Script",
+                path: script_path.clone(),
+                uid: canonical_uid,
+            })
+            new_id
+        },
+    }
+    let value_text: str = "ExtResource(\"${ext_id}\")"
+    let existing: Option<str> = match property_list_index(
+        target_property_list(doc, parts.0, parts.1),
+        "script",
+    ) {
+        .Some(index) => .Some(target_property_list(doc, parts.0, parts.1)[index].raw_value.clone()),
+        .None => .None,
+    }
+    let converted: str = convert_property_value_text(doc, existing, value_text)?
+    let props: Vec<EditorProperty> = target_property_list(doc, parts.0, parts.1)
+    set_property_in_list(mut props, "script", converted)
+    set_target_properties(mut doc, parts.0, parts.1, props)
+}
+
+priv fn mutate_clear_script(
+    mut doc: EditorDocument,
+    target: view PropertyTarget,
+) fails { bloodot.core.Fault } {
+    let parts: (u64, u64) = target_parts(doc, target)?
+    let props: Vec<EditorProperty> = target_property_list(doc, parts.0, parts.1)
+    if !remove_property_from_list(mut props, "script") {
+        fail mutation_fault("editor.property_not_found", "target has no attached script")
+    }
+    set_target_properties(mut doc, parts.0, parts.1, props)
+}
+
+priv fn mutate_set_project_setting(
+    mut doc: EditorDocument,
+    mut store: bloodot.core.ValueStore,
+    section: str,
+    key: str,
+    value_text: str,
+) fails { bloodot.core.Fault } {
+    if doc.kind != .Project {
+        fail mutation_fault("editor.command_invalid", "project setting commands require a project document")
+    }
+    if section.len() > 0u64 && (section.trim().len() != section.len() || text_has_control(section)) {
+        fail mutation_fault("editor.setting_invalid", "project section name is not valid")
+    }
+    if !property_name_valid(key) {
+        fail mutation_fault("editor.setting_invalid", "project setting key must be non-empty plain text")
+    }
+    let value: bloodot.core.Variant = if value_text.len() == 0u64 {
+        fail mutation_fault("editor.setting_invalid", "project setting value must be non-empty")
+    } else {
+        try {
+            bloodot.formats.parse_variant(mut store, editor_gs(value_text))?
+        } catch {
+            bloodot.core.Fault { message, .. } => fail mutation_fault(
+                "editor.setting_invalid",
+                "project setting value is malformed: ${message}",
+            ),
+        }
+    }
+    if section.len() == 0u64 && key == "config_version" {
+        match value {
+            .Int { value: number } => if number != 5i64 {
+                fail bloodot.core.Fault.new(
+                    "editor.setting_invalid",
+                    "project config_version must be 5",
+                    .Unsupported,
+                )
+            },
+            _ => fail mutation_fault("editor.setting_invalid", "project config_version must be an integer"),
+        }
+    }
+    let canonical: str = match try bloodot.formats.write_variant(store, value) {
+        .Ok(text) => text,
+        .Err(_) => fail mutation_fault(
+            "editor.setting_invalid",
+            "project setting value cannot be serialized as Godot text",
+        ),
+    }
+    let mut_section_index: Option<u64> = .None
+    let s: u64 = 0u64
+    while s < doc.config.len() {
+        if doc.config[s].name == section {
+            mut_section_index = .Some(s)
+            break
+        }
+        s += 1u64
+    }
+    let section_index: u64 = match mut_section_index {
+        .Some(value) => value,
+        .None => {
+            let new_section: EditorConfigSection = EditorConfigSection {
+                name: section.clone(),
+                entries: Vec.new(),
+            }
+            if section.len() == 0u64 {
+                let rebuilt: Vec<EditorConfigSection> = Vec.new()
+                rebuilt.push(new_section)
+                let i: u64 = 0u64
+                while i < doc.config.len() {
+                    rebuilt.push(doc.config[i].clone())
+                    i += 1u64
+                }
+                doc.config = rebuilt
+                0u64
+            } else {
+                doc.config.push(new_section)
+                doc.config.len() - 1u64
+            }
+        },
+    }
+    let entries: Vec<EditorConfigEntry> = doc.config[section_index].entries.clone()
+    let mut_found: Option<u64> = .None
+    let e: u64 = 0u64
+    while e < entries.len() {
+        if entries[e].key == key {
+            mut_found = .Some(e)
+            break
+        }
+        e += 1u64
+    }
+    match mut_found {
+        .Some(index) => {
+            if index < doc.config[section_index].entries.len() {
+                doc.config[section_index].entries[index].value_text = canonical.clone()
+            }
+        },
+        .None => doc.config[section_index].entries.push(EditorConfigEntry {
+            key: key.clone(),
+            value_text: canonical.clone(),
+        }),
+    }
+}
+
+priv fn mutate_clear_project_setting(
+    mut doc: EditorDocument,
+    section: str,
+    key: str,
+) fails { bloodot.core.Fault } {
+    if doc.kind != .Project {
+        fail mutation_fault("editor.command_invalid", "project setting commands require a project document")
+    }
+    let mut_section_index: Option<u64> = .None
+    let s: u64 = 0u64
+    while s < doc.config.len() {
+        if doc.config[s].name == section {
+            mut_section_index = .Some(s)
+            break
+        }
+        s += 1u64
+    }
+    let section_index: u64 = match mut_section_index {
+        .Some(value) => value,
+        .None => fail mutation_fault("editor.setting_not_found", "project setting '$key' was not found"),
+    }
+    let mut_entry_found: bool = false
+    let kept_entries: Vec<EditorConfigEntry> = Vec.new()
+    let entries: Vec<EditorConfigEntry> = doc.config[section_index].entries.clone()
+    for entry in entries {
+        if entry.key == key && !mut_entry_found {
+            mut_entry_found = true
+        } else {
+            kept_entries.push(entry.clone())
+        }
+    }
+    if !mut_entry_found {
+        fail mutation_fault("editor.setting_not_found", "project setting '$key' was not found")
+    }
+    if section.len() > 0u64 && kept_entries.len() == 0u64 {
+        let kept_sections: Vec<EditorConfigSection> = Vec.new()
+        let i: u64 = 0u64
+        while i < doc.config.len() {
+            if i != section_index {
+                kept_sections.push(doc.config[i].clone())
+            }
+            i += 1u64
+        }
+        doc.config = kept_sections
+    } else {
+        doc.config[section_index].entries = kept_entries
+    }
+}
+
+/// Applies one deterministic mutation command to a copy of `doc`, validates the result, and
+/// returns the updated document. Invalid commands fail with `editor.*`/`author.*` diagnostics
+/// and never modify the caller's document.
+pub fn apply_editor_command(
+    doc: EditorDocument,
+    move command: EditorCommand,
+) -> EditorDocument fails { bloodot.core.Fault } {
+    let next: EditorDocument = doc.clone()
+    match move command {
+        .CreateScene { .. } => fail mutation_fault(
+            "editor.command_invalid",
+            "create_scene is a session document command",
+        ),
+        .AddNode { parent, name, class_name, instance_id } => {
+            mutate_add_node(mut next, parent, name, class_name, instance_id)?
+        },
+        .RemoveNode { path } => mutate_remove_node(mut next, path)?,
+        .RenameNode { path, name } => mutate_rename_node(mut next, path, name)?,
+        .SetNodeType { path, class_name } => mutate_set_node_type(mut next, path, class_name)?,
+        .SetNodeOwner { path, owner } => mutate_set_node_owner(mut next, path, owner)?,
+        .SetNodeUniqueName { path, unique } => mutate_set_node_unique(mut next, path, unique)?,
+        .SetNodeGroups { path, groups } => mutate_set_node_groups(mut next, path, groups)?,
+        .ReparentNode { path, new_parent, index } => {
+            mutate_reparent_node(mut next, path, new_parent, index)?
+        },
+        .ReorderNode { path, index } => mutate_reorder_node(mut next, path, index)?,
+        .SetProperty { target, name, value_text } => {
+            let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+            mutate_set_property(mut next, mut store, target, name, value_text)?
+        },
+        .ClearProperty { target, name } => mutate_clear_property(mut next, target, name)?,
+        .AddExtResource { id, type_name, path, uid } => {
+            mutate_add_ext_resource(mut next, id, type_name, path, uid)?
+        },
+        .RemoveExtResource { id } => mutate_remove_ext_resource(mut next, id)?,
+        .UpdateExtResource { id, type_name, path, uid } => {
+            mutate_update_ext_resource(mut next, id, type_name, path, uid)?
+        },
+        .AddSubResource { id, type_name, properties } => {
+            mutate_add_sub_resource(mut next, id, type_name, properties)?
+        },
+        .RemoveSubResource { id } => mutate_remove_sub_resource(mut next, id)?,
+        .UpdateSubResource { id, type_name, properties } => {
+            mutate_update_sub_resource(mut next, id, type_name, properties)?
+        },
+        .AddConnection { signal, from, to, method, flags, binds, unbinds } => {
+            mutate_add_connection(mut next, EditorConnection {
+                signal,
+                from,
+                to,
+                method,
+                flags,
+                binds,
+                unbinds,
+            })?
+        },
+        .RemoveConnection { signal, from, to, method } => {
+            mutate_remove_connection(mut next, ConnectionKey { signal, from, to, method })?
+        },
+        .AttachScript { target, script_path, script_uid } => {
+            mutate_attach_script(mut next, target, script_path, script_uid)?
+        },
+        .ClearScript { target } => mutate_clear_script(mut next, target)?,
+        .SetProjectSetting { section, key, value_text } => {
+            let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+            mutate_set_project_setting(mut next, mut store, section, key, value_text)?
+        },
+        .ClearProjectSetting { section, key } => {
+            mutate_clear_project_setting(mut next, section, key)?
+        },
+    }
+    validate_editor_document(next)?
+    next
+}
