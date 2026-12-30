@@ -261,11 +261,20 @@ repair of corrupted metadata and Stage 4 import cache entries; isolated cache co
 Stage 4 unsupported/invalid/limit diagnostics and exit status probes; and a
 fixture/conformance tree immutability check. It requires no Godot binary, display server,
 audio device, or network access.
-The script was executed on macOS arm64 with Blood `0.0.23`; Linux x64 runs the same offline
-script with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not bundled in the
-macOS development environment, so the Linux invocation is documented rather than claimed as
-observed here). Release binaries link only the platform C runtime (macOS `libSystem`, Linux
-`libc`); no upstream Godot C++ is linked.
+Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 at tested commit `28150becd9`:
+`./scripts/tier-one.sh` exited 0 with `tier-one: ok (Darwin arm64)`, covering `blood check`,
+`blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`, release builds,
+generated ClassDB/extension-API/surface/provenance freshness, pure-package capability/FFI
+boundaries, `--verify-release` against all 250 registered cases, repeated Stage 4
+trace/capture determinism and fixture immutability, shared-cache/import-cache concurrency and
+corruption recovery, isolated caches, and CLI/diagnostic exit-status probes. Explicit pinned
+oracle checks on macOS arm64 also passed for `walking-skeleton` and `physics-queries`
+(`--oracle ... --verify`), and regeneration of the runtime-only
+`stage4-physics-query-surface` golden was deterministic. Linux x64 was **not executed** in
+this environment and remains **unverified**; the same offline script is documented for Linux
+x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not bundled in the
+macOS development environment). Release binaries link only the platform C runtime (macOS
+`libSystem`, Linux `libc`); no upstream Godot C++ is linked.
 
 `blood test` is the offline conformance gate: it verifies every supported-surface manifest
 class/member/builtin/format/flag/diagnostic/limit has existing linked evidence, every supported
@@ -2321,7 +2330,7 @@ to match the checked-in golden, Bloodot's trace to match the oracle, capture sid
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
   `ok <case> (oracle)` or `ok <case> (bloodot-only)` line per case and separate counts such as
-  `verified 72 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 10
+  `verified 155 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 95
   Bloodot-only cases against runtime goldens`. Oracle-derived goldens record
   `"generator": "bloodot-conformance --oracle"` plus their Godot oracle provenance block;
   runtime-generated goldens (for Bloodot-only synthetic classes, import/diagnostic traces, and
