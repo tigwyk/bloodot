@@ -15,3 +15,4 @@
 ## Comments
 
 - 2026-12-30: Implemented with canonical Node3D and merged (`45975bc`; integration `3769290`). Partial: box-cylinder contacts use capsule-proxy approximation; hinge/cone limits and motors accepted but not physically solved; no separate 3D settings/diagnostics conformance fixture; joint manifest evidence minimal.
+- 2026-12-30 (post-review update): superseded in `d7f4b03` — `Joint3D.set_param`/`set_flag` now fail explicitly with `physics.joint_param_unsupported` rather than silently ignoring limits/motors; overlapping unsupported 3D shape pairs (including cylinder with box/capsule/cylinder) fail explicitly with `physics.unsupported_shape_pair`, and `physics3d-diagnostics` covers both. Remaining limitations: point-anchor joint solving only (no limits/motors/softness) and analytic contacts only for supported shape pairs.

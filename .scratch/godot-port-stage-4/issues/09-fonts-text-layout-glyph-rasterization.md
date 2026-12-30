@@ -15,3 +15,4 @@
 ## Comments
 
 - 2026-12-30: Implemented and merged (`e277479`, `303a2e9`; integration `60a83c9`). Partial: `fonts-text` could be oracle-derived; text/atlas captures verified manually byte-identical but lack harness capture sidecar/policy integration; dynamic/system fonts, binary BMFont, packed/outline/OEM, and complex shaping unsupported/documented.
+- 2026-12-30 (post-review update): superseded in `d7f4b03` — added registered `fonts-captures` scenario/case with text and font-atlas PNG captures plus `bloodot-runtime` sidecar policy, so capture cases now run through conformance/`--verify-release`. `fonts-text` remains Bloodot-only; unsupported dynamic/system/packed/outline/OEM/complex-shaping fonts remain documented diagnostics.

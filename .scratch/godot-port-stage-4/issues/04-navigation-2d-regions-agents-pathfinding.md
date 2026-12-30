@@ -15,3 +15,4 @@
 ## Comments
 
 - 2026-12-30: Implemented with real RID Variant support and merged (`71f3d19`; integration `96da372`). Partial: `path_rids` empty under default metadata flags; `navigation-2d` oracle-derived while details/diagnostics Bloodot-only; NavigationPolygon outlines/baking and async/RID-server extras unsupported.
+- 2026-12-30 (post-review update): superseded in `d7f4b03` — navigation query result `path_rids`/owner arrays are now populated with deterministic map/region/link RIDs when requested by metadata flags, and `navigation-2d-details` golden was updated. Details/diagnostics remain Bloodot-only; navigation extras listed above remain unsupported.

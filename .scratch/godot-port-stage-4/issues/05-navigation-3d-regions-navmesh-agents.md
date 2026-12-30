@@ -15,3 +15,4 @@
 ## Comments
 
 - 2026-12-30: Implemented on ticket 12 canonical Node3D and merged (`2c709c4`; integration `a3b9dab`). Partial: `navigation-3d` oracle-verified; details/diagnostics Bloodot-only; NavigationPolygon baking/async extras unsupported/limited.
+- 2026-12-30 (post-review update): superseded in `d7f4b03` — navigation 3D query result `path_rids`/owner arrays are now populated (with deterministic map/region/link RIDs when requested), and `navigation-3d-details` golden was updated. Details/diagnostics remain Bloodot-only; baking/async extras remain limited/unsupported.
