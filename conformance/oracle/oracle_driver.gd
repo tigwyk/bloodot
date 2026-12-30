@@ -12,6 +12,7 @@ var _pending_frames := 0
 var _frames := 0
 var _process_delta := 1.0 / 60.0
 var _vars := {}
+var _rid_ids := {}
 var _trace_lines: Array[String] = []
 var _out_path := ""
 var _root_node: Node = null
@@ -522,6 +523,22 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "AudioServer":
 			if into != null:
 				_vars[str(into)] = Engine.get_singleton("AudioServer")
+			return null
+		if cls_name == "NavigationServer2D":
+			if into != null:
+				_vars[str(into)] = Engine.get_singleton("NavigationServer2D")
+			return null
+		if cls_name == "NavigationPolygon":
+			if into != null:
+				_vars[str(into)] = NavigationPolygon.new()
+			return null
+		if cls_name == "NavigationPathQueryParameters2D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryParameters2D.new()
+			return null
+		if cls_name == "NavigationPathQueryResult2D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryResult2D.new()
 			return null
 		if cls_name == "Input":
 			if into != null:
@@ -1759,6 +1776,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "SubViewport" and _viewport_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
+	if _nav_node_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
 
@@ -1812,6 +1831,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _audio_player_property_kind(prop)
 	elif kind == "" and cls_name == "SubViewport":
 		kind = _viewport_property_kind(cls_name, prop)
+	elif kind == "" and _nav_node_property_kind(cls_name, prop) != "":
+		kind = _nav_node_property_kind(cls_name, prop)
 	if kind != "":
 		if cls_name == "SubViewport" and prop == "size":
 			if typeof(raw) != TYPE_VECTOR2I:
@@ -1874,6 +1895,8 @@ func _node_property_write(node, prop: String, raw):
 			if typeof(raw) != TYPE_STRING and typeof(raw) != TYPE_STRING_NAME:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, StringName(str(raw)))
+		elif kind == "any":
+			node.set(prop, raw)
 		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
@@ -1989,7 +2012,7 @@ func _step_get_property(target: Dictionary, prop: String, into):
 			+ "}"
 		)
 		return null
-	if not (target_value is Resource):
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
@@ -2039,6 +2062,17 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "data"
 	if cls_name == "Texture2D" or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D":
 		return prop == "image"
+	if cls_name == "NavigationPolygon":
+		return prop == "vertices" or prop == "polygons" or prop == "agent_radius" \
+			or prop == "cell_size" or prop == "cell_height"
+	if cls_name == "NavigationPathQueryParameters2D":
+		return prop in ["map", "start_position", "target_position", "navigation_layers", \
+			"pathfinding_algorithm", "path_postprocessing", "metadata_flags", \
+			"simplify_path", "simplify_epsilon", "included_regions", \
+			"excluded_regions", "path_return_max_length", "path_return_max_radius", \
+			"path_search_max_polygons", "path_search_max_distance"]
+	if cls_name == "NavigationPathQueryResult2D":
+		return prop in ["path", "path_types", "path_rids", "path_owner_ids", "path_length"]
 	if cls_name == "AudioBusLayout":
 		if not prop.begins_with("bus/"):
 			return false
@@ -2060,6 +2094,8 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "Image" or cls_name == "Texture" or cls_name == "Texture2D" \
 		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D" \
 		or cls_name == "GDScript" or cls_name == "Script" \
+		or cls_name == "NavigationPolygon" or cls_name == "NavigationPathQueryParameters2D" \
+		or cls_name == "NavigationPathQueryResult2D" \
 		or cls_name == "Material" or cls_name == "Shader" or cls_name == "ShaderMaterial"
 
 
@@ -2208,7 +2244,7 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 			+ "}"
 		)
 		return null
-	if not (target_value is Resource):
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
@@ -2495,6 +2531,8 @@ func _audio_stream_method_supported(method: String) -> bool:
 
 
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
+	if _nav_class_method_supported(cls_name, method):
+		return true
 	if cls_name == "SubViewport":
 		return method in [
 			"get_texture", "has_transparent_background", "set_transparent_background",
@@ -3268,6 +3306,47 @@ func _scene_tree_only_method(method: String) -> bool:
 		or method == "get_root"
 
 
+func _nav_node_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "NavigationRegion2D":
+		if prop in ["enabled", "use_edge_connections", "navigation_layers", "enter_cost", "travel_cost", "navigation_polygon"]:
+			return "any"
+	elif cls_name == "NavigationAgent2D":
+		if prop in ["target_position", "path_desired_distance", "target_desired_distance", "path_max_distance", "navigation_layers", "pathfinding_algorithm", "path_postprocessing", "path_metadata_flags", "simplify_path", "simplify_epsilon", "path_return_max_length", "path_return_max_radius", "path_search_max_polygons", "path_search_max_distance", "avoidance_enabled", "velocity", "radius", "neighbor_distance", "max_neighbors", "time_horizon_agents", "time_horizon_obstacles", "max_speed", "avoidance_layers", "avoidance_mask", "avoidance_priority"]:
+			return "any"
+	elif cls_name == "NavigationObstacle2D":
+		if prop in ["radius", "vertices", "affect_navigation_mesh", "carve_navigation_mesh", "avoidance_enabled", "velocity", "avoidance_layers"]:
+			return "any"
+	elif cls_name == "NavigationLink2D":
+		if prop in ["enabled", "bidirectional", "navigation_layers", "start_position", "end_position", "enter_cost", "travel_cost"]:
+			return "any"
+	return ""
+
+
+func _nav_class_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "NavigationRegion2D":
+		return method in ["get_rid", "get_region_rid", "get_navigation_polygon", "is_enabled", "get_use_edge_connections", "get_navigation_layers", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_enabled", "set_use_edge_connections", "set_navigation_layers", "set_navigation_layer_value", "set_enter_cost", "set_travel_cost", "set_navigation_map", "set_navigation_polygon"]
+	if cls_name == "NavigationAgent2D":
+		return method in ["get_rid", "get_target_position", "get_path_desired_distance", "get_target_desired_distance", "get_path_max_distance", "get_navigation_layers", "get_pathfinding_algorithm", "get_path_postprocessing", "get_path_metadata_flags", "get_simplify_path", "get_simplify_epsilon", "get_path_return_max_length", "get_path_return_max_radius", "get_path_search_max_polygons", "get_path_search_max_distance", "get_avoidance_enabled", "get_velocity", "get_radius", "get_neighbor_distance", "get_max_neighbors", "get_time_horizon_agents", "get_time_horizon_obstacles", "get_max_speed", "get_avoidance_layers", "get_avoidance_mask", "get_avoidance_priority", "get_navigation_map", "get_navigation_layer_value", "get_avoidance_layer_value", "get_avoidance_mask_value", "set_target_position", "set_navigation_map"]
+	if cls_name == "NavigationObstacle2D":
+		return method in ["get_rid", "get_radius", "get_vertices", "get_affect_navigation_mesh", "get_carve_navigation_mesh", "get_avoidance_enabled", "get_velocity", "get_avoidance_layers", "get_navigation_map", "get_avoidance_layer_value", "set_navigation_map"]
+	if cls_name == "NavigationLink2D":
+		return method in ["get_rid", "is_enabled", "is_bidirectional", "get_navigation_layers", "get_start_position", "get_end_position", "get_global_start_position", "get_global_end_position", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_navigation_map"]
+	return false
+
+
+func _nav_object_method_supported(target, method: String) -> bool:
+	var cls_name := str(target.get_class())
+	if cls_name == "NavigationServer2D" or target == NavigationServer2D:
+		return method in ["get_maps", "map_create", "free_rid", "map_set_active", "map_is_active", "map_set_cell_size", "map_get_cell_size", "map_set_use_edge_connections", "map_get_use_edge_connections", "map_set_edge_connection_margin", "map_get_edge_connection_margin", "map_set_link_connection_radius", "map_get_link_connection_radius", "map_set_use_async_iterations", "map_get_use_async_iterations", "map_force_update", "map_get_iteration_id", "map_get_path", "map_get_closest_point", "map_get_closest_point_owner", "map_get_regions", "map_get_links", "map_get_agents", "map_get_obstacles", "query_path"]
+	if cls_name == "NavigationPolygon":
+		return method in ["get_vertices", "set_vertices", "get_polygon_count", "get_polygon", "add_polygon", "clear_polygons", "clear", "_get_polygons", "_set_polygons"]
+	if cls_name == "NavigationPathQueryParameters2D":
+		return method.begins_with("get_") or method.begins_with("set_")
+	if cls_name == "NavigationPathQueryResult2D":
+		return method in ["get_path", "set_path", "get_path_types", "set_path_types", "get_path_rids", "set_path_rids", "get_path_owner_ids", "set_path_owner_ids", "get_path_length", "set_path_length", "reset"]
+	return false
+
+
 func _object_method_args_ok(target, method: String, args: Array):
 	var generic := _object_generic_method(method)
 	var resource_only := method == "get_path" or method == "get_name" \
@@ -3358,6 +3437,8 @@ func _object_method_args_ok(target, method: String, args: Array):
 		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
 			return {"error": _err("scenario.argument_invalid", "Material.set_render_priority requires one integer argument")}
 	elif target is AudioStream and _audio_stream_method_supported(method):
+		pass
+	elif _nav_object_method_supported(target, method):
 		pass
 	elif target is Image and method in [
 			"get_width", "get_height", "get_size", "get_format", "get_data",
@@ -4492,6 +4573,13 @@ func _norm(value):
 		return {"string_name": str(value)}
 	if t == TYPE_NODE_PATH:
 		return {"node_path": str(value)}
+	if t == TYPE_RID:
+		if not value.is_valid():
+			return {"rid": 0}
+		var rid_key := str(value)
+		if not _rid_ids.has(rid_key):
+			_rid_ids[rid_key] = _rid_ids.size() + 1
+		return {"rid": int(_rid_ids[rid_key])}
 	if t == TYPE_ARRAY:
 		if value.is_typed():
 			var items := []
