@@ -1,0 +1,1123 @@
+namespace bloodot.editor
+
+/// One stable validation diagnostic for an editor document.
+pub struct EditorDiagnostic {
+    pub code: str,
+    pub message: str,
+    pub location: str,
+    pub class: bloodot.core.ExitClass,
+}
+
+/// Deterministic bounded validation result for one editor document.
+pub struct EditorValidationResult {
+    pub valid: bool,
+    pub diagnostics: Vec<EditorDiagnostic>,
+}
+
+priv fn validation_add(
+    mut state: EditorValidationState,
+    code: str,
+    message: str,
+    location: str,
+    class: bloodot.core.ExitClass,
+) {
+    if state.diagnostics.len() >= EDITOR_MAX_VALIDATION_DIAGNOSTICS {
+        return
+    }
+    state.diagnostics.push(EditorDiagnostic {
+        code: code.clone(),
+        message: message.clone(),
+        location: location.clone(),
+        class,
+    })
+}
+
+priv struct EditorValidationState {
+    diagnostics: Vec<EditorDiagnostic>,
+}
+
+priv fn validation_has_project_config_errors(state: view EditorValidationState) -> bool {
+    let i: u64 = 0u64
+    while i < state.diagnostics.len() {
+        if state.diagnostics[i].location == "project" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn validate_config_document(
+    mut state: EditorValidationState,
+    doc: view EditorDocument,
+) {
+    if doc.ext_resources.len() > 0u64 || doc.sub_resources.len() > 0u64
+        || doc.resource_properties.len() > 0u64 || doc.nodes.len() > 0u64
+        || doc.connections.len() > 0u64
+    {
+        validation_add(
+            mut state,
+            "author.invalid_document",
+            "project documents cannot contain scene or resource declarations",
+            "project",
+            .Project,
+        )
+    }
+    let section_names: Vec<str> = Vec.new()
+    let s: u64 = 0u64
+    while s < doc.config.len() {
+        let section: EditorConfigSection = doc.config[s].clone()
+        if section_names.contains(section.name) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "duplicate project config section '${section.name}'",
+                "project",
+                .Project,
+            )
+        } else {
+            if section.name.len() == 0u64 {
+                if s != 0u64 {
+                    validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "top-level project settings must precede named sections",
+                        "project",
+                        .Project,
+                    )
+                }
+            } else if section.entries.len() == 0u64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "project config section '${section.name}' has no entries",
+                    "project",
+                    .Project,
+                )
+            }
+            section_names.push(section.name.clone())
+        }
+        let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+        let keys: Vec<str> = Vec.new()
+        let e: u64 = 0u64
+        while e < section.entries.len() {
+            let entry: EditorConfigEntry = section.entries[e].clone()
+            let location: str = if section.name.len() == 0u64 {
+                "project setting '${entry.key}'"
+            } else {
+                "project setting '${section.name}/${entry.key}'"
+            }
+            if !property_name_valid(entry.key) {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "project setting key '${entry.key}' is not valid",
+                    location,
+                    .Project,
+                )
+            }
+            if keys.contains(entry.key) {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "duplicate project setting '${entry.key}'",
+                    location,
+                    .Project,
+                )
+            } else {
+                keys.push(entry.key.clone())
+            }
+            if entry.value_text.len() == 0u64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "project setting '${entry.key}' has an empty value",
+                    location,
+                    .Project,
+                )
+            } else {
+                try {
+                    let _ = bloodot.formats.parse_variant(
+                        mut store,
+                        editor_gs(entry.value_text),
+                    )?
+                } catch {
+                    bloodot.core.Fault { message, .. } => validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "project setting '${entry.key}' value is malformed: ${message}",
+                        location,
+                        .Project,
+                    ),
+                }
+            }
+            e += 1u64
+        }
+        s += 1u64
+    }
+    // config_version must be top-level integer 5.
+    let version_text: Option<str> = project_setting_lookup(doc, "", "config_version")
+    match version_text {
+        .None => validation_add(
+            mut state,
+            "author.invalid_document",
+            "project config is missing top-level config_version=5",
+            "project",
+            .Project,
+        ),
+        .Some(raw) => {
+            let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+            let parsed: Option<bloodot.core.Variant> = try_parse_document_value(
+                mut store,
+                doc,
+                raw,
+                "config_version",
+                mut state,
+                "project",
+            )
+            match parsed {
+                .Some(value) => match value {
+                    .Int { value: number } => {
+                        if number != 5i64 {
+                            validation_add(
+                                mut state,
+                                "author.unsupported_document",
+                                "unsupported project config_version '${number}' (expected 5)",
+                                "project",
+                                .Unsupported,
+                            )
+                        }
+                    },
+                    _ => validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "project config_version must be an integer",
+                        "project",
+                        .Project,
+                    ),
+                },
+                .None => (),
+            }
+        },
+    }
+    if validation_has_project_config_errors(state) {
+        return
+    }
+    // Validate supported project settings through the formats project parser.
+    let text: str = match try project_text(doc) {
+        .Ok(value) => value,
+        .Err(bloodot.core.Fault { code, message, class, .. }) => {
+            let fault: bloodot.core.Fault = author_fault(code, message, class)
+            validation_add(
+                mut state,
+                fault.code,
+                fault.message,
+                "project",
+                fault.class,
+            )
+            return
+        },
+    }
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    try {
+        let _ = bloodot.formats.parse_project(mut store, text)?
+    } catch {
+        bloodot.core.Fault { code, message, class, .. } => {
+            let mapped: str = if class is .Unsupported {
+                "author.unsupported_document"
+            } else {
+                "author.invalid_document"
+            }
+            validation_add(
+                mut state,
+                mapped,
+                "${message} (${code})",
+                "project",
+                class,
+            )
+        },
+    }
+}
+
+pub fn project_setting_lookup(doc: view EditorDocument, section: str, key: str) -> Option<str> {
+    let s: u64 = 0u64
+    while s < doc.config.len() {
+        if doc.config[s].name == section {
+            let e: u64 = 0u64
+            while e < doc.config[s].entries.len() {
+                if doc.config[s].entries[e].key == key {
+                    return .Some(doc.config[s].entries[e].value_text.clone())
+                }
+                e += 1u64
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+priv fn try_parse_document_value(
+    mut store: bloodot.core.ValueStore,
+    doc: view EditorDocument,
+    raw: str,
+    what: str,
+    mut state: EditorValidationState,
+    location: str,
+) -> Option<bloodot.core.Variant> {
+    if raw.len() == 0u64 {
+        validation_add(
+            mut state,
+            "author.invalid_document",
+            "$what has an empty value",
+            location,
+            .Project,
+        )
+        return .None
+    }
+    let refs: bloodot.formats.ResourceReferences = document_references(doc)
+    try {
+        let value: bloodot.core.Variant = bloodot.formats.parse_variant_with_refs(
+            mut store,
+            editor_gs(raw),
+            refs,
+            "author.invalid_document",
+        )?
+        .Some(value)
+    } catch {
+        bloodot.core.Fault { message, .. } => {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "$what value is malformed: ${message}",
+                location,
+                .Project,
+            )
+            .None
+        },
+    }
+}
+
+priv fn validate_property_list(
+    mut state: EditorValidationState,
+    mut store: bloodot.core.ValueStore,
+    doc: view EditorDocument,
+    props: view Vec<EditorProperty>,
+    location: str,
+    check_script: bool,
+) {
+    let names: Vec<str> = Vec.new()
+    let refs: bloodot.formats.ResourceReferences = document_references(doc)
+    let i: u64 = 0u64
+    while i < props.len() {
+        let prop: EditorProperty = props[i].clone()
+        let where: str = "${location} property '${prop.name}'"
+        if !property_name_valid(prop.name) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "property name '${prop.name}' is not valid",
+                where,
+                .Project,
+            )
+        }
+        if names.contains(prop.name) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "duplicate property '${prop.name}'",
+                where,
+                .Project,
+            )
+        } else {
+            names.push(prop.name.clone())
+        }
+        if prop.raw_value.len() == 0u64 {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "property '${prop.name}' has an empty value",
+                where,
+                .Project,
+            )
+        } else {
+            try {
+                let value: bloodot.core.Variant = bloodot.formats.parse_variant_with_refs(
+                    mut store,
+                    editor_gs(prop.raw_value),
+                    refs,
+                    "author.invalid_document",
+                )?
+                if prop.name == "unique_name_in_owner" {
+                    match value {
+                        .Bool { .. } => (),
+                        _ => validation_add(
+                            mut state,
+                            "author.invalid_document",
+                            "property 'unique_name_in_owner' must be a bool",
+                            where,
+                            .Project,
+                        ),
+                    }
+                }
+                if check_script && prop.name == "script" {
+                    validate_script_value(mut state, doc, value, where)
+                }
+            } catch {
+                bloodot.core.Fault { message, .. } => validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "property '${prop.name}' value is malformed: ${message}",
+                    where,
+                    .Project,
+                ),
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_script_value(
+    mut state: EditorValidationState,
+    doc: view EditorDocument,
+    value: bloodot.core.Variant,
+    location: str,
+) {
+    match value {
+        .Null => (),
+        .Object { id } => {
+            let ext_count: u64 = doc.ext_resources.len()
+            if id < 1u64 || id > ext_count {
+                validation_add(
+                    mut state,
+                    "author.invalid_script",
+                    "script property must reference an ExtResource Script declaration",
+                    location,
+                    .Project,
+                )
+                return
+            }
+            let ext: EditorExtResource = doc.ext_resources[id - 1u64].clone()
+            if ext.type_name != "Script" {
+                validation_add(
+                    mut state,
+                    "author.invalid_script",
+                    "script reference '${ext.id}' has type '${ext.type_name}' (expected Script)",
+                    location,
+                    .Project,
+                )
+            }
+        },
+        _ => validation_add(
+            mut state,
+            "author.invalid_script",
+            "script property must be a Script ExtResource or null",
+            location,
+            .Project,
+        ),
+    }
+}
+
+priv fn validate_resources(
+    mut state: EditorValidationState,
+    mut store: bloodot.core.ValueStore,
+    doc: view EditorDocument,
+) {
+    if doc.ext_resources.len() + doc.sub_resources.len() > EDITOR_MAX_RESOURCES {
+        validation_add(
+            mut state,
+            "author.limit_exceeded",
+            "resource declaration count exceeds ${EDITOR_MAX_RESOURCES}",
+            "document",
+            .Project,
+        )
+    }
+    let ext_ids: Vec<str> = Vec.new()
+    let e: u64 = 0u64
+    while e < doc.ext_resources.len() {
+        let ext: EditorExtResource = doc.ext_resources[e].clone()
+        let location: str = "ext_resource '${ext.id}'"
+        if !resource_id_valid(ext.id) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "ext_resource id '${ext.id}' contains an unsupported character",
+                location,
+                .Project,
+            )
+        }
+        if ext_ids.contains(ext.id) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "duplicate ext_resource id '${ext.id}'",
+                location,
+                .Project,
+            )
+        } else {
+            ext_ids.push(ext.id.clone())
+        }
+        if !identifier_valid(ext.type_name) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "ext_resource type '${ext.type_name}' must be a Godot identifier",
+                location,
+                .Project,
+            )
+        }
+        if !plain_text_valid(ext.path) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "ext_resource path must be non-empty plain text",
+                location,
+                .Project,
+            )
+        }
+        match ext.uid {
+            .Some(raw) => match bloodot.formats.canonical_uid(raw) {
+                .Some(canonical) => if canonical != raw {
+                    validation_add(
+                        mut state,
+                        "author.invalid_uid",
+                        "ext_resource '${ext.id}' has non-canonical UID '${raw}'",
+                        location,
+                        .Project,
+                    )
+                },
+                .None => validation_add(
+                    mut state,
+                    "author.invalid_uid",
+                    "ext_resource '${ext.id}' has invalid UID '${raw}'",
+                    location,
+                    .Project,
+                ),
+            },
+            .None => (),
+        }
+        e += 1u64
+    }
+    let sub_ids: Vec<str> = Vec.new()
+    let s: u64 = 0u64
+    while s < doc.sub_resources.len() {
+        let sub: EditorSubResource = doc.sub_resources[s].clone()
+        let location: str = "sub_resource '${sub.id}'"
+        if !resource_id_valid(sub.id) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "sub_resource id '${sub.id}' contains an unsupported character",
+                location,
+                .Project,
+            )
+        }
+        if sub_ids.contains(sub.id) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "duplicate sub_resource id '${sub.id}'",
+                location,
+                .Project,
+            )
+        } else {
+            sub_ids.push(sub.id.clone())
+        }
+        if !identifier_valid(sub.type_name) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "sub_resource type '${sub.type_name}' must be a Godot identifier",
+                location,
+                .Project,
+            )
+        }
+        validate_property_list(
+            mut state,
+            mut store,
+            doc,
+            sub.properties,
+            location,
+            true,
+        )
+        s += 1u64
+    }
+}
+
+priv fn tree_structural_errors(
+    mut state: EditorValidationState,
+    doc: view EditorDocument,
+) {
+    let seen_ids: Vec<u64> = Vec.new()
+    let roots: Vec<u64> = Vec.new()
+    let n: u64 = 0u64
+    while n < doc.nodes.len() {
+        let node: EditorNode = doc.nodes[n].clone()
+        if node.id == 0u64 || seen_ids.contains(node.id) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "node ids must be unique and non-zero",
+                "document",
+                .Project,
+            )
+        } else {
+            seen_ids.push(node.id)
+        }
+        if node.parent is .None {
+            roots.push(node.id)
+        }
+        n += 1u64
+    }
+    if roots.len() != 1u64 {
+        validation_add(
+            mut state,
+            "author.invalid_document",
+            "scene document must have exactly one root node (found ${roots.len()})",
+            "document",
+            .Project,
+        )
+    }
+    let p: u64 = 0u64
+    while p < doc.nodes.len() {
+        let node: EditorNode = doc.nodes[p].clone()
+        match node.parent {
+            .Some(parent_id) => {
+                if parent_id == node.id {
+                    validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "node '${node.name}' cannot be its own parent",
+                        "node '${node.name}'",
+                        .Project,
+                    )
+                }
+                if node_index_by_id(doc, parent_id) is .None {
+                    validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "node '${node.name}' parent ${parent_id} does not exist",
+                        "node '${node.name}'",
+                        .Project,
+                    )
+                } else {
+                    let parent_index: u64 = p
+                    let pidx: Option<u64> = node_index_by_id(doc, parent_id)
+                    match pidx {
+                        .Some(value) => {
+                            parent_index = value
+                            if !doc.nodes[parent_index].children.contains(node.id) {
+                                validation_add(
+                                    mut state,
+                                    "author.invalid_document",
+                                    "parent children list of '${doc.nodes[parent_index].name}' is missing child '${node.name}'",
+                                    "node '${node.name}'",
+                                    .Project,
+                                )
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                // Cycle detection by walking up parent links.
+                let current: u64 = parent_id
+                let steps: u64 = 0u64
+                let mut_cycle: bool = false
+                while steps <= doc.nodes.len() {
+                    let cindex: Option<u64> = node_index_by_id(doc, current)
+                    match cindex {
+                        .Some(index) => {
+                            match doc.nodes[index].parent {
+                                .Some(next) => {
+                                    current = next
+                                    if next == node.id {
+                                        mut_cycle = true
+                                        break
+                                    }
+                                },
+                                .None => break,
+                            }
+                        },
+                        .None => break,
+                    }
+                    steps += 1u64
+                }
+                if mut_cycle {
+                    validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "node '${node.name}' is part of a parent cycle",
+                        "node '${node.name}'",
+                        .Project,
+                    )
+                }
+            },
+            .None => (),
+        }
+        // Children lists must reference existing nodes whose parent matches.
+        let ci: u64 = 0u64
+        while ci < node.children.len() {
+            let child_id: u64 = node.children[ci]
+            let child_index: Option<u64> = node_index_by_id(doc, child_id)
+            match child_index {
+                .Some(index) => {
+                    if doc.nodes[index].parent != .Some(node.id) {
+                        validation_add(
+                            mut state,
+                            "author.invalid_document",
+                            "node '${node.name}' child list references '${doc.nodes[index].name}' with a mismatched parent",
+                            "node '${node.name}'",
+                            .Project,
+                        )
+                    }
+                },
+                .None => validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "node '${node.name}' child list references missing node id ${child_id}",
+                    "node '${node.name}'",
+                    .Project,
+                ),
+            }
+            let duplicate: bool = {
+                let k: u64 = 0u64
+                let found: bool = false
+                while k < ci {
+                    if node.children[k] == child_id {
+                        found = true
+                        break
+                    }
+                    k += 1u64
+                }
+                found
+            }
+            if duplicate {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "node '${node.name}' child list has duplicate id ${child_id}",
+                    "node '${node.name}'",
+                    .Project,
+                )
+            }
+            ci += 1u64
+        }
+        p += 1u64
+    }
+}
+
+priv fn node_is_ancestor(doc: view EditorDocument, ancestor_id: u64, node_id: u64) -> bool {
+    let current: u64 = node_id
+    let steps: u64 = 0u64
+    while steps <= doc.nodes.len() {
+        let index: Option<u64> = node_index_by_id(doc, current)
+        match index {
+            .Some(value) => match doc.nodes[value].parent {
+                .Some(parent_id) => {
+                    if parent_id == ancestor_id {
+                        return true
+                    }
+                    current = parent_id
+                },
+                .None => return false,
+            },
+            .None => return false,
+        }
+        steps += 1u64
+    }
+    false
+}
+
+priv fn validate_scene_document(
+    mut state: EditorValidationState,
+    mut store: bloodot.core.ValueStore,
+    doc: view EditorDocument,
+) {
+    if doc.format_version != 3u64 && doc.format_version != 4u64 {
+        validation_add(
+            mut state,
+            "author.unsupported_document",
+            "text document format '${doc.format_version}' is not supported (expected 3 or 4)",
+            "document",
+            .Unsupported,
+        )
+    }
+    match doc.uid {
+        .Some(raw) => match bloodot.formats.canonical_uid(raw) {
+            .Some(canonical) => if canonical != raw {
+                validation_add(
+                    mut state,
+                    "author.invalid_uid",
+                    "document has non-canonical UID '${raw}'",
+                    "document",
+                    .Project,
+                )
+            },
+            .None => validation_add(
+                mut state,
+                "author.invalid_uid",
+                "document has invalid UID '${raw}'",
+                "document",
+                .Project,
+            ),
+        },
+        .None => (),
+    }
+    match doc.kind {
+        .Scene => {
+            if doc.resource_type.len() > 0u64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "scene documents must not declare a resource type",
+                    "document",
+                    .Project,
+                )
+            }
+            if doc.resource_properties.len() > 0u64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "scene documents cannot carry [resource] properties",
+                    "document",
+                    .Project,
+                )
+            }
+            if doc.nodes.len() == 0u64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "scene document has no root node",
+                    "document",
+                    .Project,
+                )
+            }
+        },
+        .Resource => {
+            if !identifier_valid(doc.resource_type) {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "resource documents require a Godot identifier type",
+                    "document",
+                    .Project,
+                )
+            }
+            if doc.nodes.len() > 0u64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "resource documents cannot contain nodes",
+                    "document",
+                    .Project,
+                )
+            }
+            if doc.connections.len() > 0u64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "resource documents cannot contain connections",
+                    "document",
+                    .Project,
+                )
+            }
+        },
+        .Project => (),
+    }
+    validate_resources(mut state, mut store, doc)
+    if doc.kind is .Resource {
+        validate_property_list(
+            mut state,
+            mut store,
+            doc,
+            doc.resource_properties,
+            "resource",
+            true,
+        )
+        return
+    }
+    if doc.nodes.len() > EDITOR_MAX_NODES {
+        validation_add(
+            mut state,
+            "author.limit_exceeded",
+            "node count ${doc.nodes.len()} exceeds ${EDITOR_MAX_NODES}",
+            "document",
+            .Project,
+        )
+    }
+    let diagnostics_before_tree: u64 = state.diagnostics.len()
+    tree_structural_errors(mut state, doc)
+    // Validate node properties and per-node semantics only when the tree is structurally sound.
+    let structural_ok: bool = state.diagnostics.len() == diagnostics_before_tree
+    if !structural_ok {
+        return
+    }
+    let root_id: u64 = match node_root_id(doc) {
+        .Some(value) => value,
+        .None => return,
+    }
+    let sibling_names: Vec<str> = Vec.new()
+    let n: u64 = 0u64
+    while n < doc.nodes.len() {
+        let node: EditorNode = doc.nodes[n].clone()
+        let path: str = match node_path(doc, node.id) {
+            .Some(value) => value,
+            .None => ".",
+        }
+        let location: str = "node '$path'"
+        if !node_name_valid(node.name) {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "node name '${node.name}' is not valid",
+                location,
+                .Project,
+            )
+        }
+        if node.id == root_id {
+            if node.class is .None && node.instance_id is .None {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "root node '${node.name}' requires a type or instance",
+                    location,
+                    .Project,
+                )
+            }
+            if node.owner is .Some(_) {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "root node '${node.name}' cannot have an owner",
+                    location,
+                    .Project,
+                )
+            }
+            if node.index is .Some(_) {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "root node '${node.name}' cannot declare an index",
+                    location,
+                    .Project,
+                )
+            }
+        } else {
+            let absolute_path: str = path.clone()
+            let key: str = sibling_path_key(doc, node.id)
+            if sibling_names.contains(key) {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "duplicate sibling node path '$absolute_path'",
+                    location,
+                    .Project,
+                )
+            } else {
+                sibling_names.push(key)
+            }
+        }
+        match node.class {
+            .Some(class_name) => {
+                if !identifier_valid(class_name) {
+                    validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "node type '${class_name}' must be a Godot identifier",
+                        location,
+                        .Project,
+                    )
+                }
+            },
+            .None => (),
+        }
+        match node.instance_id {
+            .Some(instance_id) => {
+                if node.class is .Some(_) {
+                    validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "instanced node '${node.name}' must not also declare a type",
+                        location,
+                        .Project,
+                    )
+                }
+                match ext_resource_by_id(doc, instance_id) {
+                    .None => validation_add(
+                        mut state,
+                        "author.invalid_reference",
+                        "node '${node.name}' instances unknown ext_resource '$instance_id'",
+                        location,
+                        .Project,
+                    ),
+                    .Some(ext) => if ext.type_name != "PackedScene" {
+                        validation_add(
+                            mut state,
+                            "author.invalid_reference",
+                            "node '${node.name}' instance ext_resource '${instance_id}' has type '${ext.type_name}' (expected PackedScene)",
+                            location,
+                            .Project,
+                        )
+                    },
+                }
+            },
+            .None => (),
+        }
+        match node.owner {
+            .Some(owner_id) => {
+                if owner_id == node.id || !node_is_ancestor(doc, owner_id, node.id) {
+                    validation_add(
+                        mut state,
+                        "author.invalid_reference",
+                        "node '${node.name}' owner is not an ancestor",
+                        location,
+                        .Project,
+                    )
+                }
+            },
+            .None => (),
+        }
+        match node.index {
+            .Some(index) => if index < 0i64 {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "node '${node.name}' index must be non-negative",
+                    location,
+                    .Project,
+                )
+            },
+            .None => (),
+        }
+        let groups: Vec<str> = node.groups.clone()
+        let gi: u64 = 0u64
+        while gi < groups.len() {
+            if !plain_text_valid(groups[gi]) {
+                validation_add(
+                    mut state,
+                    "author.invalid_document",
+                    "node group name must be non-empty plain text",
+                    location,
+                    .Project,
+                )
+            }
+            gi += 1u64
+        }
+        validate_property_list(
+            mut state,
+            mut store,
+            doc,
+            node.properties,
+            location,
+            true,
+        )
+        n += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < doc.connections.len() {
+        let conn: EditorConnection = doc.connections[ci].clone()
+        let location: str = "connection ${ci}"
+        if !plain_text_valid(conn.signal) || !plain_text_valid(conn.method)
+            || !plain_text_valid(conn.from) || !plain_text_valid(conn.to)
+        {
+            validation_add(
+                mut state,
+                "author.invalid_document",
+                "connection signal, from, to, and method must be non-empty plain text",
+                location,
+                .Project,
+            )
+        }
+        if find_node_id(doc, conn.from) is .None {
+            validation_add(
+                mut state,
+                "author.invalid_reference",
+                "connection source node '${conn.from}' does not exist",
+                location,
+                .Project,
+            )
+        }
+        if find_node_id(doc, conn.to) is .None {
+            validation_add(
+                mut state,
+                "author.invalid_reference",
+                "connection target node '${conn.to}' does not exist",
+                location,
+                .Project,
+            )
+        }
+        match conn.binds {
+            .Some(raw) => {
+                let refs: bloodot.formats.ResourceReferences = document_references(doc)
+                try {
+                    let value: bloodot.core.Variant = bloodot.formats.parse_variant_with_refs(
+                        mut store,
+                        editor_gs(raw),
+                        refs,
+                        "author.invalid_document",
+                    )?
+                    match value {
+                        .Array { .. } => (),
+                        _ => validation_add(
+                            mut state,
+                            "author.invalid_document",
+                            "connection binds must be an array",
+                            location,
+                            .Project,
+                        ),
+                    }
+                } catch {
+                    bloodot.core.Fault { message, .. } => validation_add(
+                        mut state,
+                        "author.invalid_document",
+                        "connection binds are malformed: ${message}",
+                        location,
+                        .Project,
+                    ),
+                }
+            },
+            .None => (),
+        }
+        ci += 1u64
+    }
+}
+
+priv fn sibling_path_key(doc: view EditorDocument, node_id: u64) -> str {
+    let index: u64 = match node_index_by_id(doc, node_id) {
+        .Some(value) => value,
+        .None => return "",
+    }
+    let node: EditorNode = doc.nodes[index].clone()
+    let parent_key: str = match node.parent {
+        .Some(parent_id) => match node_path(doc, parent_id) {
+            .Some(value) => value,
+            .None => "",
+        },
+        .None => "",
+    }
+    "${parent_key}/${node.name}"
+}
+
+/// Validates one editor document and returns all deterministic diagnostics (bounded by
+/// `EDITOR_MAX_VALIDATION_DIAGNOSTICS`).
+pub fn editor_validate_document(doc: view EditorDocument) -> EditorValidationResult {
+    let state: EditorValidationState = EditorValidationState { diagnostics: Vec.new() }
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    match doc.kind {
+        .Project => validate_config_document(mut state, doc),
+        .Scene | .Resource => validate_scene_document(mut state, mut store, doc),
+    }
+    EditorValidationResult {
+        valid: state.diagnostics.len() == 0u64,
+        diagnostics: state.diagnostics,
+    }
+}
+
+/// Fails with the first validation diagnostic when a document is invalid.
+pub fn validate_editor_document(doc: view EditorDocument) fails { bloodot.core.Fault } {
+    let result: EditorValidationResult = editor_validate_document(doc)
+    if result.valid {
+        return
+    }
+    let first: EditorDiagnostic = result.diagnostics[0u64].clone()
+    fail bloodot.core.Fault.new(first.code, first.message, first.class)
+}

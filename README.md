@@ -68,7 +68,9 @@ transactionally into a new/empty directory, `info` prints deterministic machine-
 project/settings/inventory JSON, and `validate` checks settings, dependencies, UIDs, scripts,
 global classes, autoloads, and import/export metadata read-only with stable `project.*`
 diagnostics and bounded scanning limits (`project.max_scan_files`, `project.max_scan_depth`,
-`project.max_text_file_bytes`).
+`project.max_text_file_bytes`). A pure `bloodot.editor` document core adds authoring documents,
+deterministic mutation commands, validation, dirty-state tracking, bounded exact undo/redo
+history, and atomic transactional save planning/commit over the format writers.
 
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
@@ -393,6 +395,14 @@ explicit oracle jobs below.
   UI settings), project scaffold/info/validation models, WAV/FLAC/BMFont/glTF 2.0 source
   readers, and PNG/atlas helpers. No capabilities, no FFI; depends on `bloodot.core`, `image`,
   and `flac`.
+- `bloodot.editor` — pure headless authoring document core: in-memory project/scene/text
+  resource documents loaded/saved through `bloodot.formats` writers, node tree structure with
+  types/owners/unique names/groups/instances, ext/subresources, connections, property
+  conversion, attached scripts, deterministic mutation commands with exact bounded undo/redo,
+  per-document dirty tracking and deterministic snapshots/validation results, and
+  atomic/transactional save plans (temporary files + rename with rollback) over the injected
+  `EditorFileHost` interface. No capabilities, no FFI; depends on `bloodot.core` and
+  `bloodot.formats`.
 - `bloodot.scene` — pure node model with ids, owners, groups, unique-name flags, scene file
   paths, stored connections, recursion/path lookup and mutation helpers, a minimal `SceneTree`,
   `Node` state, `Timer` processing helpers, `CanvasItem`/`Node2D`/`Node3D`/`Control` state and
@@ -2985,14 +2995,47 @@ and metadata diagnostics, and created-project runs. The registered oracle-derive
 `stage5-project-scaffold` case loads the scaffold fixture in both the pinned Godot oracle and
 Bloodot runtime, verifying script attachment and scene startup.
 
+## Stage 5 editor document core
+
+`bloodot.editor` owns deterministic authoring state without host capabilities or FFI.
+`EditorDocument` models project settings (`EditorConfigSection`/`EditorConfigEntry`), scenes
+and text resources (UIDs, ext/subresources, resource/node/subresource properties, node trees
+with parent/owner/children links and sibling order, groups, instances, connections, and
+script properties) and loads/saves them through the canonical `bloodot.formats` writers.
+`EditorSession` holds documents with per-document dirty tracking, validation results, and a
+bounded deterministic command history (`EDITOR_MAX_HISTORY`). `EditorCommand` covers scene
+creation, node add/remove/rename/reparent/reorder/type/owner/unique-name/groups, property
+set/clear with Godot-compatible Variant conversion, ext/subresource add/remove/update,
+connection add/remove, script attach/clear, and project setting set/clear. Commands validate
+before applying; invalid commands fail with `editor.*`/`author.*` diagnostics and leave the
+document, session, dirty flags, and history unchanged. Undo/redo stores exact before/after
+document states, truncates redo on new edits, and drops the oldest entries at the configured
+limit.
+
+`EditorSession.plan_save`/`plan_save_documents` validate and serialize every document before
+any host operation. `commit_save` stages temporary files, atomically renames them into place,
+and on failure removes staged temporaries and restores previous file contents from backups
+(`editor.save_io_failed`, `editor.save_commit_failed`, `editor.save_rollback_failed`).
+Successful saves preserve UIDs and unrelated settings/content, and mark documents clean only
+after every rename succeeds. Validation is bounded by `EDITOR_MAX_NODES` (1024),
+`EDITOR_MAX_RESOURCES` (1024), `EDITOR_MAX_DOCUMENTS` (64), and
+`EDITOR_MAX_VALIDATION_DIAGNOSTICS` (64) with `author.limit_exceeded`/`editor.limit_exceeded`.
+
+`editor/editor_tests.blood` covers round-trips, node/property/resource/script/connection/
+project-setting mutations, value conversion, invalid-mutation state preservation, exact
+undo/redo and history bounds, dirty tracking and snapshots, validation diagnostics and limits,
+malformed/unsupported loads, and transactional save success/rollback including injected host
+failures. `metadata/editor_surface.json` records the editor surface, diagnostics, and limits.
+
 ## Out of scope
 
-- Interactive GUI project manager/editor, debugger, profiler, remote inspector, script editor,
-  language server, autocomplete/completion, syntax highlighting, documentation generation, and
-  editor-only resource tools (the deterministic `bloodot project create|info|validate` CLI is
-documented above).
-- Live script hot reload/file watchers, editor `@tool` execution, and editor-side scene
-  editing; `@tool` metadata is parsed/reflected only and runtime editor hint is false.
+- Full interactive GUI editor shell (docks, 2D/3D viewport editing and gizmos, script
+  editor/LSP, debugger/profiler UI, asset library, editor themes/shortcuts, and `@tool`
+  editor execution), the interactive project manager UI, remote inspector, documentation
+  generation, and editor-only resource tools. Stage 5 provides the headless deterministic
+  project/editor authoring core instead.
+- Live script hot reload/file watchers; `@tool` metadata is parsed/reflected only and runtime
+  editor hint is false.
 - C#/.NET, GDExtension, other scripting languages, binary compiled script formats, embedded
   scripts in binary resources, script encryption, and export pipelines.
 - GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler

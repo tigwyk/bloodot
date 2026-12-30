@@ -48,7 +48,7 @@ cmp -s core/surface_generated.blood "$TMP/surface_generated.blood" || fail "core
 cmp -s metadata/provenance_manifest.json "$TMP/provenance_manifest.json" || fail "metadata/provenance_manifest.json is stale"
 
 # Pure packages must stay host- and FFI-free; host capabilities stay in adapters.
-for pkg in core formats shader presentation scene physics net binding scripting; do
+for pkg in core formats editor shader presentation scene physics net binding scripting; do
   manifest="$pkg/package.blood"
   [ -f "$manifest" ] || fail "missing $manifest"
   grep -qE '^[[:space:]]*caps: \[\]$' "$manifest" || fail "$manifest must declare caps: []"
