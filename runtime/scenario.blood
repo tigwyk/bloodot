@@ -118,6 +118,7 @@ priv enum Step {
     },
     CaptureFrame { name: str, target: str, target_var: Option<str> },
     CaptureAudio { name: str },
+    ParticleSample { label: str, target: Target, limit: u64 },
     LayoutText { fields: TextStepFields, into: Option<str> },
     CaptureText { fields: TextStepFields, name: str, x: f64, y: f64 },
     CaptureFontAtlas { name: str, font_var: str, texture_index: i64 },
@@ -533,6 +534,25 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
         .Snapshot {
             name: required_str(step, "name", action)?,
             source,
+        }
+    } else if action == "particle_sample" {
+        let raw_limit: Option<i64> = optional_i64(step, "limit", action)?
+        let limit: u64 = match raw_limit {
+            .Some(value) => if value < 1i64 || value > 512i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.malformed",
+                    "particle_sample field 'limit' must be between 1 and 512",
+                    .Cli,
+                )
+            } else {
+                value.to_u64()
+            },
+            .None => 16u64,
+        }
+        .ParticleSample {
+            label: required_str(step, "label", action)?,
+            target: parse_target(step, action)?,
+            limit,
         }
     } else if action == "expect_diagnostic" {
         .ExpectDiagnostic { code: required_str(step, "code", action)? }
@@ -2763,6 +2783,17 @@ priv fn advance_one_frame(
     process_phase(mut state, false, delta, load_miss)?
     flush_deferred(mut state, load_miss)
     flush_pending_free(mut state, load_miss)?
+    let particle_signals: Vec<bloodot.binding.ParticleSignalEvent> =
+        bloodot.binding.particle_step(mut state.native, delta)?
+    for event in particle_signals {
+        emit_node_signal_ensured(
+            mut state,
+            event.node_id,
+            event.signal,
+            Vec.new(),
+            load_miss,
+        )?
+    }
     let physics_delta: f64 = if state.native.physics_ticks_per_second > 0.0 {
         1.0f64 / state.native.physics_ticks_per_second
     } else {
@@ -2864,6 +2895,61 @@ priv fn exec_wait_signal(
     }
 }
 
+
+priv fn exec_particle_sample(
+    label: str,
+    target: Target,
+    limit: u64,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let display: str = target_display(target)
+    let node: bloodot.scene.Node = match target {
+        .Node { path } => match lookup_node(state, path) {
+            .Some(found) => found,
+            .None => fail bloodot.core.Fault.new(
+                "scenario.target_not_found",
+                "node target '$display' was not found",
+                .Project,
+            ),
+        },
+        .Variable { name } => {
+            let value: bloodot.core.Variant = lookup_var(state, name)?
+            match value {
+                .Object { id } => match state.native.store.object_node_id(id) {
+                    .Some(node_id) => match state.native.tree.find_node_by_id(node_id) {
+                        .Some(found) => found,
+                        .None => fail bloodot.core.Fault.new(
+                            "scenario.target_not_found",
+                            "node target '$display' was not found",
+                            .Project,
+                        ),
+                    },
+                    .None => fail bloodot.core.Fault.new(
+                        "scenario.target_invalid",
+                        "particle_sample target '$display' is not a node",
+                        .Project,
+                    ),
+                },
+                _ => fail bloodot.core.Fault.new(
+                    "scenario.target_invalid",
+                    "particle_sample target '$display' is not a node",
+                    .Project,
+                ),
+            }
+        },
+    }
+    let path: str = match state.native.tree.node_path_by_id(node.id) {
+        .Some(text) => text,
+        .None => display,
+    }
+    let observation: bloodot.binding.ParticleObservation = bloodot.binding.particle_observe(
+        mut state.native,
+        node,
+        limit,
+    )?
+    state.native.trace.push(bloodot.runtime.particle_sample_event(label, path, observation))
+    state.native.trace.push("\n")
+}
 
 priv fn exec_get_property(
     target: Target,
@@ -5530,6 +5616,9 @@ priv fn execute_step(
             mut state,
             { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
         )?,
+        .ParticleSample { label, target, limit } => {
+            exec_particle_sample(label, target, limit, mut state)?
+        },
         .WatchSignal { target, signal, name } => exec_watch_signal(target, signal, name, mut state)?,
         .WatchPhysicsSignal { target, signal, name } => {
             exec_watch_physics_signal(target, signal, name, mut state)?
@@ -5656,6 +5745,7 @@ priv fn execute_steps(
                                 | .CaptureFrame { .. } | .CaptureAudio { .. }
                                 | .LayoutText { .. } | .CaptureText { .. }
                                 | .CaptureFontAtlas { .. }
+                                | .ParticleSample { .. }
                                 | .InjectInput { .. } => .None,
                         },
                         .None => .None,
@@ -5863,6 +5953,7 @@ priv fn start_scenario_execution(
         session: root_session,
     })
     let frame_delta: f64 = services.frame_delta()
+    let particle_seed: u64 = services.seed_value()
     let state = Execution {
         native: bloodot.binding.NativeState {
             trace,
@@ -5907,6 +5998,8 @@ priv fn start_scenario_execution(
             physics_overlaps: Vec.new(),
             scene_time: 0.0,
             shader_programs: Vec.new(),
+            particle_systems: Vec.new(),
+            particle_seed,
         },
         spare_native: .Some(bloodot.binding.NativeState.empty()),
         vars: Map.new(),
@@ -6066,6 +6159,7 @@ pub fn run_project_scene_trace(
     let audio_mix_rate_u32: u32 = settings.audio_mix_rate.to_u32()
     let initial_input_state: bloodot.scene.InputState = build_input_state(settings)
     let frame_delta: f64 = services.frame_delta()
+    let particle_seed: u64 = services.seed_value()
     let state = Execution {
         native: bloodot.binding.NativeState {
             trace,
@@ -6110,6 +6204,8 @@ pub fn run_project_scene_trace(
             physics_overlaps: Vec.new(),
             scene_time: 0.0,
             shader_programs: Vec.new(),
+            particle_systems: Vec.new(),
+            particle_seed,
         },
         spare_native: .Some(bloodot.binding.NativeState.empty()),
         vars: Map.new(),
