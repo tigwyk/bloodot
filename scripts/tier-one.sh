@@ -113,6 +113,17 @@ diff -r "$TMP/det-particle-cap-1/captures" "$TMP/det-particle-cap-2/captures" >/
 particle_fixtures_after="$(find fixtures/stage4-particles fixtures/stage4-particles-render -type f -exec cksum {} + | sort)"
 [ "$particle_fixtures_before" = "$particle_fixtures_after" ] || fail "particle fixtures changed during determinism runs"
 
+particle3d_fixtures_before="$(find fixtures/stage4-particles3d fixtures/stage4-particles3d-render -type f -exec cksum {} + | sort)"
+run_scenario fixtures/stage4-particles3d conformance/scenarios/stage4-particles3d-sim.json "$TMP/det-particle3d-sim-1"
+run_scenario fixtures/stage4-particles3d conformance/scenarios/stage4-particles3d-sim.json "$TMP/det-particle3d-sim-2"
+cmp -s "$TMP/det-particle3d-sim-1/trace.jsonl" "$TMP/det-particle3d-sim-2/trace.jsonl" || fail "3D particle simulation trace is not deterministic"
+run_scenario fixtures/stage4-particles3d-render conformance/scenarios/stage4-particles3d-capture.json "$TMP/det-particle3d-cap-1"
+run_scenario fixtures/stage4-particles3d-render conformance/scenarios/stage4-particles3d-capture.json "$TMP/det-particle3d-cap-2"
+cmp -s "$TMP/det-particle3d-cap-1/trace.jsonl" "$TMP/det-particle3d-cap-2/trace.jsonl" || fail "3D particle capture trace is not deterministic"
+diff -r "$TMP/det-particle3d-cap-1/captures" "$TMP/det-particle3d-cap-2/captures" >/dev/null || fail "3D particle captures are not deterministic"
+particle3d_fixtures_after="$(find fixtures/stage4-particles3d fixtures/stage4-particles3d-render -type f -exec cksum {} + | sort)"
+[ "$particle3d_fixtures_before" = "$particle3d_fixtures_after" ] || fail "3D particle fixtures changed during determinism runs"
+
 # Shared-cache concurrent scripted runs must stay isolated and deterministic.
 shared_cache="$TMP/shared-cache"
 mkdir -p "$shared_cache"
