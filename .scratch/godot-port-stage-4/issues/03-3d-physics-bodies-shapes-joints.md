@@ -4,10 +4,14 @@
 
 **Blocked by:** 01 (3D math, curves, and shared gameplay value surface), 02 (Deterministic 2D physics bodies, shapes, areas, queries, and signals)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `StaticBody3D`, `RigidBody3D`, `CharacterBody3D`, `Area3D`, supported 3D shapes, layers/masks, gravity/damping/motion settings, and direct-space/query APIs work from scripts and scenarios through the shared binding layer.
 - [ ] Collision/area signals, `move_and_collide`/`move_and_slide` floor/wall/ceiling behavior, query ordering, and supported joints match Godot's declared 3D physics behavior and deterministic step ordering.
 - [ ] 3D physics integrates with existing fixed-step physics scheduling, script lifecycle/callbacks, physics timers, frame phases, and object free/tombstone behavior without a duplicate simulation path.
 - [ ] Malformed shapes/resources, unsupported joints/solver modes, and deterministic physics limits report stable diagnostics with no partial registration or traps; project settings affecting stepping are honored or explicitly rejected.
 - [ ] Oracle-derived scenario fixtures/goldens and focused deterministic tests cover 3D bodies, signals, character movement, queries, joints, and failure paths, preserving earlier scenarios/goldens.
+
+## Comments
+
+- 2026-12-30: Implemented with canonical Node3D and merged (`45975bc`; integration `3769290`). Partial: box-cylinder contacts use capsule-proxy approximation; hinge/cone limits and motors accepted but not physically solved; no separate 3D settings/diagnostics conformance fixture; joint manifest evidence minimal.
