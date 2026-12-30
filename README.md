@@ -2054,11 +2054,10 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   limits are 65,536 vertices, 196,608 indices, 32 surfaces, 16 subdivisions, 128 radial segments,
   64 rings, 4,096 instances, 250,000 triangles, 8 visible lights, 4 shadowed lights, and 4,096
   shadow-casting triangles; violations report `render3d.mesh_limit_exceeded`,
-  `render3d.limit_exceeded`, `render3d.property_invalid`, `render3d.resource_invalid`,
+  `render3d.limit_exceeded`,   `render3d.property_invalid`, `render3d.resource_invalid`,
   `render3d.mesh_invalid`, `render3d.mesh_unsupported`, `render3d.material_unsupported`, or
-  `render3d.unsupported`. Frustum projection, `ShaderMaterial`, ArrayMesh text `.tres`
-  authoring, sky shaders, and advanced renderer features remain explicit unsupported
-  diagnostics or later-stage work.
+  `render3d.unsupported`. Frustum projection, ArrayMesh text `.tres` authoring, and advanced
+  renderer features remain explicit unsupported diagnostics or later-stage work.
 - glTF 2.0 static import: supports JSON `.gltf`, binary `.glb`, embedded data-URI buffers and
   images, external buffer/image dependencies, node hierarchy with TRS/matrix transforms,
   `TRIANGLES` primitives with `POSITION`/`NORMAL`/`TEXCOORD_0` (area-weighted normal generation
@@ -2071,6 +2070,42 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   diagnostics. `fixtures/stage4-gltf` and `fixtures/stage4-gltf-bad` back the explicitly
   Bloodot-only (`generator: "bloodot-runtime"`) scenarios/goldens/captures `stage4-gltf`,
   `stage4-gltf-glb`, and `stage4-gltf-diagnostics` with no Godot parity claim.
+- Stage 4 shader slice: `Shader`, `ShaderMaterial`, `Sky`, `WorldEnvironment`, and `Environment`
+  integrate a shared Godot Shading Language front end for `canvas_item`, `spatial`, and `sky`
+  shaders. Supported source syntax includes uniforms (`bool`, `int`, `float`, `vec2`, `vec3`,
+  `vec4`, `sampler2D` with `source_color`, `hint_range`, and sampler filter/repeat hints),
+  sampler textures through `texture()`, varyings, constants, helper functions, `if`/`for`/
+  `while` control flow, swizzles, constructors, arithmetic, and the deterministic math subset.
+  Deterministic shader limits are 64 KiB source, 64 uniforms, 32 functions, 256 loop
+  iterations, 16,384 evaluation steps, and 16 call depth; violations report
+  `shader.limit_exceeded`. `canvas_item` retains the Stage 4 canvas behavior described above.
+  `spatial` supports `vertex()`/`fragment()` with `VERTEX`, `NORMAL`, `UV`, `UV2`, `COLOR`,
+  `VIEW`, `FRONT_FACING`, `FRAGCOORD`, `SCREEN_UV`, `SCREEN_PIXEL_SIZE`, `TIME`, `PI`, `TAU`,
+  and `E`; fragment outputs are `ALBEDO`, `ALPHA`, `METALLIC`, `ROUGHNESS`, `SPECULAR`,
+  `EMISSION`, and `NORMAL` (the reference renderer uses model-space `VERTEX`/`NORMAL` in
+  `vertex()` and world-space `VERTEX`/`NORMAL` in `fragment()`, with the interpolated normal as
+  the initial `NORMAL` output). Spatial render modes `unshaded`, `blend_mix`/`add`/`sub`/`mul`/
+  `premul_alpha`, `cull_back`/`front`/`disabled`, `depth_draw_opaque`/`always`/`never`, and
+  `depth_test_disabled` map onto the deterministic 3D renderer, reusing scene lights, shadows,
+  environment ambient/fog, alpha blending, and tone mapping. `ShaderMaterial` parameters,
+  default textures, code updates, and material sharing update rendered output deterministically.
+  `sky` supports `sky()` with `COLOR`/`ALPHA` outputs and `EYEDIR`, `SKY_COORDS`, `SCREEN_UV`,
+  `FRAGCOORD`, `TIME`, `PI`, `TAU`, and `E`; `disable_fog` is accepted. A sky shader drives the
+  environment background with background energy and tone mapping, and contributes deterministic
+  ambient sky light sampled along +Y and +X directions (average scaled by half the background
+  energy; reference semantics, no Godot pixel parity claim). Mesh-supplied `UV2` and vertex
+  color attributes are not sourced by Stage 4 meshes (inputs default to zero and opaque white;
+  the vertex stage may override them). Unsupported shader modes (`particles`, `fog`,
+  `texture_blit`), constructs (`light()`, `sky_cover`, matrix/array indexing, includes,
+  preprocessor, GPU-only texture functions, extra render modes/built-ins), and mismatched
+  shader/material contexts report stable `shader.*` or `render3d.material_unsupported`/
+  `render3d.unsupported`/`render3d.resource_invalid` diagnostics without partial material or
+  environment state; a `ShaderMaterial` with no shader renders the default material.
+  `fixtures/stage4-spatial-shader` and `fixtures/stage4-sky-shader` back the oracle-derived
+  structural scenarios `stage4-spatial-shader` and `stage4-sky-shader` (property/method/script
+  reflection) plus Bloodot-only runtime/diagnostics scenarios and captures
+  (`stage4-spatial-shader-runtime`, `stage4-sky-shader-runtime`, `stage4-shader-diagnostics`,
+  `generator: "bloodot-runtime"`) with no Godot pixel parity claim.
 - Stage 4 gameplay helper nodes: supports `Path2D`, `Path3D`, `PathFollow2D`, `PathFollow3D`,
   `RayCast2D`, `RayCast3D`, `ShapeCast2D`, `ShapeCast3D`, `SpringArm3D`, `RemoteTransform2D`,
   `RemoteTransform3D`, `CanvasModulate`, `Light2D`, `PointLight2D`, `DirectionalLight2D`,

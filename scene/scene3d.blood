@@ -54,6 +54,8 @@ pub struct SkyMaterialConfig {
     pub sky_energy: f64,
     pub ground_energy: f64,
     pub energy_multiplier: f64,
+    /// Set when the Sky uses a ShaderMaterial with a supported `shader_type sky` program.
+    pub shader_material: Option<u64>,
 }
 
 /// Environment settings consumed by the deterministic reference renderer.
@@ -942,6 +944,40 @@ fn scene3d_object_class_is(
     }
 }
 
+fn scene3d_shader_material_program(
+    store: view bloodot.core.ValueStore,
+    material_id: u64,
+) -> Option<bloodot.shader.ShaderProgram> fails { bloodot.core.Fault } {
+    let shader_id: u64 = match store.object_get_property(material_id, "shader") {
+        .Some(.Object { id }) => id,
+        .Some(.Null) => return .None,
+        _ => return .None,
+    }
+    if !store.object_is_valid(shader_id) {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "ShaderMaterial.shader is no longer valid",
+        )
+    }
+    let .Some(class_name) = store.object_class_name(shader_id) else {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "ShaderMaterial.shader is no longer valid",
+        )
+    }
+    if !bloodot.scene.resource_class_inherits(class_name, "Shader") {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "ShaderMaterial.shader must be a Shader resource or null",
+        )
+    }
+    let code: str = bloodot.scene.shader_code_text(store, shader_id)
+    if code.len() == 0u64 {
+        return .None
+    }
+    .Some(bloodot.shader.shader_compile(code)?)
+}
+
 pub fn scene3d_material_variant_valid(
     store: view bloodot.core.ValueStore,
     value: bloodot.core.Variant,
@@ -965,10 +1001,15 @@ pub fn scene3d_material_variant_valid(
                         )
                     }
                     if class_name == "ShaderMaterial" {
-                        fail scene3d_fault(
-                            "render3d.material_unsupported",
-                            "3D ShaderMaterial rendering is not supported in this stage",
-                        )
+                        match scene3d_shader_material_program(store, id)? {
+                            .Some(program) => if program.mode != "spatial" {
+                                fail scene3d_fault(
+                                    "render3d.material_unsupported",
+                                    "3D ShaderMaterial requires a spatial shader, found shader_type '${program.mode}'",
+                                )
+                            },
+                            .None => (),
+                        }
                     }
                     value.clone()
                 },
@@ -1223,6 +1264,7 @@ fn scene3d_sky_material_variant_valid(
     store: view bloodot.core.ValueStore,
     value: bloodot.core.Variant,
     property: str,
+    defer_missing_shader: bool,
 ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
     match value {
         .Null => value.clone(),
@@ -1236,12 +1278,22 @@ fn scene3d_sky_material_variant_valid(
             match store.object_class_name(id) {
                 .Some(class_name) => {
                     if class_name == "ShaderMaterial" {
-                        fail scene3d_fault(
-                            "render3d.unsupported",
-                            "sky ShaderMaterial rendering is not supported in this stage",
-                        )
-                    }
-                    if scene3d_object_class_is(store, id, "ProceduralSkyMaterial") {
+                        match scene3d_shader_material_program(store, id)? {
+                            .Some(program) => if program.mode != "sky" {
+                                fail scene3d_fault(
+                                    "render3d.unsupported",
+                                    "sky ShaderMaterial requires a shader_type sky shader, found '${program.mode}'",
+                                )
+                            },
+                            .None => if !defer_missing_shader {
+                                fail scene3d_fault(
+                                    "render3d.resource_invalid",
+                                    "sky ShaderMaterial requires a Shader with shader_type sky",
+                                )
+                            },
+                        }
+                        value.clone()
+                    } else if scene3d_object_class_is(store, id, "ProceduralSkyMaterial") {
                         value.clone()
                     } else {
                         fail scene3d_fault(
@@ -1472,6 +1524,27 @@ pub fn scene3d_validate_resource_property(
     name: str,
     value: bloodot.core.Variant,
 ) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    scene3d_validate_resource_property_impl(store, class_name, name, value, false)?
+}
+
+/// Load-time variant that permits staged sky ShaderMaterial dependencies whose properties are
+/// applied after the referencing resource has been staged. Render-time validation remains strict.
+pub fn scene3d_validate_resource_property_for_load(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    scene3d_validate_resource_property_impl(store, class_name, name, value, true)?
+}
+
+priv fn scene3d_validate_resource_property_impl(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    value: bloodot.core.Variant,
+    defer_missing_shader: bool,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
     if !scene3d_resource_class(class_name) {
         return .None
     }
@@ -1593,7 +1666,12 @@ pub fn scene3d_validate_resource_property(
     }
     if class_name == "Sky" {
         if name == "sky_material" {
-            return .Some(scene3d_sky_material_variant_valid(store, value, name)?)
+            return .Some(scene3d_sky_material_variant_valid(
+                store,
+                value,
+                name,
+                defer_missing_shader,
+            )?)
         }
     }
     if class_name == "Environment" {
@@ -1932,10 +2010,18 @@ pub fn material3d_config(
         fail scene3d_fault("render3d.resource_invalid", "material resource is no longer valid")
     }
     if class_name == "ShaderMaterial" {
-        fail scene3d_fault(
-            "render3d.material_unsupported",
-            "3D ShaderMaterial rendering is not supported in this stage",
-        )
+        match scene3d_shader_material_program(store, id)? {
+            .Some(program) => if program.mode != "spatial" {
+                fail scene3d_fault(
+                    "render3d.material_unsupported",
+                    "3D ShaderMaterial requires a spatial shader, found shader_type '${program.mode}'",
+                )
+            },
+            .None => (),
+        }
+        let mut_default: Material3DConfig = material3d_default()
+        mut_default.render_priority = material_read_int(store, id, "render_priority", 0i64)
+        return mut_default
     }
     if class_name != "Material" && !bloodot.core.surface_class_inherits(class_name, "BaseMaterial3D") {
         fail scene3d_fault(
@@ -2027,15 +2113,39 @@ pub fn sky_material_config(
     let .Some(class_name) = store.object_class_name(id) else {
         fail scene3d_fault("render3d.resource_invalid", "sky material resource is no longer valid")
     }
+    if class_name == "ShaderMaterial" {
+        let program: bloodot.shader.ShaderProgram = match scene3d_shader_material_program(
+            store,
+            id,
+        )? {
+            .Some(found) => found,
+            .None => fail scene3d_fault(
+                "render3d.resource_invalid",
+                "sky ShaderMaterial requires a Shader with shader_type sky",
+            ),
+        }
+        if program.mode != "sky" {
+            fail scene3d_fault(
+                "render3d.unsupported",
+                "sky ShaderMaterial requires a shader_type sky shader, found '${program.mode}'",
+            )
+        }
+        return SkyMaterialConfig {
+            top_color: bloodot.core.Color.new(0.385, 0.454, 0.55, 1.0),
+            horizon_color: bloodot.core.Color.new(0.6463, 0.6558, 0.6708, 1.0),
+            bottom_color: bloodot.core.Color.new(0.2, 0.169, 0.133, 1.0),
+            ground_horizon_color: bloodot.core.Color.new(0.6463, 0.6558, 0.6708, 1.0),
+            sky_curve: 0.15f64,
+            ground_curve: 0.02f64,
+            sky_energy: 1.0f64,
+            ground_energy: 1.0f64,
+            energy_multiplier: 1.0f64,
+            shader_material: .Some(id),
+        }
+    }
     let supported: bool = class_name == "ProceduralSkyMaterial"
         || bloodot.core.classdb_is_a(class_name, "ProceduralSkyMaterial")
     if !supported {
-        if class_name == "ShaderMaterial" {
-            fail scene3d_fault(
-                "render3d.unsupported",
-                "sky ShaderMaterial rendering is not supported in this stage",
-            )
-        }
         fail scene3d_fault(
             "render3d.resource_invalid",
             "object '$class_name' is not a supported sky material",
@@ -2085,6 +2195,7 @@ pub fn sky_material_config(
         sky_energy,
         ground_energy,
         energy_multiplier: energy,
+        shader_material: .None,
     }
 }
 
