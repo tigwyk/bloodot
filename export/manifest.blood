@@ -1,0 +1,747 @@
+namespace bloodot.export
+
+/// Maximum files accepted in one export manifest.
+pub const EXPORT_MAX_MANIFEST_FILES: u64 = 16_384u64
+/// Maximum project inventory entries accepted by the manifest builder.
+pub const EXPORT_MAX_INVENTORY_FILES: u64 = 65_536u64
+/// Maximum unique feature tags emitted in a manifest.
+pub const EXPORT_MAX_MANIFEST_FEATURES: u64 = 256u64
+/// Maximum UTF-8 bytes scanned across inventory content for dependency discovery.
+pub const EXPORT_MAX_DEPENDENCY_SCAN_BYTES: u64 = 16_777_216u64
+/// Maximum dependency references discovered in one manifest build.
+pub const EXPORT_MAX_DEPENDENCIES: u64 = 65_536u64
+
+/// Classification of one project inventory file for export selection.
+@derive(Copy, Eq)
+pub enum ExportFileKind {
+    /// `project.godot` or other project configuration entry.
+    ProjectSettings,
+    /// `.tscn` / `.scn` scene file.
+    Scene,
+    /// GDScript, shader, or other script source.
+    Script,
+    /// `.tres` / `.res` resource file.
+    Resource,
+    /// Text configuration or metadata associated with the project.
+    Config,
+    /// Imported asset source that may carry remap metadata.
+    ImportedAsset,
+    /// `.gdextension` extension manifest.
+    Extension,
+    /// UID sidecar metadata (`.uid`).
+    Uid,
+    /// Plain text file (included only through `include_filter` or dependencies).
+    Text,
+    /// Binary file (included only through `include_filter` or dependencies).
+    Binary,
+    /// `.import` sidecar; never packed like Godot's exporter.
+    ImportMetadata,
+    /// Any other file.
+    Other,
+}
+
+/// One project file offered to the export manifest builder. Import/UID metadata is supplied by
+/// the caller (Stage 5 import pipeline or runtime scan) through `pack_path`, `source_path`, `uid`,
+/// and explicit `dependencies`, keeping this package independent of `.import` parsing.
+pub struct ExportInventoryFile {
+    /// Logical `res://` path of the project file.
+    pub path: str,
+    pub kind: ExportFileKind,
+    /// Pack path when the resource is remapped to a different path (for example an imported cache
+    /// resource); defaults to `path`.
+    pub pack_path: Option<str>,
+    /// Host source path to read bytes from when it differs from `path`; defaults to `path`.
+    pub source_path: Option<str>,
+    /// Text content used for `res://` and `uid://` dependency scanning; none for binary files.
+    pub content: Option<str>,
+    /// Assigned `uid://` identifier for this resource.
+    pub uid: Option<str>,
+    /// Explicit dependency references (`res://` or `uid://`) from import metadata.
+    pub dependencies: Vec<str>,
+}
+
+/// Project-level inputs required for export selection.
+pub struct ExportProjectInfo {
+    /// Main scene path (`res://...` or `uid://...`), or none when the project has no main scene.
+    pub main_scene: Option<str>,
+    /// `application/config/features` tags in project order.
+    pub project_features: Vec<str>,
+}
+
+pub fn ExportProjectInfo.new() -> ExportProjectInfo {
+    ExportProjectInfo { main_scene: .None, project_features: Vec.new() }
+}
+
+/// One selected pack file in a deterministic export manifest.
+pub struct ExportManifestEntry {
+    /// Canonical `res://` path stored in the pack.
+    pub path: str,
+    /// Host/project source path (`res://`, `user://`, or absolute) to read bytes from.
+    pub source_path: str,
+    pub kind: ExportFileKind,
+    pub uid: Option<str>,
+    /// Logical project path when `path` is a remapped pack path.
+    pub remap_source: Option<str>,
+}
+
+/// One resource remap discovered from inventory metadata.
+pub struct ExportRemap {
+    pub source: str,
+    pub target: str,
+}
+
+/// One UID mapping included in the manifest.
+pub struct ExportUidEntry {
+    pub uid: str,
+    pub path: str,
+}
+
+/// Deterministic export file manifest.
+pub struct ExportManifest {
+    pub preset_name: str,
+    pub platform: str,
+    pub feature_tags: Vec<str>,
+    pub main_scene: Option<str>,
+    pub entries: Vec<ExportManifestEntry>,
+    pub remaps: Vec<ExportRemap>,
+    pub uids: Vec<ExportUidEntry>,
+}
+
+priv fn manifest_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+priv fn manifest_ascii_lower(byte: u8) -> u8 {
+    if byte >= 65u8 && byte <= 90u8 {
+        byte + 32u8
+    } else {
+        byte
+    }
+}
+
+/// Case-insensitive Godot wildcard match supporting `*` (any sequence) and `?` (one non-dot
+/// character). Matches `candidate` or its path without `res://` against `pattern`.
+pub fn export_glob_match(pattern: str, candidate: str) -> bool {
+    if pattern.len() == 0u64 || candidate.len() == 0u64 {
+        return false
+    }
+    let candidate_relative: str = if candidate.starts_with("res://") {
+        candidate[6u64..].clone()
+    } else {
+        candidate.clone()
+    }
+    if manifest_glob_bytes(pattern, candidate) {
+        return true
+    }
+    if candidate_relative.len() != candidate.len() {
+        return manifest_glob_bytes(pattern, candidate_relative)
+    }
+    false
+}
+
+priv fn manifest_glob_bytes(pattern: str, text: str) -> bool {
+    // Greedy wildcard matcher with single-star backtracking: state is
+    // [pattern cursor, text cursor, last star pattern cursor (u64.MAX none), star text cursor].
+    let state: Vec<u64> = Vec.with_capacity<u64>(4u64)
+    state.push(0u64)
+    state.push(0u64)
+    state.push(u64.MAX)
+    state.push(0u64)
+    while state[1u64] < text.len() {
+        let p: u64 = state[0u64]
+        let t: u64 = state[1u64]
+        if p < pattern.len() {
+            let pc: u8 = manifest_ascii_lower(pattern.byte(p))
+            if pc == 42u8 {
+                state[2u64] = p
+                state[3u64] = t
+                state[0u64] = p + 1u64
+                continue
+            }
+            if t < text.len() {
+                let tc: u8 = manifest_ascii_lower(text.byte(t))
+                if (pc == 63u8 && tc != 46u8) || (pc != 63u8 && pc == tc) {
+                    state[0u64] = p + 1u64
+                    state[1u64] = t + 1u64
+                    continue
+                }
+            }
+        }
+        if state[2u64] != u64.MAX {
+            state[3u64] = state[3u64] + 1u64
+            if state[3u64] > text.len() {
+                return false
+            }
+            state[1u64] = state[3u64]
+            state[0u64] = state[2u64] + 1u64
+            continue
+        }
+        return false
+    }
+    // Remaining pattern characters must all be `*`.
+    let remaining: u64 = state[0u64]
+    let mut_tail: u64 = remaining
+    while mut_tail < pattern.len() && pattern.byte(mut_tail) == 42u8 {
+        mut_tail += 1u64
+    }
+    mut_tail == pattern.len()
+}
+
+priv fn manifest_matches_filter(path: str, patterns: view Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < patterns.len() {
+        if export_glob_match(patterns[i], path) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn manifest_resource_kind(kind: ExportFileKind) -> bool {
+    match kind {
+        .Scene | .Script | .Resource | .ImportedAsset | .Extension | .Uid | .ProjectSettings => true,
+        .Config | .Text | .Binary | .ImportMetadata | .Other => false,
+    }
+}
+
+priv fn manifest_selected_kind_for_resources(kind: ExportFileKind) -> bool {
+    match kind {
+        .Scene | .Script | .Resource | .ImportedAsset | .Extension | .Uid | .ProjectSettings => true,
+        .Config | .Text | .Binary | .ImportMetadata | .Other => false,
+    }
+}
+
+priv fn manifest_validate_uid(raw: str) -> Option<str> {
+    match bloodot.formats.canonical_uid(raw) {
+        .Some(uid) => .Some(uid),
+        .None => .None,
+    }
+}
+
+priv fn manifest_validate_tag(tag: str) -> () fails { bloodot.core.Fault } {
+    if tag.len() == 0u64 {
+        fail manifest_fault("export.feature_invalid", "feature tag must not be empty", .Project)
+    }
+    if tag.len() > 128u64 {
+        fail manifest_fault("export.limit_exceeded", "feature tag exceeds 128 bytes", .Project)
+    }
+    for i in 0..tag.len() {
+        let b: u8 = tag.byte(i)
+        let valid: bool = b >= 32u8 && b <= 126u8
+        if !valid {
+            fail manifest_fault(
+                "export.feature_invalid",
+                "feature tag '${tag}' contains an unsupported character",
+                .Project,
+            )
+        }
+    }
+}
+
+priv fn manifest_append_tag(
+    mut tags: Vec<str>,
+    raw: str,
+    mut seen: Map<str, bool>,
+) -> () fails { bloodot.core.Fault } {
+    let tag: str = raw.trim()
+    if tag.len() == 0u64 {
+        return
+    }
+    manifest_validate_tag(tag)?
+    if seen.contains(tag.clone()) {
+        return
+    }
+    let _ = seen.put(tag.clone(), true)
+    tags.push(tag)
+}
+
+priv fn manifest_collect_content_refs(
+    content: str,
+    mut out: Vec<str>,
+) -> () fails { bloodot.core.Fault } {
+    let i: u64 = 0u64
+    while i < content.len() {
+        if content.byte(i) == 114u8 && i + 6u64 <= content.len()
+            && content[i..i + 6u64] == "res://"
+        {
+            let start: u64 = i + 6u64
+            let end: u64 = manifest_scan_path_end(content, start, true)
+            if end > start {
+                out.push(content[i..end].clone())
+            }
+            i = end
+            continue
+        }
+        if content.byte(i) == 117u8 && i + 6u64 <= content.len()
+            && content[i..i + 6u64] == "uid://"
+        {
+            let start: u64 = i + 6u64
+            let end: u64 = manifest_scan_path_end(content, start, false)
+            if end > start {
+                out.push(content[i..end].clone())
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn manifest_scan_path_end(content: str, start: u64, is_res: bool) -> u64 {
+    let i: u64 = start
+    while i < content.len() {
+        let b: u8 = content.byte(i)
+        let stop: bool = b <= 32u8 || b == 34u8 || b == 39u8 || b == 40u8 || b == 41u8
+            || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 44u8
+            || b == 59u8 || b == 60u8 || b == 62u8 || b == 92u8
+        if stop {
+            break
+        }
+        if !is_res {
+            let valid_uid: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+            if !valid_uid {
+                break
+            }
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn manifest_resolve_ref(
+    raw: str,
+    uid_paths: view Map<str, str>,
+    origin: str,
+) -> str fails { bloodot.core.Fault } {
+    if raw.starts_with("uid://") {
+        let uid: str = match manifest_validate_uid(raw) {
+            .Some(value) => value,
+            .None => fail manifest_fault(
+                "export.dependency_invalid",
+                "file '${origin}' references invalid UID '${raw}'",
+                .Project,
+            ),
+        }
+        match uid_paths.lookup(uid) {
+            .Some(path) => return path,
+            .None => fail manifest_fault(
+                "export.missing_uid",
+                "file '${origin}' references unknown UID '${raw}'",
+                .Project,
+            ),
+        }
+    }
+    if raw.starts_with("res://") {
+        match bloodot.formats.res_file_path(raw) {
+            .Some(_) => return raw.clone(),
+            .None => fail manifest_fault(
+                "export.dependency_invalid",
+                "file '${origin}' references invalid resource path '${raw}'",
+                .Project,
+            ),
+        }
+    }
+    fail manifest_fault(
+        "export.dependency_invalid",
+        "file '${origin}' contains unsupported dependency reference '${raw}'",
+        .Project,
+    )
+}
+
+/// Builds a deterministic export file manifest from a validated preset, project metadata, and a
+/// caller-supplied inventory. Missing project/main-scene/dependency files, unknown UIDs, invalid
+/// feature tags, duplicate inventory paths, and limits fail explicitly with `export.*` codes.
+pub fn build_export_manifest(
+    preset: view ExportPreset,
+    project: view ExportProjectInfo,
+    inventory: view Vec<ExportInventoryFile>,
+) -> ExportManifest fails { bloodot.core.Fault } {
+    validate_export_preset(preset)?
+    if inventory.len() > EXPORT_MAX_INVENTORY_FILES {
+        fail manifest_fault(
+            "export.limit_exceeded",
+            "export inventory exceeds ${EXPORT_MAX_INVENTORY_FILES} files",
+            .Project,
+        )
+    }
+    let by_path: Map<str, u64> = Map.new()
+    let uid_paths: Map<str, str> = Map.new()
+    let pack_paths_seen: Map<str, str> = Map.new()
+    let project_settings_path: str = "res://project.godot"
+    let idx: u64 = 0u64
+    while idx < inventory.len() {
+        let file: ExportInventoryFile = inventory[idx].clone()
+        match bloodot.formats.res_file_path(file.path) {
+            .Some(_) => (),
+            .None => fail manifest_fault(
+                "export.inventory_invalid",
+                "inventory path '${file.path}' must be a file under res://",
+                .Project,
+            ),
+        }
+        if file.path.len() > 4096u64 {
+            fail manifest_fault(
+                "export.limit_exceeded",
+                "inventory path '${file.path}' exceeds 4096 bytes",
+                .Project,
+            )
+        }
+        if by_path.contains(file.path.clone()) {
+            fail manifest_fault(
+                "export.inventory_duplicate",
+                "duplicate inventory path '${file.path}'",
+                .Project,
+            )
+        }
+        let _ = by_path.put(file.path.clone(), idx)
+        let effective_pack: str = match file.pack_path {
+            .Some(pack_path) => {
+                match bloodot.formats.res_file_path(pack_path) {
+                    .Some(_) => pack_path,
+                    .None => fail manifest_fault(
+                        "export.inventory_invalid",
+                        "inventory pack path '${pack_path}' must be under res://",
+                        .Project,
+                    ),
+                }
+            },
+            .None => file.path.clone(),
+        }
+        if pack_paths_seen.contains(effective_pack.clone()) {
+            fail manifest_fault(
+                "export.inventory_duplicate",
+                "duplicate inventory pack path '${effective_pack}'",
+                .Project,
+            )
+        }
+        let _ = pack_paths_seen.put(effective_pack, file.path.clone())
+        match file.uid {
+            .Some(raw_uid) => match manifest_validate_uid(raw_uid) {
+                .Some(uid) => {
+                    if uid_paths.contains(uid.clone()) {
+                        fail manifest_fault(
+                            "export.uid_duplicate",
+                            "duplicate resource UID '${uid}'",
+                            .Project,
+                        )
+                    }
+                    let _ = uid_paths.put(uid, file.path.clone())
+                },
+                .None => fail manifest_fault(
+                    "export.uid_invalid",
+                    "inventory file '${file.path}' has invalid UID '${raw_uid}'",
+                    .Project,
+                ),
+            },
+            .None => (),
+        }
+        idx += 1u64
+    }
+
+    let selected: Set<str> = Set.new()
+    let suppressed: Set<str> = Set.new()
+    let mandatory: Set<str> = Set.new()
+
+    let project_settings_idx: Option<u64> = by_path.lookup(project_settings_path.clone())
+    let .Some(ps_idx) = project_settings_idx else {
+        fail manifest_fault(
+            "export.missing_file",
+            "export inventory is missing project.godot",
+            .Project,
+        )
+    }
+    let _ = selected.insert(project_settings_path.clone())
+    let _ = mandatory.insert(project_settings_path.clone())
+    let _ = ps_idx
+
+    let mut_main_scene: Option<str> = .None
+    match project.main_scene {
+        .Some(raw_main) => {
+            let main_path: str = manifest_resolve_ref(raw_main, uid_paths, "project.godot")?
+            if !by_path.contains(main_path.clone()) {
+                fail manifest_fault(
+                    "export.missing_file",
+                    "main scene '${raw_main}' is not present in the export inventory",
+                    .Project,
+                )
+            }
+            let _ = selected.insert(main_path.clone())
+            let _ = mandatory.insert(main_path.clone())
+            mut_main_scene = .Some(main_path)
+        },
+        .None => (),
+    }
+
+    match preset.export_filter {
+        .AllResources => {
+            let li: u64 = 0u64
+            while li < inventory.len() {
+                if manifest_resource_kind(inventory[li].kind) {
+                    let _ = selected.insert(inventory[li].path.clone())
+                }
+                li += 1u64
+            }
+        },
+        .Scenes => {
+            for file_path in preset.export_files {
+                let .Some(file_idx) = by_path.lookup(file_path.clone()) else {
+                    fail manifest_fault(
+                        "export.missing_file",
+                        "export_files entry '${file_path}' is not present in the export inventory",
+                        .Project,
+                    )
+                }
+                if !(inventory[file_idx].kind is .Scene) {
+                    fail manifest_fault(
+                        "export.filter_invalid",
+                        "scenes export_filter entry '${file_path}' is not a scene",
+                        .Project,
+                    )
+                }
+                let _ = selected.insert(file_path.clone())
+            }
+        },
+        .Resources => {
+            for file_path in preset.export_files {
+                let .Some(file_idx) = by_path.lookup(file_path.clone()) else {
+                    fail manifest_fault(
+                        "export.missing_file",
+                        "export_files entry '${file_path}' is not present in the export inventory",
+                        .Project,
+                    )
+                }
+                if !manifest_selected_kind_for_resources(inventory[file_idx].kind) {
+                    fail manifest_fault(
+                        "export.filter_invalid",
+                        "resources export_filter entry '${file_path}' is not a resource",
+                        .Project,
+                    )
+                }
+                let _ = selected.insert(file_path.clone())
+            }
+        },
+        .Exclude => {
+            let li: u64 = 0u64
+            while li < inventory.len() {
+                if manifest_resource_kind(inventory[li].kind) {
+                    let _ = selected.insert(inventory[li].path.clone())
+                }
+                li += 1u64
+            }
+            let ei: u64 = 0u64
+            while ei < preset.export_files.len() {
+                let file_path: str = preset.export_files[ei].clone()
+                if !by_path.contains(file_path.clone()) {
+                    fail manifest_fault(
+                        "export.missing_file",
+                        "export_files entry '${file_path}' is not present in the export inventory",
+                        .Project,
+                    )
+                }
+                let _ = suppressed.insert(file_path.clone())
+                let _ = selected.remove(file_path)
+                ei += 1u64
+            }
+        },
+    }
+
+    let include_patterns: Vec<str> = export_filter_patterns(preset.include_filter)
+    let exclude_patterns: Vec<str> = export_filter_patterns(preset.exclude_filter)
+    if include_patterns.len() > 0u64 {
+        let fi: u64 = 0u64
+        while fi < inventory.len() {
+            if !(inventory[fi].kind is .ImportMetadata)
+                && manifest_matches_filter(inventory[fi].path, include_patterns)
+            {
+                let _ = selected.insert(inventory[fi].path.clone())
+            }
+            fi += 1u64
+        }
+    }
+    if exclude_patterns.len() > 0u64 {
+        let fi: u64 = 0u64
+        while fi < inventory.len() {
+            if manifest_matches_filter(inventory[fi].path, exclude_patterns) {
+                let _ = suppressed.insert(inventory[fi].path.clone())
+                if !mandatory.contains(inventory[fi].path.clone()) {
+                    let _ = selected.remove(inventory[fi].path.clone())
+                }
+            }
+            fi += 1u64
+        }
+    }
+    // Godot ignores `.import` sidecars in packs regardless of filters.
+    let fi2: u64 = 0u64
+    while fi2 < inventory.len() {
+        if inventory[fi2].kind is .ImportMetadata {
+            let _ = suppressed.insert(inventory[fi2].path.clone())
+            let _ = selected.remove(inventory[fi2].path.clone())
+        }
+        fi2 += 1u64
+    }
+
+    let mut_total_deps: u64 = 0u64
+    let mut_scanned_bytes: u64 = 0u64
+    let scanned: Set<str> = Set.new()
+    let mut_selected: Vec<str> = Vec.new()
+    for path in selected.items() {
+        mut_selected.push(path.clone())
+    }
+    mut_selected.sort_by { a, b => a.cmp(b) }
+    let cursor: u64 = 0u64
+    while cursor < mut_selected.len() {
+        let current: str = mut_selected[cursor].clone()
+        cursor += 1u64
+        if scanned.contains(current.clone()) {
+            continue
+        }
+        let _ = scanned.insert(current.clone())
+        let .Some(file_idx) = by_path.lookup(current.clone()) else {
+            continue
+        }
+        let file: ExportInventoryFile = inventory[file_idx].clone()
+        let mut_refs: Vec<str> = Vec.new()
+        for dep in file.dependencies {
+            mut_refs.push(dep.clone())
+        }
+        match file.content {
+            .Some(content) => {
+                mut_scanned_bytes += content.len()
+                if mut_scanned_bytes > EXPORT_MAX_DEPENDENCY_SCAN_BYTES {
+                    fail manifest_fault(
+                        "export.limit_exceeded",
+                        "dependency scan exceeds ${EXPORT_MAX_DEPENDENCY_SCAN_BYTES} bytes",
+                        .Project,
+                    )
+                }
+                manifest_collect_content_refs(content, mut mut_refs)?
+            },
+            .None => (),
+        }
+        for raw_dep in mut_refs {
+            mut_total_deps += 1u64
+            if mut_total_deps > EXPORT_MAX_DEPENDENCIES {
+                fail manifest_fault(
+                    "export.limit_exceeded",
+                    "dependency count exceeds ${EXPORT_MAX_DEPENDENCIES}",
+                    .Project,
+                )
+            }
+            let dep_path: str = manifest_resolve_ref(raw_dep, uid_paths, current.clone())?
+            if suppressed.contains(dep_path.clone()) {
+                continue
+            }
+            if !by_path.contains(dep_path.clone()) {
+                fail manifest_fault(
+                    "export.missing_dependency",
+                    "file '${current}' depends on '${dep_path}', which is missing from the export inventory",
+                    .Project,
+                )
+            }
+            if !selected.contains(dep_path.clone()) {
+                let _ = selected.insert(dep_path.clone())
+                mut_selected.push(dep_path)
+            }
+        }
+    }
+    mut_selected.sort_by { a, b => a.cmp(b) }
+
+    if selected.len() > EXPORT_MAX_MANIFEST_FILES {
+        fail manifest_fault(
+            "export.limit_exceeded",
+            "export manifest exceeds ${EXPORT_MAX_MANIFEST_FILES} files",
+            .Project,
+        )
+    }
+
+    let entries: Vec<ExportManifestEntry> = Vec.new()
+    let remaps: Vec<ExportRemap> = Vec.new()
+    let uids: Vec<ExportUidEntry> = Vec.new()
+    let pack_seen: Map<str, str> = Map.new()
+    for path in selected.items() {
+        let .Some(file_idx) = by_path.lookup(path.clone()) else {
+            continue
+        }
+        let file: ExportInventoryFile = inventory[file_idx].clone()
+        let pack_path: str = match file.pack_path {
+            .Some(value) => value,
+            .None => file.path.clone(),
+        }
+        if pack_seen.contains(pack_path.clone()) {
+            fail manifest_fault(
+                "export.manifest_conflict",
+                "multiple selected resources map to pack path '${pack_path}'",
+                .Project,
+            )
+        }
+        let _ = pack_seen.put(pack_path.clone(), file.path.clone())
+        let source_path: str = match file.source_path {
+            .Some(value) => value,
+            .None => file.path.clone(),
+        }
+        let uid: Option<str> = match file.uid {
+            .Some(raw_uid) => manifest_validate_uid(raw_uid),
+            .None => .None,
+        }
+        let remap_source: Option<str> = if pack_path != file.path {
+            .Some(file.path.clone())
+        } else {
+            .None
+        };
+        let entry_remap_source: Option<str> = match remap_source {
+            .Some(source) => {
+                remaps.push(ExportRemap { source: source.clone(), target: pack_path.clone() })
+                .Some(source)
+            },
+            .None => .None,
+        }
+        match uid {
+            .Some(uid_text) => uids.push(ExportUidEntry { uid: uid_text.clone(), path: file.path.clone() }),
+            .None => (),
+        }
+        entries.push(ExportManifestEntry {
+            path: pack_path,
+            source_path,
+            kind: file.kind,
+            uid,
+            remap_source: entry_remap_source,
+        })
+    }
+    entries.sort_by { a, b => a.path.cmp(b.path) }
+    remaps.sort_by { a, b => a.source.cmp(b.source) }
+    uids.sort_by { a, b =>
+        let by_path_order = a.path.cmp(b.path)
+        if by_path_order is .Equal {
+            a.uid.cmp(b.uid)
+        } else {
+            by_path_order
+        }
+    }
+
+    let feature_tags: Vec<str> = Vec.new()
+    let seen_tags: Map<str, bool> = Map.new()
+    for raw_tag in project.project_features {
+        manifest_append_tag(mut feature_tags, raw_tag, mut seen_tags)?
+    }
+    for raw_tag in export_feature_tags(preset.custom_features) {
+        manifest_append_tag(mut feature_tags, raw_tag, mut seen_tags)?
+    }
+    if feature_tags.len() > EXPORT_MAX_MANIFEST_FEATURES {
+        fail manifest_fault(
+            "export.limit_exceeded",
+            "manifest feature tags exceed ${EXPORT_MAX_MANIFEST_FEATURES}",
+            .Project,
+        )
+    }
+
+    ExportManifest {
+        preset_name: preset.name.clone(),
+        platform: preset.platform.clone(),
+        feature_tags,
+        main_scene: mut_main_scene,
+        entries,
+        remaps,
+        uids,
+    }
+}
