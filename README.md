@@ -273,9 +273,10 @@ binary rejection, reflection), attachment/replacement, `@onready`/`%UniqueName`,
 process/input callbacks, script-created nodes, presentation/audio changes, warnings, limits,
 and complete/missing/malformed/stale global class cache behavior. Their registered scenarios are
 `script-language-*`, `script-functions-*`, `script-classes-*`, `script-builtins-*`,
-`script-callables-*`, `script-await-*`, `script-resources-*`, `script-attachment`,
-`script-lifecycle-*`, `script-native-*`, `script-input-*`, `script-created-nodes`,
-`script-warnings-*`, `script-runtime-backtrace`, `global-classes-*`, and `autoload-*`.
+ `script-callables-*`, `script-await-*`, `script-resources-*`, `script-attachment`,
+ `script-lifecycle-*`, `script-native-*`, `script-input-*`, `script-created-nodes`,
+ `script-warnings-*`, `script-typed-loops-*`, `script-runtime-backtrace`, `global-classes-*`,
+ and `autoload-*`.
 `fixtures/physics-*` and `fixtures/physics3d-*` supply deterministic 2D/3D bodies, shapes,
 queries, signals, timing, scripts, settings, and diagnostics; `fixtures/stage4-physics-query-surface`
 exercises the query-parameter/direct-space/KinematicCollision script surface. `fixtures/navigation-2d`
@@ -1007,13 +1008,20 @@ runtime, CLI, capture, and resource codes:
   vararg arguments and return paths, static methods, abstract classes/methods, `_init`/
   `_static_init`, operators (arithmetic, integer/float division and modulo semantics, power,
   bitwise, shifts, comparisons, logical, ternary), `is`/`as` casts, `in`, indexing and slicing,
-  `if`/`elif`/`else`, `while`, `for` over arrays/ranges/dictionaries, `match` with literal,
+  `if`/`elif`/`else`, `while`, typed and untyped `for` variables over arrays/dictionaries/
+  ranges/strings/packed arrays (with element-type inference for typed containers and
+  per-iteration conversion for `for x: Type in iterable`), `match` with literal,
   array/dictionary, wildcard, guard, and binding patterns, `break`/`continue`, lambdas with
   capture/reassignment semantics, `self`/`super`, `_to_string`, `assert`, and script `signal`
   declarations with `connect`/`disconnect`/`emit`/`is_connected`/`has_connections`/
   `get_connections`. Gradual typing converts typed assignments/calls and reports statically
   invalid operations with stable analyzer diagnostics; untyped runtime failures abort only the
   active call.
+  Typed loop annotations (`for x: StringName in ...`) validate the annotated type, apply
+  per-iteration conversion with runtime failure for unconvertible elements, and infer element
+  types from typed arrays/dictionaries, `range`, strings, packed arrays, and built-in static
+  constants for untyped loop variables. Malformed annotations report Godot-compatible parse
+  diagnostics (`Expected type specifier after ":".`, `Expected 'in' after loop variable type.`).
 - **Coroutines and `await`.** `await` is deterministic coroutine suspension/resumption:
   awaiting a signal registers a continuation resolved when the signal fires; awaiting a coroutine
   resumes with its return value; frame signals resume at the same phase as Godot. Suspended
@@ -2831,7 +2839,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-*`, `write-movie`,
   `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
   `scenario-input-injection`, `project-setting-normalization`, `joypad-inputmap-bindings`,
-  `scene-node-unique-id`, upstream corpus flags, and the remaining presentation/binary flags).
+  `scene-node-unique-id`, `typed-for-loop-variables`, upstream corpus flags, and the remaining
+  presentation/binary flags).
   Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
   `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
