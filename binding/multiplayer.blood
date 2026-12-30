@@ -1,0 +1,2812 @@
+namespace bloodot.binding
+
+/// Per-API `MultiplayerAPI`/`SceneMultiplayer` state.
+pub struct MultiplayerApiState {
+    pub class_name: str,
+    pub has_peer: bool,
+    pub peer_id: i64,
+    pub offline: bool,
+    pub peer_object_id: u64,
+    pub owned_offline_peer_id: u64,
+    pub root_path: str,
+    pub auth_timeout: f64,
+    pub allow_object_decoding: bool,
+    pub server_relay: bool,
+    pub refuse_new_connections: bool,
+    pub max_sync_packet_size: i64,
+    pub max_delta_packet_size: i64,
+    pub remote_sender_id: i64,
+    pub auth_callback: u64,
+}
+
+/// Per-`OfflineMultiplayerPeer` state. Offline peers are always connected with unique ID 1.
+@derive(Copy)
+pub struct OfflinePeerState {
+    pub transfer_mode: i64,
+    pub transfer_channel: i64,
+    pub target_peer: i64,
+    pub refuse_new_connections: bool,
+    pub encode_buffer_max_size: u64,
+    pub packet_error: i64,
+}
+
+pub fn OfflinePeerState.new() -> OfflinePeerState {
+    OfflinePeerState {
+        transfer_mode: 2i64,
+        transfer_channel: 0i64,
+        target_peer: 0i64,
+        refuse_new_connections: false,
+        encode_buffer_max_size: bloodot.net.NET_DEFAULT_ENCODE_BUFFER,
+        packet_error: 0i64,
+    }
+}
+
+/// Native multiplayer objects represented outside the scene Node tree.
+pub enum MultiplayerObjectKind {
+    Api { api: MultiplayerApiState },
+    OfflinePeer { peer: OfflinePeerState },
+    ReplicationConfig { config: bloodot.net.ReplicationConfig },
+}
+
+pub struct MultiplayerObject {
+    pub id: u64,
+    pub kind: MultiplayerObjectKind,
+}
+
+/// One explicit `Node.rpc_config` method entry, preserving which fields were supplied.
+pub struct NodeRpcConfigEntry {
+    pub method: str,
+    pub has_rpc_mode: bool,
+    pub rpc_mode: i64,
+    pub has_call_local: bool,
+    pub call_local: bool,
+    pub has_transfer_mode: bool,
+    pub transfer_mode: i64,
+    pub has_channel: bool,
+    pub channel: i64,
+}
+
+/// One spawner-tracked node record.
+pub struct SpawnTrack {
+    pub node_id: u64,
+    pub node_path: str,
+    pub scene_path: str,
+    pub scene_id: i64,
+    pub data: Vec<u8>,
+}
+
+/// Per-node multiplayer authority, explicit RPC configuration, spawner, and synchronizer state.
+pub struct NodeMultiplayerState {
+    pub node_id: u64,
+    pub authority: i64,
+    pub rpc_configs: Vec<NodeRpcConfigEntry>,
+    pub spawnable_scenes: Vec<str>,
+    pub spawn_function: u64,
+    pub spawned: Vec<SpawnTrack>,
+    pub visibility_public: bool,
+    pub visibility_for: Vec<(i64, bool)>,
+    pub visibility_filters: Vec<u64>,
+    pub sync_last_values: Vec<bloodot.net.ReplicaProperty>,
+    pub sync_last_sync_time: f64,
+    pub sync_last_delta_time: f64,
+}
+
+pub fn NodeMultiplayerState.new(node_id: u64) -> NodeMultiplayerState {
+    NodeMultiplayerState {
+        node_id,
+        authority: 1i64,
+        rpc_configs: Vec.new(),
+        spawnable_scenes: Vec.new(),
+        spawn_function: 0u64,
+        spawned: Vec.new(),
+        visibility_public: true,
+        visibility_for: Vec.new(),
+        visibility_filters: Vec.new(),
+        sync_last_values: Vec.new(),
+        sync_last_sync_time: -1.0,
+        sync_last_delta_time: -1.0,
+    }
+}
+
+fn mp_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+fn mp_object_index(state: view NativeState, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.multiplayer_objects.len() {
+        if state.multiplayer_objects[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn mp_net_peer_id_for_object(state: view NativeState, id: u64) -> Option<i64> {
+    let i: u64 = 0u64
+    while i < state.net_peer_objects.len() {
+        if state.net_peer_objects[i].id == id {
+            return .Some(state.net_peer_objects[i].peer_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Whether `class_name` names a supported non-node multiplayer class handled by this binding.
+pub fn multiplayer_is_object_class(class_name: str) -> bool {
+    class_name == "MultiplayerAPI" || class_name == "SceneMultiplayer"
+        || class_name == "OfflineMultiplayerPeer"
+        || class_name == "SceneReplicationConfig"
+        || class_name == "MultiplayerAPIStatic"
+}
+
+/// Whether an object handle is a multiplayer API/peer/config handled by this binding.
+pub fn multiplayer_object_handle(state: view NativeState, id: u64) -> bool {
+    mp_object_index(state, id) is .Some(_)
+}
+
+pub fn multiplayer_object_handle_is_api(state: view NativeState, id: u64) -> bool {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { .. } => true,
+            .OfflinePeer { .. } | .ReplicationConfig { .. } => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn multiplayer_object_handle_is_offline_peer(state: view NativeState, id: u64) -> bool {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .OfflinePeer { .. } => true,
+            .Api { .. } | .ReplicationConfig { .. } => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn multiplayer_object_class_name(state: view NativeState, id: u64) -> Option<str> {
+    match state.store.object_class_name(id) {
+        .Some(name) => if multiplayer_is_object_class(name) {
+            .Some(name)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+fn mp_required_api(state: view NativeState, id: u64, what: str) -> MultiplayerApiState fails { bloodot.core.Fault } {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { api } => api.clone(),
+            .OfflinePeer { .. } | .ReplicationConfig { .. } => fail mp_fault(
+                "scenario.target_invalid",
+                "$what target is not a MultiplayerAPI",
+                .Project,
+            ),
+        },
+        .None => fail mp_fault(
+            "scenario.target_invalid",
+            "$what target is not a MultiplayerAPI",
+            .Project,
+        ),
+    }
+}
+
+fn mp_put_api(mut state: NativeState, id: u64, api: MultiplayerApiState) {
+    match mp_object_index(state, id) {
+        .Some(index) => {
+            state.multiplayer_objects[index].kind = MultiplayerObjectKind.Api { api: api.clone() }
+        },
+        .None => (),
+    }
+}
+
+fn mp_required_offline_peer(
+    state: view NativeState,
+    id: u64,
+    what: str,
+) -> OfflinePeerState fails { bloodot.core.Fault } {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .OfflinePeer { peer } => peer,
+            .Api { .. } | .ReplicationConfig { .. } => fail mp_fault(
+                "scenario.target_invalid",
+                "$what target is not an OfflineMultiplayerPeer",
+                .Project,
+            ),
+        },
+        .None => fail mp_fault(
+            "scenario.target_invalid",
+            "$what target is not an OfflineMultiplayerPeer",
+            .Project,
+        ),
+    }
+}
+
+fn mp_put_offline_peer(mut state: NativeState, id: u64, peer: OfflinePeerState) {
+    match mp_object_index(state, id) {
+        .Some(index) => {
+            state.multiplayer_objects[index].kind = MultiplayerObjectKind.OfflinePeer { peer }
+        },
+        .None => (),
+    }
+}
+
+fn mp_required_replication_config(
+    state: view NativeState,
+    id: u64,
+    what: str,
+) -> bloodot.net.ReplicationConfig fails { bloodot.core.Fault } {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .ReplicationConfig { config } => config.clone(),
+            .Api { .. } | .OfflinePeer { .. } => fail mp_fault(
+                "scenario.target_invalid",
+                "$what target is not a SceneReplicationConfig",
+                .Project,
+            ),
+        },
+        .None => fail mp_fault(
+            "scenario.target_invalid",
+            "$what target is not a SceneReplicationConfig",
+            .Project,
+        ),
+    }
+}
+
+fn mp_put_replication_config(
+    mut state: NativeState,
+    id: u64,
+    config: bloodot.net.ReplicationConfig,
+) {
+    match mp_object_index(state, id) {
+        .Some(index) => {
+            state.multiplayer_objects[index].kind = MultiplayerObjectKind.ReplicationConfig { config: config.clone() }
+        },
+        .None => (),
+    }
+}
+
+fn mp_new_offline_object(mut state: NativeState) -> u64 {
+    let id: u64 = state.store.object_new("OfflineMultiplayerPeer", true)
+    state.multiplayer_objects.push(MultiplayerObject {
+        id,
+        kind: MultiplayerObjectKind.OfflinePeer { peer: OfflinePeerState.new() },
+    })
+    id
+}
+
+fn mp_new_api_object(mut state: NativeState, class_name: str, root_path: str) -> u64 fails { bloodot.core.Fault } {
+    let offline_id: u64 = mp_new_offline_object(mut state)
+    let api_id: u64 = state.store.object_new(class_name, true)
+    let api: MultiplayerApiState = MultiplayerApiState {
+        class_name: class_name.clone(),
+        has_peer: true,
+        peer_id: 1i64,
+        offline: true,
+        peer_object_id: offline_id,
+        owned_offline_peer_id: offline_id,
+        root_path: root_path.clone(),
+        auth_timeout: bloodot.net.MULTIPLAYER_DEFAULT_AUTH_TIMEOUT,
+        allow_object_decoding: false,
+        server_relay: true,
+        refuse_new_connections: false,
+        max_sync_packet_size: bloodot.net.MULTIPLAYER_DEFAULT_MAX_SYNC_PACKET_SIZE,
+        max_delta_packet_size: bloodot.net.MULTIPLAYER_DEFAULT_MAX_DELTA_PACKET_SIZE,
+        remote_sender_id: 0i64,
+        auth_callback: 0u64,
+    }
+    state.multiplayer_objects.push(MultiplayerObject {
+        id: api_id,
+        kind: MultiplayerObjectKind.Api { api },
+    })
+    let _ = bloodot.net.ensure_endpoint(mut state.multiplayer, 1i64, true)?
+    api_id
+}
+
+/// Lazily creates the scene tree's default `SceneMultiplayer` with its offline peer.
+pub fn multiplayer_ensure_default_api(mut state: NativeState) -> u64 fails { bloodot.core.Fault } {
+    if state.default_multiplayer_api != 0u64
+        && mp_object_index(state, state.default_multiplayer_api) is .Some(_)
+    {
+        return state.default_multiplayer_api
+    }
+    let offline_id: u64 = mp_new_offline_object(mut state)
+    let api_id: u64 = state.store.object_new("SceneMultiplayer", true)
+    let api: MultiplayerApiState = MultiplayerApiState {
+        class_name: "SceneMultiplayer",
+        has_peer: true,
+        peer_id: 1i64,
+        offline: true,
+        peer_object_id: offline_id,
+        owned_offline_peer_id: offline_id,
+        root_path: "/root",
+        auth_timeout: bloodot.net.MULTIPLAYER_DEFAULT_AUTH_TIMEOUT,
+        allow_object_decoding: false,
+        server_relay: true,
+        refuse_new_connections: false,
+        max_sync_packet_size: bloodot.net.MULTIPLAYER_DEFAULT_MAX_SYNC_PACKET_SIZE,
+        max_delta_packet_size: bloodot.net.MULTIPLAYER_DEFAULT_MAX_DELTA_PACKET_SIZE,
+        remote_sender_id: 0i64,
+        auth_callback: 0u64,
+    }
+    state.multiplayer_objects.push(MultiplayerObject {
+        id: api_id,
+        kind: MultiplayerObjectKind.Api { api },
+    })
+    state.default_multiplayer_api = api_id
+    let _ = bloodot.net.ensure_endpoint(mut state.multiplayer, 1i64, true)?
+    api_id
+}
+
+/// Returns the current default API object handle, creating one when needed.
+pub fn multiplayer_default_api_handle(mut state: NativeState) -> u64 fails { bloodot.core.Fault } {
+    multiplayer_ensure_default_api(mut state)?
+}
+
+/// Creates a new `SceneMultiplayer` object with its own default offline peer.
+pub fn multiplayer_create_scene_api(mut state: NativeState) -> u64 fails { bloodot.core.Fault } {
+    mp_new_api_object(mut state, "SceneMultiplayer", "")?
+}
+
+/// Creates a new `OfflineMultiplayerPeer` object.
+pub fn multiplayer_create_offline_peer(mut state: NativeState) -> u64 {
+    mp_new_offline_object(mut state)
+}
+
+/// Creates a new `SceneReplicationConfig` object.
+pub fn multiplayer_create_replication_config(mut state: NativeState) -> u64 {
+    let id: u64 = state.store.object_new("SceneReplicationConfig", true)
+    let _ = state.store.object_set_property(
+        id,
+        "resource_local_to_scene",
+        bloodot.core.Variant.from_bool(false),
+    )
+    let _ = state.store.object_set_property(
+        id,
+        "resource_path",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.empty()),
+    )
+    let _ = state.store.object_set_property(
+        id,
+        "resource_name",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.empty()),
+    )
+    let _ = state.store.object_set_property(
+        id,
+        "resource_scene_unique_id",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.empty()),
+    )
+    state.multiplayer_objects.push(MultiplayerObject {
+        id,
+        kind: MultiplayerObjectKind.ReplicationConfig {
+            config: bloodot.net.ReplicationConfig.new(),
+        },
+    })
+    id
+}
+
+/// Constructs a supported native multiplayer object by class name.
+pub fn multiplayer_construct_object(
+    mut state: NativeState,
+    class_name: str,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if class_name == "SceneMultiplayer" {
+        let id: u64 = multiplayer_create_scene_api(mut state)?
+        return .Some(bloodot.core.Variant.from_object(id))
+    }
+    if class_name == "OfflineMultiplayerPeer" {
+        let id: u64 = multiplayer_create_offline_peer(mut state)
+        return .Some(bloodot.core.Variant.from_object(id))
+    }
+    if class_name == "SceneReplicationConfig" {
+        let id: u64 = multiplayer_create_replication_config(mut state)
+        return .Some(bloodot.core.Variant.from_object(id))
+    }
+    .None
+}
+
+fn mp_api_unique_id(api: view MultiplayerApiState) -> i64 {
+    if !api.has_peer {
+        return 0i64
+    }
+    api.peer_id
+}
+
+fn mp_api_is_server(api: view MultiplayerApiState) -> bool {
+    api.has_peer && api.peer_id == 1i64
+}
+
+fn mp_api_peer_ids(state: view NativeState, api: view MultiplayerApiState) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    if !api.has_peer || api.offline {
+        return out
+    }
+    match bloodot.net.peer_index(state.net, api.peer_id) {
+        .Some(index) => {
+            let peers: Vec<i64> = state.net.peers[index].connected_peers.clone()
+            let i: u64 = 0u64
+            while i < peers.len() {
+                out.push(peers[i])
+                i += 1u64
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+fn mp_bind_api_peer(
+    mut state: NativeState,
+    api_id: u64,
+    peer_object_id: u64,
+) fails { bloodot.core.Fault } {
+    let mut_api: MultiplayerApiState = mp_required_api(state, api_id, "set_multiplayer_peer")?
+    if peer_object_id == 0u64 {
+        mut_api.has_peer = false
+        mut_api.peer_id = 0i64
+        mut_api.offline = false
+        mut_api.peer_object_id = 0u64
+        mp_put_api(mut state, api_id, mut_api)
+        return
+    }
+    match mp_net_peer_id_for_object(state, peer_object_id) {
+        .Some(peer_id) => {
+            let server: bool = match bloodot.net.peer_index(state.net, peer_id) {
+                .Some(index) => state.net.peers[index].server,
+                .None => peer_id == 1i64,
+            }
+            let _ = bloodot.net.ensure_endpoint(mut state.multiplayer, peer_id, server)?
+            mut_api.has_peer = true
+            mut_api.peer_id = peer_id
+            mut_api.offline = false
+            mut_api.peer_object_id = peer_object_id
+            mp_put_api(mut state, api_id, mut_api)
+            return
+        },
+        .None => (),
+    }
+    match mp_object_index(state, peer_object_id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .OfflinePeer { .. } => {
+                mut_api.has_peer = true
+                mut_api.peer_id = 1i64
+                mut_api.offline = true
+                mut_api.peer_object_id = peer_object_id
+                mp_put_api(mut state, api_id, mut_api)
+                return
+            },
+            .Api { .. } | .ReplicationConfig { .. } => (),
+        },
+        .None => (),
+    }
+    fail mp_fault(
+        "multiplayer.invalid_config",
+        "multiplayer_peer must be a MultiplayerPeer or OfflineMultiplayerPeer object or null",
+        .Project,
+    )
+}
+
+/// Resolves the default API's unique peer ID and whether it is offline.
+pub fn multiplayer_default_peer_info(mut state: NativeState) -> (i64, bool, bool) fails { bloodot.core.Fault } {
+    let api_id: u64 = multiplayer_ensure_default_api(mut state)?
+    let api: MultiplayerApiState = mp_required_api(state, api_id, "multiplayer")?
+    (api.peer_id, api.offline, api.has_peer)
+}
+
+/// Returns the unique peer ID of a multiplayer API object handle.
+pub fn multiplayer_api_peer_id(state: view NativeState, api_id: u64) -> i64 {
+    match mp_object_index(state, api_id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { api } => mp_api_unique_id(api),
+            .OfflinePeer { .. } | .ReplicationConfig { .. } => 0i64,
+        },
+        .None => 0i64,
+    }
+}
+
+/// Returns whether a multiplayer API object's peer is the offline peer.
+pub fn multiplayer_api_is_offline(state: view NativeState, api_id: u64) -> bool {
+    match mp_object_index(state, api_id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { api } => api.offline || !api.has_peer,
+            .OfflinePeer { .. } | .ReplicationConfig { .. } => true,
+        },
+        .None => true,
+    }
+}
+
+/// Updates the API's `get_remote_sender_id` value while dispatching an incoming RPC.
+pub fn multiplayer_api_set_remote_sender(mut state: NativeState, api_id: u64, sender: i64) {
+    match mp_object_index(state, api_id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { api } => {
+                let mut_api: MultiplayerApiState = api.clone()
+                mut_api.remote_sender_id = sender
+                state.multiplayer_objects[index].kind = MultiplayerObjectKind.Api { api: mut_api }
+            },
+            .OfflinePeer { .. } | .ReplicationConfig { .. } => (),
+        },
+        .None => (),
+    }
+}
+
+fn mp_api_peer_object_id(state: view NativeState, api_id: u64) -> u64 {
+    match mp_object_index(state, api_id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { api } => if api.has_peer { api.peer_object_id } else { 0u64 },
+            .OfflinePeer { .. } | .ReplicationConfig { .. } => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+fn mp_api_property_get(
+    state: view NativeState,
+    id: u64,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let api: MultiplayerApiState = mp_required_api(state, id, "property")?
+    if property == "multiplayer_peer" {
+        let peer_id: u64 = mp_api_peer_object_id(state, id)
+        if peer_id != 0u64 {
+            return bloodot.core.Variant.from_object(peer_id)
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if property == "root_path" {
+        let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(api.root_path)
+        return bloodot.core.Variant.from_node_path(bloodot.core.NodePath.from_string(gs))
+    }
+    if property == "auth_timeout" {
+        return bloodot.core.Variant.from_float(api.auth_timeout)
+    }
+    if property == "allow_object_decoding" {
+        return bloodot.core.Variant.from_bool(api.allow_object_decoding)
+    }
+    if property == "refuse_new_connections" {
+        return bloodot.core.Variant.from_bool(api.refuse_new_connections)
+    }
+    if property == "server_relay" {
+        return bloodot.core.Variant.from_bool(api.server_relay)
+    }
+    if property == "max_sync_packet_size" {
+        return bloodot.core.Variant.from_int(api.max_sync_packet_size)
+    }
+    if property == "max_delta_packet_size" {
+        return bloodot.core.Variant.from_int(api.max_delta_packet_size)
+    }
+    if property == "auth_callback" {
+        return bloodot.core.Variant.nil()
+    }
+    fail mp_fault(
+        "scenario.property_unsupported",
+        "property '$property' is not supported on MultiplayerAPI",
+        .Unsupported,
+    )
+}
+
+fn mp_set_refuse_on_peer(
+    mut state: NativeState,
+    api: view MultiplayerApiState,
+    refuse: bool,
+) {
+    if !api.has_peer {
+        return
+    }
+    if api.offline {
+        match mp_object_index(state, api.peer_object_id) {
+            .Some(index) => match state.multiplayer_objects[index].kind {
+                .OfflinePeer { peer } => {
+                    let mut_peer: OfflinePeerState = peer
+                    mut_peer.refuse_new_connections = refuse
+                    state.multiplayer_objects[index].kind = MultiplayerObjectKind.OfflinePeer { peer: mut_peer }
+                },
+                .Api { .. } | .ReplicationConfig { .. } => (),
+            },
+            .None => (),
+        }
+        return
+    }
+    match bloodot.net.peer_index(state.net, api.peer_id) {
+        .Some(index) => state.net.peers[index].refuse_new_connections = refuse,
+        .None => (),
+    }
+}
+
+fn mp_api_property_set(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let mut_api: MultiplayerApiState = mp_required_api(state, id, "property")?
+    if property == "multiplayer_peer" {
+        match value {
+            .Null => {
+                mp_bind_api_peer(mut state, id, 0u64)?
+                return bloodot.core.Variant.nil()
+            },
+            .Object { id: peer_id } => {
+                mp_bind_api_peer(mut state, id, peer_id)?
+                return value.clone()
+            },
+            _ => fail mp_fault(
+                "multiplayer.invalid_config",
+                "multiplayer_peer requires a MultiplayerPeer object or null",
+                .Project,
+            ),
+        }
+    }
+    if property == "root_path" {
+        let text: str = mp_node_path_text(value, "MultiplayerAPI.root_path")?
+        if text.len() > 0u64 && !text.starts_with("/") {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "SceneMultiplayer root path must be absolute",
+                .Project,
+            )
+        }
+        mut_api.root_path = text
+        mp_put_api(mut state, id, mut_api)
+        return value.clone()
+    }
+    if property == "auth_timeout" {
+        let timeout: f64 = match value {
+            .Float { value: number } => number,
+            .Int { value: number } => number.to_f64(),
+            _ => fail mp_fault(
+                "multiplayer.invalid_config",
+                "auth_timeout requires a number",
+                .Project,
+            ),
+        }
+        if timeout < 0.0f64 || timeout > 30.0f64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "auth_timeout ${timeout} is outside 0..30 seconds",
+                .Project,
+            )
+        }
+        mut_api.auth_timeout = timeout
+        mp_put_api(mut state, id, mut_api)
+        return bloodot.core.Variant.from_float(timeout)
+    }
+    if property == "allow_object_decoding" {
+        let flag: bool = mp_value_bool(value, "MultiplayerAPI.allow_object_decoding")?
+        mut_api.allow_object_decoding = flag
+        mp_put_api(mut state, id, mut_api)
+        return bloodot.core.Variant.from_bool(flag)
+    }
+    if property == "refuse_new_connections" {
+        let flag: bool = mp_value_bool(value, "MultiplayerAPI.refuse_new_connections")?
+        mut_api.refuse_new_connections = flag
+        mp_put_api(mut state, id, mut_api)
+        mp_set_refuse_on_peer(mut state, mut_api, flag)
+        return bloodot.core.Variant.from_bool(flag)
+    }
+    if property == "server_relay" {
+        let flag: bool = mp_value_bool(value, "MultiplayerAPI.server_relay")?
+        mut_api.server_relay = flag
+        mp_put_api(mut state, id, mut_api)
+        return bloodot.core.Variant.from_bool(flag)
+    }
+    if property == "max_sync_packet_size" {
+        let size: i64 = mp_value_i64(value, "SceneMultiplayer.max_sync_packet_size")?
+        if size < 128i64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "max_sync_packet_size must be at least 128 bytes",
+                .Project,
+            )
+        }
+        mut_api.max_sync_packet_size = size
+        mp_put_api(mut state, id, mut_api)
+        return bloodot.core.Variant.from_int(size)
+    }
+    if property == "max_delta_packet_size" {
+        let size: i64 = mp_value_i64(value, "SceneMultiplayer.max_delta_packet_size")?
+        if size < 128i64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "max_delta_packet_size must be at least 128 bytes",
+                .Project,
+            )
+        }
+        mut_api.max_delta_packet_size = size
+        mp_put_api(mut state, id, mut_api)
+        return bloodot.core.Variant.from_int(size)
+    }
+    if property == "auth_callback" {
+        match value {
+            .Null => {
+                mut_api.auth_callback = 0u64
+                mp_put_api(mut state, id, mut_api)
+                return bloodot.core.Variant.nil()
+            },
+            _ => fail mp_fault(
+                "multiplayer.unsupported_feature",
+                "SceneMultiplayer authentication callbacks are not supported by the deterministic virtual transport",
+                .Unsupported,
+            ),
+        }
+    }
+    fail mp_fault(
+        "scenario.property_unsupported",
+        "property '$property' is not supported on MultiplayerAPI",
+        .Unsupported,
+    )
+}
+
+fn mp_value_i64(value: bloodot.core.Variant, what: str) -> i64 fails { bloodot.core.Fault } {
+    match value {
+        .Int { value: number } => number,
+        .Float { value: number } => bloodot.core.GodotString.float_to_i64(number),
+        _ => fail mp_fault("scenario.argument_invalid", "$what must be an int", .Cli),
+    }
+}
+
+fn mp_value_bool(value: bloodot.core.Variant, what: str) -> bool fails { bloodot.core.Fault } {
+    match value {
+        .Bool { value: flag } => flag,
+        _ => fail mp_fault("scenario.argument_invalid", "$what must be a bool", .Cli),
+    }
+}
+
+fn mp_node_path_text(value: bloodot.core.Variant, what: str) -> str fails { bloodot.core.Fault } {
+    match value {
+        .NodePath { value: path } => bloodot.core.GodotString.to_str_lossy(
+            bloodot.core.NodePath.to_string(path),
+        ),
+        .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+        .StringName { .. } => fail mp_fault(
+            "multiplayer.invalid_config",
+            "$what requires a NodePath or String",
+            .Project,
+        ),
+        _ => fail mp_fault(
+            "multiplayer.invalid_config",
+            "$what requires a NodePath or String",
+            .Project,
+        ),
+    }
+}
+
+fn mp_offline_peer_property_get(
+    state: view NativeState,
+    id: u64,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let peer: OfflinePeerState = mp_required_offline_peer(state, id, "property")?
+    if property == "refuse_new_connections" {
+        return bloodot.core.Variant.from_bool(peer.refuse_new_connections)
+    }
+    if property == "transfer_mode" {
+        return bloodot.core.Variant.from_int(peer.transfer_mode)
+    }
+    if property == "transfer_channel" {
+        return bloodot.core.Variant.from_int(peer.transfer_channel)
+    }
+    if property == "encode_buffer_max_size" {
+        return bloodot.core.Variant.from_int(peer.encode_buffer_max_size.to_i64())
+    }
+    fail mp_fault(
+        "scenario.property_unsupported",
+        "property '$property' is not supported on OfflineMultiplayerPeer",
+        .Unsupported,
+    )
+}
+
+fn mp_offline_peer_property_set(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let mut_peer: OfflinePeerState = mp_required_offline_peer(state, id, "property")?
+    if property == "refuse_new_connections" {
+        let flag: bool = mp_value_bool(value, "MultiplayerPeer.refuse_new_connections")?
+        mut_peer.refuse_new_connections = flag
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return bloodot.core.Variant.from_bool(flag)
+    }
+    if property == "transfer_mode" {
+        let mode: i64 = mp_value_i64(value, "MultiplayerPeer.transfer_mode")?
+        match bloodot.net.TransferMode.from_int(mode) {
+            .Some(_) => (),
+            .None => fail mp_fault(
+                "net.invalid_mode",
+                "transfer mode ${mode} is invalid",
+                .Project,
+            ),
+        }
+        mut_peer.transfer_mode = mode
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return bloodot.core.Variant.from_int(mode)
+    }
+    if property == "transfer_channel" {
+        let channel: i64 = mp_value_i64(value, "MultiplayerPeer.transfer_channel")?
+        if channel < 0i64 || channel.to_u64() >= bloodot.net.NET_MAX_CHANNELS {
+            fail mp_fault(
+                "net.invalid_channel",
+                "transfer channel ${channel} is out of range",
+                .Project,
+            )
+        }
+        mut_peer.transfer_channel = channel
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return bloodot.core.Variant.from_int(channel)
+    }
+    if property == "encode_buffer_max_size" {
+        let size: i64 = mp_value_i64(value, "PacketPeer.encode_buffer_max_size")?
+        if size <= 0i64 || size.to_u64() > bloodot.net.NET_MAX_ENCODE_BUFFER {
+            fail mp_fault(
+                "net.buffer_limit",
+                "encode buffer size ${size} is outside the deterministic limit",
+                .Project,
+            )
+        }
+        mut_peer.encode_buffer_max_size = size.to_u64()
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return bloodot.core.Variant.from_int(size)
+    }
+    fail mp_fault(
+        "scenario.property_unsupported",
+        "property '$property' is not supported on OfflineMultiplayerPeer",
+        .Unsupported,
+    )
+}
+
+/// Reads a property from a supported multiplayer object handle.
+pub fn multiplayer_object_property_get(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { .. } => mp_api_property_get(state, id, property)?,
+            .OfflinePeer { .. } => mp_offline_peer_property_get(state, id, property)?,
+            .ReplicationConfig { .. } => {
+                let class_name: str = match state.store.object_class_name(id) {
+                    .Some(name) => name,
+                    .None => "SceneReplicationConfig",
+                }
+                let _ = class_name
+                bloodot.binding.read_resource_property(mut state.store, id, property)?
+            },
+        },
+        .None => fail mp_fault(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        ),
+    }
+}
+
+/// Writes a property on a supported multiplayer object handle.
+pub fn multiplayer_object_property_set(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { .. } => mp_api_property_set(mut state, id, property, value)?,
+            .OfflinePeer { .. } => mp_offline_peer_property_set(mut state, id, property, value)?,
+            .ReplicationConfig { .. } => fail mp_fault(
+                "scenario.property_unsupported",
+                "property '$property' is not supported on SceneReplicationConfig",
+                .Unsupported,
+            ),
+        },
+        .None => fail mp_fault(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        ),
+    }
+}
+
+fn mp_api_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let mut_api: MultiplayerApiState = mp_required_api(state, id, method)?
+    if method == "has_multiplayer_peer" {
+        ensure_no_args(args, "MultiplayerAPI.has_multiplayer_peer")?
+        return .Some(bloodot.core.Variant.from_bool(mut_api.has_peer))
+    }
+    if method == "get_multiplayer_peer" {
+        ensure_no_args(args, "MultiplayerAPI.get_multiplayer_peer")?
+        let peer_id: u64 = mp_api_peer_object_id(state, id)
+        if peer_id != 0u64 {
+            return .Some(bloodot.core.Variant.from_object(peer_id))
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_multiplayer_peer" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerAPI.set_multiplayer_peer requires one argument",
+                .Cli,
+            )
+        }
+        match args[0u64].clone() {
+            .Null => mp_bind_api_peer(mut state, id, 0u64)?,
+            .Object { id: peer_id } => mp_bind_api_peer(mut state, id, peer_id)?,
+            _ => fail mp_fault(
+                "multiplayer.invalid_config",
+                "multiplayer_peer requires a MultiplayerPeer object or null",
+                .Project,
+            ),
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_unique_id" {
+        ensure_no_args(args, "MultiplayerAPI.get_unique_id")?
+        return .Some(bloodot.core.Variant.from_int(mp_api_unique_id(mut_api)))
+    }
+    if method == "is_server" {
+        ensure_no_args(args, "MultiplayerAPI.is_server")?
+        return .Some(bloodot.core.Variant.from_bool(mp_api_is_server(mut_api)))
+    }
+    if method == "get_remote_sender_id" {
+        ensure_no_args(args, "MultiplayerAPI.get_remote_sender_id")?
+        return .Some(bloodot.core.Variant.from_int(mut_api.remote_sender_id))
+    }
+    if method == "get_peers" {
+        ensure_no_args(args, "MultiplayerAPI.get_peers")?
+        let peers: Vec<i64> = mp_api_peer_ids(state, mut_api)
+        let values: Vec<bloodot.core.Variant> = Vec.new()
+        let p: u64 = 0u64
+        while p < peers.len() {
+            values.push(bloodot.core.Variant.from_int(peers[p]))
+            p += 1u64
+        }
+        return .Some(state.store.array_new(values))
+    }
+    if method == "set_root_path" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_root_path requires one argument",
+                .Cli,
+            )
+        }
+        let text: str = mp_node_path_text(args[0u64].clone(), "SceneMultiplayer.set_root_path")?
+        if text.len() > 0u64 && !text.starts_with("/") {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "SceneMultiplayer root path must be absolute",
+                .Project,
+            )
+        }
+        mut_api.root_path = text
+        mp_put_api(mut state, id, mut_api)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_root_path" {
+        ensure_no_args(args, "SceneMultiplayer.get_root_path")?
+        let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(mut_api.root_path)
+        return .Some(bloodot.core.Variant.from_node_path(bloodot.core.NodePath.from_string(gs)))
+    }
+    if method == "clear" {
+        ensure_no_args(args, "SceneMultiplayer.clear")?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "disconnect_peer" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.disconnect_peer requires one argument",
+                .Cli,
+            )
+        }
+        let other: i64 = numeric_i64_arg(args, 0u64, "SceneMultiplayer.disconnect_peer")?
+        if !mut_api.has_peer {
+            fail mp_fault(
+                "multiplayer.not_connected",
+                "no multiplayer peer is assigned",
+                .Project,
+            )
+        }
+        if mut_api.offline {
+            fail mp_fault(
+                "multiplayer.not_connected",
+                "offline multiplayer peer has no remote peers",
+                .Project,
+            )
+        }
+        bloodot.net.disconnect_peers(mut state.net, mut_api.peer_id, other)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_authenticating_peers" {
+        ensure_no_args(args, "SceneMultiplayer.get_authenticating_peers")?
+        return .Some(state.store.array_new(Vec.new()))
+    }
+    if method == "send_auth" || method == "complete_auth" {
+        fail mp_fault(
+            "multiplayer.unsupported_feature",
+            "SceneMultiplayer authentication is not supported by the deterministic virtual transport",
+            .Unsupported,
+        )
+    }
+    if method == "set_auth_callback" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_auth_callback requires one argument",
+                .Cli,
+            )
+        }
+        match args[0u64].clone() {
+            .Null => {
+                mut_api.auth_callback = 0u64
+                mp_put_api(mut state, id, mut_api)
+                return .Some(bloodot.core.Variant.nil())
+            },
+            _ => fail mp_fault(
+                "multiplayer.unsupported_feature",
+                "SceneMultiplayer authentication callbacks are not supported by the deterministic virtual transport",
+                .Unsupported,
+            ),
+        }
+    }
+    if method == "get_auth_callback" {
+        ensure_no_args(args, "SceneMultiplayer.get_auth_callback")?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_auth_timeout" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_auth_timeout requires one argument",
+                .Cli,
+            )
+        }
+        let timeout: f64 = match args[0u64].clone() {
+            .Float { value: number } => number,
+            .Int { value: number } => number.to_f64(),
+            _ => fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_auth_timeout requires a number",
+                .Cli,
+            ),
+        }
+        if timeout < 0.0f64 || timeout > 30.0f64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "auth_timeout ${timeout} is outside 0..30 seconds",
+                .Project,
+            )
+        }
+        mut_api.auth_timeout = timeout
+        mp_put_api(mut state, id, mut_api)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_auth_timeout" {
+        ensure_no_args(args, "SceneMultiplayer.get_auth_timeout")?
+        return .Some(bloodot.core.Variant.from_float(mut_api.auth_timeout))
+    }
+    if method == "set_refuse_new_connections" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_refuse_new_connections requires one argument",
+                .Cli,
+            )
+        }
+        let flag: bool = bool_argument(args, 0u64, "SceneMultiplayer.set_refuse_new_connections")?
+        mut_api.refuse_new_connections = flag
+        mp_put_api(mut state, id, mut_api)
+        mp_set_refuse_on_peer(mut state, mut_api, flag)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "is_refusing_new_connections" {
+        ensure_no_args(args, "SceneMultiplayer.is_refusing_new_connections")?
+        return .Some(bloodot.core.Variant.from_bool(mut_api.refuse_new_connections))
+    }
+    if method == "set_allow_object_decoding" || method == "is_object_decoding_allowed" {
+        if method == "is_object_decoding_allowed" {
+            ensure_no_args(args, "SceneMultiplayer.is_object_decoding_allowed")?
+            return .Some(bloodot.core.Variant.from_bool(mut_api.allow_object_decoding))
+        }
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_allow_object_decoding requires one argument",
+                .Cli,
+            )
+        }
+        let flag: bool = bool_argument(args, 0u64, "SceneMultiplayer.set_allow_object_decoding")?
+        mut_api.allow_object_decoding = flag
+        mp_put_api(mut state, id, mut_api)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_server_relay_enabled" || method == "is_server_relay_enabled" {
+        if method == "is_server_relay_enabled" {
+            ensure_no_args(args, "SceneMultiplayer.is_server_relay_enabled")?
+            return .Some(bloodot.core.Variant.from_bool(mut_api.server_relay))
+        }
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_server_relay_enabled requires one argument",
+                .Cli,
+            )
+        }
+        let flag: bool = bool_argument(args, 0u64, "SceneMultiplayer.set_server_relay_enabled")?
+        mut_api.server_relay = flag
+        mp_put_api(mut state, id, mut_api)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "send_bytes" {
+        if args.len() < 1u64 || args.len() > 4u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.send_bytes requires one to four arguments",
+                .Cli,
+            )
+        }
+        if !mut_api.has_peer || mut_api.offline {
+            fail mp_fault(
+                "multiplayer.not_connected",
+                "send_bytes requires an active virtual peer",
+                .Project,
+            )
+        }
+        let bytes: Vec<u8> = match args[0u64].clone() {
+            .PackedByteArray { id: packed } => state.store.packed_byte_items(packed),
+            _ => fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.send_bytes requires a PackedByteArray",
+                .Cli,
+            ),
+        }
+        let target: i64 = if args.len() >= 2u64 {
+            numeric_i64_arg(args, 1u64, "SceneMultiplayer.send_bytes")?
+        } else {
+            0i64
+        }
+        let mode: i64 = if args.len() >= 3u64 {
+            numeric_i64_arg(args, 2u64, "SceneMultiplayer.send_bytes")?
+        } else {
+            2i64
+        }
+        let channel: i64 = if args.len() >= 4u64 {
+            numeric_i64_arg(args, 3u64, "SceneMultiplayer.send_bytes")?
+        } else {
+            0i64
+        }
+        bloodot.net.enqueue_packet(mut state.net, mut_api.peer_id, target, channel, mode, bytes)?
+        return .Some(bloodot.core.Variant.from_int(bloodot.net.MULTIPLAYER_OK))
+    }
+    if method == "get_max_sync_packet_size" {
+        ensure_no_args(args, "SceneMultiplayer.get_max_sync_packet_size")?
+        return .Some(bloodot.core.Variant.from_int(mut_api.max_sync_packet_size))
+    }
+    if method == "set_max_sync_packet_size" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_max_sync_packet_size requires one argument",
+                .Cli,
+            )
+        }
+        let size: i64 = numeric_i64_arg(args, 0u64, "SceneMultiplayer.set_max_sync_packet_size")?
+        if size < 128i64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "max_sync_packet_size must be at least 128 bytes",
+                .Project,
+            )
+        }
+        mut_api.max_sync_packet_size = size
+        mp_put_api(mut state, id, mut_api)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_max_delta_packet_size" {
+        ensure_no_args(args, "SceneMultiplayer.get_max_delta_packet_size")?
+        return .Some(bloodot.core.Variant.from_int(mut_api.max_delta_packet_size))
+    }
+    if method == "set_max_delta_packet_size" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneMultiplayer.set_max_delta_packet_size requires one argument",
+                .Cli,
+            )
+        }
+        let size: i64 = numeric_i64_arg(args, 0u64, "SceneMultiplayer.set_max_delta_packet_size")?
+        if size < 128i64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "max_delta_packet_size must be at least 128 bytes",
+                .Project,
+            )
+        }
+        mut_api.max_delta_packet_size = size
+        mp_put_api(mut state, id, mut_api)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "object_configuration_add" || method == "object_configuration_remove" {
+        return .Some(bloodot.core.Variant.from_int(0i64))
+    }
+    if method == "set_default_interface" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerAPI.set_default_interface requires one argument",
+                .Cli,
+            )
+        }
+        let name: str = mp_string_arg_text(args, 0u64, "MultiplayerAPI.set_default_interface")?
+        if name != "SceneMultiplayer" {
+            fail mp_fault(
+                "multiplayer.unsupported_feature",
+                "default multiplayer interface '$name' is not supported",
+                .Unsupported,
+            )
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_default_interface" {
+        ensure_no_args(args, "MultiplayerAPI.get_default_interface")?
+        let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str("SceneMultiplayer")
+        return .Some(bloodot.core.Variant.from_string_name(state.store.intern_name(gs)))
+    }
+    if method == "create_default_interface" {
+        ensure_no_args(args, "MultiplayerAPI.create_default_interface")?
+        let created: u64 = multiplayer_create_scene_api(mut state)?
+        return .Some(bloodot.core.Variant.from_object(created))
+    }
+    .None
+}
+
+fn mp_string_arg_text(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> str fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+        .StringName { .. } => fail mp_fault(
+            "scenario.argument_invalid",
+            "$what requires a String argument",
+            .Cli,
+        ),
+        _ => fail mp_fault(
+            "scenario.argument_invalid",
+            "$what requires a String argument",
+            .Cli,
+        ),
+    }
+}
+
+fn mp_offline_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let mut_peer: OfflinePeerState = mp_required_offline_peer(state, id, method)?
+    if method == "get_unique_id" {
+        ensure_no_args(args, "OfflineMultiplayerPeer.get_unique_id")?
+        return .Some(bloodot.core.Variant.from_int(1i64))
+    }
+    if method == "generate_unique_id" {
+        ensure_no_args(args, "OfflineMultiplayerPeer.generate_unique_id")?
+        return .Some(bloodot.core.Variant.from_int(1i64))
+    }
+    if method == "get_connection_status" {
+        ensure_no_args(args, "OfflineMultiplayerPeer.get_connection_status")?
+        return .Some(bloodot.core.Variant.from_int(2i64))
+    }
+    if method == "poll" || method == "close" {
+        ensure_no_args(args, "OfflineMultiplayerPeer.poll")?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "disconnect_peer" {
+        fail mp_fault(
+            "multiplayer.not_connected",
+            "offline multiplayer peer has no remote peers to disconnect",
+            .Project,
+        )
+    }
+    if method == "set_transfer_channel" || method == "get_transfer_channel" {
+        if method == "get_transfer_channel" {
+            ensure_no_args(args, "MultiplayerPeer.get_transfer_channel")?
+            return .Some(bloodot.core.Variant.from_int(mut_peer.transfer_channel))
+        }
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerPeer.set_transfer_channel requires one argument",
+                .Cli,
+            )
+        }
+        let channel: i64 = numeric_i64_arg(args, 0u64, "MultiplayerPeer.set_transfer_channel")?
+        if channel < 0i64 || channel.to_u64() >= bloodot.net.NET_MAX_CHANNELS {
+            fail mp_fault(
+                "net.invalid_channel",
+                "transfer channel ${channel} is out of range",
+                .Project,
+            )
+        }
+        mut_peer.transfer_channel = channel
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_transfer_mode" || method == "get_transfer_mode" {
+        if method == "get_transfer_mode" {
+            ensure_no_args(args, "MultiplayerPeer.get_transfer_mode")?
+            return .Some(bloodot.core.Variant.from_int(mut_peer.transfer_mode))
+        }
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerPeer.set_transfer_mode requires one argument",
+                .Cli,
+            )
+        }
+        let mode: i64 = numeric_i64_arg(args, 0u64, "MultiplayerPeer.set_transfer_mode")?
+        match bloodot.net.TransferMode.from_int(mode) {
+            .Some(_) => (),
+            .None => fail mp_fault(
+                "net.invalid_mode",
+                "transfer mode ${mode} is invalid",
+                .Project,
+            ),
+        }
+        mut_peer.transfer_mode = mode
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_target_peer" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerPeer.set_target_peer requires one argument",
+                .Cli,
+            )
+        }
+        let target: i64 = numeric_i64_arg(args, 0u64, "MultiplayerPeer.set_target_peer")?
+        if target < 0i64 {
+            fail mp_fault(
+                "net.invalid_peer",
+                "target peer id must be non-negative",
+                .Project,
+            )
+        }
+        mut_peer.target_peer = target
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_packet_peer" || method == "get_packet_channel" {
+        ensure_no_args(args, "MultiplayerPeer.get_packet_peer")?
+        return .Some(bloodot.core.Variant.from_int(0i64))
+    }
+    if method == "get_packet_mode" {
+        ensure_no_args(args, "MultiplayerPeer.get_packet_mode")?
+        return .Some(bloodot.core.Variant.from_int(2i64))
+    }
+    if method == "get_available_packet_count" {
+        ensure_no_args(args, "PacketPeer.get_available_packet_count")?
+        return .Some(bloodot.core.Variant.from_int(0i64))
+    }
+    if method == "get_packet_error" {
+        ensure_no_args(args, "PacketPeer.get_packet_error")?
+        return .Some(bloodot.core.Variant.from_int(mut_peer.packet_error))
+    }
+    if method == "get_packet" {
+        ensure_no_args(args, "PacketPeer.get_packet")?
+        return .Some(state.store.packed_byte_new(Vec.new()))
+    }
+    if method == "put_packet" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.put_packet requires one argument",
+                .Cli,
+            )
+        }
+        return .Some(bloodot.core.Variant.from_int(bloodot.net.NET_OK))
+    }
+    if method == "put_var" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.put_var requires one or two arguments",
+                .Cli,
+            )
+        }
+        return .Some(bloodot.core.Variant.from_int(bloodot.net.NET_OK))
+    }
+    if method == "get_var" {
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_encode_buffer_max_size" {
+        ensure_no_args(args, "PacketPeer.get_encode_buffer_max_size")?
+        return .Some(bloodot.core.Variant.from_int(mut_peer.encode_buffer_max_size.to_i64()))
+    }
+    if method == "set_encode_buffer_max_size" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.set_encode_buffer_max_size requires one argument",
+                .Cli,
+            )
+        }
+        let size: i64 = numeric_i64_arg(args, 0u64, "PacketPeer.set_encode_buffer_max_size")?
+        if size <= 0i64 || size.to_u64() > bloodot.net.NET_MAX_ENCODE_BUFFER {
+            fail mp_fault(
+                "net.buffer_limit",
+                "encode buffer size ${size} is outside the deterministic limit",
+                .Project,
+            )
+        }
+        mut_peer.encode_buffer_max_size = size.to_u64()
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_refuse_new_connections" || method == "is_refusing_new_connections" {
+        if method == "is_refusing_new_connections" {
+            ensure_no_args(args, "MultiplayerPeer.is_refusing_new_connections")?
+            return .Some(bloodot.core.Variant.from_bool(mut_peer.refuse_new_connections))
+        }
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerPeer.set_refuse_new_connections requires one argument",
+                .Cli,
+            )
+        }
+        let flag: bool = bool_argument(args, 0u64, "MultiplayerPeer.set_refuse_new_connections")?
+        mut_peer.refuse_new_connections = flag
+        mp_put_offline_peer(mut state, id, mut_peer)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "is_server_relay_supported" {
+        ensure_no_args(args, "MultiplayerPeer.is_server_relay_supported")?
+        return .Some(bloodot.core.Variant.from_bool(false))
+    }
+    .None
+}
+
+fn mp_replication_config_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let mut_cfg: bloodot.net.ReplicationConfig = mp_required_replication_config(state, id, method)?
+    if method == "get_properties" {
+        ensure_no_args(args, "SceneReplicationConfig.get_properties")?
+        let values: Vec<bloodot.core.Variant> = Vec.new()
+        let p: u64 = 0u64
+        while p < mut_cfg.properties.len() {
+            let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(
+                mut_cfg.properties[p].path.clone(),
+            )
+            values.push(bloodot.core.Variant.from_node_path(bloodot.core.NodePath.from_string(gs)))
+            p += 1u64
+        }
+        return .Some(state.store.array_new(values))
+    }
+    if method == "add_property" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.add_property requires one or two arguments",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.add_property")?
+        let index: i64 = if args.len() == 2u64 {
+            numeric_i64_arg(args, 1u64, "SceneReplicationConfig.add_property")?
+        } else {
+            -1i64
+        }
+        bloodot.net.ReplicationConfig.add_property(mut mut_cfg, path, index)?
+        mp_put_replication_config(mut state, id, mut_cfg)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "remove_property" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.remove_property requires one argument",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.remove_property")?
+        bloodot.net.ReplicationConfig.remove_property(mut mut_cfg, path)
+        mp_put_replication_config(mut state, id, mut_cfg)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "has_property" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.has_property requires one argument",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.has_property")?
+        return .Some(bloodot.core.Variant.from_bool(
+            bloodot.net.ReplicationConfig.has_property(mut_cfg, path),
+        ))
+    }
+    if method == "property_get_index" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.property_get_index requires one argument",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.property_get_index")?
+        return .Some(bloodot.core.Variant.from_int(
+            bloodot.net.ReplicationConfig.property_get_index(mut_cfg, path),
+        ))
+    }
+    if method == "property_get_spawn" || method == "property_set_spawn" {
+        if method == "property_get_spawn" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "SceneReplicationConfig.property_get_spawn requires one argument",
+                    .Cli,
+                )
+            }
+            let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.property_get_spawn")?
+            return .Some(bloodot.core.Variant.from_bool(
+                bloodot.net.ReplicationConfig.property_get_spawn(mut_cfg, path),
+            ))
+        }
+        if args.len() != 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.property_set_spawn requires two arguments",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.property_set_spawn")?
+        let flag: bool = bool_argument(args, 1u64, "SceneReplicationConfig.property_set_spawn")?
+        bloodot.net.ReplicationConfig.property_set_spawn(mut mut_cfg, path, flag)
+        mp_put_replication_config(mut state, id, mut_cfg)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "property_get_sync" || method == "property_set_sync" {
+        if method == "property_get_sync" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "SceneReplicationConfig.property_get_sync requires one argument",
+                    .Cli,
+                )
+            }
+            let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.property_get_sync")?
+            return .Some(bloodot.core.Variant.from_bool(
+                bloodot.net.ReplicationConfig.property_get_sync(mut_cfg, path),
+            ))
+        }
+        if args.len() != 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.property_set_sync requires two arguments",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.property_set_sync")?
+        let flag: bool = bool_argument(args, 1u64, "SceneReplicationConfig.property_set_sync")?
+        bloodot.net.ReplicationConfig.property_set_sync(mut mut_cfg, path, flag)
+        mp_put_replication_config(mut state, id, mut_cfg)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "property_get_watch" || method == "property_set_watch" {
+        if method == "property_get_watch" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "SceneReplicationConfig.property_get_watch requires one argument",
+                    .Cli,
+                )
+            }
+            let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.property_get_watch")?
+            return .Some(bloodot.core.Variant.from_bool(
+                bloodot.net.ReplicationConfig.property_get_watch(mut_cfg, path),
+            ))
+        }
+        if args.len() != 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.property_set_watch requires two arguments",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(args[0u64].clone(), "SceneReplicationConfig.property_set_watch")?
+        let flag: bool = bool_argument(args, 1u64, "SceneReplicationConfig.property_set_watch")?
+        bloodot.net.ReplicationConfig.property_set_watch(mut mut_cfg, path, flag)
+        mp_put_replication_config(mut state, id, mut_cfg)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "property_get_replication_mode" || method == "property_set_replication_mode" {
+        if method == "property_get_replication_mode" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "SceneReplicationConfig.property_get_replication_mode requires one argument",
+                    .Cli,
+                )
+            }
+            let path: str = mp_node_path_text(
+                args[0u64].clone(),
+                "SceneReplicationConfig.property_get_replication_mode",
+            )?
+            let mode: bloodot.net.ReplicationMode = bloodot.net.ReplicationConfig.property_get_replication_mode(
+                mut_cfg,
+                path,
+            )
+            return .Some(bloodot.core.Variant.from_int(bloodot.net.ReplicationMode.to_int(mode)))
+        }
+        if args.len() != 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "SceneReplicationConfig.property_set_replication_mode requires two arguments",
+                .Cli,
+            )
+        }
+        let path: str = mp_node_path_text(
+            args[0u64].clone(),
+            "SceneReplicationConfig.property_set_replication_mode",
+        )?
+        let mode_int: i64 = numeric_i64_arg(args, 1u64, "SceneReplicationConfig.property_set_replication_mode")?
+        let mode: bloodot.net.ReplicationMode = match bloodot.net.ReplicationMode.from_int(mode_int) {
+            .Some(found) => found,
+            .None => fail mp_fault(
+                "multiplayer.replication_config_invalid",
+                "replication mode ${mode_int} is invalid",
+                .Project,
+            ),
+        }
+        bloodot.net.ReplicationConfig.property_set_replication_mode(mut mut_cfg, path, mode)
+        mp_put_replication_config(mut state, id, mut_cfg)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+/// Dispatches methods for supported multiplayer API/peer/replication-config objects.
+pub fn multiplayer_object_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .Api { .. } => mp_api_method(mut state, id, method, args)?,
+            .OfflinePeer { .. } => mp_offline_method(mut state, id, method, args)?,
+            .ReplicationConfig { .. } => mp_replication_config_method(mut state, id, method, args)?,
+        },
+        .None => .None,
+    }
+}
+
+/// Ensures a per-node multiplayer state entry exists and returns its index.
+pub fn ensure_node_multiplayer_index(mut state: NativeState, node_id: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < state.node_multiplayer.len() {
+        if state.node_multiplayer[i].node_id == node_id {
+            return i
+        }
+        i += 1u64
+    }
+    state.node_multiplayer.push(NodeMultiplayerState.new(node_id))
+    state.node_multiplayer.len() - 1u64
+}
+
+/// Returns a node's multiplayer authority (default 1).
+pub fn node_multiplayer_authority(state: view NativeState, node_id: u64) -> i64 {
+    let i: u64 = 0u64
+    while i < state.node_multiplayer.len() {
+        if state.node_multiplayer[i].node_id == node_id {
+            return state.node_multiplayer[i].authority
+        }
+        i += 1u64
+    }
+    1i64
+}
+
+fn mp_collect_descendant_ids(node: view bloodot.scene.Node, mut out: Vec<u64>) {
+    let i: u64 = 0u64
+    while i < node.children.len() {
+        out.push(node.children[i].id)
+        mp_collect_descendant_ids(node.children[i], mut out)
+        i += 1u64
+    }
+}
+
+/// Sets a node's multiplayer authority, optionally recursively through its descendants.
+pub fn node_set_multiplayer_authority(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    authority: i64,
+    recursive: bool,
+) fails { bloodot.core.Fault } {
+    if authority <= 0i64 {
+        fail mp_fault(
+            "multiplayer.invalid_config",
+            "multiplayer authority must be a positive peer ID",
+            .Project,
+        )
+    }
+    let index: u64 = ensure_node_multiplayer_index(mut state, node.id)
+    state.node_multiplayer[index].authority = authority
+    if !recursive {
+        return
+    }
+    let ids: Vec<u64> = Vec.new()
+    mp_collect_descendant_ids(node, mut ids)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let child_index: u64 = ensure_node_multiplayer_index(mut state, ids[i])
+        state.node_multiplayer[child_index].authority = authority
+        i += 1u64
+    }
+}
+
+fn mp_rpc_config_fault(message: str) -> bloodot.core.Fault {
+    mp_fault("multiplayer.invalid_config", message, .Project)
+}
+
+/// Applies `Node.rpc_config(method, config)` using Godot's dictionary schema.
+pub fn node_set_rpc_config(
+    mut state: NativeState,
+    node_id: u64,
+    method: str,
+    config: bloodot.core.Variant,
+) fails { bloodot.core.Fault } {
+    if method.len() == 0u64 || method.len() > bloodot.net.MULTIPLAYER_MAX_METHOD_BYTES {
+        fail mp_rpc_config_fault("rpc_config method name is invalid")
+    }
+    let .Dictionary { id: dict_id } = config else {
+        fail mp_rpc_config_fault("Node.rpc_config requires a Dictionary configuration")
+    }
+    let entries: Vec<bloodot.core.DictEntry> = state.store.dict_entries(dict_id)
+    let index: u64 = ensure_node_multiplayer_index(mut state, node_id)
+    let count: u64 = state.node_multiplayer[index].rpc_configs.len()
+    let existing_i: i64 = -1i64
+    let i: u64 = 0u64
+    while i < count {
+        if state.node_multiplayer[index].rpc_configs[i].method == method {
+            existing_i = i.to_i64()
+        }
+        i += 1u64
+    }
+    let mut_entry: NodeRpcConfigEntry = if existing_i >= 0i64 {
+        state.node_multiplayer[index].rpc_configs[existing_i.to_u64()].clone()
+    } else {
+        NodeRpcConfigEntry {
+            method: method.clone(),
+            has_rpc_mode: false,
+            rpc_mode: 2i64,
+            has_call_local: false,
+            call_local: false,
+            has_transfer_mode: false,
+            transfer_mode: 2i64,
+            has_channel: false,
+            channel: 0i64,
+        }
+    }
+    let e: u64 = 0u64
+    while e < entries.len() {
+        let entry: bloodot.core.DictEntry = entries[e].clone()
+        let key: str = match entry.key.clone() {
+            .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+            .StringName { value: name } => bloodot.core.GodotString.to_str_lossy(
+                state.store.string_name_text(name),
+            ),
+            _ => fail mp_rpc_config_fault("rpc_config dictionary keys must be strings"),
+        }
+        if key == "rpc_mode" {
+            let value: i64 = match entry.value {
+                .Int { value: number } => number,
+                .Null | .Bool { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+                    | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                    | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. }
+                    | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+                    | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+                    | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                    | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                    | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                    | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                    | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                    | .PackedColorArray { .. } => fail mp_rpc_config_fault(
+                        "rpc_mode must be an int RPC mode",
+                    ),
+            }
+            match bloodot.net.RpcMode.from_int(value) {
+                .Some(_) => (),
+                .None => fail mp_rpc_config_fault("rpc_mode ${value} is invalid"),
+            }
+            mut_entry.has_rpc_mode = true
+            mut_entry.rpc_mode = value
+        } else if key == "call_local" {
+            let flag: bool = match entry.value {
+                .Bool { value: flag } => flag,
+                _ => fail mp_rpc_config_fault("call_local must be a bool"),
+            }
+            mut_entry.has_call_local = true
+            mut_entry.call_local = flag
+        } else if key == "transfer_mode" {
+            let value: i64 = match entry.value {
+                .Int { value: number } => number,
+                .Null | .Bool { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+                    | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                    | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. }
+                    | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+                    | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+                    | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                    | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                    | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                    | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                    | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                    | .PackedColorArray { .. } => fail mp_rpc_config_fault(
+                        "transfer_mode must be an int transfer mode",
+                    ),
+            }
+            match bloodot.net.TransferMode.from_int(value) {
+                .Some(_) => (),
+                .None => fail mp_rpc_config_fault("transfer_mode ${value} is invalid"),
+            }
+            mut_entry.has_transfer_mode = true
+            mut_entry.transfer_mode = value
+        } else if key == "channel" {
+            let value: i64 = match entry.value {
+                .Int { value: number } => number,
+                .Null | .Bool { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+                    | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                    | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. }
+                    | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+                    | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+                    | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                    | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                    | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                    | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                    | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                    | .PackedColorArray { .. } => fail mp_rpc_config_fault(
+                        "channel must be an int channel",
+                    ),
+            }
+            if value < 0i64 || value.to_u64() >= bloodot.net.NET_MAX_CHANNELS {
+                fail mp_fault(
+                    "net.invalid_channel",
+                    "RPC channel ${value} is out of range",
+                    .Project,
+                )
+            }
+            mut_entry.has_channel = true
+            mut_entry.channel = value
+        } else {
+            fail mp_rpc_config_fault("rpc_config key '$key' is not supported")
+        }
+        e += 1u64
+    }
+    if existing_i >= 0i64 {
+        state.node_multiplayer[index].rpc_configs[existing_i.to_u64()] = mut_entry
+    } else {
+        state.node_multiplayer[index].rpc_configs.push(mut_entry)
+    }
+}
+
+/// Returns a node's explicit `rpc_config` lookup for `method`, if configured.
+pub fn node_rpc_config_entry(
+    state: view NativeState,
+    node_id: u64,
+    method: str,
+) -> Option<NodeRpcConfigEntry> {
+    let i: u64 = 0u64
+    while i < state.node_multiplayer.len() {
+        if state.node_multiplayer[i].node_id == node_id {
+            let j: u64 = 0u64
+            while j < state.node_multiplayer[i].rpc_configs.len() {
+                if state.node_multiplayer[i].rpc_configs[j].method == method {
+                    return .Some(state.node_multiplayer[i].rpc_configs[j].clone())
+                }
+                j += 1u64
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Builds the `Node.get_node_rpc_config()` dictionary (nil when no methods are configured).
+pub fn node_rpc_config_variant(
+    mut state: NativeState,
+    node_id: u64,
+) -> bloodot.core.Variant {
+    let outer: Vec<bloodot.core.DictEntry> = Vec.new()
+    let i: u64 = 0u64
+    while i < state.node_multiplayer.len() {
+        if state.node_multiplayer[i].node_id == node_id {
+            let entries: Vec<NodeRpcConfigEntry> = state.node_multiplayer[i].rpc_configs.clone()
+            let j: u64 = 0u64
+            while j < entries.len() {
+                let entry: NodeRpcConfigEntry = entries[j].clone()
+                let inner: Vec<bloodot.core.DictEntry> = Vec.new()
+                if entry.has_rpc_mode {
+                    inner.push(bloodot.core.DictEntry {
+                        key: bloodot.core.Variant.from_string(
+                            bloodot.core.GodotString.from_str("rpc_mode"),
+                        ),
+                        value: bloodot.core.Variant.from_int(entry.rpc_mode),
+                    })
+                }
+                if entry.has_transfer_mode {
+                    inner.push(bloodot.core.DictEntry {
+                        key: bloodot.core.Variant.from_string(
+                            bloodot.core.GodotString.from_str("transfer_mode"),
+                        ),
+                        value: bloodot.core.Variant.from_int(entry.transfer_mode),
+                    })
+                }
+                if entry.has_call_local {
+                    inner.push(bloodot.core.DictEntry {
+                        key: bloodot.core.Variant.from_string(
+                            bloodot.core.GodotString.from_str("call_local"),
+                        ),
+                        value: bloodot.core.Variant.from_bool(entry.call_local),
+                    })
+                }
+                if entry.has_channel {
+                    inner.push(bloodot.core.DictEntry {
+                        key: bloodot.core.Variant.from_string(
+                            bloodot.core.GodotString.from_str("channel"),
+                        ),
+                        value: bloodot.core.Variant.from_int(entry.channel),
+                    })
+                }
+                let name_gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(
+                    entry.method,
+                )
+                outer.push(bloodot.core.DictEntry {
+                    key: bloodot.core.Variant.from_string_name(
+                        state.store.intern_name(name_gs),
+                    ),
+                    value: state.store.dict_new(inner),
+                })
+                j += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    if outer.len() == 0u64 {
+        return bloodot.core.Variant.nil()
+    }
+    state.store.dict_new(outer)
+}
+
+/// Returns a node's multiplayer state index, creating it lazily.
+pub fn node_multiplayer_index_required(mut state: NativeState, node_id: u64) -> u64 {
+    ensure_node_multiplayer_index(mut state, node_id)
+}
+
+fn mp_node_multiplayer_entry(state: view NativeState, node_id: u64) -> Option<NodeMultiplayerState> {
+    let i: u64 = 0u64
+    while i < state.node_multiplayer.len() {
+        if state.node_multiplayer[i].node_id == node_id {
+            return .Some(state.node_multiplayer[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn mp_path_variant(text: str) -> bloodot.core.Variant {
+    let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(text)
+    bloodot.core.Variant.from_node_path(bloodot.core.NodePath.from_string(gs))
+}
+
+/// Reads Node/`MultiplayerSpawner`/`MultiplayerSynchronizer` multiplayer properties.
+pub fn node_multiplayer_property_value(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if property == "multiplayer" {
+        let api_id: u64 = multiplayer_ensure_default_api(mut state)?
+        return .Some(bloodot.core.Variant.from_object(api_id))
+    }
+    if property == "spawn_path" {
+        return .Some(mp_path_variant(node.spawn_path.clone()))
+    }
+    if property == "spawn_limit" {
+        return .Some(bloodot.core.Variant.from_int(node.spawn_limit))
+    }
+    if property == "spawn_function" {
+        match mp_node_multiplayer_entry(state, node.id) {
+            .Some(entry) => if entry.spawn_function != 0u64 {
+                return .Some(bloodot.core.Variant.Callable { id: entry.spawn_function })
+            } else {
+                return .Some(bloodot.core.Variant.nil())
+            },
+            .None => return .Some(bloodot.core.Variant.nil()),
+        }
+    }
+    if property == "root_path" {
+        return .Some(mp_path_variant(node.root_path.clone()))
+    }
+    if property == "replication_interval" {
+        return .Some(bloodot.core.Variant.from_float(node.replication_interval))
+    }
+    if property == "delta_interval" {
+        return .Some(bloodot.core.Variant.from_float(node.delta_interval))
+    }
+    if property == "replication_config" {
+        match node.replication_config {
+            .Some(config_id) => {
+                if state.store.object_is_valid(config_id) {
+                    return .Some(bloodot.core.Variant.from_object(config_id))
+                }
+                return .Some(bloodot.core.Variant.nil())
+            },
+            .None => return .Some(bloodot.core.Variant.nil()),
+        }
+    }
+    if property == "visibility_update_mode" {
+        return .Some(bloodot.core.Variant.from_int(node.visibility_update_mode))
+    }
+    if property == "public_visibility" {
+        return .Some(bloodot.core.Variant.from_bool(node.public_visibility))
+    }
+    .None
+}
+
+/// Validates and normalizes a multiplayer Node property write; return `None` when not handled.
+pub fn node_multiplayer_property_validate(
+    mut state: NativeState,
+    node_id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if property == "multiplayer" {
+        fail mp_fault(
+            "multiplayer.invalid_config",
+            "Node.multiplayer is read-only",
+            .Project,
+        )
+    }
+    if property == "spawn_path" || property == "root_path" {
+        let text: str = mp_node_path_text(value, "Node.$property")?
+        return .Some(mp_path_variant(text))
+    }
+    if property == "spawn_limit" {
+        let limit: i64 = mp_value_i64(value, "MultiplayerSpawner.spawn_limit")?
+        if limit < 0i64 || limit.to_u64() > bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES {
+            fail mp_fault(
+                "multiplayer.replication_limit",
+                "spawn_limit ${limit} is outside 0..${bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES}",
+                .Project,
+            )
+        }
+        return .Some(bloodot.core.Variant.from_int(limit))
+    }
+    if property == "spawn_function" {
+        let index: u64 = ensure_node_multiplayer_index(mut state, node_id)
+        match value {
+            .Null => {
+                state.node_multiplayer[index].spawn_function = 0u64
+                return .Some(bloodot.core.Variant.nil())
+            },
+            .Callable { id } => {
+                state.node_multiplayer[index].spawn_function = id
+                return .Some(bloodot.core.Variant.Callable { id })
+            },
+            _ => fail mp_fault(
+                "multiplayer.invalid_config",
+                "spawn_function requires a Callable or null",
+                .Project,
+            ),
+        }
+    }
+    if property == "replication_interval" || property == "delta_interval" {
+        let seconds: f64 = match value {
+            .Float { value: number } => number,
+            .Int { value: number } => number.to_f64(),
+            _ => fail mp_fault(
+                "multiplayer.invalid_config",
+                "Node.$property requires a number",
+                .Project,
+            ),
+        }
+        if seconds < 0.0f64 || seconds > 3600.0f64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "Node.$property must be between 0 and 3600 seconds",
+                .Project,
+            )
+        }
+        return .Some(bloodot.core.Variant.from_float(seconds))
+    }
+    if property == "replication_config" {
+        match value {
+            .Null => return .Some(bloodot.core.Variant.nil()),
+            .Object { id } => {
+                match mp_object_index(state, id) {
+                    .Some(index) => match state.multiplayer_objects[index].kind {
+                        .ReplicationConfig { .. } => {
+                            return .Some(bloodot.core.Variant.from_object(id))
+                        },
+                        .Api { .. } | .OfflinePeer { .. } => (),
+                    },
+                    .None => (),
+                }
+                fail mp_fault(
+                    "multiplayer.replication_config_invalid",
+                    "replication_config requires a SceneReplicationConfig or null",
+                    .Project,
+                )
+            },
+            _ => fail mp_fault(
+                "multiplayer.replication_config_invalid",
+                "replication_config requires a SceneReplicationConfig or null",
+                .Project,
+            ),
+        }
+    }
+    if property == "visibility_update_mode" {
+        let mode: i64 = mp_value_i64(value, "MultiplayerSynchronizer.visibility_update_mode")?
+        if mode < 0i64 || mode > 2i64 {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "visibility_update_mode must be 0, 1, or 2",
+                .Project,
+            )
+        }
+        return .Some(bloodot.core.Variant.from_int(mode))
+    }
+    if property == "public_visibility" {
+        let flag: bool = mp_value_bool(value, "MultiplayerSynchronizer.public_visibility")?
+        let index: u64 = ensure_node_multiplayer_index(mut state, node_id)
+        state.node_multiplayer[index].visibility_public = flag
+        return .Some(bloodot.core.Variant.from_bool(flag))
+    }
+    .None
+}
+
+fn mp_spawnable_scenes_variant(
+    mut state: NativeState,
+    scenes: Vec<str>,
+) -> bloodot.core.Variant {
+    let items: Vec<bloodot.core.Variant> = Vec.new()
+    let i: u64 = 0u64
+    while i < scenes.len() {
+        items.push(bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(scenes[i].clone()),
+        ))
+        i += 1u64
+    }
+    state.store.array_new(items)
+}
+
+fn mp_visibility_for_get(entry: view NodeMultiplayerState, peer_id: i64) -> bool {
+    let i: u64 = 0u64
+    while i < entry.visibility_for.len() {
+        if entry.visibility_for[i].0 == peer_id {
+            return entry.visibility_for[i].1
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn mp_visibility_for_set(mut entry: NodeMultiplayerState, peer_id: i64, visible: bool) {
+    let i: u64 = 0u64
+    while i < entry.visibility_for.len() {
+        if entry.visibility_for[i].0 == peer_id {
+            entry.visibility_for[i] = (peer_id, visible)
+            return
+        }
+        i += 1u64
+    }
+    entry.visibility_for.push((peer_id, visible))
+}
+
+/// Dispatches binding-level multiplayer Node/`MultiplayerSpawner`/`MultiplayerSynchronizer` methods.
+pub fn node_multiplayer_method(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if method == "get_multiplayer" {
+        ensure_no_args(args, "Node.get_multiplayer")?
+        let api_id: u64 = multiplayer_ensure_default_api(mut state)?
+        return .Some(bloodot.core.Variant.from_object(api_id))
+    }
+    if method == "rpc_config" {
+        if args.len() != 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "Node.rpc_config requires two arguments",
+                .Cli,
+            )
+        }
+        let method_name: str = mp_string_arg_text(args, 0u64, "Node.rpc_config")?
+        let config: bloodot.core.Variant = variant_arg(args, 1u64, "Node.rpc_config")?
+        node_set_rpc_config(mut state, node.id, method_name, config)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_node_rpc_config" {
+        ensure_no_args(args, "Node.get_node_rpc_config")?
+        return .Some(node_rpc_config_variant(mut state, node.id))
+    }
+    if method == "set_multiplayer_authority" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "Node.set_multiplayer_authority requires one or two arguments",
+                .Cli,
+            )
+        }
+        let authority: i64 = numeric_i64_arg(args, 0u64, "Node.set_multiplayer_authority")?
+        let recursive: bool = if args.len() == 2u64 {
+            bool_argument(args, 1u64, "Node.set_multiplayer_authority")?
+        } else {
+            true
+        }
+        node_set_multiplayer_authority(mut state, node, authority, recursive)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_multiplayer_authority" {
+        ensure_no_args(args, "Node.get_multiplayer_authority")?
+        return .Some(bloodot.core.Variant.from_int(
+            node_multiplayer_authority(state, node.id),
+        ))
+    }
+    if method == "is_multiplayer_authority" {
+        ensure_no_args(args, "Node.is_multiplayer_authority")?
+        let (peer_id, offline, has_peer) = multiplayer_default_peer_info(mut state)?
+        let _ = offline
+        let authority: i64 = node_multiplayer_authority(state, node.id)
+        let ok: bool = has_peer && peer_id == authority
+        return .Some(bloodot.core.Variant.from_bool(ok))
+    }
+    if method == "add_spawnable_scene" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerSpawner.add_spawnable_scene requires one argument",
+                .Cli,
+            )
+        }
+        let path: str = mp_string_arg_text(args, 0u64, "MultiplayerSpawner.add_spawnable_scene")?
+        if path.len() == 0u64 || path.len() > bloodot.net.MULTIPLAYER_MAX_NODE_PATH_BYTES {
+            fail mp_fault(
+                "multiplayer.invalid_config",
+                "spawnable scene path is invalid",
+                .Project,
+            )
+        }
+        let index: u64 = ensure_node_multiplayer_index(mut state, node.id)
+        if state.node_multiplayer[index].spawnable_scenes.len()
+            >= bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES
+        {
+            fail mp_fault(
+                "multiplayer.replication_limit",
+                "spawnable scene list exceeds ${bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES} entries",
+                .Project,
+            )
+        }
+        state.node_multiplayer[index].spawnable_scenes.push(path)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_spawnable_scene_count" {
+        ensure_no_args(args, "MultiplayerSpawner.get_spawnable_scene_count")?
+        let count: u64 = match mp_node_multiplayer_entry(state, node.id) {
+            .Some(entry) => entry.spawnable_scenes.len(),
+            .None => 0u64,
+        }
+        return .Some(bloodot.core.Variant.from_int(count.to_i64()))
+    }
+    if method == "get_spawnable_scene" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerSpawner.get_spawnable_scene requires one argument",
+                .Cli,
+            )
+        }
+        let index: i64 = numeric_i64_arg(args, 0u64, "MultiplayerSpawner.get_spawnable_scene")?
+        let scenes: Vec<str> = match mp_node_multiplayer_entry(state, node.id) {
+            .Some(entry) => entry.spawnable_scenes.clone(),
+            .None => Vec.new(),
+        }
+        if index < 0i64 || index.to_u64() >= scenes.len() {
+            return .Some(bloodot.core.Variant.from_string(bloodot.core.GodotString.empty()))
+        }
+        return .Some(bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(scenes[index.to_u64()].clone()),
+        ))
+    }
+    if method == "clear_spawnable_scenes" {
+        ensure_no_args(args, "MultiplayerSpawner.clear_spawnable_scenes")?
+        let index: u64 = ensure_node_multiplayer_index(mut state, node.id)
+        state.node_multiplayer[index].spawnable_scenes = Vec.new()
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "_get_spawnable_scenes" {
+        ensure_no_args(args, "MultiplayerSpawner._get_spawnable_scenes")?
+        let scenes: Vec<str> = match mp_node_multiplayer_entry(state, node.id) {
+            .Some(entry) => entry.spawnable_scenes.clone(),
+            .None => Vec.new(),
+        }
+        return .Some(mp_spawnable_scenes_variant(mut state, scenes))
+    }
+    if method == "_set_spawnable_scenes" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerSpawner._set_spawnable_scenes requires one argument",
+                .Cli,
+            )
+        }
+        let scenes: Vec<str> = match variant_arg(args, 0u64, "MultiplayerSpawner._set_spawnable_scenes")? {
+            .Array { id } => {
+                let items: Vec<bloodot.core.Variant> = state.store.array_items(id)
+                let out: Vec<str> = Vec.new()
+                let i: u64 = 0u64
+                while i < items.len() {
+                    match items[i].clone() {
+                        .String { value: text } => out.push(
+                            bloodot.core.GodotString.to_str_lossy(text),
+                        ),
+                        _ => fail mp_fault(
+                            "multiplayer.invalid_config",
+                            "spawnable scene paths must be strings",
+                            .Project,
+                        ),
+                    }
+                    i += 1u64
+                }
+                out
+            },
+            _ => fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerSpawner._set_spawnable_scenes requires an Array",
+                .Cli,
+            ),
+        }
+        let index: u64 = ensure_node_multiplayer_index(mut state, node.id)
+        state.node_multiplayer[index].spawnable_scenes = scenes
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_spawn_path" || method == "set_spawn_path" || method == "get_spawn_limit"
+        || method == "set_spawn_limit" || method == "get_spawn_function"
+        || method == "set_spawn_function"
+    {
+        if method == "get_spawn_path" {
+            ensure_no_args(args, "MultiplayerSpawner.get_spawn_path")?
+            return .Some(mp_path_variant(node.spawn_path.clone()))
+        }
+        if method == "set_spawn_path" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSpawner.set_spawn_path requires one argument",
+                    .Cli,
+                )
+            }
+            let text: str = mp_node_path_text(
+                variant_arg(args, 0u64, "MultiplayerSpawner.set_spawn_path")?,
+                "MultiplayerSpawner.set_spawn_path",
+            )?
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.spawn_path = text
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "get_spawn_limit" {
+            ensure_no_args(args, "MultiplayerSpawner.get_spawn_limit")?
+            return .Some(bloodot.core.Variant.from_int(node.spawn_limit))
+        }
+        if method == "set_spawn_limit" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSpawner.set_spawn_limit requires one argument",
+                    .Cli,
+                )
+            }
+            let limit: i64 = numeric_i64_arg(args, 0u64, "MultiplayerSpawner.set_spawn_limit")?
+            if limit < 0i64 || limit.to_u64() > bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES {
+                fail mp_fault(
+                    "multiplayer.replication_limit",
+                    "spawn_limit ${limit} is outside 0..${bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES}",
+                    .Project,
+                )
+            }
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.spawn_limit = limit
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "get_spawn_function" {
+            ensure_no_args(args, "MultiplayerSpawner.get_spawn_function")?
+            match mp_node_multiplayer_entry(state, node.id) {
+                .Some(entry) => if entry.spawn_function != 0u64 {
+                    return .Some(bloodot.core.Variant.Callable { id: entry.spawn_function })
+                } else {
+                    return .Some(bloodot.core.Variant.nil())
+                },
+                .None => return .Some(bloodot.core.Variant.nil()),
+            }
+        }
+        if method == "set_spawn_function" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSpawner.set_spawn_function requires one argument",
+                    .Cli,
+                )
+            }
+            let index: u64 = ensure_node_multiplayer_index(mut state, node.id)
+            match variant_arg(args, 0u64, "MultiplayerSpawner.set_spawn_function")? {
+                .Null => state.node_multiplayer[index].spawn_function = 0u64,
+                .Callable { id } => state.node_multiplayer[index].spawn_function = id,
+                _ => fail mp_fault(
+                    "multiplayer.invalid_config",
+                    "spawn_function requires a Callable or null",
+                    .Project,
+                ),
+            }
+            return .Some(bloodot.core.Variant.nil())
+        }
+    }
+    if method == "get_root_path" || method == "set_root_path"
+        || method == "get_replication_interval" || method == "set_replication_interval"
+        || method == "get_delta_interval" || method == "set_delta_interval"
+        || method == "get_replication_config" || method == "set_replication_config"
+        || method == "get_visibility_update_mode" || method == "set_visibility_update_mode"
+    {
+        if method == "get_root_path" {
+            ensure_no_args(args, "MultiplayerSynchronizer.get_root_path")?
+            return .Some(mp_path_variant(node.root_path.clone()))
+        }
+        if method == "set_root_path" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.set_root_path requires one argument",
+                    .Cli,
+                )
+            }
+            let text: str = mp_node_path_text(
+                variant_arg(args, 0u64, "MultiplayerSynchronizer.set_root_path")?,
+                "MultiplayerSynchronizer.set_root_path",
+            )?
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.root_path = text
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "get_replication_interval" {
+            ensure_no_args(args, "MultiplayerSynchronizer.get_replication_interval")?
+            return .Some(bloodot.core.Variant.from_float(node.replication_interval))
+        }
+        if method == "set_replication_interval" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.set_replication_interval requires one argument",
+                    .Cli,
+                )
+            }
+            let value: f64 = match variant_arg(args, 0u64, "MultiplayerSynchronizer.set_replication_interval")? {
+                .Float { value: number } => number,
+                .Int { value: number } => number.to_f64(),
+                _ => fail mp_fault(
+                    "multiplayer.invalid_config",
+                    "replication_interval requires a number",
+                    .Project,
+                ),
+            }
+            if value < 0.0f64 || value > 3600.0f64 {
+                fail mp_fault(
+                    "multiplayer.invalid_config",
+                    "replication_interval must be between 0 and 3600 seconds",
+                    .Project,
+                )
+            }
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.replication_interval = value
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "get_delta_interval" {
+            ensure_no_args(args, "MultiplayerSynchronizer.get_delta_interval")?
+            return .Some(bloodot.core.Variant.from_float(node.delta_interval))
+        }
+        if method == "set_delta_interval" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.set_delta_interval requires one argument",
+                    .Cli,
+                )
+            }
+            let value: f64 = match variant_arg(args, 0u64, "MultiplayerSynchronizer.set_delta_interval")? {
+                .Float { value: number } => number,
+                .Int { value: number } => number.to_f64(),
+                _ => fail mp_fault(
+                    "multiplayer.invalid_config",
+                    "delta_interval requires a number",
+                    .Project,
+                ),
+            }
+            if value < 0.0f64 || value > 3600.0f64 {
+                fail mp_fault(
+                    "multiplayer.invalid_config",
+                    "delta_interval must be between 0 and 3600 seconds",
+                    .Project,
+                )
+            }
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.delta_interval = value
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "get_replication_config" {
+            ensure_no_args(args, "MultiplayerSynchronizer.get_replication_config")?
+            match node.replication_config {
+                .Some(config_id) => if state.store.object_is_valid(config_id) {
+                    return .Some(bloodot.core.Variant.from_object(config_id))
+                } else {
+                    return .Some(bloodot.core.Variant.nil())
+                },
+                .None => return .Some(bloodot.core.Variant.nil()),
+            }
+        }
+        if method == "set_replication_config" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.set_replication_config requires one argument",
+                    .Cli,
+                )
+            }
+            let config_id: Option<u64> = match variant_arg(args, 0u64, "MultiplayerSynchronizer.set_replication_config")? {
+                .Null => .None,
+                .Object { id } => match mp_object_index(state, id) {
+                    .Some(index) => match state.multiplayer_objects[index].kind {
+                        .ReplicationConfig { .. } => .Some(id),
+                        .Api { .. } | .OfflinePeer { .. } => fail mp_fault(
+                            "multiplayer.replication_config_invalid",
+                            "replication_config requires a SceneReplicationConfig or null",
+                            .Project,
+                        ),
+                    },
+                    .None => fail mp_fault(
+                        "multiplayer.replication_config_invalid",
+                        "replication_config requires a SceneReplicationConfig or null",
+                        .Project,
+                    ),
+                },
+                _ => fail mp_fault(
+                    "multiplayer.replication_config_invalid",
+                    "replication_config requires a SceneReplicationConfig or null",
+                    .Project,
+                ),
+            }
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.replication_config = config_id
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "get_visibility_update_mode" {
+            ensure_no_args(args, "MultiplayerSynchronizer.get_visibility_update_mode")?
+            return .Some(bloodot.core.Variant.from_int(node.visibility_update_mode))
+        }
+        if method == "set_visibility_update_mode" {
+            if args.len() != 1u64 {
+                fail mp_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.set_visibility_update_mode requires one argument",
+                    .Cli,
+                )
+            }
+            let mode: i64 = numeric_i64_arg(args, 0u64, "MultiplayerSynchronizer.set_visibility_update_mode")?
+            if mode < 0i64 || mode > 2i64 {
+                fail mp_fault(
+                    "multiplayer.invalid_config",
+                    "visibility_update_mode must be 0, 1, or 2",
+                    .Project,
+                )
+            }
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.visibility_update_mode = mode
+            let _ = bloodot.binding.install_node_update(mut state, updated)
+            return .Some(bloodot.core.Variant.nil())
+        }
+    }
+    if method == "is_visibility_public" {
+        ensure_no_args(args, "MultiplayerSynchronizer.is_visibility_public")?
+        return .Some(bloodot.core.Variant.from_bool(node.public_visibility))
+    }
+    if method == "get_visibility_for" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerSynchronizer.get_visibility_for requires one argument",
+                .Cli,
+            )
+        }
+        let peer_id: i64 = numeric_i64_arg(args, 0u64, "MultiplayerSynchronizer.get_visibility_for")?
+        let visible: bool = match mp_node_multiplayer_entry(state, node.id) {
+            .Some(entry) => mp_visibility_for_get(entry, peer_id),
+            .None => false,
+        }
+        return .Some(bloodot.core.Variant.from_bool(visible))
+    }
+    if method == "remove_visibility_filter" {
+        if args.len() != 1u64 {
+            fail mp_fault(
+                "scenario.argument_invalid",
+                "MultiplayerSynchronizer.remove_visibility_filter requires one argument",
+                .Cli,
+            )
+        }
+        let callable_id: u64 = match variant_arg(args, 0u64, "MultiplayerSynchronizer.remove_visibility_filter")? {
+            .Callable { id } => id,
+            _ => fail mp_fault(
+                "scenario.argument_invalid",
+                "remove_visibility_filter requires a Callable",
+                .Cli,
+            ),
+        }
+        let index: u64 = ensure_node_multiplayer_index(mut state, node.id)
+        let filters: Vec<u64> = state.node_multiplayer[index].visibility_filters.clone()
+        let kept: Vec<u64> = Vec.new()
+        let i: u64 = 0u64
+        while i < filters.len() {
+            if filters[i] != callable_id {
+                kept.push(filters[i])
+            }
+            i += 1u64
+        }
+        state.node_multiplayer[index].visibility_filters = kept
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+fn mp_bool_text(flag: bool) -> str {
+    if flag {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Formats one normalized `multiplayer.*` trace event line without a trailing newline.
+pub fn multiplayer_event_line(event: view bloodot.net.MultiplayerEvent) -> str {
+    match event {
+        .RpcSent { peer, target, node_path, method, channel, mode, args, call_local } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.rpc_sent\",\"peer\":${peer},\"target\":${target},\"node\":\"${escape_json(node_path)}\",\"method\":\"${escape_json(method)}\",\"channel\":${channel},\"mode\":${mode},\"args\":${args},\"call_local\":${mp_bool_text(call_local)}}",
+        .RpcReceived { peer, from, node_path, method, channel, mode, args, status } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.rpc_received\",\"peer\":${peer},\"from\":${from},\"node\":\"${escape_json(node_path)}\",\"method\":\"${escape_json(method)}\",\"channel\":${channel},\"mode\":${mode},\"args\":${args},\"status\":\"${escape_json(status)}\"}",
+        .RpcDispatched { peer, from, node_path, method, local } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.rpc_dispatched\",\"peer\":${peer},\"from\":${from},\"node\":\"${escape_json(node_path)}\",\"method\":\"${escape_json(method)}\",\"local\":${mp_bool_text(local)}}",
+        .RpcRejected { peer, from, node_path, method, reason } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.rpc_rejected\",\"peer\":${peer},\"from\":${from},\"node\":\"${escape_json(node_path)}\",\"method\":\"${escape_json(method)}\",\"reason\":\"${escape_json(reason)}\"}",
+        .Spawned { peer, from, spawner_path, node_path, node_name, class_name, scene_path, properties, authority } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.spawned\",\"peer\":${peer},\"from\":${from},\"spawner\":\"${escape_json(spawner_path)}\",\"node\":\"${escape_json(node_path)}\",\"name\":\"${escape_json(node_name)}\",\"class\":\"${escape_json(class_name)}\",\"scene\":\"${escape_json(scene_path)}\",\"properties\":${properties},\"authority\":${authority}}",
+        .Despawned { peer, from, spawner_path, node_path } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.despawned\",\"peer\":${peer},\"from\":${from},\"spawner\":\"${escape_json(spawner_path)}\",\"node\":\"${escape_json(node_path)}\"}",
+        .Synchronized { peer, from, synchronizer_path, node_path, properties, delta } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.synchronized\",\"peer\":${peer},\"from\":${from},\"synchronizer\":\"${escape_json(synchronizer_path)}\",\"node\":\"${escape_json(node_path)}\",\"properties\":${properties},\"delta\":${mp_bool_text(delta)}}",
+        .ReplicationRejected { peer, from, kind, path, reason } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.replication_rejected\",\"peer\":${peer},\"from\":${from},\"kind\":\"${escape_json(kind)}\",\"path\":\"${escape_json(path)}\",\"reason\":\"${escape_json(reason)}\"}",
+        .State { peer, root_path, rpc_received, rpc_rejected, replicas, spawn_received, despawn_received, sync_received, delta_received, replication_rejected, bytes_received } => "{\"v\":${SCHEMA_VERSION},\"event\":\"multiplayer.state\",\"peer\":${peer},\"root_path\":\"${escape_json(root_path)}\",\"rpc_received\":${rpc_received},\"rpc_rejected\":${rpc_rejected},\"replicas\":${replicas},\"spawn_received\":${spawn_received},\"despawn_received\":${despawn_received},\"sync_received\":${sync_received},\"delta_received\":${delta_received},\"replication_rejected\":${replication_rejected},\"bytes_received\":${bytes_received}}",
+    }
+}
+
+/// Binds the scene tree's default API to an existing virtual peer ID.
+pub fn multiplayer_bind_default_to_peer(mut state: NativeState, peer_id: i64) fails { bloodot.core.Fault } {
+    let api_id: u64 = multiplayer_ensure_default_api(mut state)?
+    let object_id: u64 = match mp_net_peer_id_for_object_inverse(state, peer_id) {
+        .Some(found) => found,
+        .None => fail mp_fault(
+            "multiplayer.not_connected",
+            "virtual peer ${peer_id} does not exist",
+            .Project,
+        ),
+    }
+    mp_bind_api_peer(mut state, api_id, object_id)?
+}
+
+fn mp_net_peer_id_for_object_inverse(state: view NativeState, peer_id: i64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.net_peer_objects.len() {
+        if state.net_peer_objects[i].peer_id == peer_id {
+            return .Some(state.net_peer_objects[i].id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Binds the scene tree's default API to an `OfflineMultiplayerPeer`.
+pub fn multiplayer_bind_default_offline(mut state: NativeState) fails { bloodot.core.Fault } {
+    let api_id: u64 = multiplayer_ensure_default_api(mut state)?
+    let offline_id: u64 = mp_first_offline_peer_object(state)
+    mp_bind_api_peer(mut state, api_id, offline_id)?
+}
+
+fn mp_first_offline_peer_object(state: view NativeState) -> u64 {
+    let i: u64 = 0u64
+    while i < state.multiplayer_objects.len() {
+        match state.multiplayer_objects[i].kind {
+            .OfflinePeer { .. } => return state.multiplayer_objects[i].id,
+            .Api { .. } | .ReplicationConfig { .. } => (),
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Binds the scene tree's default API to no peer.
+pub fn multiplayer_bind_default_null(mut state: NativeState) fails { bloodot.core.Fault } {
+    let api_id: u64 = multiplayer_ensure_default_api(mut state)?
+    mp_bind_api_peer(mut state, api_id, 0u64)?
+}
+
+/// Returns whether an object handle is a `SceneReplicationConfig`.
+pub fn multiplayer_replication_config_handle(state: view NativeState, id: u64) -> bool {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .ReplicationConfig { .. } => true,
+            .Api { .. } | .OfflinePeer { .. } => false,
+        },
+        .None => false,
+    }
+}
+
+/// Returns the replication config stored in an object handle, if valid.
+pub fn multiplayer_replication_config_value(
+    state: view NativeState,
+    id: u64,
+) -> Option<bloodot.net.ReplicationConfig> {
+    match mp_object_index(state, id) {
+        .Some(index) => match state.multiplayer_objects[index].kind {
+            .ReplicationConfig { config } => .Some(config.clone()),
+            .Api { .. } | .OfflinePeer { .. } => .None,
+        },
+        .None => .None,
+    }
+}
+
+/// Returns `(root_path, max_sync_packet_size, max_delta_packet_size)` for the default API.
+pub fn multiplayer_default_api_settings(mut state: NativeState) -> (str, i64, i64) fails { bloodot.core.Fault } {
+    let api_id: u64 = multiplayer_ensure_default_api(mut state)?
+    let api: MultiplayerApiState = mp_required_api(state, api_id, "multiplayer")?
+    (api.root_path, api.max_sync_packet_size, api.max_delta_packet_size)
+}
+
+/// Returns the default API's current peer object ID (0 when no peer is bound).
+pub fn multiplayer_default_api_peer_object(state: view NativeState) -> u64 {
+    if state.default_multiplayer_api == 0u64 {
+        return 0u64
+    }
+    mp_api_peer_object_id(state, state.default_multiplayer_api)
+}

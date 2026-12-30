@@ -1,0 +1,2525 @@
+namespace bloodot.runtime
+
+fn mpr_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+fn mpr_bool_text(flag: bool) -> str {
+    if flag {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+fn mpr_contains_i64(values: view Vec<i64>, value: i64) -> bool {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == value {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn mpr_active_api(mut state: Execution) -> (u64, i64, bool, bool) fails { bloodot.core.Fault } {
+    let api_id: u64 = bloodot.binding.multiplayer_ensure_default_api(mut state.native)?
+    let info = bloodot.binding.multiplayer_default_peer_info(mut state.native)?
+    match info {
+        (peer_id, offline, has_peer) => (api_id, peer_id, offline, has_peer),
+    }
+}
+
+fn mpr_connected_peers(state: view Execution, caller: i64) -> Vec<i64> {
+    match bloodot.net.peer_index(state.native.net, caller) {
+        .Some(index) => state.native.net.peers[index].connected_peers.clone(),
+        .None => Vec.new(),
+    }
+}
+
+fn mpr_bound_net_peer_ids(state: view Execution) -> Vec<i64> {
+    let out: Vec<i64> = Vec.new()
+    let i: u64 = 0u64
+    while i < state.native.multiplayer_objects.len() {
+        match state.native.multiplayer_objects[i].kind {
+            .Api { api } => if api.has_peer && !api.offline {
+                if !mpr_contains_i64(out, api.peer_id) {
+                    out.push(api.peer_id)
+                }
+            },
+            .OfflinePeer { .. } | .ReplicationConfig { .. } => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn mpr_variant_truthy(value: view bloodot.core.Variant) -> bool {
+    match value {
+        .Bool { value: flag } => flag,
+        .Int { value: number } => number != 0i64,
+        .Float { value: number } => number != 0.0f64,
+        .Null => false,
+        _ => true,
+    }
+}
+
+fn mpr_apply_entry(mut cfg: bloodot.net.RpcConfig, entry: view bloodot.binding.NodeRpcConfigEntry) {
+    if entry.has_rpc_mode {
+        match bloodot.net.RpcMode.from_int(entry.rpc_mode) {
+            .Some(mode) => cfg.mode = mode,
+            .None => (),
+        }
+    }
+    if entry.has_call_local {
+        cfg.call_local = entry.call_local
+    }
+    if entry.has_transfer_mode {
+        match bloodot.net.TransferMode.from_int(entry.transfer_mode) {
+            .Some(mode) => cfg.transfer_mode = mode,
+            .None => (),
+        }
+    }
+    if entry.has_channel {
+        cfg.channel = entry.channel
+    }
+}
+
+fn mpr_resolve_rpc_config(
+    mut state: Execution,
+    node_id: u64,
+    method: str,
+) -> Option<bloodot.net.RpcConfig> {
+    let node_entry_opt: Option<bloodot.binding.NodeRpcConfigEntry> =
+        bloodot.binding.node_rpc_config_entry(state.native, node_id, method)
+    let script_entry_opt: Option<bloodot.binding.NodeRpcConfigEntry> = match bloodot.binding.node_handle_for_id(
+        state.native,
+        node_id,
+    ) {
+        .Some(handle) => script_object_script_rpc_entry(state, handle, method),
+        .None => .None,
+    }
+    if node_entry_opt is .None && script_entry_opt is .None {
+        return .None
+    }
+    let cfg: bloodot.net.RpcConfig = bloodot.net.RpcConfig.new()
+    match node_entry_opt {
+        .Some(entry) => mpr_apply_entry(mut cfg, entry),
+        .None => (),
+    }
+    match script_entry_opt {
+        .Some(entry) => mpr_apply_entry(mut cfg, entry),
+        .None => (),
+    }
+    .Some(cfg)
+}
+
+fn mpr_validate_rpc_args(
+    state: view Execution,
+    handle: u64,
+    method: str,
+    args: view Vec<bloodot.core.Variant>,
+) fails { bloodot.core.Fault } {
+    if args.len() > bloodot.net.MULTIPLAYER_MAX_RPC_ARGUMENTS {
+        fail mpr_fault(
+            "multiplayer.rpc_argument_invalid",
+            "RPC argument count ${args.len()} exceeds ${bloodot.net.MULTIPLAYER_MAX_RPC_ARGUMENTS}",
+            .Project,
+        )
+    }
+    let arity_opt = script_object_script_arity(state, handle, method)
+    let (required, total, variadic) = match arity_opt {
+        .Some(found) => found,
+        .None => fail mpr_fault(
+            "multiplayer.rpc_method_missing",
+            "RPC method '${method}' is not defined on the target script",
+            .Project,
+        ),
+    }
+    if args.len() < required {
+        fail mpr_fault(
+            "multiplayer.rpc_argument_invalid",
+            "RPC method '${method}' requires at least ${required} arguments, got ${args.len()}",
+            .Project,
+        )
+    }
+    if !variadic && args.len() > total {
+        fail mpr_fault(
+            "multiplayer.rpc_argument_invalid",
+            "RPC method '${method}' accepts at most ${total} arguments, got ${args.len()}",
+            .Project,
+        )
+    }
+}
+
+fn mpr_emit_rpc_dispatched(
+    mut world: bloodot.net.MultiplayerWorld,
+    peer: i64,
+    from: i64,
+    node_path: str,
+    method: str,
+    local: bool,
+) fails { bloodot.core.Fault } {
+    let _ = bloodot.net.ensure_endpoint(mut world, peer, peer == 1i64)?
+    world.events.push(bloodot.net.MultiplayerEvent.RpcDispatched {
+        peer,
+        from,
+        node_path: node_path.clone(),
+        method: method.clone(),
+        local,
+    })
+}
+
+fn mpr_dispatch_local(
+    mut state: Execution,
+    node_path: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    sender: i64,
+    receiver_peer: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let handle: u64 = bloodot.binding.ensure_node_handle(mut state.native, node_path)?
+    mpr_validate_rpc_args(state, handle, method, args)?
+    let api_id: u64 = bloodot.binding.multiplayer_ensure_default_api(mut state.native)?
+    bloodot.binding.multiplayer_api_set_remote_sender(mut state.native, api_id, sender)
+    let result = script_object_method_dispatch(mut state, handle, method, args, load_miss)?
+    match result {
+        .Some(_) => (),
+        .None => fail mpr_fault(
+            "multiplayer.rpc_method_missing",
+            "RPC method '${method}' is not defined on '${node_path}'",
+            .Project,
+        ),
+    }
+    mpr_emit_rpc_dispatched(
+        mut state.native.multiplayer,
+        receiver_peer,
+        sender,
+        node_path,
+        method,
+        true,
+    )?
+}
+
+/// Invokes `Node.rpc` / `Node.rpc_id` from the active multiplayer peer.
+pub fn runtime_multiplayer_rpc_invoke(
+    mut state: Execution,
+    node_path: str,
+    node: view bloodot.scene.Node,
+    method: str,
+    rpc_args: Vec<bloodot.core.Variant>,
+    target_peer: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let _ = node
+    let active_info = mpr_active_api(mut state)?
+    let (caller, offline, has_peer) = match active_info {
+        (api_id, peer_id, is_offline, peer_present) => {
+            let _ = api_id
+            (peer_id, is_offline, peer_present)
+        },
+    }
+    if !has_peer {
+        fail mpr_fault(
+            "multiplayer.not_connected",
+            "no multiplayer peer is assigned",
+            .Project,
+        )
+    }
+    let handle: u64 = bloodot.binding.ensure_node_handle(mut state.native, node_path)?
+    let cfg_opt: Option<bloodot.net.RpcConfig> = mpr_resolve_rpc_config(
+        mut state,
+        node.id,
+        method,
+    )
+    let cfg: bloodot.net.RpcConfig = match cfg_opt {
+        .Some(found) => found,
+        .None => fail mpr_fault(
+            "multiplayer.rpc_unconfigured",
+            "RPC method '${method}' on '${node_path}' is not configured",
+            .Project,
+        ),
+    }
+    match cfg.mode {
+        .Disabled => fail mpr_fault(
+            "multiplayer.rpc_disabled",
+            "RPC method '${method}' is disabled",
+            .Project,
+        ),
+        .AnyPeer | .Authority => (),
+    }
+    mpr_validate_rpc_args(state, handle, method, rpc_args)?
+    if target_peer == caller && !cfg.call_local {
+        fail mpr_fault(
+            "multiplayer.rpc_target_invalid",
+            "call_remote RPC cannot target the local peer ${caller}",
+            .Project,
+        )
+    }
+    let local_will: bool = cfg.call_local && bloodot.net.rpc_targets_local(caller, target_peer)
+    let remote_targets: Vec<i64> = Vec.new()
+    if offline {
+        if target_peer != 0i64 && target_peer != caller {
+            if !(target_peer < 0i64 && -target_peer == caller) {
+                fail mpr_fault(
+                    "multiplayer.rpc_target_invalid",
+                    "offline multiplayer peer has no remote peer ${target_peer}",
+                    .Project,
+                )
+            }
+        }
+    } else {
+        if bloodot.net.peer_index(state.native.net, caller) is .None {
+            fail mpr_fault(
+                "multiplayer.not_connected",
+                "multiplayer peer ${caller} does not exist in the virtual transport",
+                .Project,
+            )
+        }
+        let resolved: Vec<i64> = bloodot.net.rpc_remote_targets(
+            state.native.net,
+            caller,
+            target_peer,
+        )?
+        let r: u64 = 0u64
+        while r < resolved.len() {
+            remote_targets.push(resolved[r])
+            r += 1u64
+        }
+    }
+    let encoded_args: Vec<Vec<u8>> = Vec.new()
+    let a: u64 = 0u64
+    while a < rpc_args.len() {
+        encoded_args.push(bloodot.net.encode_variant(state.native.store, rpc_args[a].clone())?)
+        a += 1u64
+    }
+    let _ = bloodot.net.ensure_endpoint(
+        mut state.native.multiplayer,
+        caller,
+        caller == 1i64,
+    )?
+    state.native.multiplayer.rpc_sent_count += 1u64
+    state.native.multiplayer.rpc_remote_count += remote_targets.len()
+    state.native.multiplayer.events.push(bloodot.net.MultiplayerEvent.RpcSent {
+        peer: caller,
+        target: target_peer,
+        node_path: node_path.clone(),
+        method: method.clone(),
+        channel: cfg.channel,
+        mode: bloodot.net.RpcMode.to_int(cfg.mode),
+        args: encoded_args.len(),
+        call_local: local_will,
+    })
+    if remote_targets.len() > 0u64 {
+        let msg: bloodot.net.RpcMessage = bloodot.net.RpcMessage {
+            sender: caller,
+            node_path: node_path.clone(),
+            method: method.clone(),
+            args: encoded_args,
+        }
+        let encoded: Vec<u8> = bloodot.net.encode_rpc_message(msg)?
+        let mode_int: i64 = bloodot.net.TransferMode.to_int(cfg.transfer_mode)
+        let t: u64 = 0u64
+        while t < remote_targets.len() {
+            bloodot.net.enqueue_packet(
+                mut state.native.net,
+                caller,
+                remote_targets[t],
+                cfg.channel,
+                mode_int,
+                encoded,
+            )?
+            t += 1u64
+        }
+    }
+    if local_will {
+        mpr_dispatch_local(
+            mut state,
+            node_path,
+            method,
+            rpc_args,
+            caller,
+            caller,
+            load_miss,
+        )?
+    }
+}
+
+fn mpr_record_rpc_rejected(
+    mut state: Execution,
+    receiver_peer: i64,
+    sender: i64,
+    node_path: str,
+    method: str,
+    arg_count: u64,
+    channel: i64,
+    mode: i64,
+    reason: str,
+) fails { bloodot.core.Fault } {
+    let _ = bloodot.net.record_rpc_received(
+        mut state.native.multiplayer,
+        receiver_peer,
+        sender,
+        node_path,
+        method,
+        arg_count,
+        channel,
+        mode,
+        reason,
+        false,
+    )?
+    let _ = bloodot.net.ensure_endpoint(
+        mut state.native.multiplayer,
+        receiver_peer,
+        receiver_peer == 1i64,
+    )?
+    state.native.multiplayer.events.push(bloodot.net.MultiplayerEvent.RpcRejected {
+        peer: receiver_peer,
+        from: sender,
+        node_path: node_path.clone(),
+        method: method.clone(),
+        reason: reason.clone(),
+    })
+}
+
+fn mpr_process_rpc(
+    mut state: Execution,
+    receiver_peer: i64,
+    from_peer: i64,
+    channel: i64,
+    mode: i64,
+    msg: view bloodot.net.RpcMessage,
+    payload_len: u64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let active_info = mpr_active_api(mut state)?
+    let (_, active_peer, _, _) = match active_info {
+        (api_id, peer_id, offline, has_peer) => (api_id, peer_id, offline, has_peer),
+    }
+    let is_local: bool = receiver_peer == active_peer
+    if msg.sender != from_peer {
+        fail mpr_fault(
+            "multiplayer.malformed_packet",
+            "RPC sender ${msg.sender} does not match packet source ${from_peer}",
+            .Project,
+        )
+    }
+    let arg_count: u64 = msg.args.len()
+    let node_opt = bloodot.binding.lookup_node(state.native, msg.node_path)
+    let node: bloodot.scene.Node = match node_opt {
+        .Some(found) => found,
+        .None => {
+            mpr_record_rpc_rejected(
+                mut state,
+                receiver_peer,
+                from_peer,
+                msg.node_path.clone(),
+                msg.method.clone(),
+                arg_count,
+                channel,
+                mode,
+                "missing_node",
+            )?
+            if is_local {
+                fail mpr_fault(
+                    "multiplayer.rpc_method_missing",
+                    "RPC target node '${msg.node_path}' was not found",
+                    .Project,
+                )
+            }
+            return
+        },
+    }
+    let cfg_opt: Option<bloodot.net.RpcConfig> = mpr_resolve_rpc_config(
+        mut state,
+        node.id,
+        msg.method,
+    )
+    let cfg: bloodot.net.RpcConfig = match cfg_opt {
+        .Some(found) => found,
+        .None => {
+            mpr_record_rpc_rejected(
+                mut state,
+                receiver_peer,
+                from_peer,
+                msg.node_path.clone(),
+                msg.method.clone(),
+                arg_count,
+                channel,
+                mode,
+                "unconfigured",
+            )?
+            if is_local {
+                fail mpr_fault(
+                    "multiplayer.rpc_unconfigured",
+                    "RPC method '${msg.method}' on '${msg.node_path}' is not configured",
+                    .Project,
+                )
+            }
+            return
+        },
+    }
+    let authority: i64 = bloodot.binding.node_multiplayer_authority(state.native, node.id)
+    let (authorized, reason) = bloodot.net.rpc_authorized(cfg, from_peer, authority)
+    if !authorized {
+        mpr_record_rpc_rejected(
+            mut state,
+            receiver_peer,
+            from_peer,
+            msg.node_path.clone(),
+            msg.method.clone(),
+            arg_count,
+            channel,
+            mode,
+            reason,
+        )?
+        if is_local {
+            if cfg.mode is .Disabled {
+                fail mpr_fault(
+                    "multiplayer.rpc_disabled",
+                    "RPC method '${msg.method}' is disabled",
+                    .Project,
+                )
+            }
+            fail mpr_fault(
+                "multiplayer.rpc_unauthorized",
+                "RPC method '${msg.method}' from peer ${from_peer} is not authorized",
+                .Project,
+            )
+        }
+        return
+    }
+    let decoded_args: Vec<bloodot.core.Variant> = Vec.new()
+    let a: u64 = 0u64
+    while a < msg.args.len() {
+        let decoded: bloodot.core.Variant = try {
+            bloodot.net.decode_variant(mut state.native.store, msg.args[a].view_of())?
+        } catch {
+            bloodot.core.Fault { .. } => fail mpr_fault(
+                "multiplayer.malformed_packet",
+                "RPC argument payload could not be decoded",
+                .Project,
+            ),
+        }
+        decoded_args.push(decoded)
+        a += 1u64
+    }
+    let handle: u64 = bloodot.binding.ensure_node_handle(mut state.native, msg.node_path)?
+    let arity_error: bool = try {
+        mpr_validate_rpc_args(state, handle, msg.method, decoded_args)?
+        false
+    } catch {
+        bloodot.core.Fault { .. } => true,
+    }
+    if arity_error {
+        mpr_record_rpc_rejected(
+            mut state,
+            receiver_peer,
+            from_peer,
+            msg.node_path.clone(),
+            msg.method.clone(),
+            arg_count,
+            channel,
+            mode,
+            "argument_invalid",
+        )?
+        if is_local {
+            mpr_validate_rpc_args(state, handle, msg.method, decoded_args)?
+        }
+        return
+    }
+    let record_index: u64 = bloodot.net.record_rpc_received(
+        mut state.native.multiplayer,
+        receiver_peer,
+        from_peer,
+        msg.node_path.clone(),
+        msg.method.clone(),
+        arg_count,
+        channel,
+        mode,
+        "accepted",
+        true,
+    )?
+    let _ = record_index
+    let _ = bloodot.net.ensure_endpoint(
+        mut state.native.multiplayer,
+        receiver_peer,
+        receiver_peer == 1i64,
+    )?
+    let ei: u64 = match bloodot.net.endpoint_index(state.native.multiplayer, receiver_peer) {
+        .Some(index) => index,
+        .None => 0u64,
+    }
+    state.native.multiplayer.endpoints[ei].bytes_received += payload_len
+    if is_local {
+        mpr_dispatch_local(
+            mut state,
+            msg.node_path.clone(),
+            msg.method.clone(),
+            decoded_args,
+            from_peer,
+            receiver_peer,
+            load_miss,
+        )?
+    } else {
+        mpr_emit_rpc_dispatched(
+            mut state.native.multiplayer,
+            receiver_peer,
+            from_peer,
+            msg.node_path.clone(),
+            msg.method.clone(),
+            false,
+        )?
+    }
+}
+
+/// Decodes and applies one received multiplayer application packet for `receiver_peer`.
+pub fn runtime_multiplayer_process_message(
+    mut state: Execution,
+    receiver_peer: i64,
+    from_peer: i64,
+    channel: i64,
+    mode: i64,
+    payload: Vec<u8>,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let decoded = bloodot.net.decode_multiplayer_message(payload.view_of())?
+    let payload_len: u64 = payload.len()
+    match decoded {
+        .Rpc(msg) => {
+            mpr_process_rpc(
+                mut state,
+                receiver_peer,
+                from_peer,
+                channel,
+                mode,
+                msg,
+                payload_len,
+                load_miss,
+            )?
+        },
+        .Spawn(msg) => {
+            bloodot.net.apply_spawn_message(
+                mut state.native.multiplayer,
+                receiver_peer,
+                from_peer,
+                msg,
+            )?
+        },
+        .Despawn(msg) => {
+            bloodot.net.apply_despawn_message(
+                mut state.native.multiplayer,
+                receiver_peer,
+                from_peer,
+                msg,
+            )?
+        },
+        .Sync(msg) => {
+            bloodot.net.apply_sync_message(
+                mut state.native.multiplayer,
+                receiver_peer,
+                from_peer,
+                msg,
+            )?
+        },
+        .Delta(msg) => {
+            bloodot.net.apply_delta_message(
+                mut state.native.multiplayer,
+                receiver_peer,
+                from_peer,
+                msg,
+            )?
+        },
+    }
+}
+
+fn mpr_drain_peer(
+    mut state: Execution,
+    receiver_peer: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let done: bool = false
+    while !done {
+        let packet_opt = bloodot.net.take_packet(mut state.native.net, receiver_peer)?
+        match packet_opt {
+            .Some(packet) => {
+                runtime_multiplayer_process_message(
+                    mut state,
+                    receiver_peer,
+                    packet.from_peer,
+                    packet.channel,
+                    packet.mode,
+                    packet.payload,
+                    load_miss,
+                )?
+            },
+            .None => done = true,
+        }
+    }
+}
+
+priv fn mpr_poll_one(
+    mut state: Execution,
+    peer_id: i64,
+    flush_transport: bool,
+    strict: bool,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let peer_opt = bloodot.net.peer_index(state.native.net, peer_id)
+    if peer_opt is .None {
+        if strict {
+            fail mpr_fault(
+                "multiplayer.not_connected",
+                "multiplayer peer ${peer_id} does not exist in the virtual transport",
+                .Project,
+            )
+        }
+        return
+    }
+    let pi: u64 = match peer_opt {
+        .Some(index) => index,
+        .None => 0u64,
+    }
+    if state.native.net.peers[pi].status != bloodot.net.ConnectionStatus.Connected {
+        if strict {
+            fail mpr_fault(
+                "multiplayer.not_connected",
+                "multiplayer peer ${peer_id} is not connected",
+                .Project,
+            )
+        }
+        return
+    }
+    if flush_transport {
+        bloodot.net.poll_peer(mut state.native.net, peer_id)?
+    }
+    mpr_drain_peer(mut state, peer_id, load_miss)?
+}
+
+/// Polls and drains all multiplayer peers bound to an active API.
+priv fn runtime_multiplayer_poll_all(
+    mut state: Execution,
+    flush_transport: bool,
+    strict: bool,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let peers: Vec<i64> = mpr_bound_net_peer_ids(state)
+    let i: u64 = 0u64
+    while i < peers.len() {
+        mpr_poll_one(
+            mut state,
+            peers[i],
+            flush_transport,
+            strict,
+            load_miss,
+        )?
+        i += 1u64
+    }
+}
+
+fn mpr_last_colon(text: str) -> i64 {
+    let found: i64 = -1i64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text[i..i + 1u64] == ":" {
+            found = i.to_i64()
+        }
+        i += 1u64
+    }
+    found
+}
+
+fn mpr_sync_root_location(
+    state: view Execution,
+    sync_node: view bloodot.scene.Node,
+) -> (str, bloodot.scene.Node) fails { bloodot.core.Fault } {
+    let .Some(sync_path) = state.native.tree.node_path_by_id(sync_node.id) else {
+        fail mpr_fault(
+            "multiplayer.node_not_in_tree",
+            "MultiplayerSynchronizer is not inside the scene tree",
+            .Project,
+        )
+    }
+    let raw: str = sync_node.root_path.clone()
+    if raw.len() == 0u64 {
+        fail mpr_fault(
+            "multiplayer.replication_config_invalid",
+            "MultiplayerSynchronizer.root_path must not be empty",
+            .Project,
+        )
+    }
+    let .Some(root_path) = state.native.tree.resolve_path(sync_path, raw) else {
+        fail mpr_fault(
+            "multiplayer.replication_config_invalid",
+            "MultiplayerSynchronizer.root_path '${sync_path}' did not resolve",
+            .Project,
+        )
+    }
+    let .Some(root_node) = bloodot.binding.lookup_node(state.native, root_path) else {
+        fail mpr_fault(
+            "multiplayer.replication_config_invalid",
+            "MultiplayerSynchronizer root node '${root_path}' was not found",
+            .Project,
+        )
+    }
+    (root_path, root_node)
+}
+
+fn mpr_property_target(
+    state: view Execution,
+    root_path: str,
+    prop_path: str,
+) -> (str, bloodot.scene.Node, str) fails { bloodot.core.Fault } {
+    if prop_path.len() == 0u64 {
+        fail mpr_fault(
+            "multiplayer.replication_config_invalid",
+            "replication property path must not be empty",
+            .Project,
+        )
+    }
+    let colon: i64 = mpr_last_colon(prop_path)
+    let node_path: str = if colon >= 0i64 {
+        let sub: str = prop_path[0u64..colon.to_u64()]
+        if sub.len() == 0u64 {
+            root_path.clone()
+        } else {
+            match state.native.tree.resolve_path(root_path, sub) {
+                .Some(resolved) => resolved,
+                .None => fail mpr_fault(
+                    "multiplayer.replication_config_invalid",
+                    "replication property node path '${sub}' did not resolve",
+                    .Project,
+                ),
+            }
+        }
+    } else {
+        root_path.clone()
+    }
+    let prop_name: str = if colon >= 0i64 {
+        prop_path[colon.to_u64() + 1u64..].clone()
+    } else {
+        prop_path.clone()
+    }
+    if prop_name.len() == 0u64 {
+        fail mpr_fault(
+            "multiplayer.replication_config_invalid",
+            "replication property name must not be empty",
+            .Project,
+        )
+    }
+    let .Some(node) = bloodot.binding.lookup_node(state.native, node_path) else {
+        fail mpr_fault(
+            "multiplayer.replication_config_invalid",
+            "replication property node '${node_path}' was not found",
+            .Project,
+        )
+    }
+    (node_path, node, prop_name)
+}
+
+fn mpr_encode_config_properties(
+    mut state: Execution,
+    root_path: str,
+    config: view bloodot.net.ReplicationConfig,
+    selector: i64,
+) -> Vec<bloodot.net.ReplicaProperty> fails { bloodot.core.Fault } {
+    let out: Vec<bloodot.net.ReplicaProperty> = Vec.new()
+    let i: u64 = 0u64
+    while i < config.properties.len() {
+        let prop = config.properties[i]
+        let selected: bool = if selector == 0i64 {
+            prop.spawn
+        } else if selector == 1i64 {
+            prop.mode is .Always
+        } else {
+            prop.mode is .OnChange
+        }
+        if selected {
+            let (node_path, node, prop_name) = mpr_property_target(
+                state,
+                root_path,
+                prop.path,
+            )?
+            let value: bloodot.core.Variant = bloodot.binding.node_property_variant(
+                mut state.native,
+                node_path,
+                node,
+                prop_name,
+            )?
+            let encoded: Vec<u8> = bloodot.net.encode_variant(state.native.store, value)?
+            out.push(bloodot.net.ReplicaProperty {
+                path: prop.path.clone(),
+                value: encoded,
+            })
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn mpr_visibility_entry(state: view Execution, node_id: u64, peer: i64) -> Option<bool> {
+    let i: u64 = 0u64
+    while i < state.native.node_multiplayer.len() {
+        if state.native.node_multiplayer[i].node_id == node_id {
+            let j: u64 = 0u64
+            while j < state.native.node_multiplayer[i].visibility_for.len() {
+                if state.native.node_multiplayer[i].visibility_for[j].0 == peer {
+                    return .Some(state.native.node_multiplayer[i].visibility_for[j].1)
+                }
+                j += 1u64
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn mpr_sync_visible_for_peer(
+    mut state: Execution,
+    sync_node: view bloodot.scene.Node,
+    peer_id: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bool fails { bloodot.core.Fault } {
+    let visible: bool = match mpr_visibility_entry(state, sync_node.id, peer_id) {
+        .Some(flag) => flag,
+        .None => sync_node.public_visibility,
+    }
+    if !visible {
+        return false
+    }
+    let filters: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < state.native.node_multiplayer.len() {
+        if state.native.node_multiplayer[i].node_id == sync_node.id {
+            let f: u64 = 0u64
+            while f < state.native.node_multiplayer[i].visibility_filters.len() {
+                filters.push(state.native.node_multiplayer[i].visibility_filters[f])
+                f += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < filters.len() {
+        let callable_id: u64 = filters[j]
+        if !state.native.store.callable_is_valid(callable_id) {
+            fail mpr_fault(
+                "multiplayer.invalid_config",
+                "visibility filter callable is no longer valid",
+                .Project,
+            )
+        }
+        let call_args: Vec<bloodot.core.Variant> = Vec.new()
+        call_args.push(bloodot.core.Variant.from_int(peer_id))
+        let outcome: bloodot.core.Variant = invoke_callable_now(
+            mut state,
+            callable_id,
+            call_args,
+            load_miss,
+        )?
+        if !mpr_variant_truthy(outcome) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+fn mpr_store_sync_snapshot(
+    mut state: Execution,
+    sync_node_id: u64,
+    values: view Vec<bloodot.net.ReplicaProperty>,
+) {
+    let index: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        sync_node_id,
+    )
+    let copy: Vec<bloodot.net.ReplicaProperty> = Vec.new()
+    let i: u64 = 0u64
+    while i < values.len() {
+        copy.push(bloodot.net.ReplicaProperty {
+            path: values[i].path.clone(),
+            value: values[i].value.clone(),
+        })
+        i += 1u64
+    }
+    state.native.node_multiplayer[index].sync_last_values = copy
+}
+
+fn mpr_sync_last_values(
+    state: view Execution,
+    sync_node_id: u64,
+) -> Vec<bloodot.net.ReplicaProperty> {
+    let i: u64 = 0u64
+    while i < state.native.node_multiplayer.len() {
+        if state.native.node_multiplayer[i].node_id == sync_node_id {
+            return state.native.node_multiplayer[i].sync_last_values.clone()
+        }
+        i += 1u64
+    }
+    Vec.new()
+}
+
+fn mpr_last_value_bytes(values: view Vec<bloodot.net.ReplicaProperty>, path: str) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i].path == path {
+            return .Some(values[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn mpr_bytes_same(a: view Vec<u8>, b: view Vec<u8>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn mpr_enqueue_replication(
+    mut state: Execution,
+    sender: i64,
+    targets: view Vec<i64>,
+    payload: view Vec<u8>,
+) -> () fails { bloodot.core.Fault } {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        bloodot.net.enqueue_packet(
+            mut state.native.net,
+            sender,
+            targets[i],
+            0i64,
+            2i64,
+            payload.clone(),
+        )?
+        i += 1u64
+    }
+}
+
+fn mpr_check_replication_packet(
+    mut state: Execution,
+    bytes: view Vec<u8>,
+    delta: bool,
+) fails { bloodot.core.Fault } {
+    let settings = bloodot.binding.multiplayer_default_api_settings(mut state.native)?
+    let limit: i64 = match settings {
+        (root_path, sync_size, delta_size) => {
+            let _ = root_path
+            if delta {
+                delta_size
+            } else {
+                sync_size
+            }
+        },
+    }
+    if bytes.len() > limit.to_u64() {
+        fail mpr_fault(
+            "multiplayer.limit_exceeded",
+            "replication packet size ${bytes.len()} exceeds configured limit ${limit}",
+            .Project,
+        )
+    }
+}
+
+priv fn mpr_synchronizer_send(
+    mut state: Execution,
+    sync_node: view bloodot.scene.Node,
+    sync_path: str,
+    delta_mode: bool,
+    strict: bool,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bool fails { bloodot.core.Fault } {
+    let active_info = mpr_active_api(mut state)?
+    let (caller, offline, has_peer) = match active_info {
+        (api_id, peer_id, is_offline, peer_present) => {
+            let _ = api_id
+            (peer_id, is_offline, peer_present)
+        },
+    }
+    if !has_peer {
+        if strict {
+            fail mpr_fault(
+                "multiplayer.not_connected",
+                "no multiplayer peer is assigned",
+                .Project,
+            )
+        }
+        return false
+    }
+    let node_authority: i64 = bloodot.binding.node_multiplayer_authority(
+        state.native,
+        sync_node.id,
+    )
+    if caller != node_authority {
+        if strict {
+            fail mpr_fault(
+                "multiplayer.replication_unauthorized",
+                "MultiplayerSynchronizer is not owned by the active peer ${caller}",
+                .Project,
+            )
+        }
+        return false
+    }
+    if offline {
+        return false
+    }
+    let pi_opt = bloodot.net.peer_index(state.native.net, caller)
+    if pi_opt is .None || state.native.net.peers[pi_opt.unwrap_or(0u64)].status
+        != bloodot.net.ConnectionStatus.Connected
+    {
+        if strict {
+            fail mpr_fault(
+                "multiplayer.not_connected",
+                "multiplayer peer ${caller} is not connected",
+                .Project,
+            )
+        }
+        return false
+    }
+    let config: bloodot.net.ReplicationConfig = match sync_node.replication_config {
+        .Some(config_id) => match bloodot.binding.multiplayer_replication_config_value(
+            state.native,
+            config_id,
+        ) {
+            .Some(found) => found,
+            .None => fail mpr_fault(
+                "multiplayer.replication_config_invalid",
+                "MultiplayerSynchronizer.replication_config is not a SceneReplicationConfig",
+                .Project,
+            ),
+        },
+        .None => if strict {
+            fail mpr_fault(
+                "multiplayer.replication_config_invalid",
+                "MultiplayerSynchronizer has no replication_config",
+                .Project,
+            )
+        } else {
+            return false
+        },
+    }
+    if config.properties.len() == 0u64 {
+        return false
+    }
+    let root_info = mpr_sync_root_location(state, sync_node)?
+    let (root_path, _root_node) = root_info
+    let connected: Vec<i64> = mpr_connected_peers(state, caller)
+    let visible_peers: Vec<i64> = Vec.new()
+    let c: u64 = 0u64
+    while c < connected.len() {
+        if mpr_sync_visible_for_peer(mut state, sync_node, connected[c], load_miss)? {
+            visible_peers.push(connected[c])
+        }
+        c += 1u64
+    }
+    if !delta_mode {
+        let props: Vec<bloodot.net.ReplicaProperty> = mpr_encode_config_properties(
+            mut state,
+            root_path,
+            config,
+            1i64,
+        )?
+        let watch_props: Vec<bloodot.net.ReplicaProperty> = mpr_encode_config_properties(
+            mut state,
+            root_path,
+            config,
+            2i64,
+        )?
+        mpr_store_sync_snapshot(mut state, sync_node.id, watch_props)
+        if props.len() == 0u64 {
+            return false
+        }
+        if visible_peers.len() == 0u64 {
+            return false
+        }
+        let msg: bloodot.net.SyncMessage = bloodot.net.SyncMessage {
+            sender: caller,
+            synchronizer_path: sync_path.clone(),
+            node_path: root_path.clone(),
+            authority: caller,
+            properties: props,
+        }
+        let encoded: Vec<u8> = bloodot.net.encode_sync_message(msg)?
+        mpr_check_replication_packet(mut state, encoded, false)?
+        mpr_enqueue_replication(mut state, caller, visible_peers, encoded)?
+        let _ = bloodot.net.ensure_endpoint(
+            mut state.native.multiplayer,
+            caller,
+            caller == 1i64,
+        )?
+        state.native.multiplayer.sync_sent_count += 1u64
+        state.native.multiplayer.events.push(bloodot.net.MultiplayerEvent.Synchronized {
+            peer: caller,
+            from: caller,
+            synchronizer_path: sync_path.clone(),
+            node_path: root_path,
+            properties: msg.properties.len(),
+            delta: false,
+        })
+        return true
+    }
+    let current: Vec<bloodot.net.ReplicaProperty> = mpr_encode_config_properties(
+        mut state,
+        root_path,
+        config,
+        2i64,
+    )?
+    let previous: Vec<bloodot.net.ReplicaProperty> = mpr_sync_last_values(state, sync_node.id)
+    mpr_store_sync_snapshot(mut state, sync_node.id, current)
+    if current.len() == 0u64 {
+        return false
+    }
+    let changed: Vec<bloodot.net.ReplicaProperty> = Vec.new()
+    let p: u64 = 0u64
+    while p < current.len() {
+        let same: bool = match mpr_last_value_bytes(previous, current[p].path.clone()) {
+            .Some(old) => mpr_bytes_same(old, current[p].value),
+            .None => false,
+        }
+        if !same {
+            changed.push(bloodot.net.ReplicaProperty {
+                path: current[p].path.clone(),
+                value: current[p].value.clone(),
+            })
+        }
+        p += 1u64
+    }
+    if changed.len() == 0u64 || visible_peers.len() == 0u64 {
+        return false
+    }
+    let msg: bloodot.net.DeltaMessage = bloodot.net.DeltaMessage {
+        sender: caller,
+        synchronizer_path: sync_path.clone(),
+        node_path: root_path.clone(),
+        authority: caller,
+        properties: changed,
+    }
+    let encoded: Vec<u8> = bloodot.net.encode_delta_message(msg)?
+    mpr_check_replication_packet(mut state, encoded, true)?
+    mpr_enqueue_replication(mut state, caller, visible_peers, encoded)?
+    let _ = bloodot.net.ensure_endpoint(
+        mut state.native.multiplayer,
+        caller,
+        caller == 1i64,
+    )?
+    state.native.multiplayer.delta_sent_count += 1u64
+    state.native.multiplayer.events.push(bloodot.net.MultiplayerEvent.Synchronized {
+        peer: caller,
+        from: caller,
+        synchronizer_path: sync_path.clone(),
+        node_path: root_path,
+        properties: msg.properties.len(),
+        delta: true,
+    })
+    true
+}
+
+/// Processes fixed-frame multiplayer polling: drains delivered packets and replicates
+/// synchronizer state according to configured intervals.
+pub fn runtime_multiplayer_frame_poll(
+    mut state: Execution,
+    delta: f64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let _ = delta
+    runtime_multiplayer_poll_all(mut state, false, false, load_miss)?
+    let active_info = mpr_active_api(mut state)?
+    let (caller, offline, has_peer) = match active_info {
+        (api_id, peer_id, is_offline, peer_present) => {
+            let _ = api_id
+            (peer_id, is_offline, peer_present)
+        },
+    }
+    if !has_peer || offline {
+        return
+    }
+    let now: f64 = state.native.scene_time
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let node_opt = state.native.tree.find_node_by_id(ids[i])
+        match node_opt {
+            .Some(node) => {
+                if node.class == "MultiplayerSynchronizer" {
+                    let authority: i64 = bloodot.binding.node_multiplayer_authority(
+                        state.native,
+                        node.id,
+                    )
+                    if authority == caller {
+                        let sync_path_opt = state.native.tree.node_path_by_id(node.id)
+                        match sync_path_opt {
+                            .Some(sync_path) => {
+                                let mut_index: u64 = bloodot.binding.ensure_node_multiplayer_index(
+                                    mut state.native,
+                                    node.id,
+                                )
+                                let last_sync: f64 = state.native.node_multiplayer[mut_index].sync_last_sync_time
+                                let last_delta: f64 = state.native.node_multiplayer[mut_index].sync_last_delta_time
+                                let sync_due: bool = node.replication_interval <= 0.0f64
+                                    || last_sync < 0.0f64
+                                    || now - last_sync + 0.000000000001f64 >= node.replication_interval
+                                let delta_due: bool = node.delta_interval <= 0.0f64
+                                    || last_delta < 0.0f64
+                                    || now - last_delta + 0.000000000001f64 >= node.delta_interval
+                                if sync_due {
+                                    let _ = mpr_synchronizer_send(
+                                        mut state,
+                                        node,
+                                        sync_path,
+                                        false,
+                                        false,
+                                        load_miss,
+                                    )?
+                                    let idx: u64 = bloodot.binding.ensure_node_multiplayer_index(
+                                        mut state.native,
+                                        node.id,
+                                    )
+                                    state.native.node_multiplayer[idx].sync_last_sync_time = now
+                                }
+                                if delta_due {
+                                    let _ = mpr_synchronizer_send(
+                                        mut state,
+                                        node,
+                                        sync_path,
+                                        true,
+                                        false,
+                                        load_miss,
+                                    )?
+                                    let idx: u64 = bloodot.binding.ensure_node_multiplayer_index(
+                                        mut state.native,
+                                        node.id,
+                                    )
+                                    state.native.node_multiplayer[idx].sync_last_delta_time = now
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+fn mpr_spawner_lookup(
+    mut state: Execution,
+    spawner_path: str,
+) -> bloodot.scene.Node fails { bloodot.core.Fault } {
+    let .Some(node) = bloodot.binding.lookup_node(state.native, spawner_path) else {
+        fail mpr_fault(
+            "scenario.target_not_found",
+            "node target '${spawner_path}' was not found",
+            .Project,
+        )
+    }
+    if node.class != "MultiplayerSpawner" {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "node '${spawner_path}' is not a MultiplayerSpawner",
+            .Project,
+        )
+    }
+    node
+}
+
+fn mpr_spawner_properties(
+    mut state: Execution,
+    spawned_path: str,
+) -> Vec<bloodot.net.ReplicaProperty> fails { bloodot.core.Fault } {
+    let out: Vec<bloodot.net.ReplicaProperty> = Vec.new()
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let node_opt = state.native.tree.find_node_by_id(ids[i])
+        match node_opt {
+            .Some(found_node) => {
+                let node_copy: bloodot.scene.Node = found_node.clone()
+                if node_copy.class == "MultiplayerSynchronizer" {
+                    let root_info = mpr_sync_root_location(state, node_copy)?
+                    let (root_path, _root_node) = root_info
+                    if root_path == spawned_path {
+                        let config_id_opt: Option<u64> = node_copy.replication_config
+                        match config_id_opt {
+                            .Some(config_id) => match bloodot.binding.multiplayer_replication_config_value(
+                                state.native,
+                                config_id,
+                            ) {
+                                .Some(config) => {
+                                    let props: Vec<bloodot.net.ReplicaProperty> = mpr_encode_config_properties(
+                                        mut state,
+                                        root_path,
+                                        config,
+                                        0i64,
+                                    )?
+                                    let p: u64 = 0u64
+                                    while p < props.len() {
+                                        out.push(bloodot.net.ReplicaProperty {
+                                            path: props[p].path.clone(),
+                                            value: props[p].value.clone(),
+                                        })
+                                        p += 1u64
+                                    }
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn mpr_spawn_visible_for_peer(
+    mut state: Execution,
+    spawned_path: str,
+    peer_id: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bool fails { bloodot.core.Fault } {
+    let matched: u64 = 0u64
+    let visible: bool = false
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let node_opt = state.native.tree.find_node_by_id(ids[i])
+        match node_opt {
+            .Some(node) => {
+                if node.class == "MultiplayerSynchronizer" {
+                    let root_info = mpr_sync_root_location(state, node)?
+                    let (root_path, _root_node) = root_info
+                    if root_path == spawned_path {
+                        matched += 1u64
+                        if mpr_sync_visible_for_peer(mut state, node, peer_id, load_miss)? {
+                            visible = true
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    if matched == 0u64 {
+        return true
+    }
+    visible
+}
+
+/// Spawns one node through a `MultiplayerSpawner` and replicates the spawn.
+pub fn runtime_multiplayer_spawn(
+    mut state: Execution,
+    spawner_path: str,
+    data: bloodot.core.Variant,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let spawner: bloodot.scene.Node = mpr_spawner_lookup(mut state, spawner_path)?
+    let active_info = mpr_active_api(mut state)?
+    let (caller, offline, has_peer) = match active_info {
+        (api_id, peer_id, is_offline, peer_present) => {
+            let _ = api_id
+            (peer_id, is_offline, peer_present)
+        },
+    }
+    if !has_peer {
+        fail mpr_fault(
+            "multiplayer.not_connected",
+            "no multiplayer peer is assigned",
+            .Project,
+        )
+    }
+    let authority: i64 = bloodot.binding.node_multiplayer_authority(state.native, spawner.id)
+    if caller != authority {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "MultiplayerSpawner is not owned by the active peer ${caller}",
+            .Project,
+        )
+    }
+    let spawner_index: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        spawner.id,
+    )
+    let tracked_count: u64 = state.native.node_multiplayer[spawner_index].spawned.len()
+    if spawner.spawn_limit != 0i64
+        && tracked_count >= spawner.spawn_limit.to_u64()
+    {
+        fail mpr_fault(
+            "multiplayer.replication_limit",
+            "MultiplayerSpawner spawn_limit ${spawner.spawn_limit} reached",
+            .Project,
+        )
+    }
+    if tracked_count >= bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES {
+        fail mpr_fault(
+            "multiplayer.replication_limit",
+            "spawned node count exceeds ${bloodot.net.MULTIPLAYER_MAX_SPAWNED_NODES}",
+            .Project,
+        )
+    }
+    let spawn_function: u64 = state.native.node_multiplayer[spawner_index].spawn_function
+    if spawn_function == 0u64 || !state.native.store.callable_is_valid(spawn_function) {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "MultiplayerSpawner.spawn_function must be a valid Callable",
+            .Project,
+        )
+    }
+    if spawner.spawn_path.len() == 0u64 {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "MultiplayerSpawner.spawn_path must name the parent node",
+            .Project,
+        )
+    }
+    let .Some(parent_path) = state.native.tree.resolve_path(spawner_path, spawner.spawn_path) else {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "MultiplayerSpawner.spawn_path '${spawner.spawn_path}' did not resolve",
+            .Project,
+        )
+    }
+    let .Some(parent_node) = bloodot.binding.lookup_node(state.native, parent_path) else {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "MultiplayerSpawner parent node '${parent_path}' was not found",
+            .Project,
+        )
+    }
+    let spawn_data: Vec<u8> = bloodot.net.encode_variant(state.native.store, data)?
+    if spawn_data.len() > bloodot.net.MULTIPLAYER_MAX_SPAWN_DATA_BYTES {
+        fail mpr_fault(
+            "multiplayer.limit_exceeded",
+            "spawn data exceeds ${bloodot.net.MULTIPLAYER_MAX_SPAWN_DATA_BYTES} bytes",
+            .Project,
+        )
+    }
+    let call_args: Vec<bloodot.core.Variant> = Vec.new()
+    call_args.push(data.clone())
+    let spawned_value: bloodot.core.Variant = invoke_callable_now(
+        mut state,
+        spawn_function,
+        call_args,
+        load_miss,
+    )?
+    let child_handle: u64 = match spawned_value {
+        .Object { id } => id,
+        _ => fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "spawn_function must return a Node",
+            .Project,
+        ),
+    }
+    let .Some(child_id) = state.native.store.object_node_id(child_handle) else {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "spawn_function must return a Node",
+            .Project,
+        )
+    }
+    if state.native.tree.find_node_by_id(child_id) is .Some(_) {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "spawn_function returned a node that is already in the scene tree",
+            .Project,
+        )
+    }
+    let parent_handle: u64 = bloodot.binding.ensure_node_handle(
+        mut state.native,
+        parent_path,
+    )?
+    let child_value: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
+        mut state.native,
+        child_id,
+    )?
+    let add_args: Vec<bloodot.core.Variant> = Vec.new()
+    add_args.push(child_value.clone())
+    let _ = invoke_object_method(
+        mut state,
+        parent_handle,
+        "add_child",
+        add_args,
+        load_miss,
+    )?
+    let .Some(child_node) = bloodot.binding.find_node_anywhere(state.native, child_id) else {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "spawned node is no longer valid after add_child",
+            .Project,
+        )
+    }
+    let .Some(child_path) = state.native.tree.node_path_by_id(child_id) else {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "spawned node is not in the scene tree after add_child",
+            .Project,
+        )
+    }
+    let properties: Vec<bloodot.net.ReplicaProperty> = mpr_spawner_properties(
+        mut state,
+        child_path,
+    )?
+    let property_count: u64 = properties.len()
+    let spawner_index2: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        spawner.id,
+    )
+    state.native.node_multiplayer[spawner_index2].spawned.push(
+        bloodot.binding.SpawnTrack {
+            node_id: child_id,
+            node_path: child_path.clone(),
+            scene_path: child_node.scene_file_path.clone(),
+            scene_id: 0i64,
+            data: spawn_data.clone(),
+        },
+    )
+    if !offline {
+        let connected: Vec<i64> = mpr_connected_peers(state, caller)
+        let visible_peers: Vec<i64> = Vec.new()
+        let c: u64 = 0u64
+        while c < connected.len() {
+            if mpr_spawn_visible_for_peer(
+                mut state,
+                child_path,
+                connected[c],
+                load_miss,
+            )? {
+                visible_peers.push(connected[c])
+            }
+            c += 1u64
+        }
+        if visible_peers.len() > 0u64 {
+            let msg: bloodot.net.SpawnMessage = bloodot.net.SpawnMessage {
+                sender: caller,
+                spawner_path: spawner_path.clone(),
+                spawner_authority: caller,
+                node_path: child_path.clone(),
+                node_name: child_node.name.clone(),
+                class_name: child_node.class.clone(),
+                scene_path: child_node.scene_file_path.clone(),
+                scene_id: 0i64,
+                spawn_data: spawn_data.clone(),
+                properties,
+            }
+            let encoded: Vec<u8> = bloodot.net.encode_spawn_message(msg)?
+            let t: u64 = 0u64
+            while t < visible_peers.len() {
+                bloodot.net.enqueue_packet(
+                    mut state.native.net,
+                    caller,
+                    visible_peers[t],
+                    0i64,
+                    2i64,
+                    encoded,
+                )?
+                t += 1u64
+            }
+        }
+    }
+    let _ = bloodot.net.ensure_endpoint(
+        mut state.native.multiplayer,
+        caller,
+        caller == 1i64,
+    )?
+    state.native.multiplayer.spawn_sent_count += 1u64
+    state.native.multiplayer.events.push(bloodot.net.MultiplayerEvent.Spawned {
+        peer: caller,
+        from: caller,
+        spawner_path: spawner_path.clone(),
+        node_path: child_path.clone(),
+        node_name: child_node.name.clone(),
+        class_name: child_node.class.clone(),
+        scene_path: child_node.scene_file_path.clone(),
+        properties: property_count,
+        authority: caller,
+    })
+    let signal_handle: u64 = bloodot.binding.ensure_node_handle(
+        mut state.native,
+        spawner_path,
+    )?
+    let signal_args: Vec<bloodot.core.Variant> = Vec.new()
+    signal_args.push(child_value.clone())
+    let _ = dispatch_runtime_signal(
+        mut state,
+        signal_handle,
+        "spawned",
+        signal_args,
+        load_miss,
+    )?
+    child_value
+}
+
+/// Despawns a spawner-tracked node and replicates the despawn.
+pub fn runtime_multiplayer_despawn(
+    mut state: Execution,
+    spawner_path: str,
+    node_id: u64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let spawner: bloodot.scene.Node = mpr_spawner_lookup(mut state, spawner_path)?
+    let active_info = mpr_active_api(mut state)?
+    let (caller, offline, has_peer) = match active_info {
+        (api_id, peer_id, is_offline, peer_present) => {
+            let _ = api_id
+            (peer_id, is_offline, peer_present)
+        },
+    }
+    if !has_peer {
+        fail mpr_fault(
+            "multiplayer.not_connected",
+            "no multiplayer peer is assigned",
+            .Project,
+        )
+    }
+    let authority: i64 = bloodot.binding.node_multiplayer_authority(state.native, spawner.id)
+    if caller != authority {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "MultiplayerSpawner is not owned by the active peer ${caller}",
+            .Project,
+        )
+    }
+    let spawner_index: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        spawner.id,
+    )
+    let tracks: Vec<bloodot.binding.SpawnTrack> = state.native.node_multiplayer[spawner_index].spawned.clone()
+    let found_index: i64 = -1i64
+    let i: u64 = 0u64
+    while i < tracks.len() {
+        if tracks[i].node_id == node_id {
+            found_index = i.to_i64()
+        }
+        i += 1u64
+    }
+    if found_index < 0i64 {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "node is not tracked by MultiplayerSpawner '${spawner_path}'",
+            .Project,
+        )
+    }
+    let track: bloodot.binding.SpawnTrack = tracks[found_index.to_u64()].clone()
+    let kept: Vec<bloodot.binding.SpawnTrack> = Vec.new()
+    let k: u64 = 0u64
+    while k < tracks.len() {
+        if k != found_index.to_u64() {
+            kept.push(tracks[k].clone())
+        }
+        k += 1u64
+    }
+    let spawner_index2: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        spawner.id,
+    )
+    state.native.node_multiplayer[spawner_index2].spawned = kept
+    if !offline {
+        let connected: Vec<i64> = mpr_connected_peers(state, caller)
+        if connected.len() > 0u64 {
+            let msg: bloodot.net.DespawnMessage = bloodot.net.DespawnMessage {
+                sender: caller,
+                spawner_path: spawner_path.clone(),
+                spawner_authority: caller,
+                node_path: track.node_path.clone(),
+            }
+            let encoded: Vec<u8> = bloodot.net.encode_despawn_message(msg)?
+            let t: u64 = 0u64
+            while t < connected.len() {
+                bloodot.net.enqueue_packet(
+                    mut state.native.net,
+                    caller,
+                    connected[t],
+                    0i64,
+                    2i64,
+                    encoded,
+                )?
+                t += 1u64
+            }
+        }
+    }
+    let _ = bloodot.net.ensure_endpoint(
+        mut state.native.multiplayer,
+        caller,
+        caller == 1i64,
+    )?
+    state.native.multiplayer.despawn_sent_count += 1u64
+    state.native.multiplayer.events.push(bloodot.net.MultiplayerEvent.Despawned {
+        peer: caller,
+        from: caller,
+        spawner_path: spawner_path.clone(),
+        node_path: track.node_path.clone(),
+    })
+    let node_exists: bool = bloodot.binding.find_node_anywhere(state.native, node_id) is .Some(_)
+    if node_exists {
+        let node_value: bloodot.core.Variant = bloodot.binding.node_object_variant_by_id(
+            mut state.native,
+            node_id,
+        )?
+        let signal_handle: u64 = bloodot.binding.ensure_node_handle(
+            mut state.native,
+            spawner_path,
+        )?
+        let signal_args: Vec<bloodot.core.Variant> = Vec.new()
+        signal_args.push(node_value)
+        let _ = dispatch_runtime_signal(
+            mut state,
+            signal_handle,
+            "despawned",
+            signal_args,
+            load_miss,
+        )?
+        let _ = runtime_free_node_by_id(mut state, node_id, load_miss)?
+    }
+}
+
+fn mpr_sync_lookup(
+    mut state: Execution,
+    sync_path: str,
+) -> bloodot.scene.Node fails { bloodot.core.Fault } {
+    let .Some(node) = bloodot.binding.lookup_node(state.native, sync_path) else {
+        fail mpr_fault(
+            "scenario.target_not_found",
+            "node target '${sync_path}' was not found",
+            .Project,
+        )
+    }
+    if node.class != "MultiplayerSynchronizer" {
+        fail mpr_fault(
+            "multiplayer.replication_config_invalid",
+            "node '${sync_path}' is not a MultiplayerSynchronizer",
+            .Project,
+        )
+    }
+    node
+}
+
+fn mpr_emit_visibility_signal(
+    mut state: Execution,
+    sync_node_id: u64,
+    sync_path: str,
+    peer_id: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let handle: u64 = match bloodot.binding.node_handle_for_id(state.native, sync_node_id) {
+        .Some(found) => found,
+        .None => bloodot.binding.ensure_node_handle(mut state.native, sync_path)?,
+    }
+    let args: Vec<bloodot.core.Variant> = Vec.new()
+    args.push(bloodot.core.Variant.from_int(peer_id))
+    let _ = dispatch_runtime_signal(
+        mut state,
+        handle,
+        "visibility_changed",
+        args,
+        load_miss,
+    )?
+}
+
+fn mpr_update_node_field_public_visibility(
+    mut state: Execution,
+    sync_node: view bloodot.scene.Node,
+    flag: bool,
+) {
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(sync_node)
+    updated.public_visibility = flag
+    let _ = bloodot.binding.install_node_update(mut state.native, updated)
+    let index: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        sync_node.id,
+    )
+    state.native.node_multiplayer[index].visibility_public = flag
+}
+
+fn mpr_set_visibility_for_entry(
+    mut state: Execution,
+    sync_node_id: u64,
+    peer_id: i64,
+    visible: bool,
+) {
+    let index: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        sync_node_id,
+    )
+    let entries: Vec<(i64, bool)> = state.native.node_multiplayer[index].visibility_for.clone()
+    let next: Vec<(i64, bool)> = Vec.new()
+    let found: bool = false
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].0 == peer_id {
+            next.push((peer_id, visible))
+            found = true
+        } else {
+            next.push((entries[i].0, entries[i].1))
+        }
+        i += 1u64
+    }
+    if !found {
+        next.push((peer_id, visible))
+    }
+    state.native.node_multiplayer[index].visibility_for = next
+}
+
+fn mpr_synchronizer_set_public(
+    mut state: Execution,
+    sync_node: view bloodot.scene.Node,
+    sync_path: str,
+    flag: bool,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    mpr_update_node_field_public_visibility(mut state, sync_node, flag)
+    let active_info = mpr_active_api(mut state)?
+    let caller = match active_info {
+        (api_id, peer_id, offline, has_peer) => {
+            let _ = api_id
+            let _ = offline
+            let _ = has_peer
+            peer_id
+        },
+    }
+    let connected: Vec<i64> = mpr_connected_peers(state, caller)
+    let i: u64 = 0u64
+    while i < connected.len() {
+        mpr_emit_visibility_signal(
+            mut state,
+            sync_node.id,
+            sync_path,
+            connected[i],
+            load_miss,
+        )?
+        i += 1u64
+    }
+}
+
+fn mpr_synchronizer_set_for(
+    mut state: Execution,
+    sync_node: view bloodot.scene.Node,
+    sync_path: str,
+    peer_id: i64,
+    visible: bool,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    if peer_id <= 0i64 {
+        fail mpr_fault(
+            "scenario.argument_invalid",
+            "visibility peer ID must be positive",
+            .Cli,
+        )
+    }
+    mpr_set_visibility_for_entry(mut state, sync_node.id, peer_id, visible)
+    mpr_emit_visibility_signal(
+        mut state,
+        sync_node.id,
+        sync_path,
+        peer_id,
+        load_miss,
+    )?
+}
+
+fn mpr_synchronizer_update_visibility(
+    mut state: Execution,
+    sync_node: view bloodot.scene.Node,
+    sync_path: str,
+    for_peer: i64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    if for_peer < 0i64 {
+        fail mpr_fault(
+            "scenario.argument_invalid",
+            "update_visibility peer ID must be non-negative",
+            .Cli,
+        )
+    }
+    if for_peer > 0i64 {
+        mpr_emit_visibility_signal(mut state, sync_node.id, sync_path, for_peer, load_miss)?
+        return
+    }
+    let active_info = mpr_active_api(mut state)?
+    let caller = match active_info {
+        (api_id, peer_id, offline, has_peer) => {
+            let _ = api_id
+            let _ = offline
+            let _ = has_peer
+            peer_id
+        },
+    }
+    let connected: Vec<i64> = mpr_connected_peers(state, caller)
+    let i: u64 = 0u64
+    while i < connected.len() {
+        mpr_emit_visibility_signal(
+            mut state,
+            sync_node.id,
+            sync_path,
+            connected[i],
+            load_miss,
+        )?
+        i += 1u64
+    }
+}
+
+fn mpr_add_visibility_filter(
+    mut state: Execution,
+    sync_node_id: u64,
+    callable_id: u64,
+) fails { bloodot.core.Fault } {
+    if !state.native.store.callable_is_valid(callable_id) {
+        fail mpr_fault(
+            "scenario.argument_invalid",
+            "add_visibility_filter requires a valid Callable",
+            .Cli,
+        )
+    }
+    let index: u64 = bloodot.binding.ensure_node_multiplayer_index(
+        mut state.native,
+        sync_node_id,
+    )
+    let filters: Vec<u64> = state.native.node_multiplayer[index].visibility_filters.clone()
+    let i: u64 = 0u64
+    while i < filters.len() {
+        if filters[i] == callable_id {
+            return
+        }
+        i += 1u64
+    }
+    state.native.node_multiplayer[index].visibility_filters.push(callable_id)
+}
+
+fn mpr_callable_id(value: bloodot.core.Variant, what: str) -> u64 fails { bloodot.core.Fault } {
+    match value {
+        .Callable { id } => id,
+        _ => fail mpr_fault(
+            "scenario.argument_invalid",
+            "$what requires a Callable",
+            .Cli,
+        ),
+    }
+}
+
+fn mpr_node_rpc_method_args(
+    args: Vec<bloodot.core.Variant>,
+    offset: u64,
+) -> Vec<bloodot.core.Variant> {
+    let out: Vec<bloodot.core.Variant> = Vec.new()
+    let i: u64 = offset
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Runtime node method hooks for RPC and spawner/synchronizer side effects.
+pub fn runtime_multiplayer_node_method(
+    mut state: Execution,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if method == "rpc" || method == "rpc_id" {
+        let has_target: bool = method == "rpc_id"
+        let method_index: u64 = if has_target { 1u64 } else { 0u64 }
+        if args.len() <= method_index {
+            fail mpr_fault(
+                "scenario.argument_invalid",
+                "Node.${method} requires a method name",
+                .Cli,
+            )
+        }
+        let target_peer: i64 = if has_target {
+            bloodot.binding.numeric_i64_arg(args, 0u64, "Node.rpc_id")?
+        } else {
+            0i64
+        }
+        let method_gs: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            method_index,
+            "Node.rpc",
+        )?
+        let method_name: str = bloodot.core.GodotString.to_str_lossy(method_gs)
+        let rpc_args: Vec<bloodot.core.Variant> = mpr_node_rpc_method_args(
+            args,
+            method_index + 1u64,
+        )
+        let path_text: str = match path {
+            .Some(found) => found,
+            .None => fail mpr_fault(
+                "multiplayer.node_not_in_tree",
+                "RPC target node is not inside the scene tree",
+                .Project,
+            ),
+        }
+        runtime_multiplayer_rpc_invoke(
+            mut state,
+            path_text,
+            node,
+            method_name,
+            rpc_args,
+            target_peer,
+            load_miss,
+        )?
+        return .Some(bloodot.core.Variant.from_int(0i64))
+    }
+    if method == "spawn" && node.class == "MultiplayerSpawner" {
+        if args.len() > 1u64 {
+            fail mpr_fault(
+                "scenario.argument_invalid",
+                "MultiplayerSpawner.spawn accepts at most one argument",
+                .Cli,
+            )
+        }
+        let data: bloodot.core.Variant = if args.len() == 1u64 {
+            args[0u64].clone()
+        } else {
+            bloodot.core.Variant.nil()
+        }
+        let .Some(path_text) = path else {
+            fail mpr_fault(
+                "multiplayer.node_not_in_tree",
+                "MultiplayerSpawner is not inside the scene tree",
+                .Project,
+            )
+        }
+        let spawned: bloodot.core.Variant = runtime_multiplayer_spawn(
+            mut state,
+            path_text,
+            data,
+            load_miss,
+        )?
+        return .Some(spawned)
+    }
+    if node.class == "MultiplayerSynchronizer" {
+        let .Some(sync_path) = path else {
+            if method == "update_visibility" || method == "set_visibility_public"
+                || method == "set_visibility_for" || method == "add_visibility_filter"
+            {
+                fail mpr_fault(
+                    "multiplayer.node_not_in_tree",
+                    "MultiplayerSynchronizer is not inside the scene tree",
+                    .Project,
+                )
+            }
+            return .None
+        }
+        if method == "update_visibility" {
+            if args.len() > 1u64 {
+                fail mpr_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.update_visibility accepts at most one argument",
+                    .Cli,
+                )
+            }
+            let for_peer: i64 = if args.len() == 1u64 {
+                bloodot.binding.numeric_i64_arg(args, 0u64, "update_visibility")?
+            } else {
+                0i64
+            }
+            mpr_synchronizer_update_visibility(
+                mut state,
+                node,
+                sync_path,
+                for_peer,
+                load_miss,
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "set_visibility_public" {
+            if args.len() != 1u64 {
+                fail mpr_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.set_visibility_public requires one argument",
+                    .Cli,
+                )
+            }
+            let flag: bool = bloodot.binding.bool_argument(
+                args,
+                0u64,
+                "MultiplayerSynchronizer.set_visibility_public",
+            )?
+            mpr_synchronizer_set_public(mut state, node, sync_path, flag, load_miss)?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "set_visibility_for" {
+            if args.len() != 2u64 {
+                fail mpr_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.set_visibility_for requires two arguments",
+                    .Cli,
+                )
+            }
+            let peer_id: i64 = bloodot.binding.numeric_i64_arg(
+                args,
+                0u64,
+                "MultiplayerSynchronizer.set_visibility_for",
+            )?
+            let visible: bool = bloodot.binding.bool_argument(
+                args,
+                1u64,
+                "MultiplayerSynchronizer.set_visibility_for",
+            )?
+            mpr_synchronizer_set_for(
+                mut state,
+                node,
+                sync_path,
+                peer_id,
+                visible,
+                load_miss,
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "add_visibility_filter" {
+            if args.len() != 1u64 {
+                fail mpr_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerSynchronizer.add_visibility_filter requires one argument",
+                    .Cli,
+                )
+            }
+            let callable_id: u64 = mpr_callable_id(
+                bloodot.binding.variant_arg(args, 0u64, "add_visibility_filter")?,
+                "MultiplayerSynchronizer.add_visibility_filter",
+            )?
+            mpr_add_visibility_filter(mut state, node.id, callable_id)?
+            return .Some(bloodot.core.Variant.nil())
+        }
+    }
+    .None
+}
+
+/// Runtime hooks for `MultiplayerAPI`/`SceneMultiplayer` methods that interact with polling or RPC dispatch.
+pub fn runtime_multiplayer_api_method(
+    mut state: Execution,
+    api_id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if method == "poll" {
+        bloodot.binding.ensure_no_args(args, "MultiplayerAPI.poll")?
+        let peer_id: i64 = bloodot.binding.multiplayer_api_peer_id(state.native, api_id)
+        if peer_id == 0i64 || bloodot.binding.multiplayer_api_is_offline(state.native, api_id) {
+            return .Some(bloodot.core.Variant.nil())
+        }
+        mpr_poll_one(mut state, peer_id, true, false, load_miss)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "rpc" {
+        if args.len() < 3u64 || args.len() > 4u64 {
+            fail mpr_fault(
+                "scenario.argument_invalid",
+                "MultiplayerAPI.rpc requires three or four arguments",
+                .Cli,
+            )
+        }
+        let target_peer: i64 = bloodot.binding.numeric_i64_arg(
+            args,
+            0u64,
+            "MultiplayerAPI.rpc",
+        )?
+        let object_arg: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            1u64,
+            "MultiplayerAPI.rpc",
+        )?
+        let method_gs: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            2u64,
+            "MultiplayerAPI.rpc",
+        )?
+        let method_name: str = bloodot.core.GodotString.to_str_lossy(method_gs)
+        let rpc_args: Vec<bloodot.core.Variant> = Vec.new()
+        if args.len() == 4u64 {
+            match bloodot.binding.variant_arg(args, 3u64, "MultiplayerAPI.rpc")? {
+                .Array { id } => {
+                    let items: Vec<bloodot.core.Variant> = state.native.store.array_items(id)
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        rpc_args.push(items[i].clone())
+                        i += 1u64
+                    }
+                },
+                .Null => (),
+                _ => fail mpr_fault(
+                    "scenario.argument_invalid",
+                    "MultiplayerAPI.rpc arguments must be an Array",
+                    .Cli,
+                ),
+            }
+        }
+        let handle: u64 = match object_arg {
+            .Object { id } => id,
+            _ => fail mpr_fault(
+                "scenario.argument_invalid",
+                "MultiplayerAPI.rpc requires a Node object target",
+                .Cli,
+            ),
+        }
+        let .Some(node_id) = state.native.store.object_node_id(handle) else {
+            fail mpr_fault(
+                "scenario.argument_invalid",
+                "MultiplayerAPI.rpc requires a Node object target",
+                .Cli,
+            )
+        }
+        let .Some(node) = bloodot.binding.find_node_anywhere(state.native, node_id) else {
+            fail mpr_fault(
+                "scenario.target_invalid",
+                "MultiplayerAPI.rpc target node is no longer valid",
+                .Project,
+            )
+        }
+        let .Some(node_path) = state.native.tree.node_path_by_id(node_id) else {
+            fail mpr_fault(
+                "multiplayer.node_not_in_tree",
+                "MultiplayerAPI.rpc target node is not inside the scene tree",
+                .Project,
+            )
+        }
+        runtime_multiplayer_rpc_invoke(
+            mut state,
+            node_path,
+            node,
+            method_name,
+            rpc_args,
+            target_peer,
+            load_miss,
+        )?
+        return .Some(bloodot.core.Variant.from_int(0i64))
+    }
+    .None
+}
+
+/// Binds the default API to a net peer or the offline peer and emits a deterministic trace line.
+pub fn runtime_multiplayer_set_peer_action(
+    mut state: Execution,
+    peer_id: Option<i64>,
+    offline: bool,
+) fails { bloodot.core.Fault } {
+    let bound_peer: i64 = if offline {
+        bloodot.binding.multiplayer_bind_default_offline(mut state.native)?
+        1i64
+    } else {
+        match peer_id {
+            .Some(id) => {
+                bloodot.binding.multiplayer_bind_default_to_peer(mut state.native, id)?
+                id
+            },
+            .None => fail mpr_fault(
+                "scenario.argument_invalid",
+                "multiplayer_set_peer requires 'peer' or offline: true",
+                .Cli,
+            ),
+        }
+    }
+    state.native.trace.push(
+        "{\"v\":1,\"event\":\"multiplayer.peer_bound\",\"peer\":${bound_peer},\"offline\":${mpr_bool_text(offline)}}",
+    )
+    state.native.trace.push("\n")
+}
+
+/// Explicit multiplayer poll action: flushes transport queues for the selected or all bound peers.
+pub fn runtime_multiplayer_poll_action(
+    mut state: Execution,
+    peer: Option<i64>,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    match peer {
+        .Some(peer_id) => mpr_poll_one(mut state, peer_id, true, true, load_miss)?,
+        .None => runtime_multiplayer_poll_all(mut state, true, true, load_miss)?,
+    }
+}
+
+/// Steps the virtual transport and polls all bound multiplayer peers.
+pub fn runtime_multiplayer_step_action(
+    mut state: Execution,
+    ticks: u64,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    bloodot.net.step(mut state.native.net, ticks)?
+    runtime_multiplayer_poll_all(mut state, false, false, load_miss)?
+}
+
+/// Emits a `multiplayer.state` trace event for a peer.
+pub fn runtime_multiplayer_state_action(
+    mut state: Execution,
+    peer: Option<i64>,
+) fails { bloodot.core.Fault } {
+    let settings = bloodot.binding.multiplayer_default_api_settings(mut state.native)?
+    let root_path: str = match settings {
+        (root, _sync_size, _delta_size) => root.clone(),
+    }
+    let target_peer: i64 = match peer {
+        .Some(id) => id,
+        .None => {
+            let active_info = mpr_active_api(mut state)?
+            match active_info {
+                (api_id, peer_id, offline, has_peer) => {
+                    let _ = api_id
+                    let _ = offline
+                    let _ = has_peer
+                    peer_id
+                },
+            }
+        },
+    }
+    if target_peer <= 0i64 {
+        fail mpr_fault(
+            "scenario.argument_invalid",
+            "multiplayer_state peer ID must be positive",
+            .Cli,
+        )
+    }
+    bloodot.net.push_endpoint_state(
+        mut state.native.multiplayer,
+        target_peer,
+        root_path,
+    )?
+}
+
+/// Emits one normalized trace line per replica node held by `peer`.
+pub fn runtime_multiplayer_replica_action(
+    mut state: Execution,
+    peer: i64,
+) fails { bloodot.core.Fault } {
+    if peer <= 0i64 {
+        fail mpr_fault(
+            "scenario.argument_invalid",
+            "multiplayer_replica_state peer ID must be positive",
+            .Cli,
+        )
+    }
+    let ei_opt = bloodot.net.endpoint_index(state.native.multiplayer, peer)
+    let .Some(ei) = ei_opt else {
+        return
+    }
+    let replicas: Vec<bloodot.net.ReplicaNode> = state.native.multiplayer.endpoints[ei].replicas.clone()
+    let i: u64 = 0u64
+    while i < replicas.len() {
+        let replica: bloodot.net.ReplicaNode = replicas[i].clone()
+        let props_json: str = mpr_replica_properties_json(mut state, replica.properties)?
+        let line: str = "{\"v\":1,\"event\":\"multiplayer.replica\",\"peer\":${peer},\"path\":\"${bloodot.binding.escape_json(replica.path)}\",\"name\":\"${bloodot.binding.escape_json(replica.node_name)}\",\"class\":\"${bloodot.binding.escape_json(replica.class_name)}\",\"scene\":\"${bloodot.binding.escape_json(replica.scene_path)}\",\"spawner\":\"${bloodot.binding.escape_json(replica.spawner_path)}\",\"authority\":${replica.authority},\"properties\":{${props_json}}}"
+        state.native.trace.push(line)
+        state.native.trace.push("\n")
+        i += 1u64
+    }
+}
+
+fn mpr_replica_properties_json(
+    mut state: Execution,
+    properties: view Vec<bloodot.net.ReplicaProperty>,
+) -> str fails { bloodot.core.Fault } {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < properties.len() {
+        if i > 0u64 {
+            out = "${out},"
+        }
+        let decoded: bloodot.core.Variant = bloodot.net.decode_variant(
+            mut state.native.store,
+            properties[i].value.view_of(),
+        )?
+        let text_gs: bloodot.core.GodotString = bloodot.core.variant_stringify(
+            state.native.store,
+            decoded,
+        )
+        let text: str = bloodot.core.GodotString.to_str_lossy(text_gs)
+        out = "${out}\"${bloodot.binding.escape_json(properties[i].path)}\":\"${bloodot.binding.escape_json(text)}\""
+        i += 1u64
+    }
+    out
+}
+
+/// Scenario spawn wrapper; the node is added and tracked via `runtime_multiplayer_spawn`.
+pub fn runtime_multiplayer_spawn_action(
+    mut state: Execution,
+    spawner_path: str,
+    data: bloodot.core.Variant,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    runtime_multiplayer_spawn(mut state, spawner_path, data, load_miss)?
+}
+
+/// Scenario despawn wrapper resolving the target node path first.
+pub fn runtime_multiplayer_despawn_action(
+    mut state: Execution,
+    spawner_path: str,
+    node_path: str,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let .Some(node) = bloodot.binding.lookup_node(state.native, node_path) else {
+        fail mpr_fault(
+            "multiplayer.spawn_failed",
+            "despawn node '${node_path}' was not found",
+            .Project,
+        )
+    }
+    runtime_multiplayer_despawn(mut state, spawner_path, node.id, load_miss)?
+}
+
+/// Scenario synchronizer full-sync wrapper.
+pub fn runtime_multiplayer_sync_action(
+    mut state: Execution,
+    synchronizer_path: str,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let node: bloodot.scene.Node = mpr_sync_lookup(mut state, synchronizer_path)?
+    let .Some(canonical) = state.native.tree.node_path_by_id(node.id) else {
+        fail mpr_fault(
+            "multiplayer.node_not_in_tree",
+            "MultiplayerSynchronizer is not inside the scene tree",
+            .Project,
+        )
+    }
+    let _ = mpr_synchronizer_send(
+        mut state,
+        node,
+        canonical,
+        false,
+        true,
+        load_miss,
+    )?
+}
+
+/// Scenario visibility setter.
+pub fn runtime_multiplayer_visibility_action(
+    mut state: Execution,
+    synchronizer_path: str,
+    peer_id: i64,
+    visible: bool,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let node: bloodot.scene.Node = mpr_sync_lookup(mut state, synchronizer_path)?
+    let .Some(canonical) = state.native.tree.node_path_by_id(node.id) else {
+        fail mpr_fault(
+            "multiplayer.node_not_in_tree",
+            "MultiplayerSynchronizer is not inside the scene tree",
+            .Project,
+        )
+    }
+    mpr_synchronizer_set_for(
+        mut state,
+        node,
+        canonical,
+        peer_id,
+        visible,
+        load_miss,
+    )?
+}
