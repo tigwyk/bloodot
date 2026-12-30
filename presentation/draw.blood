@@ -78,6 +78,61 @@ pub struct SpriteQuad {
     pub shader_uniforms: Vec<bloodot.shader.ShaderBoundUniform>,
     pub shader_textures: Vec<bloodot.shader.ShaderTexture>,
     pub shader_time: f64,
+    /// CanvasItem light_mask used to select affecting Light2D nodes.
+    pub light_mask: i64,
+    /// Effective canvas z used to filter Light2D range_z_min/range_z_max.
+    pub light_z: i64,
+}
+
+/// One sampled PointLight2D texture in RGBA8.
+pub struct CanvasLightTexture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub linear_filter: bool,
+}
+
+/// One deterministic 2D light evaluated by the reference canvas renderer.
+pub struct CanvasLight2D {
+    pub point: bool,
+    pub color: bloodot.core.Color,
+    pub energy: f64,
+    /// 0 ADD, 1 SUB, 2 MIX.
+    pub blend_mode: i64,
+    pub range_z_min: i64,
+    pub range_z_max: i64,
+    pub item_cull_mask: i64,
+    pub shadow_enabled: bool,
+    pub shadow_cull_mask: i64,
+    pub shadow_color: bloodot.core.Color,
+    pub texture: Option<CanvasLightTexture>,
+    /// Viewport pixel -> PointLight2D local space transform.
+    pub inv_xx: f64,
+    pub inv_xy: f64,
+    pub inv_yx: f64,
+    pub inv_yy: f64,
+    pub inv_ox: f64,
+    pub inv_oy: f64,
+    pub texture_offset: bloodot.core.Vector2,
+    pub texture_scale: f64,
+    /// Light origin in viewport pixels, used for point-light occluder rays.
+    pub light_x: f64,
+    pub light_y: f64,
+}
+
+/// One hard-shadow occluder polygon in viewport pixels.
+pub struct CanvasOccluder2D {
+    pub points: Vec<bloodot.core.Vector2>,
+    pub closed: bool,
+    pub light_mask: i64,
+    pub enabled: bool,
+}
+
+/// Deterministic 2D canvas lighting context for one viewport frame.
+pub struct CanvasLighting2D {
+    pub modulate: bloodot.core.Color,
+    pub lights: Vec<CanvasLight2D>,
+    pub occluders: Vec<CanvasOccluder2D>,
 }
 
 /// A clipped CanvasItem subtree. Draws composite onto the destination together, then the owner
@@ -473,21 +528,205 @@ priv fn clip_mask_alpha(mask: view ClipMask, px: f64, py: f64) -> f64 {
     }
 }
 
+fn canvas_light_segment_hits(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+    dx: f64,
+    dy: f64,
+) -> bool {
+    let denom: f64 = (bx - ax) * (dy - cy) - (by - ay) * (dx - cx)
+    if denom == 0.0 {
+        return false
+    }
+    let t: f64 = ((cx - ax) * (dy - cy) - (cy - ay) * (dx - cx)) / denom
+    let u: f64 = ((cx - ax) * (by - ay) - (cy - ay) * (bx - ax)) / denom
+    t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0
+}
+
+fn canvas_light_sample(light: view CanvasLight2D, px: f64, py: f64) -> [f64; 4] {
+    if !light.point {
+        return [light.color.r, light.color.g, light.color.b, light.color.a]
+    }
+    let .Some(tex) = light.texture else {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    if tex.width == 0u32 || tex.height == 0u32 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    if tex.pixels.len() < tex.width.to_u64() * tex.height.to_u64() * 4u64 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let lx: f64 = light.inv_xx * px + light.inv_yx * py + light.inv_ox
+    let ly: f64 = light.inv_xy * px + light.inv_yy * py + light.inv_oy
+    let scale: f64 = if light.texture_scale == 0.0 { 1.0 } else { light.texture_scale }
+    let local_x: f64 = (lx - light.texture_offset.x) / scale
+    let local_y: f64 = (ly - light.texture_offset.y) / scale
+    let u: f64 = local_x / tex.width.to_f64() + 0.5
+    let v: f64 = local_y / tex.height.to_f64() + 0.5
+    if u < 0.0 || u >= 1.0 || v < 0.0 || v >= 1.0 {
+        return [0.0, 0.0, 0.0, 0.0]
+    }
+    let mut_ix: i64 = std.f64.floor(u * tex.width.to_f64()).to_i64()
+    let mut_iy: i64 = std.f64.floor(v * tex.height.to_f64()).to_i64()
+    if mut_ix < 0i64 {
+        mut_ix = 0i64
+    }
+    if mut_ix >= tex.width.to_i64() {
+        mut_ix = tex.width.to_i64() - 1i64
+    }
+    if mut_iy < 0i64 {
+        mut_iy = 0i64
+    }
+    if mut_iy >= tex.height.to_i64() {
+        mut_iy = tex.height.to_i64() - 1i64
+    }
+    let at: u64 = (mut_iy.to_u64() * tex.width.to_u64() + mut_ix.to_u64()) * 4u64
+    [
+        (tex.pixels[at].to_f64() / 255.0) * light.color.r,
+        (tex.pixels[at + 1u64].to_f64() / 255.0) * light.color.g,
+        (tex.pixels[at + 2u64].to_f64() / 255.0) * light.color.b,
+        (tex.pixels[at + 3u64].to_f64() / 255.0) * light.color.a,
+    ]
+}
+
+fn canvas_light_shadowed(
+    lighting: view CanvasLighting2D,
+    px: f64,
+    py: f64,
+    light_x: f64,
+    light_y: f64,
+    shadow_cull_mask: i64,
+) -> bool {
+    if px == light_x && py == light_y {
+        return false
+    }
+    for occ in lighting.occluders {
+        if !occ.enabled || occ.points.len() < 2u64
+            || (occ.light_mask & shadow_cull_mask) == 0i64
+        {
+            continue
+        }
+        let count: u64 = occ.points.len()
+        let edges: u64 = if occ.closed && count >= 3u64 { count } else { count - 1u64 }
+        let i: u64 = 0u64
+        while i < edges {
+            let a: bloodot.core.Vector2 = occ.points[i]
+            let b: bloodot.core.Vector2 = occ.points[(i + 1u64) % count]
+            if canvas_light_segment_hits(
+                light_x,
+                light_y,
+                px,
+                py,
+                a.x,
+                a.y,
+                b.x,
+                b.y,
+            ) {
+                return true
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+fn canvas_lighting_clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+fn apply_canvas_lighting(
+    lighting: Option<CanvasLighting2D>,
+    quad: view SpriteQuad,
+    px: f64,
+    py: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+) -> [f64; 3] {
+    match lighting {
+        .None => [r, g, b],
+        .Some(ctx) => {
+            let mut_r: f64 = r * ctx.modulate.r
+            let mut_g: f64 = g * ctx.modulate.g
+            let mut_b: f64 = b * ctx.modulate.b
+            for light in ctx.lights {
+                if (quad.light_mask & light.item_cull_mask) == 0i64 {
+                    continue
+                }
+                if quad.light_z < light.range_z_min || quad.light_z > light.range_z_max {
+                    continue
+                }
+                let sample: [f64; 4] = canvas_light_sample(light, px, py)
+                if sample[3] <= 0.0 {
+                    continue
+                }
+                let shadow: f64 = if light.point && light.shadow_enabled
+                    && canvas_light_shadowed(
+                        ctx,
+                        px,
+                        py,
+                        light.light_x,
+                        light.light_y,
+                        light.shadow_cull_mask,
+                    )
+                {
+                    0.0
+                } else {
+                    1.0
+                }
+                let factor: f64 = light.energy * sample[3] * shadow
+                if factor <= 0.0 {
+                    continue
+                }
+                if light.blend_mode == 0i64 {
+                    mut_r += r * sample[0u64] * factor
+                    mut_g += g * sample[1u64] * factor
+                    mut_b += b * sample[2u64] * factor
+                } else if light.blend_mode == 1i64 {
+                    mut_r -= r * sample[0u64] * factor
+                    mut_g -= g * sample[1u64] * factor
+                    mut_b -= b * sample[2u64] * factor
+                } else {
+                    mut_r = r * sample[0u64] * factor
+                    mut_g = g * sample[1u64] * factor
+                    mut_b = b * sample[2u64] * factor
+                }
+            }
+            [
+                canvas_lighting_clamp(mut_r, 0.0, 255.0),
+                canvas_lighting_clamp(mut_g, 0.0, 255.0),
+                canvas_lighting_clamp(mut_b, 0.0, 255.0),
+            ]
+        },
+    }
+}
+
 priv fn rasterize_quad(
     frame: view Frame,
     mut pixels: Vec<u8>,
     quad: view SpriteQuad,
     programs: Vec<bloodot.shader.ShaderProgramEntry>,
+    lighting: Option<CanvasLighting2D>,
 ) {
     match quad.shader_program {
         .Some(index) => if index < programs.len() {
             let entry: view bloodot.shader.ShaderProgramEntry = programs[index]
-            rasterize_quad_shader(frame, mut pixels, quad, entry.program)
+            rasterize_quad_shader(frame, mut pixels, quad, entry.program, lighting)
             return
         },
         .None => (),
     }
-    rasterize_quad_unshaded(frame, mut pixels, quad)
+    rasterize_quad_unshaded(frame, mut pixels, quad, lighting)
 }
 
 priv fn shader_clamp01(value: f64) -> f64 {
@@ -505,6 +744,7 @@ priv fn rasterize_quad_shader(
     mut pixels: Vec<u8>,
     quad: view SpriteQuad,
     program: view bloodot.shader.ShaderProgram,
+    lighting: Option<CanvasLighting2D>,
 ) {
     let dst_w: f64 = quad.dst_w.to_f64()
     let dst_h: f64 = quad.dst_h.to_f64()
@@ -676,9 +916,21 @@ priv fn rasterize_quad_shader(
                     let dg: f64 = pixels[at + 1u64].to_f64()
                     let db: f64 = pixels[at + 2u64].to_f64()
                     let da: f64 = pixels[at + 3u64].to_f64()
-                    let sr: f64 = rgba[0u64] * 255.0
-                    let sg: f64 = rgba[1u64] * 255.0
-                    let sb: f64 = rgba[2u64] * 255.0
+                    let mut_sr: f64 = rgba[0u64] * 255.0
+                    let mut_sg: f64 = rgba[1u64] * 255.0
+                    let mut_sb: f64 = rgba[2u64] * 255.0
+                    let lit_rgb: [f64; 3] = apply_canvas_lighting(
+                        lighting,
+                        quad,
+                        px.to_f64() + 0.5f64,
+                        py.to_f64() + 0.5f64,
+                        mut_sr,
+                        mut_sg,
+                        mut_sb,
+                    )
+                    let sr: f64 = lit_rgb[0u64]
+                    let sg: f64 = lit_rgb[1u64]
+                    let sb: f64 = lit_rgb[2u64]
                     let sa: f64 = rgba[3u64] * 255.0
                     let alpha: f64 = rgba[3u64]
                     let inv: f64 = 1.0 - alpha
@@ -740,7 +992,12 @@ priv fn rasterize_quad_shader(
     }
 }
 
-priv fn rasterize_quad_unshaded(frame: view Frame, mut pixels: Vec<u8>, quad: view SpriteQuad) {
+priv fn rasterize_quad_unshaded(
+    frame: view Frame,
+    mut pixels: Vec<u8>,
+    quad: view SpriteQuad,
+    lighting: Option<CanvasLighting2D>,
+) {
     let dst_w: f64 = quad.dst_w.to_f64()
     let dst_h: f64 = quad.dst_h.to_f64()
     if dst_w <= 0.0 || dst_h <= 0.0 {
@@ -874,9 +1131,18 @@ priv fn rasterize_quad_unshaded(frame: view Frame, mut pixels: Vec<u8>, quad: vi
                         let dg: f64 = pixels[at + 1u64].to_f64()
                         let db: f64 = pixels[at + 2u64].to_f64()
                         let da: f64 = pixels[at + 3u64].to_f64()
-                        pixels[at] = blend_channel_u8(src[0u64] * mod_r * a + dr * inv)
-                        pixels[at + 1u64] = blend_channel_u8(src[1u64] * mod_g * a + dg * inv)
-                        pixels[at + 2u64] = blend_channel_u8(src[2u64] * mod_b * a + db * inv)
+                        let lit_rgb: [f64; 3] = apply_canvas_lighting(
+                            lighting,
+                            quad,
+                            px.to_f64() + 0.5f64,
+                            py.to_f64() + 0.5f64,
+                            src[0u64] * mod_r,
+                            src[1u64] * mod_g,
+                            src[2u64] * mod_b,
+                        )
+                        pixels[at] = blend_channel_u8(lit_rgb[0u64] * a + dr * inv)
+                        pixels[at + 1u64] = blend_channel_u8(lit_rgb[1u64] * a + dg * inv)
+                        pixels[at + 2u64] = blend_channel_u8(lit_rgb[2u64] * a + db * inv)
                         pixels[at + 3u64] = blend_channel_u8(sa + da * inv)
                     }
                 },
@@ -892,16 +1158,17 @@ priv fn render_draws_into(
     mut pixels: Vec<u8>,
     draws: view Vec<SceneQuadDraw>,
     programs: Vec<bloodot.shader.ShaderProgramEntry>,
+    lighting: Option<CanvasLighting2D>,
 ) {
     let i: u64 = 0u64
     while i < draws.len() {
         let draw: view SceneQuadDraw = draws[i]
         match draw.quad {
-            .Some(quad) => rasterize_quad(frame, mut pixels, quad, programs),
+            .Some(quad) => rasterize_quad(frame, mut pixels, quad, programs, lighting),
             .None => (),
         }
         match draw.group {
-            .Some(group) => composite_clip_group(frame, mut pixels, group, programs),
+            .Some(group) => composite_clip_group(frame, mut pixels, group, programs, lighting),
             .None => (),
         }
         i += 1u64
@@ -913,9 +1180,10 @@ priv fn composite_clip_group(
     mut pixels: Vec<u8>,
     group: view ClipGroup,
     programs: Vec<bloodot.shader.ShaderProgramEntry>,
+    lighting: Option<CanvasLighting2D>,
 ) {
     let layer: Vec<u8> = pixels.clone()
-    render_draws_into(frame, mut layer, group.draws, programs)
+    render_draws_into(frame, mut layer, group.draws, programs, lighting)
     let w: u32 = frame.width
     let h: u32 = frame.height
     let py: u32 = 0u32
@@ -976,6 +1244,24 @@ pub fn render_root_viewport_scene3d_draws_with_shaders(
     programs: Vec<bloodot.shader.ShaderProgramEntry>,
     scene3d: Option<bloodot.presentation.Scene3D>,
 ) -> Frame fails { FrameError } {
+    render_root_viewport_scene3d_draws_with_shaders_and_lighting(
+        config,
+        draws,
+        programs,
+        scene3d,
+        .None,
+    )?
+}
+
+/// Renders the root viewport clear color, optional 3D scene, ordered 2D scene commands, and
+/// deterministic 2D canvas lighting.
+pub fn render_root_viewport_scene3d_draws_with_shaders_and_lighting(
+    config: view ViewportConfig,
+    draws: view Vec<SceneQuadDraw>,
+    programs: Vec<bloodot.shader.ShaderProgramEntry>,
+    scene3d: Option<bloodot.presentation.Scene3D>,
+    lighting: Option<CanvasLighting2D>,
+) -> Frame fails { FrameError } {
     let rgba: [u8; 4] = clear_rgba8(config.clear_color, config.transparent_background)
     let frame: Frame = Frame.filled(config.width, config.height, rgba)?
     let has_scene3d: bool = match scene3d {
@@ -996,7 +1282,7 @@ pub fn render_root_viewport_scene3d_draws_with_shaders(
         .None => (),
     }
     if draws.len() > 0u64 {
-        render_draws_into(frame, mut pixels, draws, programs)
+        render_draws_into(frame, mut pixels, draws, programs, lighting)
     }
     Frame {
         width: frame.width,

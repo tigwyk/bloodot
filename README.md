@@ -2059,6 +2059,21 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `render3d.unsupported`. Frustum projection, `ShaderMaterial`, ArrayMesh text `.tres`
   authoring, sky shaders, and advanced renderer features remain explicit unsupported
   diagnostics or later-stage work.
+- Stage 4 gameplay helper nodes: supports `Path2D`, `Path3D`, `PathFollow2D`, `PathFollow3D`,
+  `RayCast2D`, `RayCast3D`, `ShapeCast2D`, `ShapeCast3D`, `SpringArm3D`, `RemoteTransform2D`,
+  `RemoteTransform3D`, `CanvasModulate`, `Light2D`, `PointLight2D`, `DirectionalLight2D`,
+  `LightOccluder2D`, and `OccluderPolygon2D` through property reflection, shared dispatch,
+  idle/physics phase updates, and scenario access. `fixtures/stage4-helpers` backs the
+  oracle-derived `stage4-helpers` scenario/golden (PathFollow2D progression, RayCast2D,
+  RemoteTransform2D, CanvasModulate, light defaults, and OccluderPolygon2D) and the explicitly
+  Bloodot-only `stage4-helpers-runtime` golden (`generator: "bloodot-runtime"`) for ShapeCast
+  sampling and SpringArm3D sweep/approximation behavior. 2D canvas lighting applies
+  `CanvasModulate`, Light2D ADD/SUB/MIX blends, item masks, z ranges, PointLight2D textures, and
+  deterministic hard polygon occluder shadows. Deterministic helper limits are 4,096 curve
+  points, 128 cast results, 256 exceptions, 1,000,000 target distance, 1,024 occluder vertices,
+  64 lights/occluders per scene, and 4,096 remote path bytes; violations report
+  `helpers.limit_exceeded`, `helpers.invalid_resource`, `helpers.unsupported_feature`, or
+  `helpers.invalid_configuration`.
 - Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
   `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
   `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based

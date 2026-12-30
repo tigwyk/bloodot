@@ -595,9 +595,13 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = WeakRef.new()
 			return null
-		if cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "WorldEnvironment", "BoxMesh", "SphereMesh", "PlaneMesh", "QuadMesh", "CapsuleMesh", "CylinderMesh", "ArrayMesh", "StandardMaterial3D", "Environment", "Sky", "ProceduralSkyMaterial"]:
+		if cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "WorldEnvironment", "BoxMesh", "SphereMesh", "PlaneMesh", "QuadMesh", "CapsuleMesh", "CylinderMesh", "ArrayMesh", "StandardMaterial3D", "Environment", "Sky", "ProceduralSkyMaterial", "Path2D", "Path3D", "PathFollow2D", "PathFollow3D", "RayCast2D", "RayCast3D", "ShapeCast2D", "ShapeCast3D", "SpringArm3D", "RemoteTransform2D", "RemoteTransform3D", "CanvasModulate", "PointLight2D", "DirectionalLight2D", "LightOccluder2D"]:
 			if into != null:
 				_vars[str(into)] = ClassDB.instantiate(cls_name)
+			return null
+		if cls_name == "OccluderPolygon2D":
+			if into != null:
+				_vars[str(into)] = OccluderPolygon2D.new()
 			return null
 		if cls_name == "Node":
 			if into != null:
@@ -2518,11 +2522,128 @@ func _is_node2d_cls(cls_name: String) -> bool:
 		or cls_name == "StaticBody2D" or cls_name == "RigidBody2D" \
 		or cls_name == "CharacterBody2D" or cls_name == "Area2D" \
 		or cls_name == "CollisionShape2D" or cls_name == "CPUParticles2D" \
-		or cls_name == "GPUParticles2D"
+		or cls_name == "GPUParticles2D" or cls_name in ["Path2D", "PathFollow2D", "RayCast2D", "ShapeCast2D", "RemoteTransform2D", "CanvasModulate", "Light2D", "PointLight2D", "DirectionalLight2D", "LightOccluder2D"]
 
 
 func _is_node3d_cls(cls_name: String) -> bool:
-	return cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]
+	return cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D", "Path3D", "PathFollow3D", "RayCast3D", "ShapeCast3D", "SpringArm3D", "RemoteTransform3D"]
+
+
+func _helper_node_class(cls_name: String) -> bool:
+	return cls_name in ["Path2D", "Path3D", "PathFollow2D", "PathFollow3D", "RayCast2D", "RayCast3D", "ShapeCast2D", "ShapeCast3D", "SpringArm3D", "RemoteTransform2D", "RemoteTransform3D", "CanvasModulate", "Light2D", "PointLight2D", "DirectionalLight2D", "LightOccluder2D"]
+
+
+func _helper_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "Path2D":
+		return "object" if prop == "curve" else ""
+	if cls_name == "Path3D":
+		if prop == "curve":
+			return "object"
+		return "color" if prop == "debug_custom_color" else ""
+	if cls_name == "PathFollow2D" or cls_name == "PathFollow3D":
+		if prop in ["progress", "progress_ratio", "h_offset", "v_offset"]:
+			return "float"
+		if prop == "rotates" and cls_name == "PathFollow2D":
+			return "bool"
+		if prop in ["cubic_interp", "loop", "use_model_front", "tilt_enabled"]:
+			return "bool"
+		return "int" if prop == "rotation_mode" else ""
+	if cls_name == "RayCast2D" or cls_name == "RayCast3D":
+		if prop in ["enabled", "exclude_parent", "hit_from_inside", "collide_with_areas", "collide_with_bodies", "hit_back_faces"]:
+			return "bool"
+		if prop == "target_position":
+			return "vector3" if cls_name == "RayCast3D" else "vector2"
+		if prop in ["collision_mask", "debug_shape_thickness"]:
+			return "int"
+		if prop == "debug_shape_custom_color":
+			return "color"
+		return ""
+	if cls_name == "ShapeCast2D" or cls_name == "ShapeCast3D":
+		if prop in ["enabled", "exclude_parent", "collide_with_areas", "collide_with_bodies"]:
+			return "bool"
+		if prop == "shape":
+			return "object"
+		if prop == "target_position":
+			return "vector3" if cls_name == "ShapeCast3D" else "vector2"
+		if prop == "margin":
+			return "float"
+		if prop in ["max_results", "collision_mask"]:
+			return "int"
+		if prop == "collision_result":
+			return "any"
+		return "color" if prop == "debug_shape_custom_color" else ""
+	if cls_name == "SpringArm3D":
+		if prop == "shape":
+			return "object"
+		if prop in ["spring_length", "margin"]:
+			return "float"
+		return "int" if prop == "collision_mask" else ""
+	if cls_name == "RemoteTransform2D" or cls_name == "RemoteTransform3D":
+		if prop == "remote_path":
+			return "node_path"
+		if prop in ["use_global_coordinates", "update_position", "update_rotation", "update_scale"]:
+			return "bool"
+		return ""
+	if cls_name == "CanvasModulate":
+		return "color" if prop == "color" else ""
+	if cls_name in ["Light2D", "PointLight2D", "DirectionalLight2D"]:
+		if prop in ["enabled", "editor_only", "shadow_enabled"]:
+			return "bool"
+		if prop in ["color", "shadow_color"]:
+			return "color"
+		if prop in ["energy", "shadow_filter_smooth", "texture_scale", "height", "max_distance"]:
+			return "float"
+		if prop in ["blend_mode", "range_z_min", "range_z_max", "range_layer_min", "range_layer_max", "range_item_cull_mask", "shadow_filter", "shadow_item_cull_mask"]:
+			return "int"
+		if prop in ["texture"]:
+			return "object"
+		if prop == "offset":
+			return "vector2"
+		return ""
+	if cls_name == "LightOccluder2D":
+		if prop == "occluder":
+			return "object"
+		if prop == "sdf_collision":
+			return "bool"
+		return "int" if prop == "occluder_light_mask" else ""
+	return ""
+
+
+func _helper_node_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Path2D" or cls_name == "Path3D":
+		if method in ["set_curve", "get_curve"]:
+			return true
+		return cls_name == "Path3D" and method in ["set_debug_custom_color", "get_debug_custom_color"]
+	if cls_name == "PathFollow2D" or cls_name == "PathFollow3D":
+		if method in ["set_progress", "get_progress", "set_progress_ratio", "get_progress_ratio", "set_h_offset", "get_h_offset", "set_v_offset", "get_v_offset", "set_cubic_interpolation", "get_cubic_interpolation", "set_loop", "has_loop"]:
+			return true
+		if cls_name == "PathFollow2D" and method in ["set_rotates", "is_rotating"]:
+			return true
+		return cls_name == "PathFollow3D" and method in ["set_rotation_mode", "get_rotation_mode", "set_use_model_front", "is_using_model_front", "set_tilt_enabled", "is_tilt_enabled"]
+	if cls_name == "RayCast2D" or cls_name == "RayCast3D":
+		if method in ["set_enabled", "is_enabled", "set_target_position", "get_target_position", "is_colliding", "force_raycast_update", "get_collider", "get_collider_shape", "get_collision_point", "get_collision_normal", "add_exception", "remove_exception", "clear_exceptions", "set_collision_mask", "get_collision_mask", "set_collision_mask_value", "get_collision_mask_value", "set_exclude_parent_body", "get_exclude_parent_body", "set_collide_with_areas", "is_collide_with_areas_enabled", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_hit_from_inside", "is_hit_from_inside_enabled"]:
+			return true
+		return cls_name == "RayCast3D" and method in ["get_collision_face_index", "set_hit_back_faces", "is_hit_back_faces_enabled"]
+	if cls_name == "ShapeCast2D" or cls_name == "ShapeCast3D":
+		return method in ["set_enabled", "is_enabled", "set_shape", "get_shape", "set_target_position", "get_target_position", "set_margin", "get_margin", "set_max_results", "get_max_results", "is_colliding", "get_collision_count", "force_shapecast_update", "get_closest_collision_safe_fraction", "get_closest_collision_unsafe_fraction", "get_collision_result"]
+	if cls_name == "SpringArm3D":
+		return method in ["get_hit_length", "set_length", "get_length", "set_shape", "get_shape", "add_excluded_object", "remove_excluded_object", "clear_excluded_objects", "set_collision_mask", "get_collision_mask", "set_margin", "get_margin"]
+	if cls_name == "RemoteTransform2D" or cls_name == "RemoteTransform3D":
+		return method in ["set_remote_node", "get_remote_node", "force_update_cache", "set_use_global_coordinates", "get_use_global_coordinates", "set_update_position", "get_update_position", "set_update_rotation", "get_update_rotation", "set_update_scale", "get_update_scale"]
+	return false
+
+
+func _helper_node_call(node, method: String, args: Array):
+	var call_args := args.duplicate()
+	if method in ["set_progress", "set_progress_ratio", "set_h_offset", "set_v_offset", "set_length", "set_margin"]:
+		if call_args.size() == 1:
+			call_args[0] = float(call_args[0])
+	elif method == "set_collision_mask_value":
+		if call_args.size() == 2:
+			call_args[0] = int(call_args[0])
+			call_args[1] = bool(call_args[1])
+	return {"value": node.callv(method, call_args)}
+
 
 
 func _node3d_property_kind(cls_name: String, prop: String) -> String:
@@ -2791,6 +2912,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "TileMapLayer" and _tilemap_layer_property_kind(prop) != "":
 		return {"value": node.get(prop)}
+	if _helper_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
 	if cls_name == "WorldEnvironment" and prop == "environment":
 		return {"value": node.get(prop)}
 	if _nav_node_property_kind(cls_name, prop) != "":
@@ -2864,6 +2987,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _tilemap_layer_property_kind(prop)
 	elif kind == "" and cls_name == "WorldEnvironment" and prop == "environment":
 		kind = "object"
+	if kind == "":
+		kind = _helper_property_kind(cls_name, prop)
 	if kind == "":
 		kind = _particle_property_kind(cls_name, prop)
 	if kind == "":
@@ -2987,6 +3112,18 @@ func _node_property_write(node, prop: String, raw):
 			if raw is Curve and cls_name == "CPUParticles2D" and (prop.ends_with("_curve") or prop in ["scale_curve_x", "scale_curve_y"]):
 				object_ok = true
 			if raw is Shape3D and cls_name == "CollisionShape3D":
+				object_ok = true
+			if raw is Curve2D and cls_name in ["Path2D", "Path3D"] and prop == "curve":
+				object_ok = true
+			if raw is Curve3D and cls_name == "Path3D" and prop == "curve":
+				object_ok = true
+			if raw is OccluderPolygon2D and cls_name == "LightOccluder2D" and prop == "occluder":
+				object_ok = true
+			if raw is Shape2D and cls_name == "ShapeCast2D" and prop == "shape":
+				object_ok = true
+			if raw is Shape3D and cls_name in ["ShapeCast3D", "SpringArm3D"] and prop == "shape":
+				object_ok = true
+			if raw is Texture2D and cls_name == "PointLight2D" and prop == "texture":
 				object_ok = true
 			if cls_name == "AnimationTree" and prop == "tree_root" and (raw is AnimationNodeStateMachine or raw is AnimationNodeBlendTree or raw is AnimationNode):
 				object_ok = true
@@ -3151,6 +3288,8 @@ func _step_get_property(target: Dictionary, prop: String, into):
 
 
 func _resource_property_allowed(cls_name: String, prop: String) -> bool:
+	if cls_name == "OccluderPolygon2D":
+		return prop == "closed" or prop == "cull_mode" or prop == "polygon"
 	if prop.begins_with("metadata/"):
 		return prop.length() > 9
 	if prop == "resource_local_to_scene" or prop == "resource_path" \
@@ -3382,6 +3521,7 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "ProceduralSkyMaterial" \
 		or cls_name == "TileSet" or cls_name == "TileSetAtlasSource" \
 		or cls_name == "TileSetSource" or cls_name == "TileData" \
+		or cls_name == "OccluderPolygon2D" \
 		or _animation_tree_resource_class(cls_name)
 
 
@@ -4719,6 +4859,12 @@ func _node3d_method_error(cls_name: String, method: String, args: Array):
 
 
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
+	if _helper_node_class(cls_name):
+		if _helper_node_method_supported(cls_name, method):
+			return true
+		if _is_node3d_cls(cls_name):
+			return _node3d_method_supported("Node3D", method)
+		return _node_class_method_supported("Node2D", method)
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_supported(cls_name, method)
 	if _particle_node_method_supported(cls_name, method):
@@ -4813,6 +4959,8 @@ func _node_class_call(node, method: String, args: Array):
 	var cls_name := str(node.get_class())
 	if not _node_class_method_supported(cls_name, method):
 		return null
+	if _helper_node_class(cls_name) and _helper_node_method_supported(cls_name, method):
+		return _helper_node_call(node, method, args)
 	var arg_error = _node_class_method_error(cls_name, method, args)
 	if arg_error != null:
 		return {"error": arg_error}
@@ -6209,6 +6357,21 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is ShaderMaterial and method == "get_shader_parameter":
 		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
 			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.get_shader_parameter requires one name argument")}
+	elif target is OccluderPolygon2D:
+		if method in ["get_polygon", "is_closed", "get_cull_mode"]:
+			if args.size() != 0:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D." + method + " takes no arguments")}
+		elif method == "set_closed":
+			if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D.set_closed requires one bool argument")}
+		elif method == "set_cull_mode":
+			if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D.set_cull_mode requires one int argument")}
+		elif method == "set_polygon":
+			if args.size() != 1 or typeof(args[0]) != TYPE_PACKED_VECTOR2_ARRAY:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D.set_polygon requires one PackedVector2Array argument")}
+		else:
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on OccluderPolygon2D")}
 	elif target is ParticleProcessMaterial and _particle_material_method_supported(method):
 		var particle_error = _particle_material_method_error(method, args)
 		if particle_error != null:
