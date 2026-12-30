@@ -1120,7 +1120,15 @@ func _binary_scan_variant_tag(tag: int, r: BloodotBinaryReader, strings: Array, 
 		_binary_scan_reals(r, 2)
 	elif tag == 11:
 		_binary_scan_reals(r, 4)
-	elif tag == 13 or tag == 14 or tag == 15 or tag == 16 or tag == 17 or tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
+	elif tag == 13 or tag == 14:
+		_binary_scan_reals(r, 4)
+	elif tag == 15:
+		_binary_scan_reals(r, 6)
+	elif tag == 16:
+		_binary_scan_reals(r, 9)
+	elif tag == 17:
+		_binary_scan_reals(r, 12)
+	elif tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
 		return "resource.binary_variant_unsupported"
 	elif tag == 12:
 		_binary_scan_reals(r, 3)
