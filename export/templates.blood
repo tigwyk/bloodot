@@ -1,0 +1,1626 @@
+namespace bloodot.export
+
+/// Export template descriptor schema version.
+pub const TEMPLATE_DESCRIPTOR_SCHEMA: u64 = 1u64
+/// Descriptor `kind` marker for export templates.
+pub const TEMPLATE_KIND: str = "bloodot.export.template"
+/// Export bundle descriptor schema version.
+pub const BUNDLE_DESCRIPTOR_SCHEMA: u64 = 1u64
+/// Descriptor `kind` marker for export bundles.
+pub const BUNDLE_KIND: str = "bloodot.export.bundle"
+/// Bloodot runtime version accepted in template descriptors.
+pub const TEMPLATE_RUNTIME_VERSION: str = "0.1.0"
+/// Pinned Godot engine version accepted in template descriptors.
+pub const TEMPLATE_ENGINE_VERSION: str = "4.9.0"
+/// Maximum template archive or bundle size in bytes.
+pub const TEMPLATE_MAX_BYTES: u64 = 268_435_456u64
+/// Maximum entries in a template archive or bundle.
+pub const TEMPLATE_MAX_ENTRIES: u64 = 4096u64
+/// Maximum entry path length in a template archive or bundle.
+pub const TEMPLATE_MAX_PATH_BYTES: u64 = 1024u64
+/// Maximum feature tags in a template descriptor.
+pub const TEMPLATE_MAX_FEATURES: u64 = 256u64
+/// Maximum digests in a template or bundle descriptor.
+pub const TEMPLATE_MAX_DIGESTS: u64 = 4096u64
+/// Archive container format version (`BDB1`).
+pub const ARCHIVE_FORMAT_VERSION: u32 = 1u32
+/// Archive container magic bytes (`BDB1` little-endian).
+pub const ARCHIVE_MAGIC: u32 = 0x31424442u32
+/// Fixed archive header size.
+pub const ARCHIVE_HEADER_BYTES: u64 = 32u64
+
+/// Honest support status of a modeled export target.
+@derive(Copy, Eq)
+pub enum TemplateSupport {
+    Verified,
+    Unverified,
+    MetadataOnly,
+}
+
+/// One modeled export target used to validate template metadata.
+pub struct TemplateTarget {
+    pub id: str,
+    pub os: str,
+    pub arch: str,
+    pub platform: str,
+    pub support: TemplateSupport,
+}
+
+/// One deterministic payload file in a template archive or export bundle.
+pub struct ArchiveEntry {
+    pub path: str,
+    pub data: Vec<u8>,
+}
+
+/// Parsed export template descriptor.
+pub struct TemplateDescriptor {
+    pub name: str,
+    pub target: str,
+    pub platform: str,
+    pub arch: str,
+    pub build: str,
+    pub features: Vec<str>,
+    pub engine_version: str,
+    pub runtime_version: str,
+    pub compatibility_minimum: str,
+    pub compatibility_maximum: str,
+    pub entry: str,
+    pub entry_size: u64,
+    pub digests: Vec<(str, str)>,
+}
+
+/// Validated export template archive.
+pub struct TemplateArchive {
+    pub descriptor: TemplateDescriptor,
+    pub descriptor_text: str,
+    pub entry_bytes: Vec<u8>,
+    pub payloads: Vec<ArchiveEntry>,
+}
+
+/// Validated self-contained export bundle.
+pub struct ExportBundle {
+    pub target: str,
+    pub platform: str,
+    pub arch: str,
+    pub build: str,
+    pub verification: str,
+    pub preset: str,
+    pub pack_md5: str,
+    pub template_md5: str,
+    pub manifest_md5: str,
+    pub file_paths: Vec<str>,
+}
+
+priv fn template_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+/// All modeled export targets in canonical order.
+pub fn template_targets() -> Vec<TemplateTarget> {
+    [
+        TemplateTarget {
+            id: "macos-arm64",
+            os: "macos",
+            arch: "arm64",
+            platform: "macOS",
+            support: .Verified,
+        },
+        TemplateTarget {
+            id: "macos-x86_64",
+            os: "macos",
+            arch: "x86_64",
+            platform: "macOS",
+            support: .MetadataOnly,
+        },
+        TemplateTarget {
+            id: "macos-universal",
+            os: "macos",
+            arch: "universal",
+            platform: "macOS",
+            support: .MetadataOnly,
+        },
+        TemplateTarget {
+            id: "linux-x86_64",
+            os: "linux",
+            arch: "x86_64",
+            platform: "Linux",
+            support: .Unverified,
+        },
+        TemplateTarget {
+            id: "linux-arm64",
+            os: "linux",
+            arch: "arm64",
+            platform: "Linux",
+            support: .MetadataOnly,
+        },
+        TemplateTarget {
+            id: "windows-x86_64",
+            os: "windows",
+            arch: "x86_64",
+            platform: "Windows Desktop",
+            support: .MetadataOnly,
+        },
+        TemplateTarget {
+            id: "web-wasm32",
+            os: "web",
+            arch: "wasm32",
+            platform: "Web",
+            support: .MetadataOnly,
+        },
+    ].to_vec()
+}
+
+/// Looks up a modeled export target by canonical ID.
+pub fn template_target_by_id(id: str) -> Option<TemplateTarget> {
+    for target in template_targets() {
+        if target.id == id {
+            return .Some(target.clone())
+        }
+    }
+    .None
+}
+
+priv fn target_support_label(support: TemplateSupport) -> str {
+    match support {
+        .Verified => "verified",
+        .Unverified => "unverified",
+        .MetadataOnly => "metadata_only",
+    }
+}
+
+/// Resolves the canonical target ID for an export preset platform and architecture option.
+pub fn export_preset_target_id(preset: view ExportPreset) -> str fails { bloodot.core.Fault } {
+    let platform: str = preset.platform.clone()
+    let mut_arch: Option<str> = .None
+    for option in preset.options {
+        if option.key == "binary_format/architecture" {
+            match option.value {
+                .String { value } => mut_arch = .Some(value.clone()),
+                .Bool { .. } | .Int { .. } | .Float { .. } | .StringArray { .. } => mut_arch = .None,
+            }
+        }
+    }
+    let arch: str = match mut_arch {
+        .Some(value) => value,
+        .None => if platform == "macOS" {
+            "arm64"
+        } else if platform == "Linux" || platform == "Windows Desktop" || platform == "Windows" {
+            "x86_64"
+        } else if platform == "Web" {
+            "wasm32"
+        } else {
+            ""
+        },
+    }
+    let known_arch: bool = arch == "arm64" || arch == "x86_64" || arch == "universal" || arch == "wasm32"
+    if !known_arch {
+        fail template_fault(
+            "platform.invalid_architecture",
+            "unknown architecture '${arch}' in export preset '${preset.name}'",
+            .Unsupported,
+        )
+    }
+    if platform == "macOS" {
+        if arch == "arm64" {
+            return "macos-arm64"
+        }
+        if arch == "x86_64" {
+            return "macos-x86_64"
+        }
+        if arch == "universal" {
+            return "macos-universal"
+        }
+    } else if platform == "Linux" {
+        if arch == "x86_64" {
+            return "linux-x86_64"
+        }
+        if arch == "arm64" {
+            return "linux-arm64"
+        }
+    } else if platform == "Windows Desktop" || platform == "Windows" {
+        if arch == "x86_64" {
+            return "windows-x86_64"
+        }
+    } else if platform == "Web" {
+        if arch == "wasm32" {
+            return "web-wasm32"
+        }
+    }
+    fail template_fault(
+        "platform.unknown_target",
+        "export preset '${preset.name}' platform '${platform}' architecture '${arch}' is not a modeled target",
+        .Unsupported,
+    )
+}
+
+priv fn template_known_tag(tag: str) -> bool {
+    let known: [str; 29] = [
+        "32", "64", "arm64", "astc", "bptc", "debug", "double", "etc2", "linux", "linuxbsd",
+        "macos", "nothreads", "pc", "release", "s3tc", "single", "template", "template_debug",
+        "template_release", "threads", "universal", "wasm", "wasm32", "web", "web_extensions",
+        "web_noextensions", "windows", "x86", "x86_64",
+    ]
+    for item in known {
+        if item == tag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tag_syntax_valid(tag: str) -> bool {
+    if tag.len() == 0u64 || tag.len() > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tag.len() {
+        let b: u8 = tag.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn template_required_features(
+    target: view TemplateTarget,
+    build: str,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if target.os == "macos" {
+        out.push("pc")
+        out.push("macos")
+    } else if target.os == "linux" {
+        out.push("pc")
+        out.push("linux")
+        out.push("linuxbsd")
+    } else if target.os == "windows" {
+        out.push("pc")
+        out.push("windows")
+    } else if target.os == "web" {
+        out.push("web")
+    }
+    if target.arch == "arm64" {
+        out.push("arm64")
+        out.push("64")
+    } else if target.arch == "x86_64" {
+        out.push("x86_64")
+        out.push("x86")
+        out.push("64")
+    } else if target.arch == "universal" {
+        out.push("universal")
+        out.push("x86_64")
+        out.push("x86")
+        out.push("arm64")
+        out.push("64")
+    } else if target.arch == "wasm32" {
+        out.push("wasm32")
+        out.push("wasm")
+        out.push("32")
+    }
+    if target.os == "macos" && !out.contains("universal") {
+        out.push("universal")
+    }
+    out.push("template")
+    if build == "debug" {
+        out.push("debug")
+        out.push("template_debug")
+    } else {
+        out.push("release")
+        out.push("template_release")
+    }
+    out
+}
+
+priv fn archive_path_valid(path: str) -> bool {
+    if path.len() == 0u64 || path.len() > TEMPLATE_MAX_PATH_BYTES {
+        return false
+    }
+    if path.contains("\\") || path.starts_with("/") || path.ends_with("/") || path.contains("://") {
+        return false
+    }
+    for part in path.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes a deterministic archive (`BDB1`) from entries sorted by path. Entry paths must be
+/// normalized relative paths without `res://`, `..`, or backslashes.
+pub fn archive_write(mut entries: Vec<ArchiveEntry>, code_prefix: str) -> Vec<u8> fails { bloodot.core.Fault } {
+    if entries.len() > TEMPLATE_MAX_ENTRIES {
+        fail template_fault(
+            "${code_prefix}.limit_exceeded",
+            "archive entry count exceeds ${TEMPLATE_MAX_ENTRIES}",
+            .Project,
+        )
+    }
+    entries.sort_by(|a: ArchiveEntry, b: ArchiveEntry| -> std.Ordering {
+        a.path.cmp(b.path)
+    })
+    let seen: Map<str, bool> = Map.new()
+    let i: u64 = 0u64
+    let payload_size: u64 = 0u64
+    while i < entries.len() {
+        let entry: ArchiveEntry = entries[i].clone()
+        if !archive_path_valid(entry.path) {
+            fail template_fault(
+                "${code_prefix}.path_invalid",
+                "archive entry path '${entry.path}' must be a normalized relative path",
+                .Project,
+            )
+        }
+        if seen.contains(entry.path.clone()) {
+            fail template_fault(
+                "${code_prefix}.duplicate_entry",
+                "archive contains duplicate entry '${entry.path}'",
+                .Project,
+            )
+        }
+        let _ = seen.put(entry.path.clone(), true)
+        payload_size = payload_size + entry.data.len()
+        i += 1u64
+    }
+    let total: u64 = ARCHIVE_HEADER_BYTES + payload_size
+    if total > TEMPLATE_MAX_BYTES {
+        fail template_fault(
+            "${code_prefix}.limit_exceeded",
+            "archive size exceeds ${TEMPLATE_MAX_BYTES} bytes",
+            .Project,
+        )
+    }
+    let directory_offset: u64 = total
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    out.push_u32_le(ARCHIVE_MAGIC)
+    out.push_u32_le(ARCHIVE_FORMAT_VERSION)
+    out.push_u32_le(entries.len().to_u32())
+    out.push_u32_le(0u32)
+    out.push_u64_le(directory_offset)
+    out.push_u64_le(0u64)
+    let offsets: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+    let cursor: u64 = ARCHIVE_HEADER_BYTES
+    let p: u64 = 0u64
+    while p < entries.len() {
+        offsets.push(cursor)
+        out.push_bytes(entries[p].data.view_of())
+        cursor = cursor + entries[p].data.len()
+        p += 1u64
+    }
+    let d: u64 = 0u64
+    while d < entries.len() {
+        let entry: ArchiveEntry = entries[d].clone()
+        let raw_len: u64 = entry.data.len()
+        let digest: [u8; 16] = md5(entry.data.view_of())
+        let path_units: Vec<u8> = std.bytes.of_str(entry.path)
+        let path_len: u64 = path_units.len()
+        let padded_len: u64 = ((path_len + 3u64) / 4u64) * 4u64
+        out.push_u32_le(padded_len.to_u32())
+        out.push_bytes(path_units.view_of())
+        let pad: u64 = path_len
+        while pad < padded_len {
+            out.push_byte(0u8)
+            pad += 1u64
+        }
+        out.push_u64_le(offsets[d])
+        out.push_u64_le(raw_len)
+        for byte in digest {
+            out.push_byte(byte)
+        }
+        d += 1u64
+    }
+    out
+}
+
+/// Parses and verifies a deterministic archive (`BDB1`), checking magic/version, limits, entry
+/// paths, duplicates, bounds, and MD5 digests.
+pub fn archive_parse(bytes: [u8], code_prefix: str) -> Vec<ArchiveEntry> fails { bloodot.core.Fault } {
+    let malformed: str = "${code_prefix}.malformed"
+    if bytes.len() < ARCHIVE_HEADER_BYTES {
+        fail template_fault(malformed, "archive is shorter than the ${ARCHIVE_HEADER_BYTES}-byte header", .Project)
+    }
+    if bytes.len() > TEMPLATE_MAX_BYTES {
+        fail template_fault(
+            "${code_prefix}.limit_exceeded",
+            "archive exceeds ${TEMPLATE_MAX_BYTES} bytes",
+            .Project,
+        )
+    }
+    let magic: u32 = std.bytes.load_u32_le(bytes, 0u64)
+    if magic != ARCHIVE_MAGIC {
+        fail template_fault(malformed, "archive magic does not match BDB1", .Project)
+    }
+    let version: u32 = std.bytes.load_u32_le(bytes, 4u64)
+    if version != ARCHIVE_FORMAT_VERSION {
+        fail template_fault(
+            "${code_prefix}.version_unsupported",
+            "archive format version ${version} is not supported (expected ${ARCHIVE_FORMAT_VERSION})",
+            .Unsupported,
+        )
+    }
+    let count_raw: u64 = std.bytes.load_u32_le(bytes, 8u64).to_u64()
+    if count_raw > TEMPLATE_MAX_ENTRIES {
+        fail template_fault(
+            "${code_prefix}.limit_exceeded",
+            "archive entry count ${count_raw} exceeds ${TEMPLATE_MAX_ENTRIES}",
+            .Project,
+        )
+    }
+    if std.bytes.load_u32_le(bytes, 12u64) != 0u32 || std.bytes.load_u64_le(bytes, 24u64) != 0u64 {
+        fail template_fault(malformed, "archive header reserved fields must be zero", .Project)
+    }
+    let directory_offset: u64 = std.bytes.load_u64_le(bytes, 16u64)
+    if directory_offset < ARCHIVE_HEADER_BYTES || directory_offset > bytes.len() {
+        fail template_fault(malformed, "archive directory offset lies outside the archive", .Project)
+    }
+    let entries: Vec<ArchiveEntry> = Vec.with_capacity<ArchiveEntry>(count_raw)
+    let seen: Map<str, bool> = Map.new()
+    let cursor: u64 = directory_offset
+    let i: u64 = 0u64
+    while i < count_raw {
+        if cursor + 4u64 > bytes.len() {
+            fail template_fault(malformed, "truncated archive directory entry", .Project)
+        }
+        let padded_len: u64 = std.bytes.load_u32_le(bytes, cursor).to_u64()
+        cursor = cursor + 4u64
+        if padded_len == 0u64 || padded_len > TEMPLATE_MAX_PATH_BYTES || padded_len % 4u64 != 0u64 {
+            fail template_fault(malformed, "archive entry path length is invalid", .Project)
+        }
+        if cursor + padded_len + 32u64 > bytes.len() {
+            fail template_fault(malformed, "truncated archive directory entry", .Project)
+        }
+        let raw_path: [u8] = bytes[cursor..cursor + padded_len]
+        let path_end: u64 = padded_len
+        while path_end > 0u64 && raw_path[path_end - 1u64] == 0u8 {
+            path_end = path_end - 1u64
+        }
+        let pad: u64 = path_end
+        while pad < padded_len {
+            if raw_path[pad] != 0u8 {
+                fail template_fault(malformed, "archive entry path padding must be zero", .Project)
+            }
+            pad = pad + 1u64
+        }
+        if path_end == 0u64 {
+            fail template_fault(malformed, "archive entry path must not be empty", .Project)
+        }
+        let path: str = try {
+            std.bytes.to_str(raw_path[0u64..path_end])?
+        } catch {
+            std.Malformed { .. } => fail template_fault(malformed, "archive entry path is not valid UTF-8", .Project),
+        }
+        if !archive_path_valid(path) {
+            fail template_fault(
+                "${code_prefix}.path_invalid",
+                "archive entry path '${path}' must be a normalized relative path",
+                .Project,
+            )
+        }
+        if seen.contains(path.clone()) {
+            fail template_fault(
+                "${code_prefix}.duplicate_entry",
+                "archive contains duplicate entry '${path}'",
+                .Project,
+            )
+        }
+        let _ = seen.put(path.clone(), true)
+        cursor = cursor + padded_len
+        let offset: u64 = std.bytes.load_u64_le(bytes, cursor)
+        let size: u64 = std.bytes.load_u64_le(bytes, cursor + 8u64)
+        let md5_start: u64 = cursor + 16u64
+        let md5_bytes: [u8] = bytes[md5_start..md5_start + 16u64]
+        let expected: [u8; 16] = [
+            md5_bytes[0u64], md5_bytes[1u64], md5_bytes[2u64], md5_bytes[3u64],
+            md5_bytes[4u64], md5_bytes[5u64], md5_bytes[6u64], md5_bytes[7u64],
+            md5_bytes[8u64], md5_bytes[9u64], md5_bytes[10u64], md5_bytes[11u64],
+            md5_bytes[12u64], md5_bytes[13u64], md5_bytes[14u64], md5_bytes[15u64],
+        ]
+        cursor = cursor + 32u64
+        if offset < ARCHIVE_HEADER_BYTES || offset > directory_offset || size > directory_offset - offset {
+            fail template_fault(malformed, "archive entry '${path}' lies outside the payload region", .Project)
+        }
+        let data: Vec<u8> = Vec.with_capacity<u8>(size)
+        data.push_bytes(bytes[offset..offset + size])
+        let actual: [u8; 16] = md5(data.view_of())
+        if actual != expected {
+            fail template_fault(
+                "${code_prefix}.checksum_mismatch",
+                "archive checksum mismatch for '${path}'",
+                .Project,
+            )
+        }
+        entries.push(ArchiveEntry { path, data })
+        i += 1u64
+    }
+    if cursor != bytes.len() {
+        fail template_fault(malformed, "archive has trailing bytes after its directory", .Project)
+    }
+    entries
+}
+
+priv fn json_parse_object(text: str, prefix: str) -> std.json.Value fails { bloodot.core.Fault } {
+    let value: std.json.Value = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => fail template_fault("${prefix}.malformed", "descriptor is not valid JSON", .Project),
+    }
+    match value {
+        .Object { .. } => value,
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail template_fault(
+            "${prefix}.malformed",
+            "descriptor must be a JSON object",
+            .Project,
+        ),
+    }
+}
+
+priv fn json_string(obj: std.json.Value, key: str, prefix: str) -> str fails { bloodot.core.Fault } {
+    let value: std.json.Value = try {
+        obj.get(key)?
+    } catch {
+        NotFound { .. } => fail template_fault("${prefix}.malformed", "missing field '${key}'", .Project),
+    }
+    match value.as_str() {
+        .Some(text) => if text.len() == 0u64 {
+            fail template_fault("${prefix}.malformed", "field '${key}' must not be empty", .Project)
+        } else {
+            text.clone()
+        },
+        .None => fail template_fault("${prefix}.malformed", "field '${key}' must be a string", .Project),
+    }
+}
+
+priv fn json_optional_string(obj: std.json.Value, key: str, prefix: str) -> Option<str> fails { bloodot.core.Fault } {
+    let value: std.json.Value = try {
+        obj.get(key)?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    match value.as_str() {
+        .Some(text) => .Some(text.clone()),
+        .None => fail template_fault("${prefix}.malformed", "field '${key}' must be a string", .Project),
+    }
+}
+
+priv fn json_u64(obj: std.json.Value, key: str, prefix: str) -> u64 fails { bloodot.core.Fault } {
+    let value: std.json.Value = try {
+        obj.get(key)?
+    } catch {
+        NotFound { .. } => fail template_fault("${prefix}.malformed", "missing field '${key}'", .Project),
+    }
+    match value.as_u64() {
+        .Some(number) => number,
+        .None => fail template_fault("${prefix}.malformed", "field '${key}' must be an unsigned integer", .Project),
+    }
+}
+
+priv fn json_string_list(obj: std.json.Value, key: str, prefix: str) -> Vec<str> fails { bloodot.core.Fault } {
+    let value: std.json.Value = try {
+        obj.get(key)?
+    } catch {
+        NotFound { .. } => fail template_fault("${prefix}.malformed", "missing field '${key}'", .Project),
+    }
+    let out: Vec<str> = Vec.new()
+    match value {
+        .List { items } => {
+            if items.len() > TEMPLATE_MAX_FEATURES {
+                fail template_fault(
+                    "${prefix}.limit_exceeded",
+                    "field '${key}' exceeds ${TEMPLATE_MAX_FEATURES} items",
+                    .Project,
+                )
+            }
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items.get(i).as_str() {
+                    .Some(text) => out.push(text.clone()),
+                    .None => fail template_fault(
+                        "${prefix}.malformed",
+                        "field '${key}' must contain only strings",
+                        .Project,
+                    ),
+                }
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail template_fault(
+            "${prefix}.malformed",
+            "field '${key}' must be a list of strings",
+            .Project,
+        ),
+    }
+    out
+}
+
+priv fn parse_version_pair(text: str, prefix: str, key: str) -> (u64, u64) fails { bloodot.core.Fault } {
+    let parts: Vec<str> = text.split(".")
+    if parts.len() < 2u64 || parts.len() > 3u64 {
+        fail template_fault(
+            "${prefix}.malformed",
+            "field '${key}' must be a version like 4.9 or 4.9.0",
+            .Project,
+        )
+    }
+    let major: u64 = try {
+        std.num.parse_u64(parts[0u64])?
+    } catch {
+        _ => fail template_fault("${prefix}.malformed", "field '${key}' is not a valid version", .Project),
+    }
+    let minor: u64 = try {
+        std.num.parse_u64(parts[1u64])?
+    } catch {
+        _ => fail template_fault("${prefix}.malformed", "field '${key}' is not a valid version", .Project),
+    }
+    if parts.len() == 3u64 {
+        let patch: u64 = try {
+            std.num.parse_u64(parts[2u64])?
+        } catch {
+            _ => fail template_fault("${prefix}.malformed", "field '${key}' is not a valid version", .Project),
+        }
+        let _ = patch
+    }
+    (major, minor)
+}
+
+priv fn parse_digests(obj: std.json.Value, prefix: str) -> Vec<(str, str)> fails { bloodot.core.Fault } {
+    let value: std.json.Value = try {
+        obj.get("digests")?
+    } catch {
+        NotFound { .. } => fail template_fault("${prefix}.malformed", "missing field 'digests'", .Project),
+    }
+    let out: Vec<(str, str)> = Vec.new()
+    match value {
+        .Object { keys, values } => {
+            let count: u64 = keys.len()
+            if count > TEMPLATE_MAX_DIGESTS {
+                fail template_fault(
+                    "${prefix}.limit_exceeded",
+                    "digests exceed ${TEMPLATE_MAX_DIGESTS} entries",
+                    .Project,
+                )
+            }
+            let i: u64 = 0u64
+            while i < count {
+                let path: str = keys.get(i).clone()
+                let digest: str = match values.get(i).as_str() {
+                    .Some(text) => text.clone(),
+                    .None => fail template_fault(
+                        "${prefix}.malformed",
+                        "digest for '${path}' must be a string",
+                        .Project,
+                    ),
+                }
+                if digest.len() != 32u64 {
+                    fail template_fault(
+                        "${prefix}.malformed",
+                        "digest for '${path}' must be 32 hexadecimal characters",
+                        .Project,
+                    )
+                }
+                let lower: str = ascii_lower(digest)
+                for j in 0..32u64 {
+                    let b: u8 = lower.byte(j)
+                    let hex: bool = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+                    if !hex {
+                        fail template_fault(
+                            "${prefix}.malformed",
+                            "digest for '${path}' must be 32 hexadecimal characters",
+                            .Project,
+                        )
+                    }
+                }
+                out.push((path, lower))
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail template_fault(
+            "${prefix}.malformed",
+            "field 'digests' must be an object",
+            .Project,
+        ),
+    }
+    out
+}
+
+priv fn ascii_lower(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b >= 128u8 {
+            out.push(text[i..].clone())
+            break
+        } else if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else if b < 128u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn lookup_digest(digests: view Vec<(str, str)>, path: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < digests.len() {
+        if digests[i].0 == path {
+            return .Some(digests[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn resolve_descriptor_target(
+    target_id: str,
+) -> TemplateTarget fails { bloodot.core.Fault } {
+    if target_id.len() == 0u64 || !target_id.contains("-") {
+        fail template_fault(
+            "platform.invalid_target",
+            "malformed target id '${target_id}' (expected <os>-<arch>)",
+            .Project,
+        )
+    }
+    match template_target_by_id(target_id) {
+        .Some(profile) => profile,
+        .None => fail template_fault(
+            "platform.unknown_target",
+            "unknown target '${target_id}'",
+            .Unsupported,
+        ),
+    }
+}
+
+priv fn validate_descriptor_features(
+    deserialized: view TemplateDescriptor,
+    target: view TemplateTarget,
+) fails { bloodot.core.Fault } {
+    let seen: Map<str, bool> = Map.new()
+    for raw in deserialized.features {
+        if !tag_syntax_valid(raw) {
+            fail template_fault(
+                "platform.invalid_tag",
+                "feature tag '${raw}' is not a valid feature tag",
+                .Project,
+            )
+        }
+        if !template_known_tag(raw) {
+            fail template_fault(
+                "template.feature_unsupported",
+                "template feature tag '${raw}' is not supported in Stage 5",
+                .Unsupported,
+            )
+        }
+        if seen.contains(raw.clone()) {
+            fail template_fault(
+                "template.feature_invalid",
+                "template feature tag '${raw}' is duplicated",
+                .Project,
+            )
+        }
+        let _ = seen.put(raw.clone(), true)
+    }
+    let has_precision: bool = seen.contains("single") || seen.contains("double")
+    if !has_precision {
+        fail template_fault(
+            "template.feature_mismatch",
+            "template for '${target.id}' is missing required feature tag 'single'",
+            .Project,
+        )
+    }
+    for tag in template_required_features(target, deserialized.build.clone()) {
+        if !seen.contains(tag.clone()) {
+            fail template_fault(
+                "template.feature_mismatch",
+                "template for '${target.id}' is missing required feature tag '${tag}'",
+                .Project,
+            )
+        }
+    }
+}
+
+priv fn parse_template_descriptor(
+    text: str,
+) -> TemplateDescriptor fails { bloodot.core.Fault } {
+    let obj: std.json.Value = json_parse_object(text, "template")?
+    let schema: u64 = json_u64(obj, "schema", "template")?
+    if schema != TEMPLATE_DESCRIPTOR_SCHEMA {
+        fail template_fault(
+            "template.version_unsupported",
+            "template descriptor schema ${schema} is not supported (expected ${TEMPLATE_DESCRIPTOR_SCHEMA})",
+            .Unsupported,
+        )
+    }
+    let kind: str = json_string(obj, "kind", "template")?
+    if kind != TEMPLATE_KIND {
+        fail template_fault(
+            "template.malformed",
+            "template descriptor kind '${kind}' is not '${TEMPLATE_KIND}'",
+            .Project,
+        )
+    }
+    let name: str = json_string(obj, "name", "template")?
+    let target_id: str = json_string(obj, "target", "template")?
+    let platform: str = json_string(obj, "platform", "template")?
+    let arch: str = json_string(obj, "arch", "template")?
+    let build: str = json_string(obj, "build", "template")?
+    if build != "debug" && build != "release" {
+        fail template_fault(
+            "template.malformed",
+            "template build '${build}' must be 'debug' or 'release'",
+            .Project,
+        )
+    }
+    let features: Vec<str> = json_string_list(obj, "features", "template")?
+    let engine_version: str = json_string(obj, "engine_version", "template")?
+    let runtime_version: str = json_string(obj, "runtime_version", "template")?
+    let compat_min: str = json_string(obj, "compatibility_minimum", "template")?
+    let compat_max: str = json_string(obj, "compatibility_maximum", "template")?
+    let entry: str = json_string(obj, "entry", "template")?
+    let entry_size: u64 = json_u64(obj, "entry_size", "template")?
+    let digests: Vec<(str, str)> = parse_digests(obj, "template")?
+    let profile: TemplateTarget = resolve_descriptor_target(target_id)?
+    if platform != profile.platform {
+        fail template_fault(
+            "template.platform_mismatch",
+            "template platform '${platform}' does not match target '${profile.id}' platform '${profile.platform}'",
+            .Project,
+        )
+    }
+    if arch != profile.arch {
+        fail template_fault(
+            "template.arch_mismatch",
+            "template architecture '${arch}' does not match target '${profile.id}' architecture '${profile.arch}'",
+            .Project,
+        )
+    }
+    let descriptor: TemplateDescriptor = TemplateDescriptor {
+        name,
+        target: target_id,
+        platform,
+        arch,
+        build,
+        features,
+        engine_version,
+        runtime_version,
+        compatibility_minimum: compat_min,
+        compatibility_maximum: compat_max,
+        entry,
+        entry_size,
+        digests,
+    }
+    let engine_pair: (u64, u64) = parse_version_pair(descriptor.engine_version.clone(), "template", "engine_version")?
+    if engine_pair.0 != 4u64 || engine_pair.1 != 9u64 {
+        fail template_fault(
+            "template.version_unsupported",
+            "template engine version '${descriptor.engine_version}' is not compatible with Godot ${TEMPLATE_ENGINE_VERSION}",
+            .Unsupported,
+        )
+    }
+    if descriptor.runtime_version != TEMPLATE_RUNTIME_VERSION {
+        fail template_fault(
+            "template.runtime_version_mismatch",
+            "template runtime version '${descriptor.runtime_version}' does not match Bloodot ${TEMPLATE_RUNTIME_VERSION}",
+            .Unsupported,
+        )
+    }
+    let min_pair: (u64, u64) = parse_version_pair(descriptor.compatibility_minimum.clone(), "template", "compatibility_minimum")?
+    let max_pair: (u64, u64) = parse_version_pair(descriptor.compatibility_maximum.clone(), "template", "compatibility_maximum")?
+    if min_pair.0 > max_pair.0 || (min_pair.0 == max_pair.0 && min_pair.1 > max_pair.1) {
+        fail template_fault(
+            "template.malformed",
+            "compatibility_minimum must not be greater than compatibility_maximum",
+            .Project,
+        )
+    }
+    let in_range: bool = (4u64 > min_pair.0 || (4u64 == min_pair.0 && 9u64 >= min_pair.1))
+        && (4u64 < max_pair.0 || (4u64 == max_pair.0 && 9u64 <= max_pair.1))
+    if !in_range {
+        fail template_fault(
+            "template.version_unsupported",
+            "template compatibility range '${descriptor.compatibility_minimum}'..'${descriptor.compatibility_maximum}' does not include Godot 4.9",
+            .Unsupported,
+        )
+    }
+    validate_descriptor_features(descriptor, profile)?
+    if !archive_path_valid(descriptor.entry) || descriptor.entry == "template.json" {
+        fail template_fault(
+            "template.entry_invalid",
+            "template entry '${descriptor.entry}' must be a payload path in the archive",
+            .Project,
+        )
+    }
+    descriptor
+}
+
+/// Parses and fully validates an export template archive: container integrity, descriptor fields,
+/// target/architecture/platform/features, engine/runtime compatibility, entry metadata, and
+/// per-file digests.
+pub fn parse_template_archive(bytes: [u8]) -> TemplateArchive fails { bloodot.core.Fault } {
+    let entries: Vec<ArchiveEntry> = archive_parse(bytes, "template")?
+    let descriptor_opt: Option<str> = .None
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].path == "template.json" {
+            let data: Vec<u8> = entries[i].data.clone()
+            let text: str = try {
+                std.bytes.to_str(data.view_of())?
+            } catch {
+                std.Malformed { .. } => fail template_fault("template.malformed", "template.json is not valid UTF-8", .Project),
+            }
+            descriptor_opt = .Some(text)
+        }
+        i += 1u64
+    }
+    let .Some(descriptor_text) = descriptor_opt else {
+        fail template_fault("template.malformed", "template archive is missing template.json", .Project)
+    }
+    let descriptor: TemplateDescriptor = parse_template_descriptor(descriptor_text)?
+    let payloads: Vec<ArchiveEntry> = Vec.new()
+    let entry_opt: Option<Vec<u8>> = .None
+    let digest_seen: Vec<(str, bool)> = Vec.new()
+    let di: u64 = 0u64
+    while di < entries.len() {
+        let path: str = entries[di].path.clone()
+        if path == "template.json" {
+            di += 1u64
+            continue
+        }
+        let data: Vec<u8> = entries[di].data.clone()
+        let actual: str = md5_hex(md5(data.view_of()))
+        let expected_opt: Option<str> = lookup_digest(descriptor.digests, path)
+        let .Some(expected) = expected_opt else {
+            fail template_fault(
+                "template.digest_missing",
+                "template descriptor is missing a digest for '${path}'",
+                .Project,
+            )
+        }
+        if expected != actual {
+            fail template_fault(
+                "template.digest_mismatch",
+                "template digest mismatch for '${path}'",
+                .Project,
+            )
+        }
+        digest_seen.push((path.clone(), true))
+        if path == descriptor.entry {
+            if data.len() != descriptor.entry_size {
+                fail template_fault(
+                    "template.entry_invalid",
+                    "template entry '${path}' size ${data.len()} does not match descriptor entry_size ${descriptor.entry_size}",
+                    .Project,
+                )
+            }
+            entry_opt = .Some(data.clone())
+        }
+        payloads.push(ArchiveEntry { path, data })
+        di += 1u64
+    }
+    let .Some(entry_bytes) = entry_opt else {
+        fail template_fault(
+            "template.entry_missing",
+            "template entry '${descriptor.entry}' is not present in the archive",
+            .Project,
+        )
+    }
+    if descriptor.digests.len() != digest_seen.len() {
+        let di2: u64 = 0u64
+        while di2 < descriptor.digests.len() {
+            let path: str = descriptor.digests[di2].0.clone()
+            let mut_found: bool = false
+            let si: u64 = 0u64
+            while si < digest_seen.len() {
+                if digest_seen[si].0 == path {
+                    mut_found = true
+                }
+                si += 1u64
+            }
+            if !mut_found {
+                fail template_fault(
+                    "template.digest_missing",
+                    "template descriptor digest references missing payload '${path}'",
+                    .Project,
+                )
+            }
+            di2 += 1u64
+        }
+    }
+    TemplateArchive {
+        descriptor,
+        descriptor_text,
+        entry_bytes,
+        payloads,
+    }
+}
+
+/// Validates a parsed template archive against a requested export target and build, reporting
+/// `platform.template_*` mismatches and `platform.unsupported_target` for metadata-only targets.
+pub fn validate_template_for_export(
+    template: view TemplateArchive,
+    requested_target_id: str,
+    requested_build: str,
+) fails { bloodot.core.Fault } {
+    if requested_build != "debug" && requested_build != "release" {
+        fail template_fault(
+            "template.malformed",
+            "requested template build '${requested_build}' must be 'debug' or 'release'",
+            .Project,
+        )
+    }
+    let requested: TemplateTarget = resolve_descriptor_target(requested_target_id)?
+    let template_target_opt: Option<TemplateTarget> = template_target_by_id(template.descriptor.target.clone())
+    let .Some(template_target) = template_target_opt else {
+        fail template_fault(
+            "platform.template_target_mismatch",
+            "template target '${template.descriptor.target}' is not a modeled export target",
+            .Unsupported,
+        )
+    }
+    if template_target.os != requested.os || template_target.platform != requested.platform {
+        fail template_fault(
+            "platform.template_target_mismatch",
+            "template target '${template_target.id}' does not match requested target '${requested.id}'",
+            .Unsupported,
+        )
+    }
+    let arch_ok: bool = template_target.arch == requested.arch
+        || (template_target.os == "macos"
+            && template_target.arch == "universal"
+            && (requested.arch == "arm64" || requested.arch == "x86_64"))
+    if !arch_ok {
+        fail template_fault(
+            "platform.template_arch_mismatch",
+            "template target '${template_target.id}' has a different architecture than '${requested.id}'",
+            .Unsupported,
+        )
+    }
+    if template.descriptor.build != requested_build {
+        fail template_fault(
+            "platform.template_build_mismatch",
+            "template build '${template.descriptor.build}' does not match requested ${requested_build} build",
+            .Unsupported,
+        )
+    }
+    let feature_set: Map<str, bool> = Map.new()
+    for tag in template.descriptor.features {
+        let _ = feature_set.put(tag.clone(), true)
+    }
+    for tag in template_required_features(requested, requested_build) {
+        if !feature_set.contains(tag.clone()) {
+            fail template_fault(
+                "platform.template_feature_mismatch",
+                "template for '${requested.id}' is missing required feature tag '${tag}'",
+                .Unsupported,
+            )
+        }
+    }
+    let has_precision: bool = feature_set.contains("single") || feature_set.contains("double")
+    if !has_precision {
+        fail template_fault(
+            "platform.template_feature_mismatch",
+            "template for '${requested.id}' is missing required feature tag 'single'",
+            .Unsupported,
+        )
+    }
+    match requested.support {
+        .MetadataOnly => fail template_fault(
+            "platform.unsupported_target",
+            "target '${requested.id}' is modeled for metadata and validation only; no runtime or cross-platform bundle is available",
+            .Unsupported,
+        ),
+        .Verified | .Unverified => (),
+    }
+}
+
+/// Escapes a JSON string literal value (without surrounding quotes).
+fn json_escape_text(text: str) -> str {
+    let out: str = ""
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        let special: bool = b == 34u8 || b == 92u8 || b == 10u8 || b == 13u8 || b == 9u8
+            || b < 32u8
+        if special {
+            if i > run_start {
+                out.push(text[run_start..i].clone())
+            }
+            if b == 34u8 {
+                out.push("\\\"")
+            } else if b == 92u8 {
+                out.push("\\\\")
+            } else if b == 10u8 {
+                out.push("\\n")
+            } else if b == 13u8 {
+                out.push("\\r")
+            } else if b == 9u8 {
+                out.push("\\t")
+            } else if b < 32u8 {
+                out.push("\\u00")
+                let hi: u8 = 48u8 + (b >> 4u8)
+                let lo: u8 = 48u8 + (b & 15u8)
+                out.push_byte(if hi > 57u8 { hi + 39u8 } else { hi })
+                out.push_byte(if lo > 57u8 { lo + 39u8 } else { lo })
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if run_start < text.len() {
+        out.push(text[run_start..].clone())
+    }
+    out
+}
+
+priv fn json_quote(text: str) -> str {
+    "\"${json_escape_text(text)}\""
+}
+
+/// Canonical JSON name for an export inventory/entry kind.
+pub fn export_file_kind_name(kind: ExportFileKind) -> str {
+    match kind {
+        .ProjectSettings => "project_settings",
+        .ImportMetadata => "import_metadata",
+        .Scene => "scene",
+        .Script => "script",
+        .Resource => "resource",
+        .Extension => "extension",
+        .Uid => "uid",
+        .ImportedAsset => "imported_asset",
+        .Text => "text",
+        .Config => "config",
+        .Binary => "binary",
+        .Other => "other",
+    }
+}
+
+/// Serializes an export manifest to deterministic canonical JSON for bundle inclusion.
+pub fn export_manifest_json(manifest: view ExportManifest) -> str {
+    let out: str = "{\"schema\":1,\"preset\":${json_quote(manifest.preset_name.clone())}"
+    out.push(",\"platform\":${json_quote(manifest.platform.clone())}")
+    out.push(",\"feature_tags\":[")
+    let fi: u64 = 0u64
+    while fi < manifest.feature_tags.len() {
+        if fi > 0u64 {
+            out.push(",")
+        }
+        out.push(json_quote(manifest.feature_tags[fi].clone()))
+        fi += 1u64
+    }
+    out.push("],\"main_scene\":")
+    match manifest.main_scene {
+        .Some(path) => out.push(json_quote(path)),
+        .None => out.push("null"),
+    }
+    out.push(",\"files\":[")
+    let i: u64 = 0u64
+    while i < manifest.entries.len() {
+        let entry: ExportManifestEntry = manifest.entries[i].clone()
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"path\":${json_quote(entry.path)}")
+        out.push(",\"kind\":${json_quote(export_file_kind_name(entry.kind))}")
+        out.push(",\"uid\":")
+        match entry.uid {
+            .Some(uid) => out.push(json_quote(uid)),
+            .None => out.push("null"),
+        }
+        out.push(",\"remap_source\":")
+        match entry.remap_source {
+            .Some(source) => out.push(json_quote(source)),
+            .None => out.push("null"),
+        }
+        out.push("}")
+        i += 1u64
+    }
+    out.push("],\"remaps\":[")
+    let ri: u64 = 0u64
+    while ri < manifest.remaps.len() {
+        let remap: ExportRemap = manifest.remaps[ri].clone()
+        if ri > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"source\":${json_quote(remap.source)},\"target\":${json_quote(remap.target)}}")
+        ri += 1u64
+    }
+    out.push("],\"uids\":[")
+    let ui: u64 = 0u64
+    while ui < manifest.uids.len() {
+        let item: ExportUidEntry = manifest.uids[ui].clone()
+        if ui > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"uid\":${json_quote(item.uid)},\"path\":${json_quote(item.path)}}")
+        ui += 1u64
+    }
+    out.push("]}")
+    out
+}
+
+priv fn archive_entry_bytes(entries: view Vec<ArchiveEntry>, path: str) -> Option<Vec<u8>> {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].path == path {
+            return .Some(entries[i].data.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bundle_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+/// Validates a self-contained export bundle archive and its embedded template, pack, and
+/// manifest, returning its parsed metadata. Digest mismatches, tampered payloads, invalid packs,
+/// mismatched manifests, and incompatible templates fail with stable `bundle.*`/`template.*`/
+/// `platform.*` diagnostics.
+pub fn parse_export_bundle(bytes: [u8]) -> ExportBundle fails { bloodot.core.Fault } {
+    let entries: Vec<ArchiveEntry> = archive_parse(bytes, "bundle")?
+    let .Some(descriptor_bytes) = archive_entry_bytes(entries, "bundle.json") else {
+        fail bundle_fault("bundle.malformed", "bundle is missing bundle.json", .Project)
+    }
+    let descriptor_text: str = try {
+        std.bytes.to_str(descriptor_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail bundle_fault("bundle.malformed", "bundle.json is not valid UTF-8", .Project),
+    }
+    let obj: std.json.Value = json_parse_object(descriptor_text, "bundle")?
+    let schema: u64 = json_u64(obj, "schema", "bundle")?
+    if schema != BUNDLE_DESCRIPTOR_SCHEMA {
+        fail bundle_fault(
+            "bundle.version_unsupported",
+            "bundle descriptor schema ${schema} is not supported (expected ${BUNDLE_DESCRIPTOR_SCHEMA})",
+            .Unsupported,
+        )
+    }
+    let kind: str = json_string(obj, "kind", "bundle")?
+    if kind != BUNDLE_KIND {
+        fail bundle_fault("bundle.malformed", "bundle descriptor kind '${kind}' is not '${BUNDLE_KIND}'", .Project)
+    }
+    let runtime_version: str = json_string(obj, "runtime_version", "bundle")?
+    if runtime_version != TEMPLATE_RUNTIME_VERSION {
+        fail bundle_fault(
+            "bundle.runtime_version_mismatch",
+            "bundle runtime version '${runtime_version}' does not match Bloodot ${TEMPLATE_RUNTIME_VERSION}",
+            .Unsupported,
+        )
+    }
+    let engine_version: str = json_string(obj, "engine_version", "bundle")?
+    if engine_version != TEMPLATE_ENGINE_VERSION {
+        fail bundle_fault(
+            "bundle.version_unsupported",
+            "bundle engine version '${engine_version}' is not compatible with Godot ${TEMPLATE_ENGINE_VERSION}",
+            .Unsupported,
+        )
+    }
+    let target_id: str = json_string(obj, "target", "bundle")?
+    let platform: str = json_string(obj, "platform", "bundle")?
+    let arch: str = json_string(obj, "arch", "bundle")?
+    let build: str = json_string(obj, "build", "bundle")?
+    let verification: str = json_string(obj, "verification", "bundle")?
+    let preset: str = json_string(obj, "preset", "bundle")?
+    if build != "debug" && build != "release" {
+        fail bundle_fault("bundle.malformed", "bundle build '${build}' must be 'debug' or 'release'", .Project)
+    }
+    let profile: TemplateTarget = resolve_descriptor_target(target_id)?
+    if platform != profile.platform || arch != profile.arch {
+        fail bundle_fault(
+            "bundle.malformed",
+            "bundle target '${target_id}' does not match platform '${platform}' architecture '${arch}'",
+            .Project,
+        )
+    }
+    let expected_verification: str = target_support_label(profile.support)
+    if verification != expected_verification {
+        fail bundle_fault(
+            "bundle.malformed",
+            "bundle verification '${verification}' must be '${expected_verification}' for target '${target_id}'",
+            .Project,
+        )
+    }
+    let pack_md5: str = json_nested_string(obj, "pack", "md5", "bundle")?
+    let pack_path: str = json_nested_string(obj, "pack", "path", "bundle")?
+    let template_md5: str = json_nested_string(obj, "template", "md5", "bundle")?
+    let template_path: str = json_nested_string(obj, "template", "path", "bundle")?
+    let manifest_md5: str = json_nested_string(obj, "manifest", "md5", "bundle")?
+    let manifest_path: str = json_nested_string(obj, "manifest", "path", "bundle")?
+    let declared_digests: Vec<(str, str)> = parse_digests(obj, "bundle")?
+    if declared_digests.len() != entries.len() - 1u64 {
+        fail bundle_fault(
+            "bundle.digest_mismatch",
+            "bundle digests must cover every payload entry except bundle.json",
+            .Project,
+        )
+    }
+    let i: u64 = 0u64
+    let file_paths: Vec<str> = Vec.new()
+    while i < entries.len() {
+        let path: str = entries[i].path.clone()
+        if path != "bundle.json" {
+            file_paths.push(path.clone())
+            let actual: str = md5_hex(md5(entries[i].data.view_of()))
+            let .Some(expected) = lookup_digest(declared_digests, path) else {
+                fail bundle_fault(
+                    "bundle.digest_mismatch",
+                    "bundle is missing a digest for '${path}'",
+                    .Project,
+                )
+            }
+            if expected != actual {
+                fail bundle_fault(
+                    "bundle.digest_mismatch",
+                    "bundle digest mismatch for '${path}'",
+                    .Project,
+                )
+            }
+        }
+        i += 1u64
+    }
+    let .Some(template_bytes) = archive_entry_bytes(entries, template_path) else {
+        fail bundle_fault("bundle.template_invalid", "bundle template '${template_path}' is missing", .Project)
+    }
+    if md5_hex(md5(template_bytes.view_of())) != template_md5 {
+        fail bundle_fault("bundle.digest_mismatch", "bundle template digest does not match", .Project)
+    }
+    let template: TemplateArchive = try {
+        parse_template_archive(template_bytes.view_of())?
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => fail bloodot.core.Fault.new(
+            code,
+            "bundle template is invalid: ${message}",
+            class,
+        ),
+    }
+    if template.descriptor.target != target_id
+        || template.descriptor.platform != platform
+        || template.descriptor.arch != arch
+        || template.descriptor.build != build
+    {
+        fail bundle_fault(
+            "bundle.template_invalid",
+            "bundle template metadata does not match the bundle target/platform/arch/build",
+            .Project,
+        )
+    }
+    validate_template_for_export(template, target_id, build)?
+    let .Some(pack_bytes) = archive_entry_bytes(entries, pack_path) else {
+        fail bundle_fault("bundle.pack_invalid", "bundle pack '${pack_path}' is missing", .Project)
+    }
+    if md5_hex(md5(pack_bytes.view_of())) != pack_md5 {
+        fail bundle_fault("bundle.digest_mismatch", "bundle pack digest does not match", .Project)
+    }
+    let pack_paths: Vec<str> = verify_bundle_pack(pack_bytes.view_of())?
+    let .Some(manifest_bytes) = archive_entry_bytes(entries, manifest_path) else {
+        fail bundle_fault("bundle.manifest_invalid", "bundle manifest '${manifest_path}' is missing", .Project)
+    }
+    if md5_hex(md5(manifest_bytes.view_of())) != manifest_md5 {
+        fail bundle_fault("bundle.digest_mismatch", "bundle manifest digest does not match", .Project)
+    }
+    let manifest_text: str = try {
+        std.bytes.to_str(manifest_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail bundle_fault("bundle.manifest_invalid", "bundle manifest is not valid UTF-8", .Project),
+    }
+    verify_bundle_manifest(manifest_text, preset, pack_paths)?
+    ExportBundle {
+        target: target_id,
+        platform,
+        arch,
+        build,
+        verification,
+        preset,
+        pack_md5,
+        template_md5,
+        manifest_md5,
+        file_paths,
+    }
+}
+
+priv fn json_nested_string(
+    obj: std.json.Value,
+    outer_key: str,
+    inner_key: str,
+    prefix: str,
+) -> str fails { bloodot.core.Fault } {
+    let value: std.json.Value = try {
+        obj.get(outer_key)?
+    } catch {
+        NotFound { .. } => fail template_fault("${prefix}.malformed", "missing field '${outer_key}'", .Project),
+    }
+    match value {
+        .Object { .. } => json_string(value, inner_key, prefix)?,
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail template_fault(
+            "${prefix}.malformed",
+            "field '${outer_key}' must be an object",
+            .Project,
+        ),
+    }
+}
+
+priv fn verify_bundle_pack(pack_bytes: [u8]) -> Vec<str> fails { bloodot.core.Fault } {
+    let archive: PckArchive = try {
+        parse_pck(pack_bytes)?
+    } catch {
+        bloodot.core.Fault { message, .. } => fail bundle_fault("bundle.pack_invalid", "bundle pack is invalid: ${message}", .Project),
+    }
+    let out: Vec<str> = Vec.new()
+    let seen: Map<str, bool> = Map.new()
+    let has_project: bool = false
+    let i: u64 = 0u64
+    while i < archive.entries.len() {
+        let entry: PckEntry = archive.entries[i].clone()
+        let normalized: str = normalize_pck_path(entry.path)?
+        if normalized != entry.path {
+            fail bundle_fault("bundle.pack_invalid", "bundle pack entry path '${entry.path}' must be normalized", .Project)
+        }
+        if entry.removal {
+            fail bundle_fault("bundle.pack_invalid", "bundle pack must not contain removal entries", .Project)
+        }
+        if seen.contains(entry.path.clone()) {
+            fail bundle_fault("bundle.pack_invalid", "bundle pack contains duplicate entry '${entry.path}'", .Project)
+        }
+        let _ = seen.put(entry.path.clone(), true)
+        let start: u64 = entry.absolute_offset
+        let end: u64 = start + entry.size
+        let digest: [u8; 16] = md5(pack_bytes[start..end])
+        if digest != entry.md5 {
+            fail bundle_fault("bundle.pack_invalid", "bundle pack checksum mismatch for '${entry.path}'", .Project)
+        }
+        if entry.path == "project.godot" {
+            has_project = true
+        }
+        out.push(entry.path)
+        i += 1u64
+    }
+    if !has_project {
+        fail bundle_fault("bundle.pack_invalid", "bundle pack does not contain project.godot", .Project)
+    }
+    out.sort()
+    out
+}
+
+priv fn verify_bundle_manifest(
+    manifest_text: str,
+    preset: str,
+    pack_paths: Vec<str>,
+) fails { bloodot.core.Fault } {
+    let obj: std.json.Value = try {
+        std.json.Value.parse(manifest_text)?
+    } catch {
+        std.json.Bad { .. } => fail bundle_fault("bundle.manifest_invalid", "bundle manifest is not valid JSON", .Project),
+    }
+    match obj {
+        .Object { .. } => (),
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .List { .. } => fail bundle_fault(
+            "bundle.manifest_invalid",
+            "bundle manifest must be a JSON object",
+            .Project,
+        ),
+    }
+    let schema: u64 = json_u64(obj, "schema", "bundle.manifest_invalid")?
+    if schema != 1u64 {
+        fail bundle_fault("bundle.manifest_invalid", "bundle manifest schema must be 1", .Project)
+    }
+    let manifest_preset: str = json_string(obj, "preset", "bundle.manifest_invalid")?
+    if manifest_preset != preset {
+        fail bundle_fault("bundle.manifest_invalid", "bundle manifest preset does not match bundle preset", .Project)
+    }
+    let main_scene: Option<str> = json_optional_string(obj, "main_scene", "bundle.manifest_invalid")?
+    let files_value: std.json.Value = try {
+        obj.get("files")?
+    } catch {
+        NotFound { .. } => fail bundle_fault("bundle.manifest_invalid", "bundle manifest is missing 'files'", .Project),
+    }
+    let file_paths: Vec<str> = Vec.new()
+    match files_value {
+        .List { items } => {
+            let i: u64 = 0u64
+            while i < items.len() {
+                let entry = items.get(i).clone()
+                let path: str = json_string(entry, "path", "bundle.manifest_invalid")?
+                let normalized: str = normalize_pck_path(path)?
+                file_paths.push(normalized)
+                i += 1u64
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail bundle_fault(
+            "bundle.manifest_invalid",
+            "bundle manifest 'files' must be a list",
+            .Project,
+        ),
+    }
+    file_paths.sort()
+    if file_paths.len() != pack_paths.len() {
+        fail bundle_fault(
+            "bundle.manifest_invalid",
+            "bundle manifest file list does not match the pack contents",
+            .Project,
+        )
+    }
+    let j: u64 = 0u64
+    while j < file_paths.len() {
+        if file_paths[j] != pack_paths[j] {
+            fail bundle_fault(
+                "bundle.manifest_invalid",
+                "bundle manifest file list does not match the pack contents",
+                .Project,
+            )
+        }
+        j += 1u64
+    }
+    match main_scene {
+        .Some(scene_path) => {
+            let normalized_scene: str = normalize_pck_path(scene_path)?
+            let mut_found: bool = false
+            let k: u64 = 0u64
+            while k < pack_paths.len() {
+                if pack_paths[k] == normalized_scene {
+                    mut_found = true
+                }
+                k += 1u64
+            }
+            if !mut_found {
+                fail bundle_fault(
+                    "bundle.manifest_invalid",
+                    "bundle manifest main_scene '${scene_path}' is not present in the pack",
+                    .Project,
+                )
+            }
+        },
+        .None => (),
+    }
+}
+
+/// Assembles a deterministic self-contained export bundle from a validated template archive, the
+/// project PCK bytes, and its export manifest. The target must be executable and the template must
+/// match the target/build; metadata-only targets fail with `platform.unsupported_target`. The
+/// returned bytes are validated by readback before being handed to the caller.
+pub fn build_export_bundle(
+    template_bytes: [u8],
+    pack_bytes: [u8],
+    manifest: view ExportManifest,
+    requested_target_id: str,
+    requested_build: str,
+) -> Vec<u8> fails { bloodot.core.Fault } {
+    let template: TemplateArchive = parse_template_archive(template_bytes)?
+    validate_template_for_export(template, requested_target_id, requested_build)?
+    let target_opt: Option<TemplateTarget> = template_target_by_id(requested_target_id)
+    let .Some(target) = target_opt else {
+        fail bundle_fault("platform.unknown_target", "unknown target '${requested_target_id}'", .Unsupported)
+    }
+    let manifest_text: str = export_manifest_json(manifest)
+    let manifest_bytes: Vec<u8> = std.bytes.of_str(manifest_text)
+    let template_digest: str = md5_hex(md5(template_bytes))
+    let pack_digest: str = md5_hex(md5(pack_bytes))
+    let manifest_digest: str = md5_hex(md5(manifest_bytes.view_of()))
+    let verification: str = target_support_label(target.support)
+    let descriptor: str = "{\"schema\":${BUNDLE_DESCRIPTOR_SCHEMA},\"kind\":${json_quote(BUNDLE_KIND)}"
+    descriptor.push(",\"runtime_version\":${json_quote(TEMPLATE_RUNTIME_VERSION)}")
+    descriptor.push(",\"engine_version\":${json_quote(TEMPLATE_ENGINE_VERSION)}")
+    descriptor.push(",\"target\":${json_quote(target.id)}")
+    descriptor.push(",\"platform\":${json_quote(target.platform)}")
+    descriptor.push(",\"arch\":${json_quote(target.arch)}")
+    descriptor.push(",\"build\":${json_quote(requested_build)}")
+    descriptor.push(",\"verification\":${json_quote(verification)}")
+    descriptor.push(",\"preset\":${json_quote(manifest.preset_name.clone())}")
+    descriptor.push(",\"template\":{\"path\":\"template.bin\",\"md5\":${json_quote(template_digest)}}")
+    descriptor.push(",\"pack\":{\"path\":\"game.pck\",\"md5\":${json_quote(pack_digest)},\"size\":${pack_bytes.len()}}")
+    descriptor.push(",\"manifest\":{\"path\":\"manifest.json\",\"md5\":${json_quote(manifest_digest)}}")
+    descriptor.push(",\"digests\":{\"game.pck\":${json_quote(pack_digest)},\"manifest.json\":${json_quote(manifest_digest)},\"template.bin\":${json_quote(template_digest)}}}")
+    let entries: Vec<ArchiveEntry> = Vec.new()
+    entries.push(ArchiveEntry { path: "bundle.json", data: std.bytes.of_str(descriptor) })
+    entries.push(ArchiveEntry { path: "game.pck", data: pack_bytes.to_vec() })
+    entries.push(ArchiveEntry { path: "manifest.json", data: manifest_bytes })
+    entries.push(ArchiveEntry { path: "template.bin", data: template_bytes.to_vec() })
+    let bytes: Vec<u8> = archive_write(mut entries, "bundle")?
+    let _ = parse_export_bundle(bytes.view_of())?
+    bytes
+}
