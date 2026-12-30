@@ -1,0 +1,1693 @@
+namespace bloodot.formats
+
+// --- Deterministic Godot 4.9 text writers ---
+
+/// Maximum number of bytes a single text writer call may produce.
+pub const FORMAT_MAX_TEXT_BYTES: u64 = 8_388_608u64
+
+/// Maximum Variant container nesting depth accepted by the text writers.
+pub const FORMAT_MAX_VALUE_DEPTH: u64 = 128u64
+
+/// Maximum number of entries in one document collection (sections, config entries,
+/// external resources, subresources, nodes, connections, or properties).
+pub const FORMAT_MAX_DOCUMENT_ENTRIES: u64 = 65_536u64
+
+/// Maximum number of entries in one Variant array or dictionary.
+pub const FORMAT_MAX_VARIANT_ITEMS: u64 = 65_536u64
+
+priv const PROJECT_HEADER: str = "; Engine configuration file.\n; It's best edited using the editor UI and not directly,\n; since the parameters that go here are not all obvious.\n;\n; Format:\n;   [section] ; section goes between []\n;   param=value ; assign values to parameters\n"
+
+priv struct TextOut {
+    text: str,
+}
+
+priv fn TextOut.new() -> TextOut {
+    TextOut { text: "" }
+}
+
+priv fn TextOut.push(mut out: TextOut, piece: str) fails { bloodot.core.Fault } {
+    let next: u64 = out.text.len() + piece.len()
+    if next > FORMAT_MAX_TEXT_BYTES {
+        fail bloodot.core.Fault.new(
+            "format.limit_exceeded",
+            "text output exceeds ${FORMAT_MAX_TEXT_BYTES} bytes",
+            .Project,
+        )
+    }
+    out.text.push(piece)
+}
+
+priv struct RefTarget {
+    handle: u64,
+    text: str,
+}
+
+priv struct DictSortEntry {
+    key_text: str,
+    value: bloodot.core.Variant,
+}
+
+priv fn writer_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn push_hex_nibble(mut out: str, value: u32) {
+    let digit: u32 = value & 15u32
+    if digit < 10u32 {
+        out.push_byte((48u32 + digit).to_u8())
+    } else {
+        out.push_byte((97u32 + digit - 10u32).to_u8())
+    }
+}
+
+/// Escapes one string using the canonical single-line Godot text escape set. Control
+/// characters outside `\b \f \n \r \t` are emitted as `\uXXXX` so both Godot and Bloodot
+/// parsers round-trip them exactly.
+priv fn escape_text(text: str) -> str {
+    let out: str = ""
+    for code: u32 in text.chars() {
+        if code == 92u32 {
+            out.push("\\\\")
+        } else if code == 34u32 {
+            out.push("\\\"")
+        } else if code == 8u32 {
+            out.push("\\b")
+        } else if code == 12u32 {
+            out.push("\\f")
+        } else if code == 10u32 {
+            out.push("\\n")
+        } else if code == 13u32 {
+            out.push("\\r")
+        } else if code == 9u32 {
+            out.push("\\t")
+        } else if code < 32u32 || code == 127u32 {
+            out.push("\\u")
+            push_hex_nibble(mut out, (code >> 12u32) & 15u32)
+            push_hex_nibble(mut out, (code >> 8u32) & 15u32)
+            push_hex_nibble(mut out, (code >> 4u32) & 15u32)
+            push_hex_nibble(mut out, code)
+        } else {
+            out.push(std.text.from_scalar(code))
+        }
+    }
+    out
+}
+
+priv fn quoted_text(text: str) -> str {
+    let out: str = "\""
+    out.push(escape_text(text))
+    out.push("\"")
+    out
+}
+
+priv fn text_has_control(text: str) -> bool {
+    for code: u32 in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn identifier_byte(byte: u8, first: bool) -> bool {
+    let letter: bool = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+    if letter || byte == 95u8 {
+        return true
+    }
+    !first && byte >= 48u8 && byte <= 57u8
+}
+
+priv fn validate_identifier(text: str, what: str) fails { bloodot.core.Fault } {
+    if text.len() == 0u64 {
+        fail bloodot.core.Fault.new("format.invalid_identifier", "$what must be non-empty", .Project)
+    }
+    let i: u64 = 0u64
+    while i < text.len() {
+        if !identifier_byte(text.byte(i), i == 0u64) {
+            fail bloodot.core.Fault.new(
+                "format.invalid_identifier",
+                "$what '$text' must be a Godot identifier",
+                .Project,
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn resource_id_byte(byte: u8) -> bool {
+    (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+        || (byte >= 48u8 && byte <= 57u8) || byte == 95u8 || byte == 45u8 || byte == 46u8
+}
+
+priv fn validate_resource_id(text: str, what: str) fails { bloodot.core.Fault } {
+    if text.len() == 0u64 {
+        fail bloodot.core.Fault.new("format.invalid_identifier", "$what must be non-empty", .Project)
+    }
+    let i: u64 = 0u64
+    while i < text.len() {
+        if !resource_id_byte(text.byte(i)) {
+            fail bloodot.core.Fault.new(
+                "format.invalid_identifier",
+                "$what '$text' contains an unsupported character",
+                .Project,
+            )
+        }
+        i += 1u64
+    }
+}
+
+priv fn validate_plain_text(text: str, what: str) fails { bloodot.core.Fault } {
+    if text.len() == 0u64 {
+        fail bloodot.core.Fault.new("format.invalid_identifier", "$what must be non-empty", .Project)
+    }
+    if text_has_control(text) {
+        fail bloodot.core.Fault.new(
+            "format.invalid_identifier",
+            "$what must not contain control characters",
+            .Project,
+        )
+    }
+}
+
+priv fn validate_section_name(text: str) fails { bloodot.core.Fault } {
+    if text.len() == 0u64 {
+        fail bloodot.core.Fault.new("format.invalid_identifier", "config section name must be non-empty", .Project)
+    }
+    if text_has_control(text) {
+        fail bloodot.core.Fault.new(
+            "format.invalid_identifier",
+            "config section name must not contain control characters",
+            .Project,
+        )
+    }
+    if text.byte(0u64) == 32u8 || text.byte(text.len() - 1u64) == 32u8 {
+        fail bloodot.core.Fault.new(
+            "format.invalid_identifier",
+            "config section name must not have leading or trailing whitespace",
+            .Project,
+        )
+    }
+    for code: u32 in text.chars() {
+        if code == 92u32 || code == 91u32 || code == 59u32 {
+            fail bloodot.core.Fault.new(
+                "format.invalid_identifier",
+                "config section name contains an unsupported character",
+                .Project,
+            )
+        }
+    }
+}
+
+priv fn check_collection_len(len: u64, what: str) fails { bloodot.core.Fault } {
+    if len > FORMAT_MAX_DOCUMENT_ENTRIES {
+        fail bloodot.core.Fault.new(
+            "format.limit_exceeded",
+            "$what count ${len} exceeds ${FORMAT_MAX_DOCUMENT_ENTRIES}",
+            .Project,
+        )
+    }
+}
+
+priv fn check_value_depth(depth: u64) fails { bloodot.core.Fault } {
+    if depth >= FORMAT_MAX_VALUE_DEPTH {
+        fail bloodot.core.Fault.new(
+            "format.limit_exceeded",
+            "Variant nesting exceeds ${FORMAT_MAX_VALUE_DEPTH}",
+            .Project,
+        )
+    }
+}
+
+// --- Canonical float and string formatting ---
+
+priv fn strip_float_suffix(text: str) -> str {
+    if text.ends_with(".0") {
+        text[0u64..text.len() - 2u64].clone()
+    } else {
+        text.clone()
+    }
+}
+
+/// Formats a float the way Godot writes constructor components: shortest round-trip
+/// decimal (collapsing doubles that fit in 32 bits), `-0` collapsed to `0`, no forced
+/// fractional suffix.
+priv fn float_fixed_text(value: f64) -> str {
+    if value.is_nan() {
+        return "nan"
+    }
+    if value == std.f64.INFINITY {
+        return "inf"
+    }
+    if value == std.f64.NEG_INFINITY {
+        return "-inf"
+    }
+    if value == 0.0 {
+        return "0"
+    }
+    if value.to_f32().to_f64() == value {
+        return strip_float_suffix(std.text.show(value.to_f32()))
+    }
+    strip_float_suffix(std.text.show(value))
+}
+
+/// Formats a top-level Variant float, appending `.0` when needed to preserve float type.
+priv fn float_variant_text(value: f64) -> str {
+    let body: str = float_fixed_text(value)
+    if body == "inf" || body == "-inf" || body == "nan" {
+        return body
+    }
+    if body.contains(".") || body.contains("e") || body.contains("E") {
+        return body
+    }
+    let out: str = body
+    out.push(".0")
+    out
+}
+
+// --- Variant text writer ---
+
+priv fn container_type_text(ct: bloodot.core.ContainerType) -> str {
+    if ct.builtin == .Object && !ct.class_name.is_empty() {
+        bloodot.core.GodotString.to_str_lossy(ct.class_name)
+    } else if ct.builtin == .Nil {
+        "Variant"
+    } else {
+        bloodot.core.VariantType.name(ct.builtin)
+    }
+}
+
+priv fn ref_target_text(targets: view Vec<RefTarget>, handle: u64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < targets.len() {
+        if targets[i].handle == handle {
+            return .Some(targets[i].text.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn object_marker_parts(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+) -> Option<(str, u64)> {
+    if store.dict_len(dict_id) != 2u64 {
+        return .None
+    }
+    let type_key: bloodot.core.Variant = bloodot.core.Variant.from_string(writer_gs("__godot_object_type__"))
+    let props_key: bloodot.core.Variant = bloodot.core.Variant.from_string(writer_gs("__godot_object_properties__"))
+    let class_name: str = match store.dict_get(dict_id, type_key) {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        _ => return .None,
+    }
+    let props_id: u64 = match store.dict_get(dict_id, props_key) {
+        .Some(.Dictionary { id }) => id,
+        _ => return .None,
+    }
+    .Some((class_name, props_id))
+}
+
+priv fn encode_base64(data: view Vec<u8>) -> str {
+    let alphabet: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: str = ""
+    let i: u64 = 0u64
+    while i + 3u64 <= data.len() {
+        let v: u32 = data[i].to_u32() * 65536u32 + data[i + 1u64].to_u32() * 256u32
+            + data[i + 2u64].to_u32()
+        out.push_byte(alphabet.byte(((v >> 18u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(alphabet.byte(((v >> 12u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(alphabet.byte(((v >> 6u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(alphabet.byte((v & 63u32).to_u64()) & 127u8)
+        i += 3u64
+    }
+    let remaining: u64 = data.len() - i
+    if remaining == 1u64 {
+        let v: u32 = data[i].to_u32() * 65536u32
+        out.push_byte(alphabet.byte(((v >> 18u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(alphabet.byte(((v >> 12u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if remaining == 2u64 {
+        let v: u32 = data[i].to_u32() * 65536u32 + data[i + 1u64].to_u32() * 256u32
+        out.push_byte(alphabet.byte(((v >> 18u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(alphabet.byte(((v >> 12u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(alphabet.byte(((v >> 6u32) & 63u32).to_u64()) & 127u8)
+        out.push_byte(61u8)
+    }
+    out
+}
+
+priv fn push_packed_size_guard(len: u64, what: str) fails { bloodot.core.Fault } {
+    if len > FORMAT_MAX_TEXT_BYTES {
+        fail bloodot.core.Fault.new(
+            "format.limit_exceeded",
+            "$what length ${len} exceeds ${FORMAT_MAX_TEXT_BYTES}",
+            .Project,
+        )
+    }
+}
+
+priv fn write_variant_into(
+    mut out: TextOut,
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    refs: view Vec<RefTarget>,
+    depth: u64,
+) fails { bloodot.core.Fault } {
+    match value {
+        .Null => out.push("null")?,
+        .Bool { value: flag } => out.push(if flag { "true" } else { "false" })?,
+        .Int { value: number } => {
+            let text: str = ""
+            text.push_i64(number)
+            out.push(text)?
+        },
+        .Float { value: number } => out.push(float_variant_text(number))?,
+        .String { value: text } => out.push(quoted_text(bloodot.core.GodotString.to_str_lossy(text)))?,
+        .StringName { value: name } => {
+            out.push("&")?
+            out.push(quoted_text(bloodot.core.GodotString.to_str_lossy(store.string_name_text(name))))?
+        },
+        .NodePath { value: path } => {
+            out.push("NodePath(")?
+            out.push(quoted_text(bloodot.core.GodotString.to_str_lossy(bloodot.core.NodePath.to_string(path))))?
+            out.push(")")?
+        },
+        .Rid { .. } => fail bloodot.core.Fault.new(
+            "format.unsupported_value",
+            "RID values are not supported by the text resource format writer",
+            .Unsupported,
+        ),
+        .Object { id } => match ref_target_text(refs, id) {
+            .Some(text) => out.push(text)?,
+            .None => fail bloodot.core.Fault.new(
+                "format.unsupported_value",
+                "object values must reference a declared ExtResource or SubResource",
+                .Unsupported,
+            ),
+        },
+        .Callable { id } => {
+            if store.callable_is_null(id) && !store.callable_has_binds(id) && !store.callable_is_custom(id) {
+                out.push("Callable()")?
+            } else {
+                fail bloodot.core.Fault.new(
+                    "format.unsupported_value",
+                    "non-empty Callable values cannot be serialized as Godot text",
+                    .Unsupported,
+                )
+            }
+        },
+        .Signal { id } => {
+            if store.signal_is_null(id) {
+                out.push("Signal()")?
+            } else {
+                fail bloodot.core.Fault.new(
+                    "format.unsupported_value",
+                    "non-empty Signal values cannot be serialized as Godot text",
+                    .Unsupported,
+                )
+            }
+        },
+        .Vector2 { value: v } => {
+            out.push("Vector2(")?
+            out.push(float_fixed_text(v.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(v.y))?
+            out.push(")")?
+        },
+        .Vector2i { value: v } => {
+            let a: str = ""
+            a.push_i64(v.x.to_i64())
+            let b: str = ""
+            b.push_i64(v.y.to_i64())
+            out.push("Vector2i(${a}, ${b})")?
+        },
+        .Rect2 { value: r } => {
+            out.push("Rect2(")?
+            out.push(float_fixed_text(r.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(r.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(r.w))?
+            out.push(", ")?
+            out.push(float_fixed_text(r.h))?
+            out.push(")")?
+        },
+        .Transform2D { value: t } => {
+            out.push("Transform2D(")?
+            out.push(float_fixed_text(t.xx))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.xy))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.yx))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.yy))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.ox))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.oy))?
+            out.push(")")?
+        },
+        .Vector3 { value: v } => {
+            out.push("Vector3(")?
+            out.push(float_fixed_text(v.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(v.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(v.z))?
+            out.push(")")?
+        },
+        .Vector3i { value: v } => {
+            let a: str = ""
+            a.push_i64(v.x.to_i64())
+            let b: str = ""
+            b.push_i64(v.y.to_i64())
+            let c: str = ""
+            c.push_i64(v.z.to_i64())
+            out.push("Vector3i(${a}, ${b}, ${c})")?
+        },
+        .Vector4 { value: v } => {
+            out.push("Vector4(")?
+            out.push(float_fixed_text(v.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(v.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(v.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(v.w))?
+            out.push(")")?
+        },
+        .Vector4i { value: v } => {
+            let a: str = ""
+            a.push_i64(v.x.to_i64())
+            let b: str = ""
+            b.push_i64(v.y.to_i64())
+            let c: str = ""
+            c.push_i64(v.z.to_i64())
+            let d: str = ""
+            d.push_i64(v.w.to_i64())
+            out.push("Vector4i(${a}, ${b}, ${c}, ${d})")?
+        },
+        .Plane { value: p } => {
+            out.push("Plane(")?
+            out.push(float_fixed_text(p.normal.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.normal.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.normal.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.d))?
+            out.push(")")?
+        },
+        .Quaternion { value: q } => {
+            out.push("Quaternion(")?
+            out.push(float_fixed_text(q.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(q.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(q.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(q.w))?
+            out.push(")")?
+        },
+        .Aabb { value: aabb } => {
+            out.push("AABB(")?
+            out.push(float_fixed_text(aabb.position.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(aabb.position.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(aabb.position.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(aabb.size.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(aabb.size.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(aabb.size.z))?
+            out.push(")")?
+        },
+        .Basis { value: m } => {
+            out.push("Basis(")?
+            out.push(float_fixed_text(m.x.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.y.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.z.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.x.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.y.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.z.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.x.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.y.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(m.z.z))?
+            out.push(")")?
+        },
+        .Transform3D { value: t } => {
+            out.push("Transform3D(")?
+            out.push(float_fixed_text(t.basis.x.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.y.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.z.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.x.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.y.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.z.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.x.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.y.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.basis.z.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.origin.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.origin.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(t.origin.z))?
+            out.push(")")?
+        },
+        .Projection { value: p } => {
+            out.push("Projection(")?
+            out.push(float_fixed_text(p.x.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.x.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.x.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.x.w))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.y.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.y.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.y.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.y.w))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.z.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.z.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.z.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.z.w))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.w.x))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.w.y))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.w.z))?
+            out.push(", ")?
+            out.push(float_fixed_text(p.w.w))?
+            out.push(")")?
+        },
+        .Color { value: c } => {
+            out.push("Color(")?
+            out.push(float_fixed_text(c.r))?
+            out.push(", ")?
+            out.push(float_fixed_text(c.g))?
+            out.push(", ")?
+            out.push(float_fixed_text(c.b))?
+            out.push(", ")?
+            out.push(float_fixed_text(c.a))?
+            out.push(")")?
+        },
+        .Array { id } => {
+            check_value_depth(depth)?
+            let len: u64 = store.array_len(id)
+            if len > FORMAT_MAX_VARIANT_ITEMS {
+                fail bloodot.core.Fault.new(
+                    "format.limit_exceeded",
+                    "array has ${len} items (maximum ${FORMAT_MAX_VARIANT_ITEMS})",
+                    .Project,
+                )
+            }
+            let typed: bool = store.array_is_typed(id)
+            if typed {
+                out.push("Array[")?
+                out.push(container_type_text(store.array_element_type(id)))?
+                out.push("](")?
+            }
+            out.push("[")?
+            let items: Vec<bloodot.core.Variant> = store.array_items(id)
+            let i: u64 = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                write_variant_into(mut out, store, items[i].clone(), refs, depth + 1u64)?
+                i += 1u64
+            }
+            out.push("]")?
+            if typed {
+                out.push(")")?
+            }
+        },
+        .Dictionary { id } => {
+            check_value_depth(depth)?
+            let len: u64 = store.dict_len(id)
+            if len > FORMAT_MAX_VARIANT_ITEMS {
+                fail bloodot.core.Fault.new(
+                    "format.limit_exceeded",
+                    "dictionary has ${len} entries (maximum ${FORMAT_MAX_VARIANT_ITEMS})",
+                    .Project,
+                )
+            }
+            match object_marker_parts(store, id) {
+                .Some((class_name, props_id)) => {
+                    validate_identifier(class_name, "object class name")?
+                    out.push("Object(")?
+                    out.push(class_name)?
+                    let props: Vec<bloodot.core.DictEntry> = store.dict_entries(props_id)
+                    let p: u64 = 0u64
+                    while p < props.len() {
+                        let prop_key: str = match props[p].key {
+                            .String { value: text_value } => bloodot.core.GodotString.to_str_lossy(text_value),
+                            _ => fail bloodot.core.Fault.new(
+                                "format.unsupported_value",
+                                "Object property names must be strings",
+                                .Unsupported,
+                            ),
+                        }
+                        out.push(",\"")?
+                        out.push(escape_text(prop_key))?
+                        out.push("\":")?
+                        write_variant_into(mut out, store, props[p].value.clone(), refs, depth + 1u64)?
+                        p += 1u64
+                    }
+                    out.push(")")?
+                },
+                .None => {
+                    let typed_key: bool = store.dict_is_typed_key(id)
+                    let typed_value: bool = store.dict_is_typed_value(id)
+                    let typed: bool = typed_key || typed_value
+                    if typed {
+                        out.push("Dictionary[")?
+                        out.push(container_type_text(store.dict_key_type(id)))?
+                        out.push(", ")?
+                        out.push(container_type_text(store.dict_value_type(id)))?
+                        out.push("](")?
+                    }
+                    if len == 0u64 {
+                        out.push("{}")?
+                    } else {
+                        let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+                        let sorted: Vec<DictSortEntry> = Vec.new()
+                        let e: u64 = 0u64
+                        while e < entries.len() {
+                            let key_out: TextOut = TextOut.new()
+                            write_variant_into(mut key_out, store, entries[e].key.clone(), refs, depth + 1u64)?
+                            sorted.push(DictSortEntry {
+                                key_text: key_out.text.clone(),
+                                value: entries[e].value.clone(),
+                            })
+                            e += 1u64
+                        }
+                        sorted.sort_by(|a: DictSortEntry, b: DictSortEntry| -> std.Ordering {
+                            a.key_text.cmp(b.key_text)
+                        })
+                        out.push("{\n")?
+                        let s: u64 = 0u64
+                        while s < sorted.len() {
+                            out.push(sorted[s].key_text.clone())?
+                            out.push(": ")?
+                            write_variant_into(mut out, store, sorted[s].value.clone(), refs, depth + 1u64)?
+                            if s + 1u64 < sorted.len() {
+                                out.push(",\n")?
+                            } else {
+                                out.push("\n")?
+                            }
+                            s += 1u64
+                        }
+                        out.push("}")?
+                    }
+                    if typed {
+                        out.push(")")?
+                    }
+                },
+            }
+        },
+        .PackedByteArray { id } => {
+            let bytes: Vec<u8> = store.packed_byte_items(id)
+            push_packed_size_guard(bytes.len(), "PackedByteArray")?
+            out.push("PackedByteArray(")?
+            if bytes.len() > 0u64 {
+                out.push("\"")?
+                out.push(encode_base64(bytes))?
+                out.push("\"")?
+            }
+            out.push(")")?
+        },
+        .PackedInt32Array { id } => {
+            let data: Vec<i32> = store.packed_int32_items(id)
+            push_packed_size_guard(data.len(), "PackedInt32Array")?
+            out.push("PackedInt32Array(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                let item: str = ""
+                item.push_i64(data[i].to_i64())
+                out.push(item)?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedInt64Array { id } => {
+            let data: Vec<i64> = store.packed_int64_items(id)
+            push_packed_size_guard(data.len(), "PackedInt64Array")?
+            out.push("PackedInt64Array(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                let item: str = ""
+                item.push_i64(data[i])
+                out.push(item)?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedFloat32Array { id } => {
+            let data: Vec<f32> = store.packed_float32_items(id)
+            push_packed_size_guard(data.len(), "PackedFloat32Array")?
+            out.push("PackedFloat32Array(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                out.push(float_fixed_text(data[i].to_f64()))?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedFloat64Array { id } => {
+            let data: Vec<f64> = store.packed_float64_items(id)
+            push_packed_size_guard(data.len(), "PackedFloat64Array")?
+            out.push("PackedFloat64Array(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                out.push(float_fixed_text(data[i]))?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedStringArray { id } => {
+            let data: Vec<bloodot.core.GodotString> = store.packed_string_items(id)
+            push_packed_size_guard(data.len(), "PackedStringArray")?
+            out.push("PackedStringArray(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                out.push(quoted_text(bloodot.core.GodotString.to_str_lossy(data[i])) )?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedVector2Array { id } => {
+            let data: Vec<bloodot.core.Vector2> = store.packed_vector2_items(id)
+            push_packed_size_guard(data.len(), "PackedVector2Array")?
+            out.push("PackedVector2Array(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                out.push(float_fixed_text(data[i].x))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].y))?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedVector3Array { id } => {
+            let data: Vec<bloodot.core.Vector3> = store.packed_vector3_items(id)
+            push_packed_size_guard(data.len(), "PackedVector3Array")?
+            out.push("PackedVector3Array(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                out.push(float_fixed_text(data[i].x))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].y))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].z))?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedVector4Array { id } => {
+            let data: Vec<bloodot.core.Vector4> = store.packed_vector4_items(id)
+            push_packed_size_guard(data.len(), "PackedVector4Array")?
+            out.push("PackedVector4Array(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                out.push(float_fixed_text(data[i].x))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].y))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].z))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].w))?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+        .PackedColorArray { id } => {
+            let data: Vec<bloodot.core.Color> = store.packed_color_items(id)
+            push_packed_size_guard(data.len(), "PackedColorArray")?
+            out.push("PackedColorArray(")?
+            let i: u64 = 0u64
+            while i < data.len() {
+                if i > 0u64 {
+                    out.push(", ")?
+                }
+                out.push(float_fixed_text(data[i].r))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].g))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].b))?
+                out.push(", ")?
+                out.push(float_fixed_text(data[i].a))?
+                i += 1u64
+            }
+            out.push(")")?
+        },
+    }
+}
+
+priv fn variant_text_with_refs(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    refs: view Vec<RefTarget>,
+) -> str fails { bloodot.core.Fault } {
+    let out: TextOut = TextOut.new()
+    write_variant_into(mut out, store, value, refs, 0u64)?
+    out.text
+}
+
+/// Serializes one Godot Variant value using canonical Godot 4.9 text syntax.
+pub fn write_variant(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> str fails { bloodot.core.Fault } {
+    let refs: Vec<RefTarget> = Vec.new()
+    variant_text_with_refs(store, value, refs)?
+}
+
+// --- Property fields ---
+
+/// Encodes a Godot property name (`String::property_name_encode`) so it round-trips as a
+/// ConfigFile key or text resource property.
+pub fn write_property_name(name: str) -> str fails { bloodot.core.Fault } {
+    if name.len() == 0u64 {
+        fail bloodot.core.Fault.new("format.invalid_identifier", "property name must be non-empty", .Project)
+    }
+    if text_has_control(name) {
+        fail bloodot.core.Fault.new(
+            "format.invalid_identifier",
+            "property name '$name' must not contain control characters",
+            .Project,
+        )
+    }
+    let needs_quote: bool = false
+    for code: u32 in name.chars() {
+        if code == 61u32 || code == 34u32 || code == 59u32 || code == 91u32 || code == 93u32
+            || code < 33u32 || code > 126u32
+        {
+            needs_quote = true
+        }
+    }
+    if needs_quote {
+        quoted_text(name)
+    } else {
+        name.clone()
+    }
+}
+
+/// Serializes one `name = value` property field (without a trailing newline).
+pub fn write_property_field(
+    store: view bloodot.core.ValueStore,
+    name: str,
+    value: bloodot.core.Variant,
+) -> str fails { bloodot.core.Fault } {
+    let encoded_name: str = write_property_name(name)?
+    let encoded_value: str = write_variant(store, value)?
+    "${encoded_name} = ${encoded_value}"
+}
+
+// --- ConfigFile and project.godot ---
+
+priv fn config_block_text(
+    mut out: TextOut,
+    store: view bloodot.core.ValueStore,
+    header: Option<str>,
+    entries: view Vec<CfgEntry>,
+) fails { bloodot.core.Fault } {
+    match header {
+        .Some(section) => {
+            let encoded: str = ""
+            for code: u32 in section.chars() {
+                if code == 93u32 {
+                    encoded.push("\\]")
+                } else {
+                    encoded.push(std.text.from_scalar(code))
+                }
+            }
+            out.push("[")?
+            out.push(encoded)?
+            out.push("]\n\n")?
+        },
+        .None => (),
+    }
+    let no_refs: Vec<RefTarget> = Vec.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key: str = bloodot.core.GodotString.to_str_lossy(entries[i].key)
+        let encoded_name: str = write_property_name(key)?
+        let encoded_value: str = variant_text_with_refs(store, entries[i].value.clone(), no_refs)?
+        out.push(encoded_name)?
+        out.push("=")?
+        out.push(encoded_value)?
+        out.push("\n")?
+        i += 1u64
+    }
+}
+
+priv fn validate_config_sections(cf: view ConfigFile) fails { bloodot.core.Fault } {
+    check_collection_len(cf.sections.len(), "config section")?
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cf.sections.len() {
+        let section: CfgSection = cf.sections[i].clone()
+        if bloodot.core.GodotString.is_empty(section.name) {
+            if i != 0u64 {
+                fail bloodot.core.Fault.new(
+                    "format.invalid_document",
+                    "top-level config entries must precede named sections",
+                    .Project,
+                )
+            }
+        } else {
+            validate_section_name(bloodot.core.GodotString.to_str_lossy(section.name))?
+            if section.entries.len() == 0u64 {
+                let section_name: str = bloodot.core.GodotString.to_str_lossy(section.name)
+                fail bloodot.core.Fault.new(
+                    "format.invalid_document",
+                    "config section '$section_name' has no entries",
+                    .Project,
+                )
+            }
+        }
+        check_collection_len(section.entries.len(), "config entry")?
+        total += section.entries.len()
+        if total > FORMAT_MAX_DOCUMENT_ENTRIES {
+            fail bloodot.core.Fault.new(
+                "format.limit_exceeded",
+                "config entry count exceeds ${FORMAT_MAX_DOCUMENT_ENTRIES}",
+                .Project,
+            )
+        }
+        i += 1u64
+    }
+}
+
+/// Serializes parsed `ConfigFile` data using canonical Godot `ConfigFile` syntax.
+pub fn write_config_file(
+    store: view bloodot.core.ValueStore,
+    cf: view ConfigFile,
+) -> str fails { bloodot.core.Fault } {
+    validate_config_sections(cf)?
+    let out: TextOut = TextOut.new()
+    let wrote: bool = false
+    let i: u64 = 0u64
+    while i < cf.sections.len() {
+        let section: CfgSection = cf.sections[i].clone()
+        if bloodot.core.GodotString.is_empty(section.name) {
+            if section.entries.len() > 0u64 {
+                config_block_text(mut out, store, .None, section.entries)?
+                wrote = true
+            }
+        } else {
+            if wrote {
+                out.push("\n")?
+            }
+            config_block_text(
+                mut out,
+                store,
+                .Some(bloodot.core.GodotString.to_str_lossy(section.name)),
+                section.entries,
+            )?
+            wrote = true
+        }
+        i += 1u64
+    }
+    out.text
+}
+
+priv fn project_config_version(
+    store: view bloodot.core.ValueStore,
+    cf: view ConfigFile,
+) -> Option<bloodot.core.Variant> {
+    if cf.sections.len() == 0u64 {
+        return .None
+    }
+    if !bloodot.core.GodotString.is_empty(cf.sections[0u64].name) {
+        return .None
+    }
+    let entries: Vec<CfgEntry> = cf.sections[0u64].entries.clone()
+    let wanted: bloodot.core.GodotString = writer_gs("config_version")
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if bloodot.core.GodotString.equals(entries[i].key, wanted) {
+            return .Some(entries[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Serializes a `ConfigFile` as canonical `project.godot`: standard header comments,
+/// `config_version=5` first, then top-level settings and named sections in document order.
+pub fn write_project_file(
+    store: view bloodot.core.ValueStore,
+    cf: view ConfigFile,
+) -> str fails { bloodot.core.Fault } {
+    validate_config_sections(cf)?
+    match project_config_version(store, cf) {
+        .Some(.Int { value: number }) => {
+            if number != 5i64 {
+                fail bloodot.core.Fault.new(
+                    "format.unsupported_value",
+                    "project config_version '${number}' is not supported (expected 5)",
+                    .Unsupported,
+                )
+            }
+        },
+        .Some(.Null | .Bool { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+            | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } | .Rect2 { .. } | .Transform2D { .. }) => fail bloodot.core.Fault.new(
+                "format.invalid_document",
+                "project config_version must be an integer",
+                .Project,
+            ),
+        .None => fail bloodot.core.Fault.new(
+            "format.invalid_document",
+            "project config is missing top-level config_version=5",
+            .Project,
+        ),
+    }
+    let out: TextOut = TextOut.new()
+    out.push(PROJECT_HEADER)?
+    out.push("\n")?
+    out.push("config_version=5\n")?
+    let top_entries: Vec<CfgEntry> = if cf.sections.len() > 0u64
+        && bloodot.core.GodotString.is_empty(cf.sections[0u64].name)
+    {
+        cf.sections[0u64].entries.clone()
+    } else {
+        Vec.new()
+    }
+    let version_key: bloodot.core.GodotString = writer_gs("config_version")
+    let no_refs: Vec<RefTarget> = Vec.new()
+    let i: u64 = 0u64
+    while i < top_entries.len() {
+        if !bloodot.core.GodotString.equals(top_entries[i].key, version_key) {
+            let key: str = bloodot.core.GodotString.to_str_lossy(top_entries[i].key)
+            let encoded_name: str = write_property_name(key)?
+            let encoded_value: str = variant_text_with_refs(store, top_entries[i].value.clone(), no_refs)?
+            out.push(encoded_name)?
+            out.push("=")?
+            out.push(encoded_value)?
+            out.push("\n")?
+        }
+        i += 1u64
+    }
+    let s: u64 = 0u64
+    while s < cf.sections.len() {
+        let section: CfgSection = cf.sections[s].clone()
+        if !bloodot.core.GodotString.is_empty(section.name) {
+            out.push("\n")?
+            config_block_text(
+                mut out,
+                store,
+                .Some(bloodot.core.GodotString.to_str_lossy(section.name)),
+                section.entries,
+            )?
+        }
+        s += 1u64
+    }
+    out.text
+}
+
+/// Serializes parsed `project.godot` settings using canonical project-file syntax.
+pub fn write_project_settings(
+    store: view bloodot.core.ValueStore,
+    settings: view ProjectSettings,
+) -> str fails { bloodot.core.Fault } {
+    write_project_file(store, settings.config)?
+}
+
+// --- Text resource and scene documents ---
+
+priv struct DocumentRefs {
+    refs: ResourceReferences,
+    targets: Vec<RefTarget>,
+}
+
+priv fn document_refs(doc: view TextResourceDocument) -> DocumentRefs fails { bloodot.core.Fault } {
+    let refs: ResourceReferences = ResourceReferences.new()
+    let targets: Vec<RefTarget> = Vec.new()
+    let ext_count: u64 = doc.ext_resources.len()
+    let ext_ids: Vec<str> = Vec.new()
+    let e: u64 = 0u64
+    while e < ext_count {
+        let decl: TextExtResource = doc.ext_resources[e].clone()
+        let id: str = decl.id.clone()
+        validate_resource_id(id, "ext_resource id")?
+        let found_dup: bool = false
+        let k: u64 = 0u64
+        while k < ext_ids.len() {
+            if ext_ids[k] == id {
+                found_dup = true
+                break
+            }
+            k += 1u64
+        }
+        if found_dup {
+            fail bloodot.core.Fault.new(
+                "format.invalid_identifier",
+                "duplicate ext_resource id '$id'",
+                .Project,
+            )
+        }
+        validate_identifier(decl.type_name, "ext_resource type")?
+        validate_plain_text(decl.path, "ext_resource path")?
+        match decl.uid {
+            .Some(raw_uid) => match canonical_uid(raw_uid) {
+                .Some(_) => (),
+                .None => fail bloodot.core.Fault.new(
+                    "format.invalid_uid",
+                    "ext_resource '${id}' has invalid UID '$raw_uid'",
+                    .Project,
+                ),
+            },
+            .None => (),
+        }
+        ext_ids.push(id.clone())
+        let handle: u64 = e + 1u64
+        refs.add_ext(id, handle)
+        targets.push(RefTarget {
+            handle,
+            text: "ExtResource(\"${id}\")",
+        })
+        e += 1u64
+    }
+    let sub_ids: Vec<str> = Vec.new()
+    let s: u64 = 0u64
+    while s < doc.sub_resources.len() {
+        let decl: TextSubResource = doc.sub_resources[s].clone()
+        let id: str = decl.id.clone()
+        validate_resource_id(id, "sub_resource id")?
+        let found_dup: bool = false
+        let k: u64 = 0u64
+        while k < sub_ids.len() {
+            if sub_ids[k] == id {
+                found_dup = true
+                break
+            }
+            k += 1u64
+        }
+        if found_dup {
+            fail bloodot.core.Fault.new(
+                "format.invalid_identifier",
+                "duplicate sub_resource id '$id'",
+                .Project,
+            )
+        }
+        validate_identifier(decl.type_name, "sub_resource type")?
+        sub_ids.push(id.clone())
+        let handle: u64 = ext_count + s + 1u64
+        refs.add_sub(id, handle)
+        targets.push(RefTarget {
+            handle,
+            text: "SubResource(\"${id}\")",
+        })
+        s += 1u64
+    }
+    DocumentRefs { refs, targets }
+}
+
+priv fn property_value_text(
+    mut store: bloodot.core.ValueStore,
+    name: str,
+    raw_value: str,
+    refs: view ResourceReferences,
+    targets: view Vec<RefTarget>,
+) -> str fails { bloodot.core.Fault } {
+    if raw_value.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "format.malformed_value",
+            "property '$name' has an empty value",
+            .Project,
+        )
+    }
+    let text: bloodot.core.GodotString = bloodot.core.GodotString.from_str(raw_value)
+    let parsed: bloodot.core.Variant = try {
+        parse_variant_with_refs(mut store, text, refs, "format.malformed_value")?
+    } catch {
+        bloodot.core.Fault { message, line, .. } => {
+            let where: u64 = line ?? 1u64
+            fail bloodot.core.Fault.at(
+                "format.malformed_value",
+                "property '$name' value is malformed: ${message}",
+                where,
+                .Project,
+            )
+        },
+    }
+    variant_text_with_refs(store, parsed, targets)?
+}
+
+priv fn write_property_entries(
+    mut out: TextOut,
+    mut store: bloodot.core.ValueStore,
+    entries: view Vec<TextProperty>,
+    refs: view ResourceReferences,
+    targets: view Vec<RefTarget>,
+) fails { bloodot.core.Fault } {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let prop: TextProperty = entries[i].clone()
+        let encoded_name: str = write_property_name(prop.name)?
+        let encoded_value: str = property_value_text(
+            mut store,
+            prop.name,
+            prop.raw_value,
+            refs,
+            targets,
+        )?
+        out.push(encoded_name)?
+        out.push(" = ")?
+        out.push(encoded_value)?
+        out.push("\n")?
+        i += 1u64
+    }
+}
+
+priv fn writable_uid(uid: Option<str>, what: str) -> Option<str> fails { bloodot.core.Fault } {
+    match uid {
+        .Some(raw) => match canonical_uid(raw) {
+            .Some(canonical) => .Some(canonical),
+            .None => fail bloodot.core.Fault.new(
+                "format.invalid_uid",
+                "$what has invalid UID '$raw'",
+                .Project,
+            ),
+        },
+        .None => .None,
+    }
+}
+
+/// Serializes a text `.tscn` or `.tres` document using canonical Godot 4.9 syntax.
+pub fn write_text_resource(
+    mut store: bloodot.core.ValueStore,
+    doc: view TextResourceDocument,
+) -> str fails { bloodot.core.Fault } {
+    if doc.format_version != 3u64 && doc.format_version != 4u64 {
+        fail bloodot.core.Fault.new(
+            "format.unsupported_value",
+            "text document format '${doc.format_version}' is not supported (expected 3 or 4)",
+            .Unsupported,
+        )
+    }
+    check_collection_len(doc.ext_resources.len(), "ext_resource")?
+    check_collection_len(doc.sub_resources.len(), "sub_resource")?
+    check_collection_len(doc.nodes.len(), "node")?
+    check_collection_len(doc.connections.len(), "connection")?
+    check_collection_len(doc.resource_properties.len(), "resource property")?
+    let mut_total_props: u64 = doc.resource_properties.len()
+    let s: u64 = 0u64
+    while s < doc.sub_resources.len() {
+        let count: u64 = doc.sub_resources[s].properties.len()
+        check_collection_len(count, "sub_resource property")?
+        mut_total_props += count
+        s += 1u64
+    }
+    let n: u64 = 0u64
+    while n < doc.nodes.len() {
+        let count: u64 = doc.nodes[n].properties.len()
+        check_collection_len(count, "node property")?
+        mut_total_props += count
+        n += 1u64
+    }
+    if mut_total_props > FORMAT_MAX_DOCUMENT_ENTRIES {
+        fail bloodot.core.Fault.new(
+            "format.limit_exceeded",
+            "document property count exceeds ${FORMAT_MAX_DOCUMENT_ENTRIES}",
+            .Project,
+        )
+    }
+    let is_scene: bool = match doc.kind {
+        .Scene => true,
+        .Resource => false,
+    }
+    if is_scene {
+        if doc.resource_type.len() > 0u64 {
+            fail bloodot.core.Fault.new(
+                "format.invalid_document",
+                "scene documents must not declare a resource type",
+                .Project,
+            )
+        }
+        if doc.resource_properties.len() > 0u64 {
+            fail bloodot.core.Fault.new(
+                "format.invalid_document",
+                "scene documents cannot carry [resource] properties",
+                .Project,
+            )
+        }
+        if doc.nodes.len() == 0u64 {
+            fail bloodot.core.Fault.new(
+                "format.invalid_document",
+                "scene document has no root node",
+                .Project,
+            )
+        }
+    } else {
+        validate_identifier(doc.resource_type, "resource type")?
+        if doc.nodes.len() > 0u64 {
+            fail bloodot.core.Fault.new(
+                "format.invalid_document",
+                "resource documents cannot contain nodes",
+                .Project,
+            )
+        }
+        if doc.connections.len() > 0u64 {
+            fail bloodot.core.Fault.new(
+                "format.invalid_document",
+                "resource documents cannot contain connections",
+                .Project,
+            )
+        }
+    }
+    let refs_doc: DocumentRefs = document_refs(doc)?
+    let out: TextOut = TextOut.new()
+    if is_scene {
+        out.push("[gd_scene format=${doc.format_version}")?
+    } else {
+        out.push("[gd_resource type=\"")?
+        out.push(escape_text(doc.resource_type))?
+        out.push("\" format=${doc.format_version}")?
+    }
+    match writable_uid(doc.uid, if is_scene { "scene" } else { "resource" })? {
+        .Some(canonical) => {
+            out.push(" uid=\"")?
+            out.push(canonical)?
+            out.push("\"")?
+        },
+        .None => (),
+    }
+    out.push("]\n\n")?
+    let e: u64 = 0u64
+    while e < doc.ext_resources.len() {
+        let decl: TextExtResource = doc.ext_resources[e].clone()
+        out.push("[ext_resource type=\"")?
+        out.push(escape_text(decl.type_name))?
+        out.push("\"")?
+        match writable_uid(decl.uid, "ext_resource '${decl.id}'")? {
+            .Some(canonical) => {
+                out.push(" uid=\"")?
+                out.push(canonical)?
+                out.push("\"")?
+            },
+            .None => (),
+        }
+        out.push(" path=\"")?
+        out.push(escape_text(decl.path))?
+        out.push("\" id=\"")?
+        out.push(escape_text(decl.id))?
+        out.push("\"]\n")?
+        e += 1u64
+    }
+    if doc.ext_resources.len() > 0u64 {
+        out.push("\n")?
+    }
+    let sub: u64 = 0u64
+    while sub < doc.sub_resources.len() {
+        let decl: TextSubResource = doc.sub_resources[sub].clone()
+        out.push("[sub_resource type=\"")?
+        out.push(escape_text(decl.type_name))?
+        out.push("\" id=\"")?
+        out.push(escape_text(decl.id))?
+        out.push("\"]\n")?
+        write_property_entries(
+            mut out,
+            mut store,
+            decl.properties,
+            refs_doc.refs,
+            refs_doc.targets,
+        )?
+        out.push("\n")?
+        sub += 1u64
+    }
+    if is_scene {
+        let node_i: u64 = 0u64
+        let ext_ids: Vec<str> = Vec.new()
+        let x: u64 = 0u64
+        while x < doc.ext_resources.len() {
+            ext_ids.push(doc.ext_resources[x].id.clone())
+            x += 1u64
+        }
+        while node_i < doc.nodes.len() {
+            let node: TextNode = doc.nodes[node_i].clone()
+            validate_plain_text(node.name, "node name")?
+            if node_i == 0u64 {
+                if node.parent is .Some(_) {
+                    fail bloodot.core.Fault.new(
+                        "format.invalid_document",
+                        "root node '${node.name}' must not declare a parent",
+                        .Project,
+                    )
+                }
+                if node.class is .None && node.instance_id is .None {
+                    fail bloodot.core.Fault.new(
+                        "format.invalid_document",
+                        "root node '${node.name}' requires a type or instance",
+                        .Project,
+                    )
+                }
+            } else if node.parent is .None {
+                fail bloodot.core.Fault.new(
+                    "format.invalid_document",
+                    "non-root node '${node.name}' requires a parent",
+                    .Project,
+                )
+            }
+            out.push("[node name=\"")?
+            out.push(escape_text(node.name))?
+            out.push("\"")?
+            match node.class {
+                .Some(class_name) => {
+                    validate_identifier(class_name, "node type")?
+                    out.push(" type=\"")?
+                    out.push(escape_text(class_name))?
+                    out.push("\"")?
+                },
+                .None => (),
+            }
+            match node.parent {
+                .Some(parent_path) => {
+                    validate_plain_text(parent_path, "node parent")?
+                    out.push(" parent=\"")?
+                    out.push(escape_text(parent_path))?
+                    out.push("\"")?
+                },
+                .None => (),
+            }
+            match node.owner {
+                .Some(owner_path) => {
+                    validate_plain_text(owner_path, "node owner")?
+                    out.push(" owner=\"")?
+                    out.push(escape_text(owner_path))?
+                    out.push("\"")?
+                },
+                .None => (),
+            }
+            match node.index {
+                .Some(index) => {
+                    let text: str = ""
+                    text.push_i64(index)
+                    out.push(" index=\"${text}\"")?
+                },
+                .None => (),
+            }
+            if node.groups.len() > 0u64 {
+                out.push(" groups=[")?
+                let g: u64 = 0u64
+                while g < node.groups.len() {
+                    if g > 0u64 {
+                        out.push(", ")?
+                    }
+                    validate_plain_text(node.groups[g], "node group")?
+                    out.push("\"")?
+                    out.push(escape_text(node.groups[g]))?
+                    out.push("\"")?
+                    g += 1u64
+                }
+                out.push("]")?
+            }
+            match node.instance_id {
+                .Some(instance_id) => {
+                    validate_resource_id(instance_id, "node instance")?
+                    let declared: bool = false
+                    let k: u64 = 0u64
+                    while k < ext_ids.len() {
+                        if ext_ids[k] == instance_id {
+                            declared = true
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if !declared {
+                        fail bloodot.core.Fault.new(
+                            "format.invalid_document",
+                            "node instance references unknown ext_resource '$instance_id'",
+                            .Project,
+                        )
+                    }
+                    out.push(" instance=ExtResource(\"")?
+                    out.push(escape_text(instance_id))?
+                    out.push("\")")?
+                },
+                .None => (),
+            }
+            out.push("]\n")?
+            write_property_entries(
+                mut out,
+                mut store,
+                node.properties,
+                refs_doc.refs,
+                refs_doc.targets,
+            )?
+            if node_i + 1u64 < doc.nodes.len() {
+                out.push("\n")?
+            }
+            node_i += 1u64
+        }
+        if doc.connections.len() > 0u64 {
+            out.push("\n")?
+            let c: u64 = 0u64
+            while c < doc.connections.len() {
+                let conn: TextConnection = doc.connections[c].clone()
+                validate_plain_text(conn.signal, "connection signal")?
+                validate_plain_text(conn.from, "connection from")?
+                validate_plain_text(conn.to, "connection to")?
+                validate_plain_text(conn.method, "connection method")?
+                out.push("[connection signal=\"")?
+                out.push(escape_text(conn.signal))?
+                out.push("\" from=\"")?
+                out.push(escape_text(conn.from))?
+                out.push("\" to=\"")?
+                out.push(escape_text(conn.to))?
+                out.push("\" method=\"")?
+                out.push(escape_text(conn.method))?
+                out.push("\"")?
+                if conn.flags != 0i64 {
+                    let text: str = ""
+                    text.push_i64(conn.flags)
+                    out.push(" flags=${text}")?
+                }
+                if conn.unbinds > 0u64 {
+                    let text: str = ""
+                    text.push_u64(conn.unbinds)
+                    out.push(" unbinds=${text}")?
+                }
+                match conn.binds {
+                    .Some(raw_binds) => {
+                        let binds_text: str = property_value_text(
+                            mut store,
+                            "binds",
+                            raw_binds,
+                            refs_doc.refs,
+                            refs_doc.targets,
+                        )?
+                        out.push(" binds=")?
+                        out.push(binds_text)?
+                    },
+                    .None => (),
+                }
+                out.push("]\n")?
+                c += 1u64
+            }
+        }
+    } else {
+        out.push("[resource]\n")?
+        write_property_entries(
+            mut out,
+            mut store,
+            doc.resource_properties,
+            refs_doc.refs,
+            refs_doc.targets,
+        )?
+    }
+    out.text
+}
+
+/// Serializes a text resource document (`.tres`); rejects scene documents.
+pub fn write_text_tres(
+    mut store: bloodot.core.ValueStore,
+    doc: view TextResourceDocument,
+) -> str fails { bloodot.core.Fault } {
+    match doc.kind {
+        .Resource => write_text_resource(mut store, doc)?,
+        .Scene => fail bloodot.core.Fault.new(
+            "format.invalid_document",
+            "expected a text resource document, got a scene",
+            .Project,
+        ),
+    }
+}
+
+/// Serializes a text scene document (`.tscn`); rejects resource documents.
+pub fn write_text_scene(
+    mut store: bloodot.core.ValueStore,
+    doc: view TextResourceDocument,
+) -> str fails { bloodot.core.Fault } {
+    match doc.kind {
+        .Scene => write_text_resource(mut store, doc)?,
+        .Resource => fail bloodot.core.Fault.new(
+            "format.invalid_document",
+            "expected a text scene document, got a resource",
+            .Project,
+        ),
+    }
+}
