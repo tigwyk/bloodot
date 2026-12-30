@@ -291,6 +291,163 @@ pub fn physics_build_world(state: view NativeState) -> Vec<bloodot.physics.Colli
         }
         colliders.push(collider)
     }
+    for node_id in ids {
+        let .Some(node) = state.tree.find_node_by_id(node_id) else {
+            continue
+        }
+        if !bloodot.core.surface_class_inherits(node.class, "TileMapLayer") {
+            continue
+        }
+        if !node.tile_enabled || !node.tile_collision_enabled {
+            continue
+        }
+        let .Some(tileset_id) = node.tile_set else {
+            continue
+        }
+        if !state.store.object_is_valid(tileset_id)
+            || state.store.object_class_name(tileset_id) != .Some("TileSet")
+        {
+            fail bloodot.core.Fault.new(
+                "tilemap.invalid_tileset",
+                "TileMapLayer '${node.name}' references an invalid TileSet",
+                .Project,
+            )
+        }
+        if node.tile_use_kinematic_bodies {
+            fail bloodot.core.Fault.new(
+                "tilemap.unsupported",
+                "TileMapLayer '${node.name}' uses kinematic tile bodies, which are not supported in this stage",
+                .Unsupported,
+            )
+        }
+        let layer_count: u64 = bloodot.scene.tilemap_tileset_physics_layers_count(
+            state.store,
+            tileset_id,
+        )
+        if layer_count == 0u64 {
+            continue
+        }
+        let cells: Vec<bloodot.scene.TileCellData> = bloodot.scene.tilemap_cells_sorted(node.tile_cells)
+        if cells.len() == 0u64 {
+            continue
+        }
+        let body_matrix: bloodot.scene.Transform2DMat = bloodot.binding.node2d_global_transform_for(state, node)
+        let body_xform: bloodot.physics.Xform = physics_xform_from_matrix(body_matrix)
+        let group_keys: Vec<(u64, f64, f64)> = Vec.new()
+        let group_indices: Vec<u64> = Vec.new()
+        let layer_shape_counts: Vec<u64> = Vec.new()
+        let li: u64 = 0u64
+        while li < layer_count {
+            layer_shape_counts.push(0u64)
+            li += 1u64
+        }
+        for cell in cells {
+            let polygons: Vec<bloodot.scene.TilemapPhysicsPolygon> = bloodot.scene.tilemap_cell_physics_polygons(
+                state.store,
+                node.tile_set,
+                cell,
+            )
+            if polygons.len() == 0u64 {
+                continue
+            }
+            let center: bloodot.core.Vector2 = bloodot.scene.tilemap_map_to_local(
+                state.store,
+                node.tile_set,
+                cell.x.to_i64(),
+                cell.y.to_i64(),
+            )
+            let tile_matrix: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_mul(
+                body_matrix,
+                bloodot.scene.transform2d_from_rotation_scale_offset(
+                    0.0f32,
+                    1.0f32,
+                    1.0f32,
+                    center.x.to_f32(),
+                    center.y.to_f32(),
+                ),
+            )
+            let shape_xform: bloodot.physics.Xform = physics_xform_from_matrix(tile_matrix)
+            for polygon in polygons {
+                let mut_group: i64 = -1i64
+                let gi: u64 = 0u64
+                while gi < group_keys.len() {
+                    if group_keys[gi].0 == polygon.layer
+                        && group_keys[gi].1 == polygon.linear_velocity_x
+                        && group_keys[gi].2 == polygon.linear_velocity_y
+                    {
+                        mut_group = gi.to_i64()
+                        break
+                    }
+                    gi += 1u64
+                }
+                let collider_index: u64 = if mut_group < 0i64 {
+                    if colliders.len() >= bloodot.physics.PHYSICS_MAX_BODIES {
+                        fail bloodot.core.Fault.new(
+                            "physics.limit_exceeded",
+                            "physics world exceeds the maximum of ${bloodot.physics.PHYSICS_MAX_BODIES} collision objects",
+                            .Project,
+                        )
+                    }
+                    let props = bloodot.scene.tilemap_tileset_physics_layer(
+                        state.store,
+                        tileset_id,
+                        polygon.layer,
+                    )
+                    if props.collision_layer < 0i64 || props.collision_layer > 4294967295i64
+                        || props.collision_mask < 0i64 || props.collision_mask > 4294967295i64
+                    {
+                        fail bloodot.core.Fault.new(
+                            "physics.body_invalid",
+                            "tile physics layer collision layer and mask must fit in 32 bits",
+                            .Project,
+                        )
+                    }
+                    let collider: bloodot.physics.Collider = bloodot.physics.Collider.new(
+                        node.id,
+                        bloodot.physics.BodyKind.Static,
+                        props.collision_layer.to_u32(),
+                        props.collision_mask.to_u32(),
+                        body_xform,
+                    )
+                    collider.linear_velocity_x = polygon.linear_velocity_x
+                    collider.linear_velocity_y = polygon.linear_velocity_y
+                    let new_index: u64 = colliders.len()
+                    colliders.push(collider)
+                    group_keys.push((polygon.layer, polygon.linear_velocity_x, polygon.linear_velocity_y))
+                    group_indices.push(new_index)
+                    new_index
+                } else {
+                    group_indices[mut_group.to_u64()]
+                }
+                let layer_idx: u64 = polygon.layer
+                if layer_idx < layer_shape_counts.len() {
+                    if layer_shape_counts[layer_idx] >= bloodot.scene.TILEMAP_MAX_PHYSICS_SHAPES_PER_LAYER {
+                        fail bloodot.core.Fault.new(
+                            "tilemap.limit_exceeded",
+                            "TileMapLayer '${node.name}' exceeds ${bloodot.scene.TILEMAP_MAX_PHYSICS_SHAPES_PER_LAYER} physics shapes on layer ${layer_idx}",
+                            .Project,
+                        )
+                    }
+                    layer_shape_counts[layer_idx] += 1u64
+                }
+                let shape_def: bloodot.physics.ShapeDef = bloodot.physics.ShapeDef.convex_polygon(polygon.points)
+                match bloodot.physics.validate_shape(shape_def) {
+                    .Ok => (),
+                    .Invalid => fail bloodot.core.Fault.new(
+                        "tilemap.invalid_tileset",
+                        "tile collision polygon on TileMapLayer '${node.name}' is not convex",
+                        .Project,
+                    ),
+                    .Limit => fail bloodot.core.Fault.new(
+                        "tilemap.limit_exceeded",
+                        "tile collision polygon on TileMapLayer '${node.name}' exceeds physics limits",
+                        .Project,
+                    ),
+                }
+                colliders[collider_index].add_shape(shape_def, shape_xform)
+            }
+        }
+    }
     colliders
 }
 
@@ -610,7 +767,9 @@ pub fn physics_step(
                         && (target.mask & other.layer) != 0u32
                         && bloodot.physics.colliders_overlap(target, other, 0.0)
                     {
-                        bodies.push(other.node_id)
+                        if !ph_id_in(bodies, other.node_id) {
+                            bodies.push(other.node_id)
+                        }
                     }
                     bi += 1u64
                 }
@@ -625,7 +784,9 @@ pub fn physics_step(
                         if monitorable && (target.mask & other.layer) != 0u32
                             && bloodot.physics.colliders_overlap(target, other, 0.0)
                         {
-                            areas.push(other.node_id)
+                            if !ph_id_in(areas, other.node_id) {
+                                areas.push(other.node_id)
+                            }
                         }
                     }
                     ai += 1u64
@@ -650,7 +811,9 @@ pub fn physics_step(
                         let overlaps_layer: bool = (target.mask & other.layer) != 0u32
                             || (other.mask & target.layer) != 0u32
                         if overlaps_layer && bloodot.physics.colliders_overlap(target, other, 0.0) {
-                            bodies.push(other.node_id)
+                            if !ph_id_in(bodies, other.node_id) {
+                                bodies.push(other.node_id)
+                            }
                             if bodies.len().to_i64() >= target_node.rigid_max_contacts_reported {
                                 bi = final_colliders.len()
                             }
