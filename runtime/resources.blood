@@ -152,6 +152,7 @@ pub struct ResourceLoaderState {
     priv templates: Vec<bloodot.scene.SceneTemplateEntry>,
     priv cache_dir: Option<str>,
     priv import_reports: Vec<ImageImportReport>,
+    priv font_import_reports: Vec<FontImportReport>,
     priv diagnostics: Vec<bloodot.scripting.ScriptDiagnostic>,
     priv global_classes: Option<Vec<bloodot.scripting.GlobalClassEntry>>,
     priv autoloads: Vec<bloodot.scripting.AutoloadBinding>,
@@ -166,6 +167,7 @@ pub fn ResourceLoaderState.new() -> ResourceLoaderState {
         templates: Vec.new(),
         cache_dir: .None,
         import_reports: Vec.new(),
+        font_import_reports: Vec.new(),
         diagnostics: Vec.new(),
         global_classes: .None,
         autoloads: Vec.new(),
@@ -185,6 +187,13 @@ pub fn ResourceLoaderState.take_import_reports(
     mut loader: ResourceLoaderState,
 ) -> Vec<ImageImportReport> {
     std.mem.take<Vec<ImageImportReport>>(mut loader.import_reports)
+}
+
+/// Takes and clears the font import reports observed since the previous top-level load.
+pub fn ResourceLoaderState.take_font_import_reports(
+    mut loader: ResourceLoaderState,
+) -> Vec<FontImportReport> {
+    std.mem.take<Vec<FontImportReport>>(mut loader.font_import_reports)
 }
 
 /// Cache directory configured for this run, or none when the loader has no import/script cache.
@@ -3707,6 +3716,141 @@ priv fn load_script_document(
     LoadedDocument { handle }
 }
 
+priv fn load_font_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let extension: str = match bloodot.formats.bmfont_source_extension(res_path) {
+        .Some(ext) => ext,
+        .None => fail bloodot.core.Fault.new(
+            "font.format_unsupported",
+            "font '$res_path' uses an unsupported font format",
+            .Unsupported,
+        ),
+    }
+    if expected_type is .Some(expected) {
+        if !bloodot.scene.resource_class_inherits("FontFile", expected) {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'FontFile', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(cache_dir) = loader.cache_dir else {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "no import cache directory is available for '$res_path'",
+            .Project,
+        )
+    }
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
+            .Project,
+        ),
+    }
+    let sidecar_path: str = "${full}.import"
+    let sidecar_exists: bool = try {
+        std.sys.Fs.exists(sidecar_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let options: bloodot.formats.FontImportOptions = if sidecar_exists {
+        let sidecar_text: str = try {
+            std.sys.Fs.read_text(sidecar_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' could not be read",
+                .Project,
+            ),
+            std.Malformed { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' is not valid UTF-8",
+                .Project,
+            ),
+        }
+        bloodot.formats.parse_font_import_sidecar(sidecar_text, extension)?
+    } else {
+        bloodot.formats.FontImportOptions.default()
+    }
+    let imported: ImportedFont = import_font_source(
+        cache_dir,
+        project_path,
+        res_path,
+        bytes.view_of(),
+        extension,
+        options,
+    )?
+    let handle_opt: Option<u64> = bloodot.scene.resource_create(mut store, "FontFile")
+    let .Some(handle) = handle_opt else {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type 'FontFile' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let glyph_count: u64 = imported.glyphs.len()
+    let page_count: u64 = imported.pages.len()
+    let first_width: u32 = if page_count > 0u64 { imported.pages[0u64].width } else { 0u32 }
+    let first_height: u32 = if page_count > 0u64 { imported.pages[0u64].height } else { 0u32 }
+    let data: bloodot.scene.FontFileData = bloodot.scene.FontFileData {
+        base_size: imported.base_size,
+        ascent: imported.ascent,
+        descent: imported.descent,
+        font_style: imported.font_style,
+        font_weight: imported.font_weight,
+        font_stretch: imported.font_stretch,
+        scaling_mode: imported.scaling_mode,
+        font_name: imported.font_name,
+        style_name: imported.style_name,
+        glyphs: imported.glyphs,
+        kernings: imported.kernings,
+        pages: imported.pages,
+    }
+    bloodot.scene.font_apply_loaded_data(mut store, handle, mut data)
+    tx.entries.push(StagedEntry {
+        handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+    loader.font_import_reports.push(FontImportReport {
+        path: res_path.clone(),
+        cache: imported.cache,
+        key: imported.key,
+        base_size: imported.base_size,
+        glyphs: glyph_count,
+        pages: page_count,
+        width: first_width,
+        height: first_height,
+    })
+    LoadedDocument { handle }
+}
+
 priv fn load_image_document(
     mut loader: ResourceLoaderState,
     mut store: bloodot.core.ValueStore,
@@ -4004,6 +4148,23 @@ priv fn load_document(
             expected_type,
             mut tx,
         )?
+    }
+    if bloodot.formats.is_known_font_source_path(res_path) {
+        if bloodot.formats.is_bmfont_source_path(res_path) {
+            return load_font_document(
+                mut loader,
+                mut store,
+                project_path,
+                res_path,
+                expected_type,
+                mut tx,
+            )?
+        }
+        fail bloodot.core.Fault.new(
+            "font.format_unsupported",
+            "font '$res_path' uses an unsupported font format; Bloodot supports text BMFont .fnt/.font sources",
+            .Unsupported,
+        )
     }
     if res_path.ends_with(".gd") {
         if tx_active_contains(tx, res_path) {
@@ -4403,6 +4564,7 @@ pub fn ResourceLoaderState.load_resource(
 ) -> u64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
     ensure_uid_index(mut loader, project_path)
     loader.import_reports.clear()
+    loader.font_import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),
@@ -4483,6 +4645,7 @@ pub fn ResourceLoaderState.load_scene_node(
         }
     }
     loader.import_reports.clear()
+    loader.font_import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),
