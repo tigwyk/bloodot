@@ -1,0 +1,1805 @@
+namespace bloodot.formats
+
+// --- Deterministic project manager: scaffolding, inventory, info, and validation ---
+
+/// Maximum number of files scanned by the project manager before reporting `project.limit_exceeded`.
+pub const PROJECT_MAX_SCAN_FILES: u64 = 4096u64
+/// Maximum directory depth scanned by the project manager.
+pub const PROJECT_MAX_SCAN_DEPTH: u64 = 64u64
+/// Maximum bytes read from one project text or binary document during inspection/validation.
+pub const PROJECT_MAX_TEXT_FILE_BYTES: u64 = 8_388_608u64
+/// Default project name used by `bloodot project create` when `--name` is omitted.
+pub const PROJECT_DEFAULT_NAME: str = "Bloodot Project"
+
+/// Supported canonical project scaffold templates.
+@derive(Copy, Eq)
+pub enum ProjectTemplate {
+    /// Node2D main scene template.
+    TwoD,
+    /// Node3D main scene template.
+    ThreeD,
+}
+
+/// Options for deterministic project scaffold creation.
+pub struct ProjectScaffoldOptions {
+    /// Application/config/name written to `project.godot`.
+    pub project_name: str,
+    /// Root node class template for the main scene.
+    pub template: ProjectTemplate,
+    /// Whether to generate `main.gd` and attach it to the main scene root.
+    pub script: bool,
+}
+
+/// One generated project file with a project-relative path and UTF-8 content.
+pub struct ProjectScaffoldFile {
+    pub path: str,
+    pub content: str,
+}
+
+/// Deterministic project scaffold contents ready for transactional writing.
+pub struct ProjectScaffold {
+    pub project_name: str,
+    pub template: ProjectTemplate,
+    pub script: bool,
+    pub files: Vec<ProjectScaffoldFile>,
+}
+
+/// One project file observed by the read-only project scanner. `text` is populated for text
+/// documents; `bytes` is populated for binary `.scn`/`.res` documents.
+pub struct ProjectFile {
+    pub path: str,
+    pub text: str,
+    pub bytes: Vec<u8>,
+}
+
+/// One validated entry parsed from `.godot/global_script_class_cache.cfg`.
+pub struct ProjectGlobalClass {
+    pub name: str,
+    pub base: str,
+    pub path: str,
+    pub language: str,
+    pub icon: str,
+    pub is_abstract: bool,
+    pub is_tool: bool,
+}
+
+priv fn pm_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn pm_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+priv fn pm_fault_at(code: str, message: str, line: u64, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.at(code, message, line, class)
+}
+
+/// Returns the CLI name of a project scaffold template.
+pub fn project_template_name(template: ProjectTemplate) -> str {
+    match template {
+        .TwoD => "2d",
+        .ThreeD => "3d",
+    }
+}
+
+/// Parses a CLI project template name (`2d` or `3d`), returning none for unsupported templates.
+pub fn parse_project_template(name: str) -> Option<ProjectTemplate> {
+    if name == "2d" {
+        .Some(.TwoD)
+    } else if name == "3d" {
+        .Some(.ThreeD)
+    } else {
+        .None
+    }
+}
+
+/// True when the scanner loads this project-relative path as UTF-8 text for inspection.
+pub fn project_file_is_text(path: str) -> bool {
+    path.ends_with(".godot")
+        || path.ends_with(".tscn")
+        || path.ends_with(".tres")
+        || path.ends_with(".gd")
+        || path.ends_with(".cfg")
+        || path.ends_with(".import")
+        || path.ends_with(".uid")
+        || path.ends_with(".json")
+        || path.ends_with(".po")
+        || path.ends_with(".fnt")
+        || path.ends_with(".gltf")
+        || path.ends_with(".gdshader")
+        || path.ends_with(".gdshaderinc")
+}
+
+/// True when the scanner reads raw bytes for structural validation of a binary resource.
+pub fn project_file_is_binary_document(path: str) -> bool {
+    path.ends_with(".scn") || path.ends_with(".res")
+}
+
+priv fn pm_has_control(text: str) -> bool {
+    for code: u32 in text.chars() {
+        if code < 32u32 || code == 127u32 {
+            return true
+        }
+    }
+    false
+}
+
+/// Builds the canonical Godot 4.9 project scaffold through `formats/text_writer.blood`.
+pub fn build_project_scaffold(options: ProjectScaffoldOptions) -> ProjectScaffold fails { bloodot.core.Fault } {
+    let name: str = options.project_name.clone()
+    if name.len() == 0u64 {
+        fail pm_fault("author.option_invalid", "project name must not be empty", .Cli)
+    }
+    if pm_has_control(name) {
+        fail pm_fault(
+            "author.option_invalid",
+            "project name must not contain control characters",
+            .Cli,
+        )
+    }
+    let root_class: str = match options.template {
+        .TwoD => "Node2D",
+        .ThreeD => "Node3D",
+    }
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let config: ConfigFile = ConfigFile.new()
+    config.set_value(pm_gs(""), pm_gs("config_version"), bloodot.core.Variant.from_int(5i64))
+    config.set_value(
+        pm_gs("application"),
+        pm_gs("config/name"),
+        bloodot.core.Variant.from_string(pm_gs(name)),
+    )
+    config.set_value(
+        pm_gs("application"),
+        pm_gs("run/main_scene"),
+        bloodot.core.Variant.from_string(pm_gs("res://main.tscn")),
+    )
+    let features: Vec<bloodot.core.GodotString> = Vec.new()
+    features.push(pm_gs("4.9"))
+    features.push(pm_gs("GL Compatibility"))
+    let feature_value: bloodot.core.Variant = store.packed_string_new(move features)
+    config.set_value(
+        pm_gs("application"),
+        pm_gs("config/features"),
+        feature_value,
+    )
+    let project_text: str = write_project_file(store, config)?
+
+    let ext_resources: Vec<TextExtResource> = Vec.new()
+    let root_properties: Vec<TextProperty> = Vec.new()
+    if options.script {
+        ext_resources.push(TextExtResource {
+            id: "1_main",
+            type_name: "Script",
+            path: "res://main.gd",
+            uid: .None,
+            line: 1u64,
+        })
+        root_properties.push(TextProperty {
+            name: "script",
+            raw_value: "ExtResource(\"1_main\")",
+            line: 1u64,
+        })
+    }
+    let nodes: Vec<TextNode> = Vec.new()
+    nodes.push(TextNode {
+        name: "Main",
+        class: .Some(root_class.clone()),
+        parent: .None,
+        owner: .None,
+        index: .None,
+        groups: Vec.new(),
+        instance_id: .None,
+        properties: root_properties,
+        line: 1u64,
+    })
+    let scene_document: TextResourceDocument = TextResourceDocument {
+        kind: .Scene,
+        format_version: 3u64,
+        uid: .None,
+        resource_type: "",
+        ext_resources,
+        sub_resources: Vec.new(),
+        resource_properties: Vec.new(),
+        nodes,
+        connections: Vec.new(),
+    }
+    let scene_text: str = write_text_scene(mut store, scene_document)?
+
+    let files: Vec<ProjectScaffoldFile> = Vec.new()
+    files.push(ProjectScaffoldFile {
+        path: "project.godot",
+        content: project_text,
+    })
+    files.push(ProjectScaffoldFile {
+        path: "main.tscn",
+        content: scene_text,
+    })
+    if options.script {
+        let script_text: str = "extends ${root_class}\n\nfunc greeting():\n\treturn \"Hello from Bloodot\"\n"
+        files.push(ProjectScaffoldFile {
+            path: "main.gd",
+            content: script_text,
+        })
+    }
+    ProjectScaffold {
+        project_name: name,
+        template: options.template,
+        script: options.script,
+        files,
+    }
+}
+
+priv fn pm_sorted_files(files: view Vec<ProjectFile>) -> Vec<ProjectFile> {
+    let out: Vec<ProjectFile> = Vec.new()
+    let i: u64 = 0u64
+    while i < files.len() {
+        out.push(files[i].clone())
+        i += 1u64
+    }
+    out.sort_by(|a: ProjectFile, b: ProjectFile| -> std.Ordering {
+        a.path.cmp(b.path)
+    })
+    out
+}
+
+priv fn pm_find_file(files: view Vec<ProjectFile>, wanted: str) -> Option<ProjectFile> {
+    let i: u64 = 0u64
+    while i < files.len() {
+        if files[i].path == wanted {
+            return .Some(files[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pm_file_exists(files: view Vec<ProjectFile>, wanted: str) -> bool {
+    pm_find_file(files, wanted) is .Some(_)
+}
+
+priv fn pm_identifier_byte(byte: u8, first: bool) -> bool {
+    let letter: bool = (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+    if letter || byte == 95u8 {
+        return true
+    }
+    !first && byte >= 48u8 && byte <= 57u8
+}
+
+priv fn pm_identifier_valid(text: str) -> bool {
+    if text.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < text.len() {
+        if !pm_identifier_byte(text.byte(i), i == 0u64) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// --- Global class cache parsing ---
+
+priv fn pm_dict_lookup(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<bloodot.core.Variant> {
+    let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(dict_id)
+    let i: u64 = 0u64
+    while i < entries.len() {
+        match entries[i].key {
+            .String { value } => {
+                if bloodot.core.GodotString.to_str_lossy(value) == key {
+                    return .Some(entries[i].value.clone())
+                }
+            },
+            .StringName { value } => {
+                if bloodot.core.GodotString.to_str_lossy(store.string_name_text(value)) == key {
+                    return .Some(entries[i].value.clone())
+                }
+            },
+            .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .NodePath { .. } | .Rid { .. }
+                | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. }
+                | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+                | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+                | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+                | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+                | .PackedByteArray { .. } | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                | .PackedColorArray { .. } => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pm_dict_text(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<str> {
+    let .Some(value) = pm_dict_lookup(store, dict_id, key) else {
+        return .None
+    }
+    match value {
+        .String { value: text } => .Some(bloodot.core.GodotString.to_str_lossy(text)),
+        .StringName { value: name } => .Some(
+            bloodot.core.GodotString.to_str_lossy(store.string_name_text(name)),
+        ),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .NodePath { .. } | .Rid { .. }
+            | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
+            | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+            | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+            | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn pm_dict_bool(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<bool> {
+    let .Some(value) = pm_dict_lookup(store, dict_id, key) else {
+        return .None
+    }
+    match value {
+        .Bool { value: flag } => .Some(flag),
+        .Null | .Int { .. } | .Float { .. } | .String { .. } | .StringName { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+            | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. }
+            | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+            | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => .None,
+    }
+}
+
+/// Parses and validates a `.godot/global_script_class_cache.cfg` document. Malformed entries
+/// fail with `project.global_class_malformed`; non-GDScript languages fail with
+/// `project.global_class_unsupported`.
+pub fn parse_global_class_cache(
+    mut store: bloodot.core.ValueStore,
+    text: str,
+) -> Vec<ProjectGlobalClass> fails { bloodot.core.Fault } {
+    let config: ConfigFile = ConfigFile.new()
+    try {
+        config.parse(mut store, pm_gs(text))?
+    } catch {
+        bloodot.core.Fault { message, line, .. } => match line {
+            .Some(at) => fail pm_fault_at("project.global_class_malformed", message, at, .Project),
+            .None => fail pm_fault("project.global_class_malformed", message, .Project),
+        },
+    }
+    let list_value: bloodot.core.Variant = config.get_value(
+        pm_gs(""),
+        pm_gs("list"),
+        bloodot.core.Variant.nil(),
+    )
+    let .Array { id: array_id } = list_value else {
+        fail pm_fault(
+            "project.global_class_malformed",
+            "global script class cache requires a top-level 'list' Array",
+            .Project,
+        )
+    }
+    let items: Vec<bloodot.core.Variant> = store.array_items(array_id)
+    let out: Vec<ProjectGlobalClass> = Vec.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let .Dictionary { id: dict_id } = items[i] else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class cache entry ${i} must be a Dictionary",
+                .Project,
+            )
+        }
+        let .Some(name) = pm_dict_text(store, dict_id, "class") else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class cache entry ${i} is missing string 'class'",
+                .Project,
+            )
+        }
+        if !pm_identifier_valid(name) {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class cache entry has invalid class name '$name'",
+                .Project,
+            )
+        }
+        let .Some(language) = pm_dict_text(store, dict_id, "language") else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class '$name' is missing string 'language'",
+                .Project,
+            )
+        }
+        let .Some(path) = pm_dict_text(store, dict_id, "path") else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class '$name' is missing string 'path'",
+                .Project,
+            )
+        }
+        if res_file_path(path) is .None {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class '$name' path '$path' must name a file under res://",
+                .Project,
+            )
+        }
+        let .Some(base) = pm_dict_text(store, dict_id, "base") else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class '$name' is missing string 'base'",
+                .Project,
+            )
+        }
+        if base.len() == 0u64 {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class '$name' has an empty base class",
+                .Project,
+            )
+        }
+        let .Some(is_abstract) = pm_dict_bool(store, dict_id, "is_abstract") else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class '$name' is missing bool 'is_abstract'",
+                .Project,
+            )
+        }
+        let .Some(is_tool) = pm_dict_bool(store, dict_id, "is_tool") else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global script class '$name' is missing bool 'is_tool'",
+                .Project,
+            )
+        }
+        if language != "GDScript" {
+            fail pm_fault(
+                "project.global_class_unsupported",
+                "global script class '$name' uses unsupported language '$language'",
+                .Unsupported,
+            )
+        }
+        let icon: str = match pm_dict_text(store, dict_id, "icon") {
+            .Some(text_value) => text_value,
+            .None => "",
+        }
+        out.push(ProjectGlobalClass {
+            name,
+            base,
+            path,
+            language,
+            icon,
+            is_abstract,
+            is_tool,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Returns the parsed global script classes declared by the project's read-only cache file
+/// (`.godot/global_script_class_cache.cfg`), or an empty list when the cache is absent.
+pub fn project_global_classes(
+    mut store: bloodot.core.ValueStore,
+    files: view Vec<ProjectFile>,
+) -> Vec<ProjectGlobalClass> fails { bloodot.core.Fault } {
+    match pm_find_file(files, ".godot/global_script_class_cache.cfg") {
+        .Some(cache_file) => parse_global_class_cache(mut store, cache_file.text)?,
+        .None => Vec.new(),
+    }
+}
+
+// --- UID index ---
+
+priv struct ProjectUidIndex {
+    entries: Vec<(str, str)>,
+}
+
+priv fn pm_uid_lookup(index: view ProjectUidIndex, uid: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < index.entries.len() {
+        if index.entries[i].0 == uid {
+            return .Some(index.entries[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pm_uid_add(
+    mut index: ProjectUidIndex,
+    uid: str,
+    res_path: str,
+    declaring_path: str,
+) fails { bloodot.core.Fault } {
+    match pm_uid_lookup(index, uid) {
+        .Some(existing) => {
+            if existing != res_path {
+                fail pm_fault(
+                    "project.uid_duplicate",
+                    "UID '$uid' is declared by both '$existing' and '$res_path' (in '$declaring_path')",
+                    .Project,
+                )
+            }
+        },
+        .None => index.entries.push((uid.clone(), res_path.clone())),
+    }
+}
+
+priv fn pm_identifier_tail(byte: u8) -> bool {
+    (byte >= 65u8 && byte <= 90u8) || (byte >= 97u8 && byte <= 122u8)
+        || (byte >= 48u8 && byte <= 57u8) || byte == 95u8
+}
+
+priv fn pm_line_uid_attribute(line: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i + 3u64 <= line.len() {
+        if line.byte(i) == 117u8 && line.byte(i + 1u64) == 105u8 && line.byte(i + 2u64) == 100u8 {
+            let prev_ok: bool = i == 0u64 || line.byte(i - 1u64) == 32u8
+                || line.byte(i - 1u64) == 9u8 || line.byte(i - 1u64) == 91u8
+            let next_ok: bool = i + 3u64 >= line.len()
+                || !pm_identifier_tail(line.byte(i + 3u64))
+            if prev_ok && next_ok {
+                let j: u64 = i + 3u64
+                while j < line.len() && (line.byte(j) == 32u8 || line.byte(j) == 9u8) {
+                    j += 1u64
+                }
+                if j < line.len() && line.byte(j) == 61u8 {
+                    j += 1u64
+                    while j < line.len() && (line.byte(j) == 32u8 || line.byte(j) == 9u8) {
+                        j += 1u64
+                    }
+                    if j < line.len() && line.byte(j) == 34u8 {
+                        let start: u64 = j + 1u64
+                        let k: u64 = start
+                        while k < line.len() && line.byte(k) != 34u8 {
+                            k += 1u64
+                        }
+                        return .Some(line[start..k].clone())
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pm_header_raw_uid(text: str) -> Option<(u64, str)> {
+    let lines: Vec<str> = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.starts_with("[gd_scene") || trimmed.starts_with("[gd_resource") {
+            return match pm_line_uid_attribute(trimmed) {
+                .Some(raw) => .Some((i + 1u64, raw)),
+                .None => .None,
+            }
+        }
+        if trimmed.len() > 0u64 && !trimmed.starts_with(";") {
+            break
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pm_ext_raw_uids(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.new()
+    let lines: Vec<str> = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let trimmed: str = lines[i].trim()
+        if trimmed.starts_with("[ext_resource") {
+            match pm_line_uid_attribute(trimmed) {
+                .Some(raw) => out.push((i + 1u64, raw)),
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn pm_import_remap_uid(
+    mut store: bloodot.core.ValueStore,
+    text: str,
+) -> Option<str> {
+    let config: ConfigFile = ConfigFile.new()
+    let parsed: bool = try {
+        config.parse(mut store, pm_gs(text))?
+        true
+    } catch {
+        bloodot.core.Fault { .. } => false,
+    }
+    if !parsed {
+        return .None
+    }
+    let value: bloodot.core.Variant = config.get_value(
+        pm_gs("remap"),
+        pm_gs("uid"),
+        bloodot.core.Variant.nil(),
+    )
+    match value {
+        .String { value: text_value } => {
+            let raw: str = bloodot.core.GodotString.to_str_lossy(text_value)
+            canonical_uid(raw)
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+            | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. }
+            | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+            | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn pm_strip_import_suffix(path: str) -> str {
+    path[..path.len() - 7u64].clone()
+}
+
+priv fn pm_build_uid_index(
+    mut store: bloodot.core.ValueStore,
+    files: view Vec<ProjectFile>,
+) -> ProjectUidIndex fails { bloodot.core.Fault } {
+    let index: ProjectUidIndex = ProjectUidIndex { entries: Vec.new() }
+    let i: u64 = 0u64
+    while i < files.len() {
+        let file: ProjectFile = files[i].clone()
+        let res_path: str = "res://${file.path}"
+        if file.path.ends_with(".uid") {
+            let raw: str = file.text.trim()
+            if raw.len() == 0u64 {
+                fail pm_fault("project.uid_invalid", "UID sidecar '$res_path' is empty", .Project)
+            }
+            let .Some(uid) = canonical_uid(raw) else {
+                fail pm_fault(
+                    "project.uid_invalid",
+                    "UID sidecar '$res_path' has invalid UID '$raw'",
+                    .Project,
+                )
+            }
+            let target_relative: str = file.path[..file.path.len() - 4u64].clone()
+            if !pm_file_exists(files, target_relative) {
+                fail pm_fault(
+                    "project.reference_missing",
+                    "UID sidecar '$res_path' target 'res://${target_relative}' not found",
+                    .Project,
+                )
+            }
+            pm_uid_add(mut index, uid, "res://${target_relative}", res_path)?
+        } else if file.path.ends_with(".tscn") || file.path.ends_with(".tres") {
+            match pm_header_raw_uid(file.text) {
+                .Some(header_uid) => match canonical_uid(header_uid.1) {
+                    .Some(uid) => pm_uid_add(mut index, uid, res_path, res_path)?,
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else if project_file_is_binary_document(file.path) {
+            let bytes: Vec<u8> = file.bytes.clone()
+            match binary_file_uid(bytes.view_of()) {
+                .Some(uid) => pm_uid_add(mut index, uid, res_path, res_path)?,
+                .None => (),
+            }
+        } else if file.path.ends_with(".import") && !file.path.starts_with(".godot/") {
+            match pm_import_remap_uid(mut store, file.text) {
+                .Some(uid) => pm_uid_add(
+                    mut index,
+                    uid,
+                    "res://${pm_strip_import_suffix(file.path)}",
+                    res_path,
+                )?,
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    index
+}
+
+// --- Document validation ---
+
+priv fn pm_document_fault(
+    res_path: str,
+    message: str,
+    line: Option<u64>,
+    class: bloodot.core.ExitClass,
+) -> bloodot.core.Fault {
+    let code: str = if class is .Unsupported {
+        "project.document_unsupported"
+    } else {
+        "project.document_malformed"
+    }
+    let text: str = "document '$res_path': ${message}"
+    let resolved: bloodot.core.ExitClass = if class is .Unsupported { .Unsupported } else { .Project }
+    match line {
+        .Some(at) => pm_fault_at(code, text, at, resolved),
+        .None => pm_fault(code, text, resolved),
+    }
+}
+
+priv fn pm_validate_ext_refs(
+    files: view Vec<ProjectFile>,
+    uid_index: view ProjectUidIndex,
+    res_path: str,
+    ext: TextExtResource,
+) fails { bloodot.core.Fault } {
+    let relative: Option<str> = res_file_path(ext.path)
+    match relative {
+        .Some(rel) => if !pm_file_exists(files, rel) {
+            if ext.type_name == "Script" || rel.ends_with(".gd") {
+                fail pm_fault_at(
+                    "project.script_missing",
+                    "script '${ext.path}' referenced by '$res_path' not found",
+                    ext.line,
+                    .Project,
+                )
+            }
+            fail pm_fault_at(
+                "project.reference_missing",
+                "ext_resource '${ext.path}' referenced by '$res_path' not found",
+                ext.line,
+                .Project,
+            )
+        },
+        .None => fail pm_fault_at(
+            "project.reference_invalid",
+            "ext_resource path '${ext.path}' in '$res_path' must name a file under res://",
+            ext.line,
+            .Project,
+        ),
+    }
+    match ext.uid {
+        .Some(uid) => match pm_uid_lookup(uid_index, uid) {
+            .None => fail pm_fault_at(
+                "project.uid_missing",
+                "ext_resource UID '$uid' in '$res_path' does not match any project resource",
+                ext.line,
+                .Project,
+            ),
+            .Some(target) => if target != ext.path {
+                fail pm_fault_at(
+                    "project.uid_mismatch",
+                    "ext_resource UID '$uid' in '$res_path' resolves to '$target', not '${ext.path}'",
+                    ext.line,
+                    .Project,
+                )
+            },
+        },
+        .None => (),
+    }
+}
+
+priv fn pm_validate_text_document(
+    files: view Vec<ProjectFile>,
+    uid_index: view ProjectUidIndex,
+    file: ProjectFile,
+    scene_file: bool,
+) fails { bloodot.core.Fault } {
+    let res_path: str = "res://${file.path}"
+    match pm_header_raw_uid(file.text) {
+        .Some((line, raw)) => if canonical_uid(raw) is .None {
+            fail pm_fault_at(
+                "project.uid_invalid",
+                "document '$res_path' has invalid header UID '$raw'",
+                line,
+                .Project,
+            )
+        },
+        .None => (),
+    }
+    let document: TextResourceDocument = try {
+        parse_text_resource(file.text, scene_file)?
+    } catch {
+        bloodot.core.Fault { message, line, class, .. } => fail pm_document_fault(
+            res_path,
+            message,
+            line,
+            class,
+        ),
+    }
+    let raw_ext_uids: Vec<(u64, str)> = pm_ext_raw_uids(file.text)
+    let r: u64 = 0u64
+    while r < raw_ext_uids.len() {
+        if canonical_uid(raw_ext_uids[r].1.clone()) is .None {
+            fail pm_fault_at(
+                "project.uid_invalid",
+                "document '$res_path' ext_resource has invalid UID '${raw_ext_uids[r].1}'",
+                raw_ext_uids[r].0,
+                .Project,
+            )
+        }
+        r += 1u64
+    }
+    if scene_file {
+        try {
+            let _ = parse_scene(file.text)?
+        } catch {
+            bloodot.core.Fault { message, line, class, .. } => fail pm_document_fault(
+                res_path,
+                message,
+                line,
+                class,
+            ),
+        }
+        let n: u64 = 0u64
+        while n < document.nodes.len() {
+            let node: TextNode = document.nodes[n].clone()
+            match node.class {
+                .Some(class_name) => if !bloodot.core.surface_node_class_supported(class_name) {
+                    fail pm_fault_at(
+                        "project.document_unsupported",
+                        "document '$res_path': node class '$class_name' is not supported",
+                        node.line,
+                        .Unsupported,
+                    )
+                },
+                .None => (),
+            }
+            n += 1u64
+        }
+    } else {
+        if !bloodot.core.surface_resource_class_supported(document.resource_type) {
+            fail pm_fault(
+                "project.document_unsupported",
+                "document '$res_path': resource class '${document.resource_type}' is not supported",
+                .Unsupported,
+            )
+        }
+        let s: u64 = 0u64
+        while s < document.sub_resources.len() {
+            let sub: TextSubResource = document.sub_resources[s].clone()
+            if !bloodot.core.surface_resource_class_supported(sub.type_name) {
+                fail pm_fault_at(
+                    "project.document_unsupported",
+                    "document '$res_path': sub_resource class '${sub.type_name}' is not supported",
+                    sub.line,
+                    .Unsupported,
+                )
+            }
+            s += 1u64
+        }
+    }
+    let e: u64 = 0u64
+    while e < document.ext_resources.len() {
+        pm_validate_ext_refs(files, uid_index, res_path, document.ext_resources[e].clone())?
+        e += 1u64
+    }
+}
+
+priv fn pm_validate_binary_document(
+    files: view Vec<ProjectFile>,
+    uid_index: view ProjectUidIndex,
+    file: ProjectFile,
+) fails { bloodot.core.Fault } {
+    let res_path: str = "res://${file.path}"
+    let bytes: Vec<u8> = file.bytes.clone()
+    let document: BinaryResourceDocument = try {
+        parse_binary_document(bytes.view_of())?
+    } catch {
+        bloodot.core.Fault { message, line, class, .. } => fail pm_document_fault(
+            res_path,
+            message,
+            line,
+            class,
+        ),
+    }
+    if file.path.ends_with(".scn") {
+        if document.main_type != "PackedScene" {
+            fail pm_fault(
+                "project.document_unsupported",
+                "document '$res_path' must contain a PackedScene resource",
+                .Unsupported,
+            )
+        }
+    } else if !bloodot.core.surface_resource_class_supported(document.main_type)
+        && !bloodot.core.surface_node_class_supported(document.main_type)
+    {
+        fail pm_fault(
+            "project.document_unsupported",
+            "document '$res_path': resource class '${document.main_type}' is not supported",
+            .Unsupported,
+        )
+    }
+    let e: u64 = 0u64
+    while e < document.ext_resources.len() {
+        let ext: BinaryExtResource = document.ext_resources[e].clone()
+        let relative: Option<str> = res_file_path(ext.path)
+        match relative {
+            .Some(rel) => if !pm_file_exists(files, rel) {
+                if ext.type_name == "Script" || rel.ends_with(".gd") {
+                    fail pm_fault(
+                        "project.script_missing",
+                        "script '${ext.path}' referenced by '$res_path' not found",
+                        .Project,
+                    )
+                }
+                fail pm_fault(
+                    "project.reference_missing",
+                    "ext_resource '${ext.path}' referenced by '$res_path' not found",
+                    .Project,
+                )
+            },
+            .None => fail pm_fault(
+                "project.reference_invalid",
+                "ext_resource path '${ext.path}' in '$res_path' must name a file under res://",
+                .Project,
+            ),
+        }
+        match ext.uid {
+            .Some(uid) => match pm_uid_lookup(uid_index, uid) {
+                .None => fail pm_fault(
+                    "project.uid_missing",
+                    "ext_resource UID '$uid' in '$res_path' does not match any project resource",
+                    .Project,
+                ),
+                .Some(target) => if target != ext.path {
+                    fail pm_fault(
+                        "project.uid_mismatch",
+                        "ext_resource UID '$uid' in '$res_path' resolves to '$target', not '${ext.path}'",
+                        .Project,
+                    )
+                },
+            },
+            .None => (),
+        }
+        e += 1u64
+    }
+}
+
+// --- Validation ---
+
+priv fn pm_global_class_find(
+    classes: view Vec<ProjectGlobalClass>,
+    name: str,
+) -> Option<ProjectGlobalClass> {
+    let i: u64 = 0u64
+    while i < classes.len() {
+        if classes[i].name == name {
+            return .Some(classes[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pm_global_base_known(
+    classes: view Vec<ProjectGlobalClass>,
+    base: str,
+) -> bool {
+    pm_global_class_find(classes, base) is .Some(_)
+        || bloodot.core.surface_node_class_supported(base)
+        || bloodot.core.surface_resource_class_supported(base)
+        || bloodot.core.classdb_exists(base)
+}
+
+priv fn pm_validate_global_classes(
+    mut store: bloodot.core.ValueStore,
+    settings: view ProjectSettings,
+    files: view Vec<ProjectFile>,
+) fails { bloodot.core.Fault } {
+    let classes: Vec<ProjectGlobalClass> = project_global_classes(mut store, files)?
+    let i: u64 = 0u64
+    while i < classes.len() {
+        let entry: ProjectGlobalClass = classes[i].clone()
+        let .Some(relative) = res_file_path(entry.path) else {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global class '${entry.name}' path '${entry.path}' must name a file under res://",
+                .Project,
+            )
+        }
+        if !relative.ends_with(".gd") {
+            fail pm_fault(
+                "project.global_class_malformed",
+                "global class '${entry.name}' target '${entry.path}' must be a .gd script",
+                .Project,
+            )
+        }
+        if !pm_file_exists(files, relative) {
+            fail pm_fault(
+                "project.global_class_missing",
+                "global class '${entry.name}' target '${entry.path}' not found",
+                .Project,
+            )
+        }
+        if !pm_global_base_known(classes, entry.base) {
+            fail pm_fault(
+                "project.global_class_invalid",
+                "global class '${entry.name}' extends unknown base '${entry.base}'",
+                .Project,
+            )
+        }
+        // Detect cycles in the global base chain deterministically.
+        let current: str = entry.base.clone()
+        let mut_steps: u64 = 0u64
+        while mut_steps <= classes.len() {
+            if current == entry.name {
+                fail pm_fault(
+                    "project.global_class_invalid",
+                    "global class '${entry.name}' has a cyclic base class chain",
+                    .Project,
+                )
+            }
+            match pm_global_class_find(classes, current) {
+                .Some(next) => {
+                    if next.base == current {
+                        break
+                    }
+                    current = next.base.clone()
+                },
+                .None => break,
+            }
+            mut_steps += 1u64
+        }
+        i += 1u64
+    }
+    let a: u64 = 0u64
+    while a < settings.autoloads.len() {
+        let decl: ProjectAutoload = settings.autoloads[a].clone()
+        if pm_global_class_find(classes, decl.name) is .Some(_) {
+            fail pm_fault(
+                "project.autoload_duplicate",
+                "autoload '${decl.name}' conflicts with global class '${decl.name}'",
+                .Project,
+            )
+        }
+        a += 1u64
+    }
+}
+
+priv fn pm_validate_import_metadata(
+    mut store: bloodot.core.ValueStore,
+    files: view Vec<ProjectFile>,
+) fails { bloodot.core.Fault } {
+    let i: u64 = 0u64
+    while i < files.len() {
+        let file: ProjectFile = files[i].clone()
+        if file.path.ends_with(".import") && !file.path.starts_with(".godot/") {
+            let res_path: str = "res://${file.path}"
+            let config: ConfigFile = ConfigFile.new()
+            try {
+                config.parse(mut store, pm_gs(file.text))?
+            } catch {
+                bloodot.core.Fault { message, line, .. } => match line {
+                    .Some(at) => fail pm_fault_at(
+                        "project.import_malformed",
+                        "import metadata '$res_path': ${message}",
+                        at,
+                        .Project,
+                    ),
+                    .None => fail pm_fault(
+                        "project.import_malformed",
+                        "import metadata '$res_path': ${message}",
+                        .Project,
+                    ),
+                },
+            }
+            let importer: bloodot.core.Variant = config.get_value(
+                pm_gs("remap"),
+                pm_gs("importer"),
+                bloodot.core.Variant.nil(),
+            )
+            let importer_ok: bool = match importer {
+                .String { value: text } => bloodot.core.GodotString.length(text) > 0u64,
+                .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+                    | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                    | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. }
+                    | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+                    | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+                    | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                    | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                    | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                    | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                    | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                    | .PackedColorArray { .. } => false,
+            }
+            if !importer_ok {
+                fail pm_fault(
+                    "project.import_malformed",
+                    "import metadata '$res_path' must declare a non-empty [remap] importer",
+                    .Project,
+                )
+            }
+            let source_value: bloodot.core.Variant = config.get_value(
+                pm_gs("deps"),
+                pm_gs("source_file"),
+                bloodot.core.Variant.nil(),
+            )
+            match source_value {
+                .Null => (),
+                .String { value: text } => {
+                    let source: str = bloodot.core.GodotString.to_str_lossy(text)
+                    match res_file_path(source) {
+                        .Some(relative) => if !pm_file_exists(files, relative) {
+                            fail pm_fault(
+                                "project.import_source_missing",
+                                "import metadata '$res_path' source '$source' not found",
+                                .Project,
+                            )
+                        },
+                        .None => fail pm_fault(
+                            "project.import_malformed",
+                            "import metadata '$res_path' source '$source' must name a file under res://",
+                            .Project,
+                        ),
+                    }
+                },
+                .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+                    | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                    | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. }
+                    | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+                    | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+                    | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                    | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                    | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                    | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                    | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                    | .PackedColorArray { .. } => fail pm_fault(
+                        "project.import_malformed",
+                        "import metadata '$res_path' [deps] source_file must be a string",
+                        .Project,
+                    ),
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn pm_validate_export_metadata(
+    mut store: bloodot.core.ValueStore,
+    files: view Vec<ProjectFile>,
+) fails { bloodot.core.Fault } {
+    let .Some(file) = pm_find_file(files, "export_presets.cfg") else {
+        return
+    }
+    let config: ConfigFile = ConfigFile.new()
+    try {
+        config.parse(mut store, pm_gs(file.text))?
+    } catch {
+        bloodot.core.Fault { message, line, .. } => match line {
+            .Some(at) => fail pm_fault_at(
+                "project.export_malformed",
+                "export metadata 'res://export_presets.cfg': ${message}",
+                at,
+                .Project,
+            ),
+            .None => fail pm_fault(
+                "project.export_malformed",
+                "export metadata 'res://export_presets.cfg': ${message}",
+                .Project,
+            ),
+        },
+    }
+    let sections_value: bloodot.core.Variant = config.get_sections(mut store)
+    let section_names: Vec<bloodot.core.GodotString> = match sections_value {
+        .PackedStringArray { id } => store.packed_string_items(id),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. }
+            | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+            | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. }
+            | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => Vec.new(),
+    }
+    let presets: u64 = 0u64
+    let i: u64 = 0u64
+    while i < section_names.len() {
+        let name: str = bloodot.core.GodotString.to_str_lossy(section_names[i])
+        if name.starts_with("preset.") {
+            let rest: str = name[7u64..].clone()
+            let suffix: str = if rest.ends_with(".options") { rest[..rest.len() - 8u64].clone() } else { rest.clone() }
+            if suffix.len() == 0u64 {
+                fail pm_fault(
+                    "project.export_malformed",
+                    "export metadata 'res://export_presets.cfg' has malformed section '$name'",
+                    .Project,
+                )
+            }
+            let j: u64 = 0u64
+            while j < suffix.len() {
+                let byte: u8 = suffix.byte(j)
+                if byte < 48u8 || byte > 57u8 {
+                    fail pm_fault(
+                        "project.export_malformed",
+                        "export metadata 'res://export_presets.cfg' has malformed section '$name'",
+                        .Project,
+                    )
+                }
+                j += 1u64
+            }
+            if !rest.ends_with(".options") {
+                presets += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if presets == 0u64 {
+        fail pm_fault(
+            "project.export_malformed",
+            "export metadata 'res://export_presets.cfg' declares no [preset.N] sections",
+            .Project,
+        )
+    }
+}
+
+/// Validates a project read-only against supported Godot 4.9 constraints. Fails with the first
+/// deterministic `project.*` diagnostic in file/declaration order.
+pub fn validate_project(
+    mut store: bloodot.core.ValueStore,
+    settings: view ProjectSettings,
+    files: view Vec<ProjectFile>,
+) -> () fails { bloodot.core.Fault } {
+    let sorted: Vec<ProjectFile> = pm_sorted_files(files)
+    if settings.main_scene.len() == 0u64 || settings.main_scene_path.len() == 0u64 {
+        fail pm_fault(
+            "project.main_scene_missing",
+            "project setting application/run/main_scene is missing",
+            .Project,
+        )
+    }
+    if !pm_file_exists(sorted, settings.main_scene_path.clone()) {
+        fail pm_fault(
+            "project.main_scene_missing",
+            "main scene '${settings.main_scene}' not found",
+            .Project,
+        )
+    }
+    let main_path: str = settings.main_scene_path.clone()
+    if !(main_path.ends_with(".tscn") || main_path.ends_with(".scn")
+        || main_path.ends_with(".res") || main_path.ends_with(".gltf")
+        || main_path.ends_with(".glb"))
+    {
+        fail pm_fault(
+            "project.main_scene_unsupported",
+            "main scene '${settings.main_scene}' must be a .tscn, .scn, .res, .gltf, or .glb file",
+            .Unsupported,
+        )
+    }
+    let uid_index: ProjectUidIndex = pm_build_uid_index(mut store, sorted)?
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let file: ProjectFile = sorted[i].clone()
+        if file.path.ends_with(".tscn") {
+            pm_validate_text_document(sorted, uid_index, file, true)?
+        } else if file.path.ends_with(".tres") {
+            pm_validate_text_document(sorted, uid_index, file, false)?
+        } else if project_file_is_binary_document(file.path) {
+            pm_validate_binary_document(sorted, uid_index, file)?
+        }
+        i += 1u64
+    }
+    let a: u64 = 0u64
+    while a < settings.autoloads.len() {
+        let decl: ProjectAutoload = settings.autoloads[a].clone()
+        if !pm_file_exists(sorted, decl.relative_path) {
+            fail pm_fault(
+                "project.autoload_missing",
+                "autoload '${decl.name}' target '${decl.path}' not found",
+                .Project,
+            )
+        }
+        a += 1u64
+    }
+    pm_validate_global_classes(mut store, settings, sorted)?
+    pm_validate_import_metadata(mut store, sorted)?
+    pm_validate_export_metadata(mut store, sorted)?
+}
+
+// --- JSON helpers and info output ---
+
+priv fn pm_json_object(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    for entry in entries {
+        keys.push(entry.0.clone())
+        values.push(entry.1.clone())
+    }
+    .Object { keys, values }
+}
+
+priv fn pm_json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for item in items {
+        out.push(item.clone())
+    }
+    .List { items: out }
+}
+
+priv fn pm_json_strings(items: Vec<str>) -> std.json.Value {
+    let out: Vec<std.json.Value> = Vec.new()
+    for item in items {
+        out.push(.Str { value: item.clone() })
+    }
+    pm_json_list(out)
+}
+
+priv fn pm_json_str(text: str) -> std.json.Value {
+    .Str { value: text.clone() }
+}
+
+priv fn pm_json_bool(value: bool) -> std.json.Value {
+    .Bool { value }
+}
+
+priv fn pm_json_u64(value: u64) -> std.json.Value {
+    std.json.Value.from_u64(value)
+}
+
+priv fn pm_json_i64(value: i64) -> std.json.Value {
+    std.json.Value.from_i64(value)
+}
+
+priv fn pm_settings_features(
+    mut store: bloodot.core.ValueStore,
+    settings: view ProjectSettings,
+) -> Vec<str> {
+    let value: bloodot.core.Variant = settings.get_setting(
+        mut store,
+        pm_gs("application/config/features"),
+        bloodot.core.Variant.nil(),
+    )
+    let out: Vec<str> = Vec.new()
+    match value {
+        .PackedStringArray { id } => {
+            for item in store.packed_string_items(id) {
+                out.push(bloodot.core.GodotString.to_str_lossy(item))
+            }
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. }
+            | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+            | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. }
+            | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => (),
+    }
+    out
+}
+
+priv struct PmInfoUid {
+    uid: str,
+    path: str,
+}
+
+priv fn pm_info_collect_uids(
+    mut store: bloodot.core.ValueStore,
+    files: view Vec<ProjectFile>,
+) -> Vec<PmInfoUid> {
+    let out: Vec<PmInfoUid> = Vec.new()
+    let i: u64 = 0u64
+    while i < files.len() {
+        let file: ProjectFile = files[i].clone()
+        let res_path: str = "res://${file.path}"
+        if file.path.ends_with(".uid") {
+            let raw: str = file.text.trim()
+            match canonical_uid(raw) {
+                .Some(uid) => out.push(PmInfoUid {
+                    uid,
+                    path: "res://${file.path[..file.path.len() - 4u64].clone()}",
+                }),
+                .None => (),
+            }
+        } else if file.path.ends_with(".tscn") || file.path.ends_with(".tres") {
+            match pm_header_raw_uid(file.text) {
+                .Some(header_uid) => match canonical_uid(header_uid.1) {
+                    .Some(uid) => out.push(PmInfoUid {
+                        uid,
+                        path: res_path.clone(),
+                    }),
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else if project_file_is_binary_document(file.path) {
+            let bytes: Vec<u8> = file.bytes.clone()
+            match binary_file_uid(bytes.view_of()) {
+                .Some(uid) => out.push(PmInfoUid {
+                    uid,
+                    path: res_path.clone(),
+                }),
+                .None => (),
+            }
+        } else if file.path.ends_with(".import") && !file.path.starts_with(".godot/") {
+            match pm_import_remap_uid(mut store, file.text) {
+                .Some(uid) => out.push(PmInfoUid {
+                    uid,
+                    path: "res://${pm_strip_import_suffix(file.path)}",
+                }),
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn pm_main_scene_json(
+    sorted: view Vec<ProjectFile>,
+    settings: view ProjectSettings,
+) -> std.json.Value fails { bloodot.core.Fault } {
+    let path: str = settings.main_scene.clone()
+    let relative: Option<str> = if settings.main_scene_path.len() == 0u64 {
+        .None
+    } else {
+        .Some(settings.main_scene_path.clone())
+    }
+    let found: Option<ProjectFile> = match relative {
+        .Some(rel) => pm_find_file(sorted, rel),
+        .None => .None,
+    }
+    let .Some(file) = found else {
+        return pm_json_object([
+            ("path", pm_json_str(path)),
+            ("exists", pm_json_bool(false)),
+            ("text", pm_json_bool(false)),
+            ("format", pm_json_u64(0u64)),
+            ("root_name", pm_json_str("")),
+            ("root_class", pm_json_str("")),
+            ("nodes", pm_json_u64(0u64)),
+            ("ext_resources", pm_json_u64(0u64)),
+            ("sub_resources", pm_json_u64(0u64)),
+            ("connections", pm_json_u64(0u64)),
+            ("uid", .Null),
+        ])
+    }
+    if file.path.ends_with(".tscn") {
+        let res_path: str = "res://${file.path}"
+        let document: TextResourceDocument = try {
+            parse_text_resource(file.text, true)?
+        } catch {
+            bloodot.core.Fault { message, line, class, .. } => fail pm_document_fault(
+                res_path,
+                message,
+                line,
+                class,
+            ),
+        }
+        let root_name: str = if document.nodes.len() > 0u64 {
+            document.nodes[0u64].name.clone()
+        } else {
+            ""
+        }
+        let root_class: str = if document.nodes.len() > 0u64 {
+            match document.nodes[0u64].class {
+                .Some(class_name) => class_name,
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let uid_json: std.json.Value = match document.uid {
+            .Some(uid) => pm_json_str(uid),
+            .None => .Null,
+        }
+        return pm_json_object([
+            ("path", pm_json_str(path)),
+            ("exists", pm_json_bool(true)),
+            ("text", pm_json_bool(true)),
+            ("format", pm_json_u64(document.format_version)),
+            ("root_name", pm_json_str(root_name)),
+            ("root_class", pm_json_str(root_class)),
+            ("nodes", pm_json_u64(document.nodes.len())),
+            ("ext_resources", pm_json_u64(document.ext_resources.len())),
+            ("sub_resources", pm_json_u64(document.sub_resources.len())),
+            ("connections", pm_json_u64(document.connections.len())),
+            ("uid", uid_json),
+        ])
+    }
+    if project_file_is_binary_document(file.path) {
+        let bytes: Vec<u8> = file.bytes.clone()
+        let document: BinaryResourceDocument = try {
+            parse_binary_document(bytes.view_of())?
+        } catch {
+            bloodot.core.Fault { message, line, class, .. } => fail pm_document_fault(
+                "res://${file.path}",
+                message,
+                line,
+                class,
+            ),
+        }
+        let uid_json: std.json.Value = match document.uid {
+            .Some(uid) => pm_json_str(uid),
+            .None => .Null,
+        }
+        return pm_json_object([
+            ("path", pm_json_str(path)),
+            ("exists", pm_json_bool(true)),
+            ("text", pm_json_bool(false)),
+            ("format", pm_json_u64(document.format_version)),
+            ("root_name", pm_json_str("")),
+            ("root_class", pm_json_str(document.main_type)),
+            ("nodes", pm_json_u64(0u64)),
+            ("ext_resources", pm_json_u64(document.ext_resources.len())),
+            ("sub_resources", pm_json_u64(if document.internal_resources.len() > 0u64 { document.internal_resources.len() - 1u64 } else { 0u64 })),
+            ("connections", pm_json_u64(0u64)),
+            ("uid", uid_json),
+        ])
+    }
+    pm_json_object([
+        ("path", pm_json_str(path)),
+        ("exists", pm_json_bool(true)),
+        ("text", pm_json_bool(false)),
+        ("format", pm_json_u64(0u64)),
+        ("root_name", pm_json_str("")),
+        ("root_class", pm_json_str("")),
+        ("nodes", pm_json_u64(0u64)),
+        ("ext_resources", pm_json_u64(0u64)),
+        ("sub_resources", pm_json_u64(0u64)),
+        ("connections", pm_json_u64(0u64)),
+        ("uid", .Null),
+    ])
+}
+
+priv fn pm_inventory(
+    sorted: view Vec<ProjectFile>,
+    kind: str,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        let file: ProjectFile = sorted[i].clone()
+        let path: str = file.path
+        if path == "project.godot" || path == "export_presets.cfg" || path.starts_with(".godot/") {
+            i += 1u64
+            continue
+        }
+        let matches: bool = if kind == "import" {
+            path.ends_with(".import")
+        } else if path.ends_with(".uid") {
+            false
+        } else if kind == "scene" {
+            path.ends_with(".tscn") || path.ends_with(".scn")
+        } else if kind == "resource" {
+            path.ends_with(".tres") || path.ends_with(".res")
+        } else if kind == "script" {
+            path.ends_with(".gd")
+        } else if kind == "uid" {
+            false
+        } else {
+            !path.ends_with(".import") && !path.ends_with(".tscn")
+                && !path.ends_with(".scn") && !path.ends_with(".tres")
+                && !path.ends_with(".res") && !path.ends_with(".gd")
+        }
+        if matches {
+            out.push("res://${path}")
+        }
+        i += 1u64
+    }
+    if kind == "uid" {
+        let j: u64 = 0u64
+        while j < sorted.len() {
+            if sorted[j].path.ends_with(".uid") && !sorted[j].path.starts_with(".godot/") {
+                out.push("res://${sorted[j].path}")
+            }
+            j += 1u64
+        }
+    }
+    out
+}
+
+priv fn pm_export_sections(
+    mut store: bloodot.core.ValueStore,
+    sorted: view Vec<ProjectFile>,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let .Some(file) = pm_find_file(sorted, "export_presets.cfg") else {
+        return out
+    }
+    let config: ConfigFile = ConfigFile.new()
+    let parsed: bool = try {
+        config.parse(mut store, pm_gs(file.text))?
+        true
+    } catch {
+        bloodot.core.Fault { .. } => false,
+    }
+    if !parsed {
+        return out
+    }
+    let sections_value: bloodot.core.Variant = config.get_sections(mut store)
+    match sections_value {
+        .PackedStringArray { id } => {
+            for item in store.packed_string_items(id) {
+                out.push(bloodot.core.GodotString.to_str_lossy(item))
+            }
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. }
+            | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+            | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. }
+            | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => (),
+    }
+    out
+}
+
+/// Builds the deterministic machine-readable `bloodot project info` JSON report for a parsed
+/// project and its scanned files. Never writes project files.
+pub fn project_info_json(
+    mut store: bloodot.core.ValueStore,
+    settings: view ProjectSettings,
+    files: view Vec<ProjectFile>,
+) -> str fails { bloodot.core.Fault } {
+    let sorted: Vec<ProjectFile> = pm_sorted_files(files)
+    let features: Vec<str> = pm_settings_features(mut store, settings)
+    let autoload_values: Vec<std.json.Value> = Vec.new()
+    let a: u64 = 0u64
+    while a < settings.autoloads.len() {
+        let decl: ProjectAutoload = settings.autoloads[a].clone()
+        let kind: str = match decl.kind {
+            .Script => "script",
+            .Scene => "scene",
+        }
+        autoload_values.push(pm_json_object([
+            ("name", pm_json_str(decl.name)),
+            ("path", pm_json_str(decl.path)),
+            ("kind", pm_json_str(kind)),
+            ("singleton", pm_json_bool(decl.singleton)),
+            ("prepend", pm_json_bool(decl.prepend)),
+        ]))
+        a += 1u64
+    }
+    let input_values: Vec<std.json.Value> = Vec.new()
+    let ia: u64 = 0u64
+    while ia < settings.input_actions.len() {
+        input_values.push(pm_json_str(settings.input_actions[ia].name.clone()))
+        ia += 1u64
+    }
+    let settings_json: std.json.Value = pm_json_object([
+        ("name", pm_json_str(settings.project_name.clone())),
+        ("main_scene", pm_json_str(settings.main_scene.clone())),
+        ("features", pm_json_strings(features)),
+        ("viewport", pm_json_object([
+            ("width", pm_json_u64(settings.viewport_width)),
+            ("height", pm_json_u64(settings.viewport_height)),
+        ])),
+        ("window", pm_json_object([
+            ("width", pm_json_u64(settings.window_width)),
+            ("height", pm_json_u64(settings.window_height)),
+            ("mode", pm_json_i64(settings.window_mode)),
+            ("resizable", pm_json_bool(settings.window_resizable)),
+            ("borderless", pm_json_bool(settings.window_borderless)),
+            ("always_on_top", pm_json_bool(settings.window_always_on_top)),
+        ])),
+        ("stretch", pm_json_object([
+            ("mode", pm_json_i64(settings.stretch_mode)),
+            ("aspect", pm_json_i64(settings.stretch_aspect)),
+        ])),
+        ("autoloads", pm_json_list(autoload_values)),
+        ("input_actions", pm_json_list(input_values)),
+        ("physics", pm_json_object([
+            ("ticks_per_second", pm_json_u64(settings.physics_ticks_per_second)),
+            ("max_steps_per_frame", pm_json_u64(settings.physics_max_steps_per_frame)),
+        ])),
+        ("audio", pm_json_object([
+            ("mix_rate", pm_json_u64(settings.audio_mix_rate)),
+            ("default_bus_layout", pm_json_str(settings.audio_default_bus_layout.clone())),
+        ])),
+        ("gui", pm_json_object([
+            ("theme_custom", pm_json_str(settings.gui_theme_custom.clone())),
+            ("theme_custom_font", pm_json_str(settings.gui_theme_custom_font.clone())),
+            ("default_font_size", pm_json_i64(settings.gui_theme_default_font_size)),
+        ])),
+        ("gdscript_warnings", pm_json_object([
+            ("enabled", pm_json_bool(settings.gdscript_warnings.enable)),
+            ("treat_warnings_as_errors", pm_json_bool(settings.gdscript_warnings.treat_warnings_as_errors)),
+            ("configured", pm_json_bool(settings.gdscript_warnings.configured)),
+        ])),
+    ])
+    let imports: Vec<str> = pm_inventory(sorted, "import")
+    let import_values: Vec<std.json.Value> = Vec.new()
+    for item in imports {
+        import_values.push(pm_json_str(item))
+    }
+    let export_present: bool = pm_file_exists(sorted, "export_presets.cfg")
+    let export_sections: Vec<str> = if export_present {
+        pm_export_sections(mut store, sorted)
+    } else {
+        Vec.new()
+    }
+    let global_classes: Vec<ProjectGlobalClass> = try {
+        project_global_classes(mut store, sorted)?
+    } catch {
+        bloodot.core.Fault { .. } => Vec.new(),
+    }
+    let global_class_values: Vec<std.json.Value> = Vec.new()
+    let gc: u64 = 0u64
+    while gc < global_classes.len() {
+        let entry: ProjectGlobalClass = global_classes[gc].clone()
+        global_class_values.push(pm_json_object([
+            ("class", pm_json_str(entry.name)),
+            ("base", pm_json_str(entry.base)),
+            ("path", pm_json_str(entry.path)),
+            ("language", pm_json_str(entry.language)),
+        ]))
+        gc += 1u64
+    }
+    let uids: Vec<PmInfoUid> = pm_info_collect_uids(mut store, sorted)
+    let uid_values: Vec<std.json.Value> = Vec.new()
+    let ui: u64 = 0u64
+    while ui < uids.len() {
+        uid_values.push(pm_json_object([
+            ("uid", pm_json_str(uids[ui].uid.clone())),
+            ("path", pm_json_str(uids[ui].path.clone())),
+        ]))
+        ui += 1u64
+    }
+    let root: std.json.Value = pm_json_object([
+        ("schema", pm_json_u64(1u64)),
+        ("project", pm_json_object([
+            ("name", pm_json_str(settings.project_name.clone())),
+            ("main_scene", pm_json_str(settings.main_scene.clone())),
+            ("main_scene_path", pm_json_str(settings.main_scene_path.clone())),
+        ])),
+        ("settings", settings_json),
+        ("main_scene", pm_main_scene_json(sorted, settings)?),
+        ("inventory", pm_json_object([
+            ("scenes", pm_json_strings(pm_inventory(sorted, "scene"))),
+            ("resources", pm_json_strings(pm_inventory(sorted, "resource"))),
+            ("scripts", pm_json_strings(pm_inventory(sorted, "script"))),
+            ("assets", pm_json_strings(pm_inventory(sorted, "asset"))),
+            ("uid_files", pm_json_strings(pm_inventory(sorted, "uid"))),
+        ])),
+        ("import_metadata", pm_json_object([
+            ("present", pm_json_bool(imports.len() > 0u64)),
+            ("files", pm_json_list(import_values)),
+        ])),
+        ("export_metadata", pm_json_object([
+            ("present", pm_json_bool(export_present)),
+            ("path", pm_json_str("res://export_presets.cfg")),
+            ("sections", pm_json_strings(export_sections)),
+        ])),
+        ("global_classes", pm_json_object([
+            ("present", pm_json_bool(pm_file_exists(sorted, ".godot/global_script_class_cache.cfg"))),
+            ("classes", pm_json_list(global_class_values)),
+        ])),
+        ("uids", pm_json_list(uid_values)),
+    ])
+    std.json.Value.encode(root)
+}
