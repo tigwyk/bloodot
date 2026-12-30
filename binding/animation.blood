@@ -1,0 +1,3865 @@
+namespace bloodot.binding
+
+/// One signal to emit on a node after an animation method or tick.
+pub struct AnimationSignalEvent {
+    pub node_id: u64,
+    pub signal: str,
+    pub args: Vec<bloodot.core.Variant>,
+}
+
+/// One method-track callback scheduled by an animation step.
+pub struct AnimationMethodCall {
+    pub node_id: u64,
+    pub method: str,
+    pub args: Vec<bloodot.core.Variant>,
+    pub deferred: bool,
+}
+
+/// Result of one animation node call or playback step.
+pub struct AnimationCallOutcome {
+    pub value: bloodot.core.Variant,
+    pub signals: Vec<AnimationSignalEvent>,
+    pub method_calls: Vec<AnimationMethodCall>,
+}
+
+fn anim_nil_outcome() -> AnimationCallOutcome {
+    AnimationCallOutcome {
+        value: bloodot.core.Variant.nil(),
+        signals: Vec.new(),
+        method_calls: Vec.new(),
+    }
+}
+
+fn anim_value_outcome(value: bloodot.core.Variant) -> AnimationCallOutcome {
+    AnimationCallOutcome {
+        value: value.clone(),
+        signals: Vec.new(),
+        method_calls: Vec.new(),
+    }
+}
+
+priv fn anim_argc(
+    args: Vec<bloodot.core.Variant>,
+    min_count: u64,
+    max_count: u64,
+    what: str,
+) fails { bloodot.core.Fault } {
+    if args.len() < min_count || args.len() > max_count {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "Invalid call to ${what}().",
+            .Cli,
+        )
+    }
+}
+
+priv fn anim_text_arg(
+    state: view NativeState,
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> str fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bloodot.binding.variant_arg(args, index, what)?
+    match bloodot.scene.animation_variant_text(state.store, value) {
+        .Some(text) => text,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what argument ${index} must be a string",
+            .Cli,
+        ),
+    }
+}
+
+priv fn anim_node_path_arg(
+    state: view NativeState,
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> str fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bloodot.binding.variant_arg(args, index, what)?
+    match value {
+        .NodePath { value: path } => bloodot.core.GodotString.to_str_lossy(
+            bloodot.core.NodePath.to_string(path),
+        ),
+        .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+        .StringName { value: name_id } => bloodot.core.GodotString.to_str_lossy(
+            state.store.string_name_text(name_id),
+        ),
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what argument ${index} must be a NodePath",
+            .Cli,
+        ),
+    }
+}
+
+priv fn anim_int_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> i64 fails { bloodot.core.Fault } {
+    match bloodot.binding.variant_arg(args, index, what)? {
+        .Int { value: number } => number,
+        .Float { value: number } => number.to_i64(),
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what argument ${index} must be an integer",
+            .Cli,
+        ),
+    }
+}
+
+priv fn anim_float_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> f64 fails { bloodot.core.Fault } {
+    match bloodot.binding.variant_arg(args, index, what)? {
+        .Int { value: number } => number.to_f64(),
+        .Float { value: number } => number,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what argument ${index} must be a number",
+            .Cli,
+        ),
+    }
+}
+
+priv fn anim_bool_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bool fails { bloodot.core.Fault } {
+    bloodot.binding.bool_argument(args, index, what)?
+}
+
+priv fn anim_string_name_variant(
+    mut state: NativeState,
+    text: str,
+) -> bloodot.core.Variant {
+    let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(text)
+    let id: bloodot.core.StringName = state.store.intern_name(gs)
+    bloodot.core.Variant.from_string_name(id)
+}
+
+priv fn anim_string_name_variant_from_store(
+    mut store: bloodot.core.ValueStore,
+    text: str,
+) -> bloodot.core.Variant {
+    let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(text)
+    let id: bloodot.core.StringName = store.intern_name(gs)
+    bloodot.core.Variant.from_string_name(id)
+}
+
+priv fn anim_signal(
+    node_id: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+) -> AnimationSignalEvent {
+    AnimationSignalEvent { node_id, signal: signal.clone(), args: args.clone() }
+}
+
+fn node_library_handle(node: view bloodot.scene.Node, name: str) -> Option<u64> {
+    for slot in node.animation_libraries {
+        if slot.name == name {
+            return .Some(slot.handle)
+        }
+    }
+    .None
+}
+
+fn node_lookup_animation(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+    name: str,
+) -> Option<u64> {
+    if name.len() == 0u64 {
+        return .None
+    }
+    let parts: Vec<str> = name.split("/")
+    let mut_lib_name: str = ""
+    let mut_anim_name: str = name.clone()
+    if parts.len() >= 2u64 {
+        mut_lib_name = parts[0u64].clone()
+        let joined: str = ""
+        let i: u64 = 1u64
+        while i < parts.len() {
+            if i > 1u64 {
+                joined.push("/")
+            }
+            joined.push(parts[i].clone())
+            i += 1u64
+        }
+        mut_anim_name = joined
+    }
+    let .Some(handle) = node_library_handle(node, mut_lib_name) else {
+        return .None
+    }
+    if !state.store.object_is_valid(handle) {
+        return .None
+    }
+    let .Some(anim_id) = bloodot.scene.animation_library_get(state.store, handle, mut_anim_name) else {
+        return .None
+    }
+    if !state.store.object_is_valid(anim_id) {
+        return .None
+    }
+    match state.store.object_class_name(anim_id) {
+        .Some(class_name) => if class_name == "Animation" {
+            .Some(anim_id)
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+fn animation_length(state: view NativeState, anim_id: u64) -> f64 {
+    match state.store.object_get_property(anim_id, "length") {
+        .Some(.Float { value: number }) => number,
+        .Some(.Int { value: number }) => number.to_f64(),
+        _ => 1.0,
+    }
+}
+
+fn animation_loop_mode(state: view NativeState, anim_id: u64) -> i64 {
+    match state.store.object_get_property(anim_id, "loop_mode") {
+        .Some(.Int { value: number }) => number,
+        _ => bloodot.scene.ANIMATION_LOOP_NONE,
+    }
+}
+
+fn animation_position_for(
+    loop_mode: i64,
+    length: f64,
+    raw_time: f64,
+) -> f64 {
+    bloodot.scene.animation_sample_time(loop_mode, length, raw_time)
+}
+
+/// Reads one `AnimationMixer`/`AnimationPlayer` property.
+pub fn animation_node_property(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+) -> Option<bloodot.core.Variant> {
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationMixer") {
+        return .None
+    }
+    if property.starts_with("libraries/") {
+        let name: str = property[10u64..].clone()
+        match node_library_handle(node, name) {
+            .Some(handle) => if state.store.object_is_valid(handle) {
+                return .Some(bloodot.core.Variant.from_object(handle))
+            } else {
+                return .Some(bloodot.core.Variant.nil())
+            },
+            .None => return .Some(bloodot.core.Variant.nil()),
+        }
+    }
+    if property == "active" {
+        return .Some(bloodot.core.Variant.from_bool(node.anim_active))
+    }
+    if property == "deterministic" {
+        return .Some(bloodot.core.Variant.from_bool(node.anim_deterministic))
+    }
+    if property == "reset_on_save" {
+        return .Some(bloodot.core.Variant.from_bool(node.anim_reset_on_save))
+    }
+    if property == "root_node" {
+        return .Some(bloodot.core.Variant.from_node_path(
+            bloodot.core.NodePath.from_string(
+                bloodot.core.GodotString.from_str(node.anim_root_node.clone()),
+            ),
+        ))
+    }
+    if property == "root_motion_track" {
+        return .Some(bloodot.core.Variant.from_node_path(
+            bloodot.core.NodePath.from_string(
+                bloodot.core.GodotString.from_str(node.anim_root_motion_track.clone()),
+            ),
+        ))
+    }
+    if property == "root_motion_local" {
+        return .Some(bloodot.core.Variant.from_bool(node.anim_root_motion_local))
+    }
+    if property == "audio_max_polyphony" {
+        return .Some(bloodot.core.Variant.from_int(node.anim_audio_max_polyphony))
+    }
+    if property == "callback_mode_process" {
+        return .Some(bloodot.core.Variant.from_int(node.anim_callback_process))
+    }
+    if property == "callback_mode_method" {
+        return .Some(bloodot.core.Variant.from_int(node.anim_callback_method))
+    }
+    if property == "callback_mode_discrete" {
+        return .Some(bloodot.core.Variant.from_int(node.anim_callback_discrete))
+    }
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationPlayer") {
+        return .None
+    }
+    if property == "current_animation" {
+        let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(node.anim_current.clone())
+        // StringName interning mutates the store; property reads already receive mutable state in
+        // callers, so this helper is only called through the `animation_node_property_mut` wrapper
+        // for StringName values. Fall back to String here when read through a view.
+        return .Some(bloodot.core.Variant.from_string(gs))
+    }
+    if property == "assigned_animation" {
+        return .Some(bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(node.anim_assigned.clone()),
+        ))
+    }
+    if property == "autoplay" {
+        return .Some(bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(node.anim_autoplay.clone()),
+        ))
+    }
+    if property == "current_animation_length" {
+        match node_lookup_animation(state, node, node.anim_current.clone()) {
+            .Some(anim_id) => return .Some(bloodot.core.Variant.from_float(
+                animation_length(state, anim_id),
+            )),
+            .None => return .Some(bloodot.core.Variant.from_float(0.0)),
+        }
+    }
+    if property == "current_animation_position" {
+        match node_lookup_animation(state, node, node.anim_current.clone()) {
+            .Some(anim_id) => {
+                let length: f64 = animation_length(state, anim_id)
+                let loop_mode: i64 = animation_loop_mode(state, anim_id)
+                return .Some(bloodot.core.Variant.from_float(animation_position_for(
+                    loop_mode,
+                    length,
+                    node.anim_raw_time,
+                )))
+            },
+            .None => return .Some(bloodot.core.Variant.from_float(0.0)),
+        }
+    }
+    if property == "playback_auto_capture" {
+        return .Some(bloodot.core.Variant.from_bool(node.anim_auto_capture))
+    }
+    if property == "playback_auto_capture_duration" {
+        return .Some(bloodot.core.Variant.from_float(node.anim_auto_capture_duration))
+    }
+    if property == "playback_auto_capture_transition_type" {
+        return .Some(bloodot.core.Variant.from_int(node.anim_auto_capture_transition_type))
+    }
+    if property == "playback_auto_capture_ease_type" {
+        return .Some(bloodot.core.Variant.from_int(node.anim_auto_capture_ease_type))
+    }
+    if property == "playback_default_blend_time" {
+        return .Some(bloodot.core.Variant.from_float(node.anim_default_blend_time))
+    }
+    if property == "speed_scale" {
+        return .Some(bloodot.core.Variant.from_float(node.anim_speed_scale))
+    }
+    if property == "movie_quit_on_finish" {
+        return .Some(bloodot.core.Variant.from_bool(node.anim_movie_quit))
+    }
+    if property == "clear_cache_on_stop" {
+        return .Some(bloodot.core.Variant.from_bool(node.anim_clear_cache_on_stop))
+    }
+    .None
+}
+
+/// Mutable variant used when callers can intern StringName property values.
+pub fn animation_node_property_mut(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if property == "current_animation" || property == "assigned_animation"
+        || property == "autoplay"
+    {
+        if !bloodot.core.surface_class_inherits(node.class, "AnimationPlayer") {
+            return .None
+        }
+        let text: str = if property == "current_animation" {
+            node.anim_current.clone()
+        } else if property == "assigned_animation" {
+            node.anim_assigned.clone()
+        } else {
+            node.anim_autoplay.clone()
+        }
+        return .Some(anim_string_name_variant(mut state, text))
+    }
+    animation_node_property(state, node, property)
+}
+
+/// Applies one `AnimationMixer`/`AnimationPlayer` property through the binding layer.
+pub fn animation_apply_node_property(
+    mut state: NativeState,
+    node: bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationMixer") {
+        return .None
+    }
+    if property.starts_with("libraries/") {
+        let library_name: str = property[10u64..].clone()
+        if library_name.len() == 0u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "animation library name must not be empty",
+                .Cli,
+            )
+        }
+        match value.clone() {
+            .Null => (),
+            .Object { id } => {
+                if !state.store.object_is_valid(id) {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "property '${property}' requires a valid AnimationLibrary or null",
+                        .Cli,
+                    )
+                }
+                match state.store.object_class_name(id) {
+                    .Some(class_name) => if class_name != "AnimationLibrary" {
+                        fail bloodot.core.Fault.new(
+                            "scenario.argument_invalid",
+                            "property '${property}' requires a valid AnimationLibrary or null",
+                            .Cli,
+                        )
+                    },
+                    .None => fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "property '${property}' requires a valid AnimationLibrary or null",
+                        .Cli,
+                    ),
+                }
+            },
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "property '${property}' requires a valid AnimationLibrary or null",
+                .Cli,
+            ),
+        }
+        let old_handle: Option<u64> = node_library_handle(node, library_name.clone())
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        let next_value: bloodot.core.Variant = match value.clone() {
+            .Object { id } => {
+                state.store.retain_value_objects(value.clone())
+                bloodot.core.Variant.from_object(id)
+            },
+            _ => bloodot.core.Variant.nil(),
+        }
+        updated.apply_property(property, next_value.clone())
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let new_handle: Option<u64> = match value {
+            .Object { id } => .Some(id),
+            _ => .None,
+        }
+        match old_handle {
+            .Some(previous) => {
+                let unchanged: bool = new_handle == .Some(previous)
+                if !unchanged && state.store.object_is_valid(previous) {
+                    state.store.release_value_objects(bloodot.core.Variant.from_object(previous))
+                }
+            },
+            .None => (),
+        }
+        match new_handle {
+            .Some(handle) => if state.store.object_is_valid(handle) {
+                return .Some(bloodot.core.Variant.from_object(handle))
+            },
+            .None => (),
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    let candidate: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    if bloodot.scene.animation_apply_node_property_value(
+        mut candidate,
+        property,
+        value.clone(),
+    ) == false
+    {
+        return .None
+    }
+    let class_name: str = node.class.clone()
+    if !bloodot.core.surface_class_inherits(class_name, "AnimationMixer") {
+        return .None
+    }
+    let check: bloodot.scene.NodeValueCheck =
+        bloodot.scene.node_check_class_property(class_name.clone(), property.clone(), value.clone())
+    match check {
+        .Ok => (),
+        .Invalid => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "property '${property}' has an invalid value",
+            .Cli,
+        ),
+        .Unknown => fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "property '${property}' is not supported on $class_name",
+            .Unsupported,
+        ),
+    }
+    if property == "current_animation"
+        && bloodot.core.surface_class_inherits(class_name.clone(), "AnimationPlayer")
+    {
+        let name: str = match bloodot.scene.animation_variant_text(state.store, value) {
+            .Some(text) => text,
+            .None => "",
+        }
+        let args: Vec<bloodot.core.Variant> = Vec.new()
+        let outcome: AnimationCallOutcome = if name.len() == 0u64 {
+            let stop_args: Vec<bloodot.core.Variant> = Vec.new()
+            match animation_player_call(mut state, node.id, "stop", stop_args)? {
+                .Some(found) => found,
+                .None => anim_nil_outcome(),
+            }
+        } else {
+            args.push(bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.from_str(name),
+            ))
+            match animation_player_call(mut state, node.id, "set_current_animation", args)? {
+                .Some(found) => found,
+                .None => anim_nil_outcome(),
+            }
+        }
+        for event in outcome.signals {
+            bloodot.binding.emit_node_signal_ensured(
+                mut state,
+                event.node_id,
+                event.signal,
+                event.args,
+            )?
+        }
+        let .Some(fresh) = bloodot.binding.find_node_anywhere(state, node.id) else {
+            return .Some(bloodot.core.Variant.nil())
+        }
+        return animation_node_property_mut(mut state, fresh, property)?
+    }
+    let converted: bloodot.core.Variant = match value {
+        .StringName { value: name_id } => {
+            if property == "assigned_animation" || property == "autoplay" {
+                bloodot.core.Variant.from_string(state.store.string_name_text(name_id))
+            } else {
+                value.clone()
+            }
+        },
+        _ => value.clone(),
+    }
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    updated.apply_property(property, converted)
+    let _ = bloodot.binding.install_node_update(mut state, updated)
+    let .Some(fresh) = bloodot.binding.find_node_anywhere(state, node.id) else {
+        return .Some(bloodot.core.Variant.nil())
+    }
+    animation_node_property_mut(mut state, fresh, property)?
+}
+
+/// Resolves a track path relative to the player's root node and returns the target node path,
+/// node id, and target property/subname string.
+fn animation_resolve_track_target(
+    state: view NativeState,
+    player: view bloodot.scene.Node,
+    track_path: str,
+) -> Option<(str, u64, str)> {
+    if track_path.len() == 0u64 {
+        return .None
+    }
+    let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(track_path)
+    let .Some(np) = bloodot.core.NodePath.parse(gs) else {
+        return .None
+    }
+    let property: str = bloodot.core.GodotString.to_str_lossy(
+        bloodot.core.NodePath.concatenated_subnames(np),
+    )
+    if property.len() == 0u64 {
+        return .None
+    }
+    let mut_names: str = bloodot.core.GodotString.to_str_lossy(
+        bloodot.core.NodePath.concatenated_names(np),
+    )
+    if track_path.starts_with("/") {
+        mut_names = "/${mut_names}"
+    }
+    if !state.loaded || state.tree.is_destroyed() {
+        return .None
+    }
+    let player_path: Option<str> = state.tree.node_path_by_id(player.id)
+    let root_base: Option<str> = if player.anim_root_node.len() == 0u64 {
+        player_path
+    } else {
+        match player_path {
+            .Some(path) => state.tree.resolve_path(path, player.anim_root_node.clone()),
+            .None => if player.anim_root_node.starts_with("/") {
+                state.tree.resolve_path(state.tree.root_path(), player.anim_root_node.clone())
+            } else {
+                .None
+            },
+        }
+    }
+    let target_path: Option<str> = if mut_names.len() == 0u64 {
+        root_base
+    } else if mut_names.starts_with("/") {
+        state.tree.resolve_path(state.tree.root_path(), mut_names.clone())
+    } else {
+        match root_base {
+            .Some(base) => state.tree.resolve_path(base, mut_names.clone()),
+            .None => .None,
+        }
+    }
+    let .Some(path) = target_path else {
+        return .None
+    }
+    let .Some(target) = bloodot.binding.lookup_node(state, path.clone()) else {
+        return .None
+    }
+    .Some((path, target.id, property))
+}
+
+fn animation_apply_property_value(
+    mut state: NativeState,
+    target_path: str,
+    target: view bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bool fails { bloodot.core.Fault } {
+    let parts: Vec<str> = property.split(":")
+    if parts.len() == 1u64 {
+        let outcome: bool = try {
+            let _ = bloodot.binding.node_set_property_variant(
+                mut state,
+                target_path,
+                parts[0u64].clone(),
+                value,
+            )?
+            true
+        } catch {
+            bloodot.core.Fault { .. } => false,
+        }
+        return outcome
+    }
+    let base: str = parts[0u64].clone()
+    let component: str = parts[1u64].clone()
+    let current: bloodot.core.Variant = try {
+        bloodot.binding.node_property_variant(
+            mut state,
+            target_path.clone(),
+            target,
+            base.clone(),
+        )?
+    } catch {
+        bloodot.core.Fault { .. } => return false,
+    }
+    let next_value: Option<bloodot.core.Variant> = match (current.clone(), component.clone(), value.clone()) {
+        (.Vector2 { value: vec }, _, .Float { value: number }) => {
+            let x: f64 = if component == "x" { number } else { vec.x }
+            let y: f64 = if component == "y" { number } else { vec.y }
+            .Some(bloodot.core.Variant.Vector2 { value: bloodot.core.Vector2.new(x, y) })
+        },
+        (.Vector2 { value: vec }, _, .Int { value: number }) => {
+            let x: f64 = if component == "x" { number.to_f64() } else { vec.x }
+            let y: f64 = if component == "y" { number.to_f64() } else { vec.y }
+            .Some(bloodot.core.Variant.Vector2 { value: bloodot.core.Vector2.new(x, y) })
+        },
+        (.Vector3 { value: vec }, _, .Float { value: number }) => {
+            let x: f64 = if component == "x" { number } else { vec.x }
+            let y: f64 = if component == "y" { number } else { vec.y }
+            let z: f64 = if component == "z" { number } else { vec.z }
+            .Some(bloodot.core.Variant.Vector3 { value: bloodot.core.Vector3.new(x, y, z) })
+        },
+        (.Vector3 { value: vec }, _, .Int { value: number }) => {
+            let x: f64 = if component == "x" { number.to_f64() } else { vec.x }
+            let y: f64 = if component == "y" { number.to_f64() } else { vec.y }
+            let z: f64 = if component == "z" { number.to_f64() } else { vec.z }
+            .Some(bloodot.core.Variant.Vector3 { value: bloodot.core.Vector3.new(x, y, z) })
+        },
+        (.Color { value: color }, _, .Float { value: number }) => {
+            let r: f64 = if component == "r" { number } else { color.r }
+            let g: f64 = if component == "g" { number } else { color.g }
+            let b: f64 = if component == "b" { number } else { color.b }
+            let a: f64 = if component == "a" { number } else { color.a }
+            .Some(bloodot.core.Variant.Color { value: bloodot.core.Color.new(r, g, b, a) })
+        },
+        (.Color { value: color }, _, .Int { value: number }) => {
+            let r: f64 = if component == "r" { number.to_f64() } else { color.r }
+            let g: f64 = if component == "g" { number.to_f64() } else { color.g }
+            let b: f64 = if component == "b" { number.to_f64() } else { color.b }
+            let a: f64 = if component == "a" { number.to_f64() } else { color.a }
+            .Some(bloodot.core.Variant.Color { value: bloodot.core.Color.new(r, g, b, a) })
+        },
+        _ => .None,
+    }
+    let .Some(merged) = next_value else {
+        return false
+    }
+    let outcome: bool = try {
+        let _ = bloodot.binding.node_set_property_variant(
+            mut state,
+            target_path,
+            base,
+            merged,
+        )?
+        true
+    } catch {
+        bloodot.core.Fault { .. } => false,
+    }
+    outcome
+}
+
+fn animation_method_name(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Option<str> {
+    let .Dictionary { id } = value else {
+        return .None
+    }
+    let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+    match bloodot.scene.animation_dict_entry(store, entries, "method") {
+        .Some(found) => bloodot.scene.animation_variant_text(store, found),
+        .None => .None,
+    }
+}
+
+fn animation_method_args(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Vec<bloodot.core.Variant> {
+    let .Dictionary { id } = value else {
+        return Vec.new()
+    }
+    let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(id)
+    match bloodot.scene.animation_dict_entry(store, entries, "args") {
+        .Some(.Array { id: args_id }) => store.array_items(args_id),
+        _ => Vec.new(),
+    }
+}
+
+fn animation_apply_animation_at(
+    mut state: NativeState,
+    player: view bloodot.scene.Node,
+    anim_id: u64,
+    old_pos: f64,
+    new_pos: f64,
+    step: f64,
+    loop_mode: i64,
+    length: f64,
+    backward: bool,
+    at_start: bool,
+    apply_values: bool,
+    collect_methods: bool,
+) -> Vec<AnimationMethodCall> fails { bloodot.core.Fault } {
+    let calls: Vec<AnimationMethodCall> = Vec.new()
+    let tracks: Vec<bloodot.scene.AnimationTrack> =
+        bloodot.scene.animation_tracks(state.store, anim_id)
+    let deferred: bool = player.anim_callback_method == bloodot.scene.ANIMATION_METHOD_DEFERRED
+    let eps: f64 = 0.00001
+    let wrap: bool = loop_mode != bloodot.scene.ANIMATION_LOOP_NONE && length > 0.0
+        && ((step > 0.0 && old_pos + step > length + eps)
+            || (step < 0.0 && old_pos + step < -eps))
+    let i: u64 = 0u64
+    while i < tracks.len() {
+        let track: bloodot.scene.AnimationTrack = tracks[i]
+        i += 1u64
+        if !track.enabled {
+            continue
+        }
+        if track.kind == bloodot.scene.ANIMATION_TRACK_VALUE {
+            if apply_values {
+                let value_opt: Option<bloodot.core.Variant> =
+                    bloodot.scene.animation_sample_track(
+                        state.store,
+                        track,
+                        new_pos,
+                        backward,
+                    )
+                if value_opt is .Some(value) {
+                    if animation_resolve_track_target(
+                        state,
+                        player,
+                        track.path.clone(),
+                    ) is .Some(target) {
+                        let .Some(target_node) =
+                            bloodot.binding.lookup_node(state, target.0.clone())
+                        else {
+                            continue
+                        }
+                        let _ = animation_apply_property_value(
+                            mut state,
+                            target.0,
+                            target_node,
+                            target.2,
+                            value,
+                        )?
+                    }
+                }
+            }
+        } else if track.kind == bloodot.scene.ANIMATION_TRACK_METHOD {
+            if !collect_methods || track.keys.len() == 0u64 {
+                continue
+            }
+            let .Some(target) = animation_resolve_track_target(
+                state,
+                player,
+                track.path.clone(),
+            ) else {
+                continue
+            }
+            for key in track.keys {
+                let key_time: f64 = key.time
+                let fire_at_start: bool = at_start && std.f64.abs(key_time - old_pos) <= eps
+                let fire_interval: bool = if step > 0.0 {
+                    if wrap {
+                        (key_time > old_pos + eps && key_time <= length + eps)
+                            || (key_time >= -eps && key_time <= new_pos + eps)
+                    } else {
+                        key_time > old_pos + eps && key_time <= new_pos + eps
+                    }
+                } else if step < 0.0 {
+                    if wrap {
+                        (key_time < old_pos - eps && key_time >= -eps)
+                            || (key_time <= length + eps && key_time >= new_pos - eps)
+                    } else {
+                        key_time < old_pos - eps && key_time >= new_pos - eps
+                    }
+                } else {
+                    false
+                }
+                if !fire_at_start && !fire_interval {
+                    continue
+                }
+                let .Some(method) = animation_method_name(state.store, key.value.clone()) else {
+                    continue
+                }
+                if method.len() == 0u64 {
+                    continue
+                }
+                calls.push(AnimationMethodCall {
+                    node_id: target.1,
+                    method,
+                    args: animation_method_args(state.store, key.value.clone()),
+                    deferred,
+                })
+            }
+        } else if track.kind == bloodot.scene.ANIMATION_TRACK_POSITION_3D
+            || track.kind == bloodot.scene.ANIMATION_TRACK_ROTATION_3D
+            || track.kind == bloodot.scene.ANIMATION_TRACK_SCALE_3D
+        {
+            if apply_values {
+                let sample: Option<bloodot.core.Variant> =
+                    bloodot.scene.animation_sample_3d(
+                        state.store,
+                        track,
+                        new_pos,
+                        backward,
+                    )
+                if sample is .Some(value) {
+                    if animation_resolve_track_target(
+                        state,
+                        player,
+                        track.path.clone(),
+                    ) is .Some(target) {
+                        let .Some(target_node) =
+                            bloodot.binding.lookup_node(state, target.0.clone())
+                        else {
+                            continue
+                        }
+                        let property: str = if track.kind
+                            == bloodot.scene.ANIMATION_TRACK_POSITION_3D
+                        {
+                            "position"
+                        } else if track.kind
+                            == bloodot.scene.ANIMATION_TRACK_ROTATION_3D
+                        {
+                            "quaternion"
+                        } else {
+                            "scale"
+                        }
+                        let _ = animation_apply_property_value(
+                            mut state,
+                            target.0,
+                            target_node,
+                            property,
+                            value,
+                        )?
+                    }
+                }
+            }
+        }
+    }
+    calls
+}
+
+fn animation_advance_internal(
+    mut state: NativeState,
+    node: bloodot.scene.Node,
+    delta: f64,
+) -> AnimationCallOutcome fails { bloodot.core.Fault } {
+    let mut_out: AnimationCallOutcome = anim_nil_outcome()
+    if node.anim_current.len() == 0u64 {
+        return mut_out
+    }
+    let .Some(anim_id) = node_lookup_animation(state, node, node.anim_current.clone()) else {
+        return mut_out
+    }
+    let length: f64 = animation_length(state, anim_id)
+    let loop_mode: i64 = animation_loop_mode(state, anim_id)
+    let old_raw: f64 = node.anim_raw_time
+    let old_pos: f64 = animation_position_for(loop_mode, length, old_raw)
+    let step: f64 = delta * node.anim_speed_scale * node.anim_play_speed
+    let raw_end: f64 = old_raw + step
+    let mut_next_raw: f64 = raw_end
+    let mut_finished: bool = false
+    if loop_mode == bloodot.scene.ANIMATION_LOOP_NONE {
+        if step > 0.0 && raw_end >= length {
+            mut_next_raw = length
+            mut_finished = true
+        } else if step < 0.0 && raw_end <= 0.0 {
+            mut_next_raw = 0.0
+            mut_finished = true
+        } else if raw_end < 0.0 {
+            mut_next_raw = 0.0
+        } else if raw_end > length {
+            mut_next_raw = length
+        }
+    } else if loop_mode == bloodot.scene.ANIMATION_LOOP_LINEAR && length > 0.0 {
+        mut_next_raw = bloodot.scene.animation_fposmod(raw_end, length)
+    } else if loop_mode == bloodot.scene.ANIMATION_LOOP_PINGPONG && length > 0.0 {
+        mut_next_raw = bloodot.scene.animation_fposmod(raw_end, length * 2.0)
+    }
+    let new_pos: f64 = animation_position_for(loop_mode, length, mut_next_raw)
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    let old_name: str = updated.anim_current.clone()
+    updated.anim_raw_time = mut_next_raw
+    updated.anim_position = new_pos
+    updated.anim_zero_pending = false
+    if mut_finished {
+        updated.anim_playing = false
+        updated.anim_current = ""
+        mut_out.signals.push(anim_signal(
+            updated.id,
+            "animation_finished",
+            vec_clone_single(anim_string_name_variant(mut state, old_name.clone())),
+        ))
+        mut_out.signals.push(anim_signal(
+            updated.id,
+            "current_animation_changed",
+            vec_clone_single(anim_string_name_variant(mut state, "")),
+        ))
+        let mut_next_name: str = ""
+        if updated.anim_queue.len() > 0u64 {
+            mut_next_name = updated.anim_queue[0u64].clone()
+            let remainder: Vec<str> = Vec.new()
+            let qi: u64 = 1u64
+            while qi < updated.anim_queue.len() {
+                remainder.push(updated.anim_queue[qi].clone())
+                qi += 1u64
+            }
+            updated.anim_queue = remainder
+        }
+        if mut_next_name.len() == 0u64 {
+            for item in updated.anim_next {
+                if item.from == old_name {
+                    mut_next_name = item.to.clone()
+                }
+            }
+        }
+        if mut_next_name.len() > 0u64 && node_lookup_animation(
+            state,
+            updated,
+            mut_next_name.clone(),
+        ) is .Some(next_anim) {
+            let next_length: f64 = animation_length(state, next_anim)
+            let next_loop: i64 = animation_loop_mode(state, next_anim)
+            updated.anim_current = mut_next_name.clone()
+            updated.anim_assigned = mut_next_name.clone()
+            updated.anim_raw_time = 0.0
+            updated.anim_position = animation_position_for(next_loop, next_length, 0.0)
+            updated.anim_playing = true
+            updated.anim_paused = false
+            updated.anim_play_speed = 1.0
+            updated.anim_zero_pending = true
+            mut_out.signals.push(anim_signal(
+                updated.id,
+                "current_animation_changed",
+                vec_clone_single(anim_string_name_variant(mut state, mut_next_name.clone())),
+            ))
+            mut_out.signals.push(anim_signal(
+                updated.id,
+                "animation_started",
+                vec_clone_single(anim_string_name_variant(mut state, mut_next_name)),
+            ))
+        }
+    }
+    let backward: bool = step < 0.0
+    let _ = bloodot.binding.install_node_update(mut state, updated)
+    let mut_player: bloodot.scene.Node = updated
+    mut_player.anim_callback_method = node.anim_callback_method
+    let calls: Vec<AnimationMethodCall> = animation_apply_animation_at(
+        mut state,
+        mut_player,
+        anim_id,
+        old_pos,
+        new_pos,
+        step,
+        loop_mode,
+        length,
+        backward,
+        node.anim_zero_pending,
+        true,
+        true,
+    )?
+    mut_out.method_calls = calls
+    mut_out
+}
+
+priv fn vec_clone_single(value: bloodot.core.Variant) -> Vec<bloodot.core.Variant> {
+    let out: Vec<bloodot.core.Variant> = Vec.new()
+    out.push(value.clone())
+    out
+}
+
+fn animation_play_into(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    mut updated: bloodot.scene.Node,
+    name: str,
+    custom_speed: f64,
+    from_end: bool,
+) -> Vec<AnimationSignalEvent> {
+    let signals: Vec<AnimationSignalEvent> = Vec.new()
+    let resolved_name: str = if name.len() > 0u64 {
+        name
+    } else if updated.anim_current.len() > 0u64 {
+        updated.anim_current.clone()
+    } else {
+        updated.anim_assigned.clone()
+    }
+    if resolved_name.len() == 0u64 {
+        return signals
+    }
+    let .Some(anim_id) = node_lookup_animation(state, node, resolved_name.clone()) else {
+        return signals
+    }
+    let same: bool = updated.anim_current == resolved_name && updated.anim_current.len() > 0u64
+    updated.anim_autoplay_done = true
+    updated.anim_playing = true
+    updated.anim_paused = false
+    updated.anim_has_active_animation = true
+    updated.anim_play_speed = custom_speed
+    if same {
+        signals.push(anim_signal(
+            updated.id,
+            "animation_started",
+            vec_clone_single(anim_string_name_variant(mut state, resolved_name)),
+        ))
+        return signals
+    }
+    let length: f64 = animation_length(state, anim_id)
+    let loop_mode: i64 = animation_loop_mode(state, anim_id)
+    updated.anim_current = resolved_name.clone()
+    updated.anim_assigned = resolved_name.clone()
+    updated.anim_raw_time = if from_end { length } else { 0.0 }
+    updated.anim_position = animation_position_for(loop_mode, length, updated.anim_raw_time)
+    updated.anim_zero_pending = true
+    signals.push(anim_signal(
+        updated.id,
+        "current_animation_changed",
+        vec_clone_single(anim_string_name_variant(mut state, resolved_name.clone())),
+    ))
+    signals.push(anim_signal(
+        updated.id,
+        "animation_started",
+        vec_clone_single(anim_string_name_variant(mut state, resolved_name)),
+    ))
+    signals
+}
+
+/// Dispatches one `AnimationMixer`/`AnimationPlayer` method through the shared binding layer.
+pub fn animation_player_call(
+    mut state: NativeState,
+    node_id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<AnimationCallOutcome> fails { bloodot.core.Fault } {
+    let .Some(node) = bloodot.binding.find_node_anywhere(state, node_id) else {
+        return .None
+    };
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationMixer") {
+        return .None
+    }
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    let signals: Vec<AnimationSignalEvent> = Vec.new()
+    if method == "advance" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.advance")?
+        let delta: f64 = anim_float_arg(args, 0u64, "AnimationMixer.advance")?
+        if !delta.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AnimationMixer.advance delta must be finite",
+                .Cli,
+            )
+        }
+        return .Some(animation_advance_internal(mut state, node, delta)?)
+    }
+    if method == "active" || method == "is_active" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.is_active")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(node.anim_active)))
+    }
+    if method == "set_active" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_active")?
+        updated.anim_active = anim_bool_arg(args, 0u64, "AnimationMixer.set_active")?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "is_deterministic" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.is_deterministic")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_deterministic,
+        )))
+    }
+    if method == "set_deterministic" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_deterministic")?
+        updated.anim_deterministic = anim_bool_arg(args, 0u64, "AnimationMixer.set_deterministic")?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "set_reset_on_save_enabled" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_reset_on_save_enabled")?
+        updated.anim_reset_on_save = anim_bool_arg(
+            args,
+            0u64,
+            "AnimationMixer.set_reset_on_save_enabled",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "is_reset_on_save_enabled" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.is_reset_on_save_enabled")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_reset_on_save,
+        )))
+    }
+    if method == "get_root_node" || method == "get_root" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_root_node")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_node_path(
+            bloodot.core.NodePath.from_string(
+                bloodot.core.GodotString.from_str(node.anim_root_node.clone()),
+            ),
+        )))
+    }
+    if method == "set_root_node" || method == "set_root" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_root_node")?
+        updated.anim_root_node = anim_node_path_arg(
+            state,
+            args,
+            0u64,
+            "AnimationMixer.set_root_node",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "set_callback_mode_process" || method == "set_process_callback" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_callback_mode_process")?
+        let mode: i64 = anim_int_arg(args, 0u64, "AnimationMixer.set_callback_mode_process")?
+        if mode < 0i64 || mode > 2i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "process callback mode must be between 0 and 2",
+                .Cli,
+            )
+        }
+        updated.anim_callback_process = mode
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_callback_mode_process" || method == "get_process_callback" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_callback_mode_process")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_int(
+            node.anim_callback_process,
+        )))
+    }
+    if method == "set_callback_mode_method" || method == "set_method_call_mode" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_callback_mode_method")?
+        let mode: i64 = anim_int_arg(args, 0u64, "AnimationMixer.set_callback_mode_method")?
+        if mode != 0i64 && mode != 1i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "method callback mode must be 0 or 1",
+                .Cli,
+            )
+        }
+        updated.anim_callback_method = mode
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_callback_mode_method" || method == "get_method_call_mode" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_callback_mode_method")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_int(
+            node.anim_callback_method,
+        )))
+    }
+    if method == "set_callback_mode_discrete" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_callback_mode_discrete")?
+        let mode: i64 = anim_int_arg(args, 0u64, "AnimationMixer.set_callback_mode_discrete")?
+        if mode < 0i64 || mode > 2i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "discrete callback mode must be between 0 and 2",
+                .Cli,
+            )
+        }
+        updated.anim_callback_discrete = mode
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_callback_mode_discrete" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_callback_mode_discrete")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_int(
+            node.anim_callback_discrete,
+        )))
+    }
+    if method == "set_audio_max_polyphony" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_audio_max_polyphony")?
+        let count: i64 = anim_int_arg(args, 0u64, "AnimationMixer.set_audio_max_polyphony")?
+        if count < 0i64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "audio_max_polyphony must not be negative",
+                .Cli,
+            )
+        }
+        updated.anim_audio_max_polyphony = count
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_audio_max_polyphony" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_audio_max_polyphony")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_int(
+            node.anim_audio_max_polyphony,
+        )))
+    }
+    if method == "set_root_motion_track" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_root_motion_track")?
+        updated.anim_root_motion_track = anim_node_path_arg(
+            state,
+            args,
+            0u64,
+            "AnimationMixer.set_root_motion_track",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_root_motion_track" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_root_motion_track")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_node_path(
+            bloodot.core.NodePath.from_string(
+                bloodot.core.GodotString.from_str(node.anim_root_motion_track.clone()),
+            ),
+        )))
+    }
+    if method == "set_root_motion_local" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.set_root_motion_local")?
+        updated.anim_root_motion_local = anim_bool_arg(
+            args,
+            0u64,
+            "AnimationMixer.set_root_motion_local",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "is_root_motion_local" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.is_root_motion_local")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_root_motion_local,
+        )))
+    }
+    if method == "get_root_motion_position"
+        || method == "get_root_motion_position_accumulator"
+    {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_root_motion_position")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.Vector3 {
+            value: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        }))
+    }
+    if method == "get_root_motion_rotation"
+        || method == "get_root_motion_rotation_accumulator"
+    {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_root_motion_rotation")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.Quaternion {
+            value: bloodot.core.Quaternion.new(0.0, 0.0, 0.0, 1.0),
+        }))
+    }
+    if method == "get_root_motion_scale" || method == "get_root_motion_scale_accumulator" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_root_motion_scale")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.Vector3 {
+            value: bloodot.core.Vector3.new(1.0, 1.0, 1.0),
+        }))
+    }
+    if method == "add_animation_library" {
+        anim_argc(args, 2u64, 2u64, "AnimationMixer.add_animation_library")?
+        let library_name: str = anim_text_arg(state, args.clone(), 0u64, "AnimationMixer.add_animation_library")?
+        let library_value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            1u64,
+            "AnimationMixer.add_animation_library",
+        )?
+        let .Object { id: library_id } = library_value else {
+            return .Some(anim_value_outcome(bloodot.core.Variant.from_int(31i64)))
+        }
+        if !state.store.object_is_valid(library_id) {
+            return .Some(anim_value_outcome(bloodot.core.Variant.from_int(31i64)))
+        }
+        match state.store.object_class_name(library_id) {
+            .Some(class_name) => if class_name != "AnimationLibrary" {
+                return .Some(anim_value_outcome(bloodot.core.Variant.from_int(31i64)))
+            },
+            .None => return .Some(anim_value_outcome(bloodot.core.Variant.from_int(31i64))),
+        }
+        if library_name.len() == 0u64 && updated.animation_libraries.len() > 0u64 {
+            return .Some(anim_value_outcome(bloodot.core.Variant.from_int(32i64)))
+        }
+        if node_library_handle(updated, library_name.clone()) is .Some(_) {
+            return .Some(anim_value_outcome(bloodot.core.Variant.from_int(32i64)))
+        }
+        updated.animation_libraries.push(bloodot.scene.AnimationLibrarySlot {
+            name: library_name,
+            handle: library_id,
+        })
+        state.store.retain_value_objects(bloodot.core.Variant.from_object(library_id))
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        signals.push(anim_signal(node.id, "animation_libraries_updated", Vec.new()))
+        signals.push(anim_signal(node.id, "animation_list_changed", Vec.new()))
+        let mut_out: AnimationCallOutcome = anim_value_outcome(
+            bloodot.core.Variant.from_int(0i64),
+        )
+        mut_out.signals = signals
+        return .Some(mut_out)
+    }
+    if method == "remove_animation_library" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.remove_animation_library")?
+        let library_name: str = anim_text_arg(state, args, 0u64, "AnimationMixer.remove_animation_library")?
+        let mut_found: bool = false
+        let mut_removed: u64 = 0u64
+        let kept: Vec<bloodot.scene.AnimationLibrarySlot> = Vec.new()
+        for slot in updated.animation_libraries {
+            if slot.name == library_name && !mut_found {
+                mut_found = true
+                mut_removed = slot.handle
+            } else {
+                kept.push(slot.clone())
+            }
+        }
+        if !mut_found {
+            return .Some(anim_nil_outcome())
+        }
+        updated.animation_libraries = kept
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        if state.store.object_is_valid(mut_removed) {
+            state.store.release_value_objects(bloodot.core.Variant.from_object(mut_removed))
+        }
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.signals.push(anim_signal(node.id, "animation_libraries_updated", Vec.new()))
+        mut_out.signals.push(anim_signal(node.id, "animation_list_changed", Vec.new()))
+        return .Some(mut_out)
+    }
+    if method == "rename_animation_library" {
+        anim_argc(args, 2u64, 2u64, "AnimationMixer.rename_animation_library")?
+        let old_name: str = anim_text_arg(state, args.clone(), 0u64, "AnimationMixer.rename_animation_library")?
+        let new_name: str = anim_text_arg(state, args, 1u64, "AnimationMixer.rename_animation_library")?
+        if !updated.animation_libraries.is_empty()
+            && node_library_handle(updated, old_name.clone()) is .None
+        {
+            return .Some(anim_nil_outcome())
+        }
+        if old_name != new_name && node_library_handle(updated, new_name.clone()) is .Some(_) {
+            return .Some(anim_nil_outcome())
+        }
+        let mut_found: bool = false
+        let kept: Vec<bloodot.scene.AnimationLibrarySlot> = Vec.new()
+        for slot in updated.animation_libraries {
+            if slot.name == old_name {
+                mut_found = true
+                kept.push(bloodot.scene.AnimationLibrarySlot {
+                    name: new_name.clone(),
+                    handle: slot.handle,
+                })
+            } else {
+                kept.push(slot.clone())
+            }
+        }
+        if !mut_found {
+            return .Some(anim_nil_outcome())
+        }
+        updated.animation_libraries = kept
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.signals.push(anim_signal(node.id, "animation_libraries_updated", Vec.new()))
+        mut_out.signals.push(anim_signal(node.id, "animation_list_changed", Vec.new()))
+        return .Some(mut_out)
+    }
+    if method == "has_animation_library" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.has_animation_library")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationMixer.has_animation_library")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node_library_handle(node, name) is .Some(_),
+        )))
+    }
+    if method == "get_animation_library" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.get_animation_library")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationMixer.get_animation_library")?
+        match node_library_handle(node, name) {
+            .Some(handle) => if state.store.object_is_valid(handle) {
+                return .Some(anim_value_outcome(bloodot.core.Variant.from_object(handle)))
+            } else {
+                return .Some(anim_value_outcome(bloodot.core.Variant.nil()))
+            },
+            .None => return .Some(anim_value_outcome(bloodot.core.Variant.nil())),
+        }
+    }
+    if method == "get_animation_library_list" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_animation_library_list")?
+        let items: Vec<bloodot.core.Variant> = Vec.new()
+        for slot in node.animation_libraries {
+            items.push(anim_string_name_variant(mut state, slot.name.clone()))
+        }
+        return .Some(anim_value_outcome(state.store.array_new(move items)))
+    }
+    if method == "has_animation" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.has_animation")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationMixer.has_animation")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node_lookup_animation(state, node, name) is .Some(_),
+        )))
+    }
+    if method == "get_animation" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.get_animation")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationMixer.get_animation")?
+        match node_lookup_animation(state, node, name) {
+            .Some(anim_id) => return .Some(anim_value_outcome(
+                bloodot.core.Variant.from_object(anim_id),
+            )),
+            .None => return .Some(anim_value_outcome(bloodot.core.Variant.nil())),
+        }
+    }
+    if method == "get_animation_list" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.get_animation_list")?
+        let names: Vec<bloodot.core.GodotString> = Vec.new()
+        for slot in node.animation_libraries {
+            if !state.store.object_is_valid(slot.handle) {
+                continue
+            }
+            for item in bloodot.scene.animation_library_entries(state.store, slot.handle) {
+                if slot.name.len() == 0u64 {
+                    names.push(bloodot.core.GodotString.from_str(item.0))
+                } else {
+                    names.push(bloodot.core.GodotString.from_str("${slot.name}/${item.0}"))
+                }
+            }
+        }
+        return .Some(anim_value_outcome(state.store.packed_string_new(move names)))
+    }
+    if method == "find_animation" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.find_animation")?
+        let .Object { id: target_id } = bloodot.binding.variant_arg(
+            args,
+            0u64,
+            "AnimationMixer.find_animation",
+        )? else {
+            return .Some(anim_value_outcome(anim_string_name_variant(mut state, "")))
+        }
+        for slot in node.animation_libraries {
+            if !state.store.object_is_valid(slot.handle) {
+                continue
+            }
+            for item in bloodot.scene.animation_library_entries(state.store, slot.handle) {
+                if item.1 == target_id {
+                    let qualified: str = if slot.name.len() == 0u64 {
+                        item.0
+                    } else {
+                        "${slot.name}/${item.0}"
+                    }
+                    return .Some(anim_value_outcome(anim_string_name_variant(mut state, qualified)))
+                }
+            }
+        }
+        return .Some(anim_value_outcome(anim_string_name_variant(mut state, "")))
+    }
+    if method == "find_animation_library" {
+        anim_argc(args, 1u64, 1u64, "AnimationMixer.find_animation_library")?
+        let .Object { id: target_id } = bloodot.binding.variant_arg(
+            args,
+            0u64,
+            "AnimationMixer.find_animation_library",
+        )? else {
+            return .Some(anim_value_outcome(anim_string_name_variant(mut state, "")))
+        }
+        for slot in node.animation_libraries {
+            if slot.handle == target_id {
+                return .Some(anim_value_outcome(anim_string_name_variant(mut state, slot.name)))
+            }
+        }
+        return .Some(anim_value_outcome(anim_string_name_variant(mut state, "")))
+    }
+    if method == "clear_caches" {
+        anim_argc(args, 0u64, 0u64, "AnimationMixer.clear_caches")?
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.signals.push(anim_signal(node.id, "caches_cleared", Vec.new()))
+        return .Some(mut_out)
+    }
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationPlayer") {
+        return .None
+    }
+    if method == "play" {
+        anim_argc(args, 0u64, 4u64, "AnimationPlayer.play")?
+        let name: str = if args.len() >= 1u64 {
+            anim_text_arg(state, args.clone(), 0u64, "AnimationPlayer.play")?
+        } else {
+            ""
+        }
+        let custom_speed: f64 = if args.len() >= 3u64 {
+            anim_float_arg(args.clone(), 2u64, "AnimationPlayer.play")?
+        } else {
+            1.0
+        }
+        let from_end: bool = if args.len() >= 4u64 {
+            anim_bool_arg(args, 3u64, "AnimationPlayer.play")?
+        } else {
+            false
+        }
+        if !custom_speed.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AnimationPlayer.play speed must be finite",
+                .Cli,
+            )
+        }
+        signals = animation_play_into(
+            mut state,
+            node,
+            mut updated,
+            name,
+            custom_speed,
+            from_end,
+        )
+        updated.anim_autoplay_done = true
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.signals = signals
+        return .Some(mut_out)
+    }
+    if method == "play_backwards" {
+        anim_argc(args, 0u64, 2u64, "AnimationPlayer.play_backwards")?
+        let name: str = if args.len() >= 1u64 {
+            anim_text_arg(state, args, 0u64, "AnimationPlayer.play_backwards")?
+        } else {
+            ""
+        }
+        signals = animation_play_into(mut state, node, mut updated, name, -1.0, true)
+        updated.anim_autoplay_done = true
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.signals = signals
+        return .Some(mut_out)
+    }
+    if method == "pause" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.pause")?
+        if updated.anim_playing {
+            updated.anim_paused = true
+        }
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "stop" {
+        anim_argc(args, 0u64, 1u64, "AnimationPlayer.stop")?
+        let keep_state: bool = if args.len() >= 1u64 {
+            anim_bool_arg(args, 0u64, "AnimationPlayer.stop")?
+        } else {
+            false
+        }
+        let pre_stop_name: str = if updated.anim_current.len() > 0u64 {
+            updated.anim_current.clone()
+        } else {
+            updated.anim_assigned.clone()
+        }
+        if !keep_state {
+            if node_lookup_animation(state, updated, pre_stop_name.clone()) is .Some(anim_id) {
+                let length: f64 = animation_length(state, anim_id)
+                let loop_mode: i64 = animation_loop_mode(state, anim_id)
+                let _ = animation_apply_animation_at(
+                    mut state,
+                    updated,
+                    anim_id,
+                    0.0,
+                    0.0,
+                    0.0,
+                    loop_mode,
+                    length,
+                    false,
+                    false,
+                    true,
+                    false,
+                )?
+            }
+        }
+        updated.anim_current = ""
+        updated.anim_playing = false
+        updated.anim_paused = false
+        updated.anim_raw_time = 0.0
+        updated.anim_position = 0.0
+        updated.anim_play_speed = 1.0
+        updated.anim_zero_pending = false
+        updated.anim_has_active_animation = false
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.signals.push(anim_signal(
+            node.id,
+            "current_animation_changed",
+            vec_clone_single(anim_string_name_variant(mut state, "")),
+        ))
+        return .Some(mut_out)
+    }
+    if method == "is_playing" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.is_playing")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_playing && !node.anim_paused,
+        )))
+    }
+    if method == "is_animation_active" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.is_animation_active")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_has_active_animation,
+        )))
+    }
+    if method == "set_current_animation" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_current_animation")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationPlayer.set_current_animation")?
+        if name.len() == 0u64 {
+            let stop_args: Vec<bloodot.core.Variant> = Vec.new()
+            let outcome = animation_player_call(mut state, node_id, "stop", stop_args)?
+            return outcome
+        }
+        signals = animation_play_into(mut state, node, mut updated, name, 1.0, false)
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.signals = signals
+        return .Some(mut_out)
+    }
+    if method == "get_current_animation" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_current_animation")?
+        return .Some(anim_value_outcome(anim_string_name_variant(
+            mut state,
+            node.anim_current.clone(),
+        )))
+    }
+    if method == "set_assigned_animation" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_assigned_animation")?
+        updated.anim_assigned = anim_text_arg(
+            state,
+            args,
+            0u64,
+            "AnimationPlayer.set_assigned_animation",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_assigned_animation" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_assigned_animation")?
+        return .Some(anim_value_outcome(anim_string_name_variant(
+            mut state,
+            node.anim_assigned.clone(),
+        )))
+    }
+    if method == "queue" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.queue")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationPlayer.queue")?
+        updated.anim_queue.push(name)
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_queue" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_queue")?
+        let items: Vec<bloodot.core.Variant> = Vec.new()
+        for name in node.anim_queue {
+            items.push(anim_string_name_variant(mut state, name))
+        }
+        return .Some(anim_value_outcome(state.store.array_new(move items)))
+    }
+    if method == "clear_queue" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.clear_queue")?
+        updated.anim_queue = Vec.new()
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "set_speed_scale" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_speed_scale")?
+        let speed: f64 = anim_float_arg(args, 0u64, "AnimationPlayer.set_speed_scale")?
+        if !speed.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "speed_scale must be finite",
+                .Cli,
+            )
+        }
+        updated.anim_speed_scale = bloodot.core.real32(speed)
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_speed_scale" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_speed_scale")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_float(
+            node.anim_speed_scale,
+        )))
+    }
+    if method == "get_playing_speed" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_playing_speed")?
+        let playing: bool = node.anim_playing && !node.anim_paused
+        let speed: f64 = if playing {
+            node.anim_speed_scale * node.anim_play_speed
+        } else {
+            0.0
+        }
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_float(
+            bloodot.core.real32(speed),
+        )))
+    }
+    if method == "set_autoplay" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_autoplay")?
+        updated.anim_autoplay = anim_text_arg(state, args, 0u64, "AnimationPlayer.set_autoplay")?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_autoplay" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_autoplay")?
+        return .Some(anim_value_outcome(anim_string_name_variant(
+            mut state,
+            node.anim_autoplay.clone(),
+        )))
+    }
+    if method == "set_movie_quit_on_finish_enabled" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_movie_quit_on_finish_enabled")?
+        updated.anim_movie_quit = anim_bool_arg(
+            args,
+            0u64,
+            "AnimationPlayer.set_movie_quit_on_finish_enabled",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "is_movie_quit_on_finish_enabled" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.is_movie_quit_on_finish_enabled")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_movie_quit,
+        )))
+    }
+    if method == "set_clear_cache_on_stop_enabled" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_clear_cache_on_stop_enabled")?
+        updated.anim_clear_cache_on_stop = anim_bool_arg(
+            args,
+            0u64,
+            "AnimationPlayer.set_clear_cache_on_stop_enabled",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "is_clear_cache_on_stop_enabled" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.is_clear_cache_on_stop_enabled")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_clear_cache_on_stop,
+        )))
+    }
+    if method == "get_current_animation_position" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_current_animation_position")?
+        match node_lookup_animation(state, node, node.anim_current.clone()) {
+            .Some(anim_id) => {
+                let length: f64 = animation_length(state, anim_id)
+                let loop_mode: i64 = animation_loop_mode(state, anim_id)
+                return .Some(anim_value_outcome(bloodot.core.Variant.from_float(
+                    animation_position_for(loop_mode, length, node.anim_raw_time),
+                )))
+            },
+            .None => return .Some(anim_value_outcome(bloodot.core.Variant.from_float(0.0))),
+        }
+    }
+    if method == "get_current_animation_length" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_current_animation_length")?
+        match node_lookup_animation(state, node, node.anim_current.clone()) {
+            .Some(anim_id) => return .Some(anim_value_outcome(
+                bloodot.core.Variant.from_float(animation_length(state, anim_id)),
+            )),
+            .None => return .Some(anim_value_outcome(bloodot.core.Variant.from_float(0.0))),
+        }
+    }
+    if method == "seek" {
+        anim_argc(args, 1u64, 3u64, "AnimationPlayer.seek")?
+        let seconds: f64 = anim_float_arg(args.clone(), 0u64, "AnimationPlayer.seek")?
+        if !seconds.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AnimationPlayer.seek seconds must be finite",
+                .Cli,
+            )
+        }
+        let update: bool = if args.len() >= 2u64 {
+            anim_bool_arg(args.clone(), 1u64, "AnimationPlayer.seek")?
+        } else {
+            false
+        }
+        let update_only: bool = if args.len() >= 3u64 {
+            anim_bool_arg(args, 2u64, "AnimationPlayer.seek")?
+        } else {
+            false
+        }
+        if updated.anim_current.len() == 0u64 {
+            return .Some(anim_nil_outcome())
+        }
+        let .Some(anim_id) = node_lookup_animation(state, updated, updated.anim_current.clone()) else {
+            return .Some(anim_nil_outcome())
+        }
+        let length: f64 = animation_length(state, anim_id)
+        let loop_mode: i64 = animation_loop_mode(state, anim_id)
+        let old_raw: f64 = updated.anim_raw_time
+        let old_pos: f64 = animation_position_for(loop_mode, length, old_raw)
+        let new_raw: f64 = if loop_mode == bloodot.scene.ANIMATION_LOOP_NONE {
+            let clamped: f64 = if seconds < 0.0 {
+                0.0
+            } else if seconds > length {
+                length
+            } else {
+                seconds
+            }
+            bloodot.core.real32(clamped)
+        } else {
+            bloodot.core.real32(seconds)
+        }
+        let new_pos: f64 = animation_position_for(loop_mode, length, new_raw)
+        updated.anim_raw_time = new_raw
+        updated.anim_position = new_pos
+        updated.anim_zero_pending = false
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        let step: f64 = new_pos - old_pos
+        let backward: bool = step < 0.0
+        let apply_values: bool = update || update_only
+        let collect_methods: bool = update && !update_only
+        let mut_player: bloodot.scene.Node = updated
+        let calls: Vec<AnimationMethodCall> = animation_apply_animation_at(
+            mut state,
+            mut_player,
+            anim_id,
+            old_pos,
+            new_pos,
+            step,
+            loop_mode,
+            length,
+            backward,
+            false,
+            apply_values,
+            collect_methods,
+        )?
+        let mut_out: AnimationCallOutcome = anim_nil_outcome()
+        mut_out.method_calls = calls
+        return .Some(mut_out)
+    }
+    if method == "animation_set_next" {
+        anim_argc(args, 2u64, 2u64, "AnimationPlayer.animation_set_next")?
+        let from_name: str = anim_text_arg(state, args.clone(), 0u64, "AnimationPlayer.animation_set_next")?
+        let to_name: str = anim_text_arg(state, args, 1u64, "AnimationPlayer.animation_set_next")?
+        let kept: Vec<bloodot.scene.AnimationNextSlot> = Vec.new()
+        for item in updated.anim_next {
+            if item.from != from_name {
+                kept.push(item.clone())
+            }
+        }
+        if to_name.len() > 0u64 {
+            kept.push(bloodot.scene.AnimationNextSlot {
+                from: from_name,
+                to: to_name,
+            })
+        }
+        updated.anim_next = kept
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "animation_get_next" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.animation_get_next")?
+        let from_name: str = anim_text_arg(state, args, 0u64, "AnimationPlayer.animation_get_next")?
+        let mut_next: str = ""
+        for item in node.anim_next {
+            if item.from == from_name {
+                mut_next = item.to.clone()
+            }
+        }
+        return .Some(anim_value_outcome(anim_string_name_variant(mut state, mut_next)))
+    }
+    if method == "set_blend_time" {
+        anim_argc(args, 3u64, 3u64, "AnimationPlayer.set_blend_time")?
+        let from_name: str = anim_text_arg(state, args.clone(), 0u64, "AnimationPlayer.set_blend_time")?
+        let to_name: str = anim_text_arg(state, args.clone(), 1u64, "AnimationPlayer.set_blend_time")?
+        let seconds: f64 = anim_float_arg(args, 2u64, "AnimationPlayer.set_blend_time")?
+        if !seconds.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AnimationPlayer.set_blend_time seconds must be finite",
+                .Cli,
+            )
+        }
+        let kept: Vec<bloodot.scene.AnimationBlendSlot> = Vec.new()
+        for item in updated.anim_blend_times {
+            if !(item.from == from_name && item.to == to_name) {
+                kept.push(item.clone())
+            }
+        }
+        kept.push(bloodot.scene.AnimationBlendSlot {
+            from: from_name,
+            to: to_name,
+            seconds: bloodot.core.real32(seconds),
+        })
+        updated.anim_blend_times = kept
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_blend_time" {
+        anim_argc(args, 2u64, 2u64, "AnimationPlayer.get_blend_time")?
+        let from_name: str = anim_text_arg(state, args.clone(), 0u64, "AnimationPlayer.get_blend_time")?
+        let to_name: str = anim_text_arg(state, args, 1u64, "AnimationPlayer.get_blend_time")?
+        let mut_seconds: f64 = node.anim_default_blend_time
+        for item in node.anim_blend_times {
+            if item.from == from_name && item.to == to_name {
+                mut_seconds = item.seconds
+            }
+        }
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_float(mut_seconds)))
+    }
+    if method == "set_default_blend_time" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_default_blend_time")?
+        let seconds: f64 = anim_float_arg(args, 0u64, "AnimationPlayer.set_default_blend_time")?
+        if !seconds.is_finite() || seconds < 0.0 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "AnimationPlayer.set_default_blend_time must be non-negative and finite",
+                .Cli,
+            )
+        }
+        updated.anim_default_blend_time = bloodot.core.real32(seconds)
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_default_blend_time" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_default_blend_time")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_float(
+            node.anim_default_blend_time,
+        )))
+    }
+    if method == "set_auto_capture" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_auto_capture")?
+        updated.anim_auto_capture = anim_bool_arg(args, 0u64, "AnimationPlayer.set_auto_capture")?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "is_auto_capture" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.is_auto_capture")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_bool(
+            node.anim_auto_capture,
+        )))
+    }
+    if method == "set_auto_capture_duration" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_auto_capture_duration")?
+        let duration: f64 = anim_float_arg(args, 0u64, "AnimationPlayer.set_auto_capture_duration")?
+        if !duration.is_finite() {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "auto capture duration must be finite",
+                .Cli,
+            )
+        }
+        updated.anim_auto_capture_duration = bloodot.core.real32(duration)
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_auto_capture_duration" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_auto_capture_duration")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_float(
+            node.anim_auto_capture_duration,
+        )))
+    }
+    if method == "set_auto_capture_transition_type" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_auto_capture_transition_type")?
+        updated.anim_auto_capture_transition_type = anim_int_arg(
+            args,
+            0u64,
+            "AnimationPlayer.set_auto_capture_transition_type",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_auto_capture_transition_type" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_auto_capture_transition_type")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_int(
+            node.anim_auto_capture_transition_type,
+        )))
+    }
+    if method == "set_auto_capture_ease_type" {
+        anim_argc(args, 1u64, 1u64, "AnimationPlayer.set_auto_capture_ease_type")?
+        updated.anim_auto_capture_ease_type = anim_int_arg(
+            args,
+            0u64,
+            "AnimationPlayer.set_auto_capture_ease_type",
+        )?
+        let _ = bloodot.binding.install_node_update(mut state, updated)
+        return .Some(anim_nil_outcome())
+    }
+    if method == "get_auto_capture_ease_type" {
+        anim_argc(args, 0u64, 0u64, "AnimationPlayer.get_auto_capture_ease_type")?
+        return .Some(anim_value_outcome(bloodot.core.Variant.from_int(
+            node.anim_auto_capture_ease_type,
+        )))
+    }
+    .None
+}
+
+/// Plays the node's configured autoplay animation once, when it has not started yet.
+pub fn animation_player_autoplay(
+    mut state: NativeState,
+    node_id: u64,
+) -> Option<AnimationCallOutcome> fails { bloodot.core.Fault } {
+    let .Some(node) = bloodot.binding.find_node_anywhere(state, node_id) else {
+        return .None
+    }
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationPlayer") {
+        return .None
+    }
+    if node.anim_autoplay_done || node.anim_autoplay.len() == 0u64 {
+        return .None
+    }
+    let name: str = node.anim_autoplay.clone()
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    let signals: Vec<AnimationSignalEvent> = animation_play_into(
+        mut state,
+        node,
+        mut updated,
+        name,
+        1.0,
+        false,
+    )
+    updated.anim_autoplay_done = true
+    let _ = bloodot.binding.install_node_update(mut state, updated)
+    let mut_out: AnimationCallOutcome = anim_nil_outcome()
+    mut_out.signals = signals
+    .Some(mut_out)
+}
+
+/// Handles one `Animation` or `AnimationLibrary` resource method.
+pub fn animation_resource_method(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if class_name == "AnimationLibrary" {
+        return animation_library_method(mut state, id, method, args)?
+    }
+    animation_method(mut state, id, method, args)?
+}
+
+fn animation_library_signal(
+    mut state: NativeState,
+    id: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+) fails { bloodot.core.Fault } {
+    let _ = bloodot.binding.emit_signal_on(mut state, id, signal, args)?
+}
+
+fn animation_library_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let entries: Vec<(str, u64)> = bloodot.scene.animation_library_entries(state.store, id)
+    if method == "add_animation" {
+        anim_argc(args.clone(), 2u64, 2u64, "AnimationLibrary.add_animation")?
+        let name: str = anim_text_arg(state, args.clone(), 0u64, "AnimationLibrary.add_animation")?
+        let animation_value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            1u64,
+            "AnimationLibrary.add_animation",
+        )?
+        let .Object { id: animation_id } = animation_value else {
+            return bloodot.core.Variant.from_int(31i64)
+        }
+        if name.len() == 0u64 || !state.store.object_is_valid(animation_id) {
+            return bloodot.core.Variant.from_int(31i64)
+        }
+        match state.store.object_class_name(animation_id) {
+            .Some(cls) => if cls != "Animation" {
+                return bloodot.core.Variant.from_int(31i64)
+            },
+            .None => return bloodot.core.Variant.from_int(31i64),
+        }
+        let mut_replaced: bool = false
+        let kept: Vec<(str, u64)> = Vec.new()
+        for item in entries {
+            if item.0 == name {
+                mut_replaced = true
+                kept.push((name.clone(), animation_id))
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        if !mut_replaced {
+            if kept.len() >= bloodot.scene.ANIMATION_MAX_LIBRARY_ANIMATIONS {
+                fail bloodot.core.Fault.new(
+                    "animation.limit_exceeded",
+                    "animation library exceeds the deterministic animation limit",
+                    .Project,
+                )
+            }
+            kept.push((name.clone(), animation_id))
+        }
+        bloodot.scene.animation_library_store_entries(mut state.store, id, kept)
+        let name_variant: bloodot.core.Variant = anim_string_name_variant(mut state, name);
+        let sig_args: Vec<bloodot.core.Variant> = vec_clone_single(name_variant);
+        if mut_replaced {
+            animation_library_signal(mut state, id, "animation_changed", sig_args)?
+        } else {
+            animation_library_signal(mut state, id, "animation_added", sig_args)?
+        }
+        return bloodot.core.Variant.from_int(0i64)
+    }
+    if method == "remove_animation" {
+        anim_argc(args, 1u64, 1u64, "AnimationLibrary.remove_animation")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationLibrary.remove_animation")?
+        let mut_found: bool = false
+        let kept: Vec<(str, u64)> = Vec.new()
+        for item in entries {
+            if item.0 == name {
+                mut_found = true
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        if !mut_found {
+            return bloodot.core.Variant.nil()
+        }
+        bloodot.scene.animation_library_store_entries(mut state.store, id, kept)
+        let sig_args: Vec<bloodot.core.Variant> = vec_clone_single(
+            anim_string_name_variant(mut state, name),
+        );
+        animation_library_signal(mut state, id, "animation_removed", sig_args)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "rename_animation" {
+        anim_argc(args.clone(), 2u64, 2u64, "AnimationLibrary.rename_animation")?
+        let old_name: str = anim_text_arg(state, args.clone(), 0u64, "AnimationLibrary.rename_animation")?
+        let new_name: str = anim_text_arg(state, args, 1u64, "AnimationLibrary.rename_animation")?
+        if old_name == new_name || new_name.len() == 0u64 {
+            return bloodot.core.Variant.nil()
+        }
+        let mut_has_old: bool = false
+        let mut_has_new: bool = false
+        for item in entries {
+            if item.0 == old_name {
+                mut_has_old = true
+            }
+            if item.0 == new_name {
+                mut_has_new = true
+            }
+        }
+        if !mut_has_old || mut_has_new {
+            return bloodot.core.Variant.nil()
+        }
+        let kept: Vec<(str, u64)> = Vec.new()
+        for item in entries {
+            if item.0 == old_name {
+                kept.push((new_name.clone(), item.1))
+            } else {
+                kept.push(item.clone())
+            }
+        }
+        bloodot.scene.animation_library_store_entries(mut state.store, id, kept)
+        let sig_args: Vec<bloodot.core.Variant> = Vec.new()
+        sig_args.push(anim_string_name_variant(mut state, old_name))
+        sig_args.push(anim_string_name_variant(mut state, new_name))
+        animation_library_signal(mut state, id, "animation_renamed", sig_args)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "has_animation" {
+        anim_argc(args.clone(), 1u64, 1u64, "AnimationLibrary.has_animation")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationLibrary.has_animation")?
+        return bloodot.core.Variant.from_bool(
+            bloodot.scene.animation_library_get(state.store, id, name) is .Some(_),
+        )
+    }
+    if method == "get_animation" {
+        anim_argc(args.clone(), 1u64, 1u64, "AnimationLibrary.get_animation")?
+        let name: str = anim_text_arg(state, args, 0u64, "AnimationLibrary.get_animation")?
+        match bloodot.scene.animation_library_get(state.store, id, name) {
+            .Some(anim_id) => return bloodot.core.Variant.from_object(anim_id),
+            .None => return bloodot.core.Variant.nil(),
+        }
+    }
+    if method == "get_animation_list" {
+        anim_argc(args, 0u64, 0u64, "AnimationLibrary.get_animation_list")?
+        let items: Vec<bloodot.core.Variant> = Vec.new()
+        for item in entries {
+            items.push(anim_string_name_variant(mut state, item.0))
+        }
+        return state.store.array_new(move items)
+    }
+    if method == "get_animation_list_size" {
+        anim_argc(args, 0u64, 0u64, "AnimationLibrary.get_animation_list_size")?
+        return bloodot.core.Variant.from_int(entries.len().to_i64())
+    }
+    if method == "_get_data" {
+        anim_argc(args, 0u64, 0u64, "AnimationLibrary._get_data")?
+        return match state.store.object_get_property(id, "_data") {
+            .Some(value) => value.clone(),
+            .None => {
+                let empty: Vec<bloodot.core.DictEntry> = Vec.new()
+                state.store.dict_new(move empty)
+            },
+        }
+    }
+    if method == "_set_data" {
+        anim_argc(args.clone(), 1u64, 1u64, "AnimationLibrary._set_data")?
+        let value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            0u64,
+            "AnimationLibrary._set_data",
+        )?
+        let _ = bloodot.scene.animation_apply_resource_value(
+            mut state.store,
+            id,
+            "AnimationLibrary",
+            "_data",
+            value,
+        )
+        return bloodot.core.Variant.nil()
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '${method}' is not supported on resource 'AnimationLibrary'",
+        .Unsupported,
+    )
+}
+
+priv fn anim_track_at(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    tracks: Vec<bloodot.scene.AnimationTrack>,
+    index: i64,
+    what: str,
+) -> bloodot.scene.AnimationTrack fails { bloodot.core.Fault } {
+    if index < 0i64 || index.to_u64() >= tracks.len() {
+        fail bloodot.core.Fault.new(
+            "animation.track_index_invalid",
+            "$what track index out of range",
+            .Cli,
+        )
+    }
+    tracks[index.to_u64()].clone()
+}
+
+priv fn anim_store_track_list(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    tracks: Vec<bloodot.scene.AnimationTrack>,
+) {
+    bloodot.scene.animation_store_tracks(mut store, id, tracks)
+}
+
+priv fn anim_make_track(kind: i64) -> bloodot.scene.AnimationTrack {
+    bloodot.scene.AnimationTrack {
+        kind,
+        imported: false,
+        enabled: true,
+        path: "",
+        interpolation: bloodot.scene.ANIMATION_INTERP_LINEAR,
+        loop_wrap: true,
+        update_mode: bloodot.scene.ANIMATION_UPDATE_CONTINUOUS,
+        keys: Vec.new(),
+    }
+}
+
+priv fn anim_key_value_checked(
+    store: view bloodot.core.ValueStore,
+    kind: i64,
+    value: bloodot.core.Variant,
+    what: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if kind == bloodot.scene.ANIMATION_TRACK_VALUE {
+        return value.clone()
+    }
+    if kind == bloodot.scene.ANIMATION_TRACK_METHOD {
+        let .Dictionary { id: dict_id } = value else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what method key must be a Dictionary with 'method' and 'args'",
+                .Cli,
+            )
+        }
+        let entries: Vec<bloodot.core.DictEntry> = store.dict_entries(dict_id)
+        let .Some(method_value) = bloodot.scene.animation_dict_entry(store, entries, "method") else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what method key must include a 'method' entry",
+                .Cli,
+            )
+        }
+        match bloodot.scene.animation_variant_text(store, method_value) {
+            .Some(text) => if text.len() > 0u64 {
+                return value.clone()
+            },
+            .None => (),
+        }
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what method key must include a non-empty 'method' name",
+            .Cli,
+        )
+    }
+    if kind == bloodot.scene.ANIMATION_TRACK_POSITION_3D
+        || kind == bloodot.scene.ANIMATION_TRACK_SCALE_3D
+    {
+        match value {
+            .Vector3 { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what 3D position/scale key must be a Vector3",
+                .Cli,
+            ),
+        }
+    }
+    if kind == bloodot.scene.ANIMATION_TRACK_ROTATION_3D {
+        match value {
+            .Quaternion { .. } => return value.clone(),
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$what rotation key must be a Quaternion",
+                .Cli,
+            ),
+        }
+    }
+    if kind == bloodot.scene.ANIMATION_TRACK_BLEND_SHAPE {
+        match bloodot.scene.animation_variant_float(value) {
+            .Some(number) => if number.is_finite() {
+                return bloodot.core.Variant.from_float(bloodot.core.real32(number))
+            },
+            .None => (),
+        }
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what blend shape key must be a finite number",
+            .Cli,
+        )
+    }
+    fail bloodot.core.Fault.new(
+        "animation.track_unsupported",
+        "animation track type ${kind} is not supported in this stage",
+        .Unsupported,
+    )
+}
+
+priv fn anim_keys_inserted(
+    keys: Vec<bloodot.scene.AnimationKey>,
+    key: bloodot.scene.AnimationKey,
+) -> (Vec<bloodot.scene.AnimationKey>, i64) {
+    let out: Vec<bloodot.scene.AnimationKey> = Vec.new()
+    let mut_inserted: bool = false
+    let mut_index: i64 = 0i64
+    for existing in keys {
+        if !mut_inserted && key.time < existing.time {
+            mut_index = out.len().to_i64()
+            out.push(key.clone())
+            mut_inserted = true
+        }
+        out.push(existing.clone())
+    }
+    if !mut_inserted {
+        mut_index = out.len().to_i64()
+        out.push(key.clone())
+    }
+    (out, mut_index)
+}
+
+priv fn anim_check_key_limits(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    track: view bloodot.scene.AnimationTrack,
+    what: str,
+) fails { bloodot.core.Fault } {
+    if track.keys.len() >= bloodot.scene.ANIMATION_MAX_KEYS_PER_TRACK {
+        fail bloodot.core.Fault.new(
+            "animation.limit_exceeded",
+            "$what track key count exceeds the deterministic limit",
+            .Project,
+        )
+    }
+    if bloodot.scene.animation_total_key_count(store, id)
+        >= bloodot.scene.ANIMATION_MAX_TOTAL_KEYS
+    {
+        fail bloodot.core.Fault.new(
+            "animation.limit_exceeded",
+            "$what animation key count exceeds the deterministic limit",
+            .Project,
+        )
+    }
+}
+
+priv fn anim_check_time_transition(
+    time: f64,
+    transition: f64,
+    what: str,
+) fails { bloodot.core.Fault } {
+    if !time.is_finite() || time < 0.0 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what key time must be non-negative and finite",
+            .Cli,
+        )
+    }
+    if !transition.is_finite() || transition < 0.0 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what key transition must be non-negative and finite",
+            .Cli,
+        )
+    }
+}
+
+priv fn anim_replace_track(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    index: u64,
+    track: bloodot.scene.AnimationTrack,
+) {
+    let tracks: Vec<bloodot.scene.AnimationTrack> = bloodot.scene.animation_tracks(store, id)
+    if index < tracks.len() {
+        tracks[index] = track.clone()
+        bloodot.scene.animation_store_tracks(mut store, id, tracks)
+    }
+}
+
+priv fn anim_replace_key(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    track_index: u64,
+    key_index: u64,
+    key: bloodot.scene.AnimationKey,
+) {
+    let tracks: Vec<bloodot.scene.AnimationTrack> = bloodot.scene.animation_tracks(store, id)
+    if track_index >= tracks.len() {
+        return
+    }
+    let track: bloodot.scene.AnimationTrack = tracks[track_index].clone()
+    if key_index >= track.keys.len() {
+        return
+    }
+    track.keys[key_index] = key.clone()
+    tracks[track_index] = track
+    bloodot.scene.animation_store_tracks(mut store, id, tracks)
+}
+
+priv fn anim_insert_key_into(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    track_index: u64,
+    track: bloodot.scene.AnimationTrack,
+    key: bloodot.scene.AnimationKey,
+    what: str,
+) -> i64 fails { bloodot.core.Fault } {
+    anim_check_time_transition(key.time, key.transition, what)?
+    anim_check_key_limits(store, id, track, what)?
+    let (keys, key_index) = anim_keys_inserted(track.keys.clone(), key)
+    let mut_track: bloodot.scene.AnimationTrack = track.clone()
+    mut_track.keys = keys
+    anim_replace_track(mut store, id, track_index, mut_track)
+    key_index
+}
+
+priv fn anim_track_key_at(
+    track: view bloodot.scene.AnimationTrack,
+    key_index: i64,
+    what: str,
+) -> bloodot.scene.AnimationKey fails { bloodot.core.Fault } {
+    if key_index < 0i64 || key_index.to_u64() >= track.keys.len() {
+        fail bloodot.core.Fault.new(
+            "animation.key_index_invalid",
+            "$what key index out of range",
+            .Cli,
+        )
+    }
+    track.keys[key_index.to_u64()].clone()
+}
+
+fn animation_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_length" {
+        anim_argc(args, 0u64, 0u64, "Animation.get_length")?
+        let length: f64 = match state.store.object_get_property(id, "length") {
+            .Some(.Float { value: number }) => number,
+            .Some(.Int { value: number }) => number.to_f64(),
+            _ => 1.0,
+        }
+        return bloodot.core.Variant.from_float(length)
+    }
+    if method == "set_length" {
+        anim_argc(args, 1u64, 1u64, "Animation.set_length")?
+        let length: f64 = anim_float_arg(args, 0u64, "Animation.set_length")?
+        if !length.is_finite() || length < 0.0
+            || length > bloodot.scene.ANIMATION_MAX_LENGTH
+        {
+            fail bloodot.core.Fault.new(
+                "animation.limit_exceeded",
+                "animation length must be finite and between 0 and ${bloodot.scene.ANIMATION_MAX_LENGTH}",
+                .Project,
+            )
+        }
+        let _ = state.store.object_set_property(
+            id,
+            "length",
+            bloodot.core.Variant.from_float(bloodot.core.real32(length)),
+        )
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_loop_mode" {
+        anim_argc(args, 0u64, 0u64, "Animation.get_loop_mode")?
+        let mode: i64 = match state.store.object_get_property(id, "loop_mode") {
+            .Some(.Int { value: number }) => number,
+            _ => bloodot.scene.ANIMATION_LOOP_NONE,
+        }
+        return bloodot.core.Variant.from_int(mode)
+    }
+    if method == "set_loop_mode" {
+        anim_argc(args, 1u64, 1u64, "Animation.set_loop_mode")?
+        let mode: i64 = anim_int_arg(args, 0u64, "Animation.set_loop_mode")?
+        if !bloodot.scene.animation_loop_mode_supported(mode) {
+            fail bloodot.core.Fault.new(
+                "animation.loop_mode_unsupported",
+                "animation loop mode ${mode} is not supported in this stage",
+                .Unsupported,
+            )
+        }
+        let _ = state.store.object_set_property(id, "loop_mode", bloodot.core.Variant.from_int(mode))
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_step" {
+        anim_argc(args, 0u64, 0u64, "Animation.get_step")?
+        let step: f64 = match state.store.object_get_property(id, "step") {
+            .Some(.Float { value: number }) => number,
+            .Some(.Int { value: number }) => number.to_f64(),
+            _ => 0.0,
+        }
+        return bloodot.core.Variant.from_float(step)
+    }
+    if method == "set_step" {
+        anim_argc(args, 1u64, 1u64, "Animation.set_step")?
+        let step: f64 = anim_float_arg(args, 0u64, "Animation.set_step")?
+        if !step.is_finite() || step < 0.0 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "animation step must be non-negative and finite",
+                .Cli,
+            )
+        }
+        let _ = state.store.object_set_property(
+            id,
+            "step",
+            bloodot.core.Variant.from_float(bloodot.core.real32(step)),
+        )
+        return bloodot.core.Variant.nil()
+    }
+    if method == "is_capture_included" {
+        anim_argc(args, 0u64, 0u64, "Animation.is_capture_included")?
+        return bloodot.core.Variant.from_bool(
+            match state.store.object_get_property(id, "capture_included") {
+                .Some(.Bool { value: flag }) => flag,
+                _ => false,
+            },
+        )
+    }
+    if method == "clear" {
+        anim_argc(args, 0u64, 0u64, "Animation.clear")?
+        bloodot.scene.animation_store_tracks(mut state.store, id, Vec.new())
+        return bloodot.core.Variant.nil()
+    }
+    if method == "add_track" {
+        anim_argc(args, 1u64, 2u64, "Animation.add_track")?
+        let type_value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args.clone(),
+            0u64,
+            "Animation.add_track",
+        )?
+        let .Some(kind) = bloodot.scene.animation_track_type_from_value(
+            state.store,
+            type_value,
+        ) else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Animation.add_track type must be a valid TrackType",
+                .Cli,
+            )
+        }
+        if !bloodot.scene.animation_track_type_supported(kind) {
+            fail bloodot.core.Fault.new(
+                "animation.track_unsupported",
+                "animation track type ${kind} is not supported in this stage",
+                .Unsupported,
+            )
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        if tracks.len() >= bloodot.scene.ANIMATION_MAX_TRACKS {
+            fail bloodot.core.Fault.new(
+                "animation.limit_exceeded",
+                "animation track count exceeds the deterministic limit",
+                .Project,
+            )
+        }
+        let position: i64 = if args.len() >= 2u64 {
+            anim_int_arg(args, 1u64, "Animation.add_track")?
+        } else {
+            -1i64
+        }
+        let insert_index: u64 = if position < 0i64 || position.to_u64() >= tracks.len() {
+            tracks.len()
+        } else {
+            position.to_u64()
+        }
+        let out: Vec<bloodot.scene.AnimationTrack> = Vec.new()
+        let mut_inserted: bool = false
+        for i in 0..tracks.len() {
+            if !mut_inserted && i == insert_index {
+                out.push(anim_make_track(kind))
+                mut_inserted = true
+            }
+            out.push(tracks[i].clone())
+        }
+        if !mut_inserted {
+            out.push(anim_make_track(kind))
+        }
+        bloodot.scene.animation_store_tracks(mut state.store, id, out)
+        return bloodot.core.Variant.from_int(insert_index.to_i64())
+    }
+    if method == "remove_track" {
+        anim_argc(args, 1u64, 1u64, "Animation.remove_track")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.remove_track")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let _ = anim_track_at(state.store, id, tracks.clone(), index, "Animation.remove_track")?
+        let out: Vec<bloodot.scene.AnimationTrack> = Vec.new()
+        for i in 0..tracks.len() {
+            if i != index.to_u64() {
+                out.push(tracks[i].clone())
+            }
+        }
+        bloodot.scene.animation_store_tracks(mut state.store, id, out)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_track_count" {
+        anim_argc(args, 0u64, 0u64, "Animation.get_track_count")?
+        return bloodot.core.Variant.from_int(
+            bloodot.scene.animation_tracks(state.store, id).len().to_i64(),
+        )
+    }
+    if method == "track_get_type" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_get_type")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.track_get_type")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_type",
+        )?
+        return bloodot.core.Variant.from_int(track.kind)
+    }
+    if method == "track_set_path" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_set_path")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_set_path")?
+        let path: str = anim_node_path_arg(state, args, 1u64, "Animation.track_set_path")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_path",
+        )?
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.path = path
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_get_path" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_get_path")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.track_get_path")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_path",
+        )?
+        return bloodot.core.Variant.from_node_path(
+            bloodot.core.NodePath.from_string(
+                bloodot.core.GodotString.from_str(track.path),
+            ),
+        )
+    }
+    if method == "find_track" {
+        anim_argc(args, 1u64, 1u64, "Animation.find_track")?
+        let raw_path: str = anim_node_path_arg(state, args, 0u64, "Animation.find_track")?
+        let target_path: bloodot.core.NodePath = bloodot.core.NodePath.from_string(
+            bloodot.core.GodotString.from_str(raw_path),
+        )
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let i: u64 = 0u64
+        while i < tracks.len() {
+            let candidate: bloodot.core.NodePath = bloodot.core.NodePath.from_string(
+                bloodot.core.GodotString.from_str(tracks[i].path.clone()),
+            )
+            if bloodot.core.NodePath.equals(candidate, target_path) {
+                return bloodot.core.Variant.from_int(i.to_i64())
+            }
+            i += 1u64
+        }
+        return bloodot.core.Variant.from_int(-1i64)
+    }
+    if method == "move_up" {
+        anim_argc(args, 1u64, 1u64, "Animation.move_up")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.move_up")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let _ = anim_track_at(state.store, id, tracks.clone(), index, "Animation.move_up")?
+        if index > 0i64 {
+            let from: u64 = index.to_u64()
+            let to: u64 = from - 1u64
+            let held: bloodot.scene.AnimationTrack = tracks[to].clone()
+            tracks[to] = tracks[from].clone()
+            tracks[from] = held
+            bloodot.scene.animation_store_tracks(mut state.store, id, tracks)
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "move_down" {
+        anim_argc(args, 1u64, 1u64, "Animation.move_down")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.move_down")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let _ = anim_track_at(state.store, id, tracks.clone(), index, "Animation.move_down")?
+        if index >= 0i64 && index.to_u64() + 1u64 < tracks.len() {
+            let from: u64 = index.to_u64()
+            let to: u64 = from + 1u64
+            let held: bloodot.scene.AnimationTrack = tracks[to].clone()
+            tracks[to] = tracks[from].clone()
+            tracks[from] = held
+            bloodot.scene.animation_store_tracks(mut state.store, id, tracks)
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "move_to" {
+        anim_argc(args, 2u64, 2u64, "Animation.move_to")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.move_to")?
+        let to_index: i64 = anim_int_arg(args, 1u64, "Animation.move_to")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let moved: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks.clone(),
+            index,
+            "Animation.move_to",
+        )?
+        if to_index < 0i64 || to_index.to_u64() >= tracks.len() {
+            fail bloodot.core.Fault.new(
+                "animation.track_index_invalid",
+                "Animation.move_to target track index out of range",
+                .Cli,
+            )
+        }
+        let out: Vec<bloodot.scene.AnimationTrack> = Vec.new()
+        for i in 0..tracks.len() {
+            if i != index.to_u64() {
+                out.push(tracks[i].clone())
+            }
+        }
+        let insert_at: u64 = to_index.to_u64()
+        let final: Vec<bloodot.scene.AnimationTrack> = Vec.new()
+        let mut_inserted: bool = false
+        for i in 0..out.len() {
+            if !mut_inserted && i == insert_at {
+                final.push(moved.clone())
+                mut_inserted = true
+            }
+            final.push(out[i].clone())
+        }
+        if !mut_inserted {
+            final.push(moved)
+        }
+        bloodot.scene.animation_store_tracks(mut state.store, id, final)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "swap" {
+        anim_argc(args, 2u64, 2u64, "Animation.swap")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.swap")?
+        let with_index: i64 = anim_int_arg(args, 1u64, "Animation.swap")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let _ = anim_track_at(
+            state.store,
+            id,
+            tracks.clone(),
+            index,
+            "Animation.swap",
+        )?
+        let _ = anim_track_at(
+            state.store,
+            id,
+            tracks.clone(),
+            with_index,
+            "Animation.swap",
+        )?
+        if index != with_index {
+            let a: u64 = index.to_u64()
+            let b: u64 = with_index.to_u64()
+            let held: bloodot.scene.AnimationTrack = tracks[b].clone()
+            tracks[b] = tracks[a].clone()
+            tracks[a] = held
+            bloodot.scene.animation_store_tracks(mut state.store, id, tracks)
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_set_imported" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_set_imported")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_set_imported")?
+        let flag: bool = anim_bool_arg(args, 1u64, "Animation.track_set_imported")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_imported",
+        )?
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.imported = flag
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_is_imported" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_is_imported")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.track_is_imported")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_is_imported",
+        )?
+        return bloodot.core.Variant.from_bool(track.imported)
+    }
+    if method == "track_set_enabled" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_set_enabled")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_set_enabled")?
+        let flag: bool = anim_bool_arg(args, 1u64, "Animation.track_set_enabled")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_enabled",
+        )?
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.enabled = flag
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_is_enabled" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_is_enabled")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.track_is_enabled")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_is_enabled",
+        )?
+        return bloodot.core.Variant.from_bool(track.enabled)
+    }
+    if method == "track_set_interpolation_type" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_set_interpolation_type")?
+        let index: i64 = anim_int_arg(
+            args.clone(),
+            0u64,
+            "Animation.track_set_interpolation_type",
+        )?
+        let interpolation: i64 = anim_int_arg(
+            args,
+            1u64,
+            "Animation.track_set_interpolation_type",
+        )?
+        if !bloodot.scene.animation_interpolation_supported(interpolation) {
+            fail bloodot.core.Fault.new(
+                "animation.interpolation_unsupported",
+                "animation interpolation mode ${interpolation} is not supported in this stage",
+                .Unsupported,
+            )
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_interpolation_type",
+        )?
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.interpolation = interpolation
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_get_interpolation_type" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_get_interpolation_type")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.track_get_interpolation_type")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_interpolation_type",
+        )?
+        return bloodot.core.Variant.from_int(track.interpolation)
+    }
+    if method == "track_set_interpolation_loop_wrap" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_set_interpolation_loop_wrap")?
+        let index: i64 = anim_int_arg(
+            args.clone(),
+            0u64,
+            "Animation.track_set_interpolation_loop_wrap",
+        )?
+        let flag: bool = anim_bool_arg(
+            args,
+            1u64,
+            "Animation.track_set_interpolation_loop_wrap",
+        )?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_interpolation_loop_wrap",
+        )?
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.loop_wrap = flag
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_get_interpolation_loop_wrap" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_get_interpolation_loop_wrap")?
+        let index: i64 = anim_int_arg(
+            args,
+            0u64,
+            "Animation.track_get_interpolation_loop_wrap",
+        )?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_interpolation_loop_wrap",
+        )?
+        return bloodot.core.Variant.from_bool(track.loop_wrap)
+    }
+    if method == "track_is_compressed" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_is_compressed")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.track_is_compressed")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let _ = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_is_compressed",
+        )?
+        return bloodot.core.Variant.from_bool(false)
+    }
+    if method == "track_insert_key" {
+        anim_argc(args, 3u64, 4u64, "Animation.track_insert_key")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_insert_key")?
+        let time: f64 = anim_float_arg(args.clone(), 1u64, "Animation.track_insert_key")?
+        let raw_value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args.clone(),
+            2u64,
+            "Animation.track_insert_key",
+        )?
+        let transition: f64 = if args.len() >= 4u64 {
+            anim_float_arg(args, 3u64, "Animation.track_insert_key")?
+        } else {
+            1.0
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_insert_key",
+        )?
+        let checked: bloodot.core.Variant = anim_key_value_checked(
+            state.store,
+            track.kind,
+            raw_value,
+            "Animation.track_insert_key",
+        )?
+        let key: bloodot.scene.AnimationKey = bloodot.scene.AnimationKey {
+            time: bloodot.core.real32(time),
+            transition: bloodot.core.real32(transition),
+            value: checked,
+        }
+        let key_index: i64 = anim_insert_key_into(
+            mut state.store,
+            id,
+            index.to_u64(),
+            track,
+            key,
+            "Animation.track_insert_key",
+        )?
+        return bloodot.core.Variant.from_int(key_index)
+    }
+    if method == "position_track_insert_key"
+        || method == "rotation_track_insert_key"
+        || method == "scale_track_insert_key"
+        || method == "blend_shape_track_insert_key"
+    {
+        anim_argc(args, 3u64, 4u64, "Animation.track_insert_key")?
+        let expected_kind: i64 = if method == "position_track_insert_key" {
+            bloodot.scene.ANIMATION_TRACK_POSITION_3D
+        } else if method == "rotation_track_insert_key" {
+            bloodot.scene.ANIMATION_TRACK_ROTATION_3D
+        } else if method == "scale_track_insert_key" {
+            bloodot.scene.ANIMATION_TRACK_SCALE_3D
+        } else {
+            bloodot.scene.ANIMATION_TRACK_BLEND_SHAPE
+        }
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_insert_key")?
+        let time: f64 = anim_float_arg(args.clone(), 1u64, "Animation.track_insert_key")?
+        let raw_value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args.clone(),
+            2u64,
+            "Animation.track_insert_key",
+        )?
+        let transition: f64 = if args.len() >= 4u64 {
+            anim_float_arg(args, 3u64, "Animation.track_insert_key")?
+        } else {
+            1.0
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_insert_key",
+        )?
+        if track.kind != expected_kind {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$method requires a track of matching type",
+                .Cli,
+            )
+        }
+        let checked: bloodot.core.Variant = anim_key_value_checked(
+            state.store,
+            track.kind,
+            raw_value,
+            "Animation.track_insert_key",
+        )?
+        let key: bloodot.scene.AnimationKey = bloodot.scene.AnimationKey {
+            time: bloodot.core.real32(time),
+            transition: bloodot.core.real32(transition),
+            value: checked,
+        }
+        let key_index: i64 = anim_insert_key_into(
+            mut state.store,
+            id,
+            index.to_u64(),
+            track,
+            key,
+            "Animation.track_insert_key",
+        )?
+        return bloodot.core.Variant.from_int(key_index)
+    }
+    if method == "remove_key" {
+        anim_argc(args, 2u64, 2u64, "Animation.remove_key")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.remove_key")?
+        let key_index: i64 = anim_int_arg(args, 1u64, "Animation.remove_key")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks.clone(),
+            index,
+            "Animation.remove_key",
+        )?
+        let _ = anim_track_key_at(track, key_index, "Animation.remove_key")?
+        let kept: Vec<bloodot.scene.AnimationKey> = Vec.new()
+        for i in 0..track.keys.len() {
+            if i != key_index.to_u64() {
+                kept.push(track.keys[i].clone())
+            }
+        }
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.keys = kept
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "remove_key_at_time" {
+        anim_argc(args, 2u64, 2u64, "Animation.remove_key_at_time")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.remove_key_at_time")?
+        let time: f64 = anim_float_arg(args, 1u64, "Animation.remove_key_at_time")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.remove_key_at_time",
+        )?
+        let kept: Vec<bloodot.scene.AnimationKey> = Vec.new()
+        let mut_removed: bool = false
+        for i in 0..track.keys.len() {
+            if !mut_removed && std.f64.abs(track.keys[i].time - time) <= 0.00001 {
+                mut_removed = true
+            } else {
+                kept.push(track.keys[i].clone())
+            }
+        }
+        if mut_removed {
+            let mut_track: bloodot.scene.AnimationTrack = track.clone()
+            mut_track.keys = kept
+            anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_set_key_value" {
+        anim_argc(args, 3u64, 3u64, "Animation.track_set_key_value")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_set_key_value")?
+        let key_index: i64 = anim_int_arg(args.clone(), 1u64, "Animation.track_set_key_value")?
+        let raw_value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            2u64,
+            "Animation.track_set_key_value",
+        )?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_key_value",
+        )?
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.track_set_key_value",
+        )?
+        let checked: bloodot.core.Variant = anim_key_value_checked(
+            state.store,
+            track.kind,
+            raw_value,
+            "Animation.track_set_key_value",
+        )?
+        let mut_key: bloodot.scene.AnimationKey = key.clone()
+        mut_key.value = checked
+        anim_replace_key(
+            mut state.store,
+            id,
+            index.to_u64(),
+            key_index.to_u64(),
+            mut_key,
+        )
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_set_key_transition" {
+        anim_argc(args, 3u64, 3u64, "Animation.track_set_key_transition")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_set_key_transition")?
+        let key_index: i64 = anim_int_arg(
+            args.clone(),
+            1u64,
+            "Animation.track_set_key_transition",
+        )?
+        let transition: f64 = anim_float_arg(args, 2u64, "Animation.track_set_key_transition")?
+        if !transition.is_finite() || transition < 0.0 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "key transition must be non-negative and finite",
+                .Cli,
+            )
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_key_transition",
+        )?
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.track_set_key_transition",
+        )?
+        let mut_key: bloodot.scene.AnimationKey = key.clone()
+        mut_key.transition = bloodot.core.real32(transition)
+        anim_replace_key(
+            mut state.store,
+            id,
+            index.to_u64(),
+            key_index.to_u64(),
+            mut_key,
+        )
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_set_key_time" {
+        anim_argc(args, 3u64, 3u64, "Animation.track_set_key_time")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_set_key_time")?
+        let key_index: i64 = anim_int_arg(args.clone(), 1u64, "Animation.track_set_key_time")?
+        let time: f64 = anim_float_arg(args, 2u64, "Animation.track_set_key_time")?
+        if !time.is_finite() || time < 0.0 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "key time must be non-negative and finite",
+                .Cli,
+            )
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_set_key_time",
+        )?
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.track_set_key_time",
+        )?
+        let removed: Vec<bloodot.scene.AnimationKey> = Vec.new()
+        for i in 0..track.keys.len() {
+            if i != key_index.to_u64() {
+                removed.push(track.keys[i].clone())
+            }
+        }
+        let mut_key: bloodot.scene.AnimationKey = key.clone()
+        mut_key.time = bloodot.core.real32(time)
+        let (sorted, _) = anim_keys_inserted(removed, mut_key)
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.keys = sorted
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "track_get_key_transition" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_get_key_transition")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_get_key_transition")?
+        let key_index: i64 = anim_int_arg(args, 1u64, "Animation.track_get_key_transition")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_key_transition",
+        )?
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.track_get_key_transition",
+        )?
+        return bloodot.core.Variant.from_float(key.transition)
+    }
+    if method == "track_get_key_count" {
+        anim_argc(args, 1u64, 1u64, "Animation.track_get_key_count")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.track_get_key_count")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_key_count",
+        )?
+        return bloodot.core.Variant.from_int(track.keys.len().to_i64())
+    }
+    if method == "track_get_key_value" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_get_key_value")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_get_key_value")?
+        let key_index: i64 = anim_int_arg(args, 1u64, "Animation.track_get_key_value")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_key_value",
+        )?
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.track_get_key_value",
+        )?
+        return key.value.clone()
+    }
+    if method == "track_get_key_time" {
+        anim_argc(args, 2u64, 2u64, "Animation.track_get_key_time")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_get_key_time")?
+        let key_index: i64 = anim_int_arg(args, 1u64, "Animation.track_get_key_time")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_get_key_time",
+        )?
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.track_get_key_time",
+        )?
+        return bloodot.core.Variant.from_float(key.time)
+    }
+    if method == "track_find_key" {
+        anim_argc(args, 2u64, 5u64, "Animation.track_find_key")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.track_find_key")?
+        let time: f64 = anim_float_arg(args.clone(), 1u64, "Animation.track_find_key")?
+        let find_mode: i64 = if args.len() >= 3u64 {
+            anim_int_arg(args.clone(), 2u64, "Animation.track_find_key")?
+        } else {
+            0i64
+        }
+        let limit: bool = if args.len() >= 4u64 {
+            anim_bool_arg(args.clone(), 3u64, "Animation.track_find_key")?
+        } else {
+            false
+        }
+        let backward: bool = if args.len() >= 5u64 {
+            anim_bool_arg(args, 4u64, "Animation.track_find_key")?
+        } else {
+            false
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.track_find_key",
+        )?
+        let _ = limit
+        let mut_best: i64 = -1i64
+        let mut_best_diff: f64 = 0.0
+        let mut_best_time: f64 = 0.0
+        for i in 0..track.keys.len() {
+            let key_time: f64 = track.keys[i].time
+            let diff: f64 = std.f64.abs(key_time - time)
+            if find_mode == 2i64 {
+                if diff <= 0.00001 && mut_best < 0i64 {
+                    mut_best = i.to_i64()
+                }
+            } else if find_mode == 1i64 {
+                if diff <= 0.001 && mut_best < 0i64 {
+                    mut_best = i.to_i64()
+                }
+            } else {
+                let better: bool = mut_best < 0i64 || diff < mut_best_diff
+                    || (diff == mut_best_diff && backward && key_time >= mut_best_time)
+                    || (diff == mut_best_diff && !backward && key_time < mut_best_time)
+                if better {
+                    mut_best = i.to_i64()
+                    mut_best_diff = diff
+                    mut_best_time = key_time
+                }
+            }
+        }
+        return bloodot.core.Variant.from_int(mut_best)
+    }
+    if method == "value_track_get_update_mode" {
+        anim_argc(args, 1u64, 1u64, "Animation.value_track_get_update_mode")?
+        let index: i64 = anim_int_arg(args, 0u64, "Animation.value_track_get_update_mode")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.value_track_get_update_mode",
+        )?
+        if track.kind != bloodot.scene.ANIMATION_TRACK_VALUE {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "value_track_get_update_mode requires a value track",
+                .Cli,
+            )
+        }
+        return bloodot.core.Variant.from_int(track.update_mode)
+    }
+    if method == "value_track_set_update_mode" {
+        anim_argc(args, 2u64, 2u64, "Animation.value_track_set_update_mode")?
+        let index: i64 = anim_int_arg(
+            args.clone(),
+            0u64,
+            "Animation.value_track_set_update_mode",
+        )?
+        let mode: i64 = anim_int_arg(args, 1u64, "Animation.value_track_set_update_mode")?
+        if !bloodot.scene.animation_update_mode_supported(mode) {
+            fail bloodot.core.Fault.new(
+                "animation.update_mode_unsupported",
+                "animation update mode ${mode} is not supported in this stage",
+                .Unsupported,
+            )
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.value_track_set_update_mode",
+        )?
+        if track.kind != bloodot.scene.ANIMATION_TRACK_VALUE {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "value_track_set_update_mode requires a value track",
+                .Cli,
+            )
+        }
+        let mut_track: bloodot.scene.AnimationTrack = track.clone()
+        mut_track.update_mode = mode
+        anim_replace_track(mut state.store, id, index.to_u64(), mut_track)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "value_track_interpolate" {
+        anim_argc(args, 2u64, 3u64, "Animation.value_track_interpolate")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.value_track_interpolate")?
+        let time: f64 = anim_float_arg(args.clone(), 1u64, "Animation.value_track_interpolate")?
+        let backward: bool = if args.len() >= 3u64 {
+            anim_bool_arg(args, 2u64, "Animation.value_track_interpolate")?
+        } else {
+            false
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.value_track_interpolate",
+        )?
+        if track.kind != bloodot.scene.ANIMATION_TRACK_VALUE {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "value_track_interpolate requires a value track",
+                .Cli,
+            )
+        }
+        match bloodot.scene.animation_sample_track(state.store, track, time, backward) {
+            .Some(value) => return value,
+            .None => return bloodot.core.Variant.nil(),
+        }
+    }
+    if method == "position_3d_interpolate" || method == "rotation_3d_interpolate"
+        || method == "scale_3d_interpolate" || method == "blend_shape_interpolate"
+    {
+        anim_argc(args, 2u64, 3u64, method)?
+        let expected_kind: i64 = if method == "position_3d_interpolate" {
+            bloodot.scene.ANIMATION_TRACK_POSITION_3D
+        } else if method == "rotation_3d_interpolate" {
+            bloodot.scene.ANIMATION_TRACK_ROTATION_3D
+        } else if method == "scale_3d_interpolate" {
+            bloodot.scene.ANIMATION_TRACK_SCALE_3D
+        } else {
+            bloodot.scene.ANIMATION_TRACK_BLEND_SHAPE
+        }
+        let index: i64 = anim_int_arg(args.clone(), 0u64, method)?
+        let time: f64 = anim_float_arg(args.clone(), 1u64, method)?
+        let backward: bool = if args.len() >= 3u64 {
+            anim_bool_arg(args, 2u64, method)?
+        } else {
+            false
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(state.store, id, tracks, index, method)?
+        if track.kind != expected_kind {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "$method requires a track of matching type",
+                .Cli,
+            )
+        }
+        match bloodot.scene.animation_sample_3d(state.store, track, time, backward) {
+            .Some(value) => return value,
+            .None => {
+                if expected_kind == bloodot.scene.ANIMATION_TRACK_BLEND_SHAPE {
+                    return bloodot.core.Variant.from_float(0.0)
+                }
+                if expected_kind == bloodot.scene.ANIMATION_TRACK_ROTATION_3D {
+                    return bloodot.core.Variant.Quaternion {
+                        value: bloodot.core.Quaternion.new(0.0, 0.0, 0.0, 1.0),
+                    }
+                }
+                return bloodot.core.Variant.Vector3 {
+                    value: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+                }
+            },
+        }
+    }
+    if method == "method_track_get_name" {
+        anim_argc(args, 2u64, 2u64, "Animation.method_track_get_name")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.method_track_get_name")?
+        let key_index: i64 = anim_int_arg(args, 1u64, "Animation.method_track_get_name")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.method_track_get_name",
+        )?
+        if track.kind != bloodot.scene.ANIMATION_TRACK_METHOD {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "method_track_get_name requires a method track",
+                .Cli,
+            )
+        }
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.method_track_get_name",
+        )?
+        let name: str = match animation_method_name(state.store, key.value) {
+            .Some(found) => found,
+            .None => "",
+        }
+        return anim_string_name_variant(mut state, name)
+    }
+    if method == "method_track_get_params" {
+        anim_argc(args, 2u64, 2u64, "Animation.method_track_get_params")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.method_track_get_params")?
+        let key_index: i64 = anim_int_arg(args, 1u64, "Animation.method_track_get_params")?
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let track: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.method_track_get_params",
+        )?
+        if track.kind != bloodot.scene.ANIMATION_TRACK_METHOD {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "method_track_get_params requires a method track",
+                .Cli,
+            )
+        }
+        let key: bloodot.scene.AnimationKey = anim_track_key_at(
+            track,
+            key_index,
+            "Animation.method_track_get_params",
+        )?
+        let params: Vec<bloodot.core.Variant> = animation_method_args(
+            state.store,
+            key.value,
+        )
+        return state.store.array_new(move params)
+    }
+    if method == "get_marker_names" {
+        anim_argc(args, 0u64, 0u64, "Animation.get_marker_names")?
+        let names: Vec<bloodot.core.GodotString> = Vec.new()
+        for marker in bloodot.scene.animation_markers(state.store, id) {
+            names.push(bloodot.core.GodotString.from_str(marker.name))
+        }
+        return state.store.packed_string_new(move names)
+    }
+    if method == "has_marker" {
+        anim_argc(args, 1u64, 1u64, "Animation.has_marker")?
+        let name: str = anim_text_arg(state, args, 0u64, "Animation.has_marker")?
+        for marker in bloodot.scene.animation_markers(state.store, id) {
+            if marker.name == name {
+                return bloodot.core.Variant.from_bool(true)
+            }
+        }
+        return bloodot.core.Variant.from_bool(false)
+    }
+    if method == "get_marker_color" {
+        anim_argc(args, 1u64, 1u64, "Animation.get_marker_color")?
+        let name: str = anim_text_arg(state, args, 0u64, "Animation.get_marker_color")?
+        for marker in bloodot.scene.animation_markers(state.store, id) {
+            if marker.name == name {
+                return bloodot.core.Variant.Color { value: marker.color }
+            }
+        }
+        return bloodot.core.Variant.Color {
+            value: bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
+        }
+    }
+    if method == "get_marker_time" {
+        anim_argc(args, 1u64, 1u64, "Animation.get_marker_time")?
+        let name: str = anim_text_arg(state, args, 0u64, "Animation.get_marker_time")?
+        for marker in bloodot.scene.animation_markers(state.store, id) {
+            if marker.name == name {
+                return bloodot.core.Variant.from_float(marker.time)
+            }
+        }
+        return bloodot.core.Variant.from_float(0.0)
+    }
+    if method == "add_marker" {
+        anim_argc(args, 2u64, 3u64, "Animation.add_marker")?
+        let name: str = anim_text_arg(state, args.clone(), 0u64, "Animation.add_marker")?
+        let time: f64 = anim_float_arg(args.clone(), 1u64, "Animation.add_marker")?
+        if name.len() == 0u64 || !time.is_finite() || time < 0.0 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Animation.add_marker requires a non-empty name and non-negative finite time",
+                .Cli,
+            )
+        }
+        let color: bloodot.core.Color = if args.len() >= 3u64 {
+            match bloodot.binding.variant_arg(args, 2u64, "Animation.add_marker")? {
+                .Color { value } => value,
+                _ => fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "Animation.add_marker color must be a Color",
+                    .Cli,
+                ),
+            }
+        } else {
+            bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0)
+        }
+        let markers: Vec<bloodot.scene.AnimationMarker> =
+            bloodot.scene.animation_markers(state.store, id)
+        let kept: Vec<bloodot.scene.AnimationMarker> = Vec.new()
+        let mut_replaced: bool = false
+        for marker in markers {
+            if marker.name == name {
+                mut_replaced = true
+                kept.push(bloodot.scene.AnimationMarker {
+                    name: name.clone(),
+                    time: bloodot.core.real32(time),
+                    color,
+                })
+            } else {
+                kept.push(marker.clone())
+            }
+        }
+        if !mut_replaced {
+            if kept.len() >= bloodot.scene.ANIMATION_MAX_MARKERS {
+                fail bloodot.core.Fault.new(
+                    "animation.limit_exceeded",
+                    "animation marker count exceeds the deterministic limit",
+                    .Project,
+                )
+            }
+            kept.push(bloodot.scene.AnimationMarker {
+                name,
+                time: bloodot.core.real32(time),
+                color,
+            })
+        }
+        bloodot.scene.animation_store_markers(mut state.store, id, kept)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "remove_marker" {
+        anim_argc(args, 1u64, 1u64, "Animation.remove_marker")?
+        let name: str = anim_text_arg(state, args, 0u64, "Animation.remove_marker")?
+        let markers: Vec<bloodot.scene.AnimationMarker> =
+            bloodot.scene.animation_markers(state.store, id)
+        let kept: Vec<bloodot.scene.AnimationMarker> = Vec.new()
+        let mut_found: bool = false
+        for marker in markers {
+            if marker.name == name {
+                mut_found = true
+            } else {
+                kept.push(marker.clone())
+            }
+        }
+        if mut_found {
+            bloodot.scene.animation_store_markers(mut state.store, id, kept)
+        }
+        return bloodot.core.Variant.from_bool(mut_found)
+    }
+    if method == "set_marker_time" {
+        anim_argc(args, 2u64, 2u64, "Animation.set_marker_time")?
+        let name: str = anim_text_arg(state, args.clone(), 0u64, "Animation.set_marker_time")?
+        let time: f64 = anim_float_arg(args, 1u64, "Animation.set_marker_time")?
+        if !time.is_finite() || time < 0.0 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "marker time must be non-negative and finite",
+                .Cli,
+            )
+        }
+        let markers: Vec<bloodot.scene.AnimationMarker> =
+            bloodot.scene.animation_markers(state.store, id)
+        let kept: Vec<bloodot.scene.AnimationMarker> = Vec.new()
+        for marker in markers {
+            let mut_item: bloodot.scene.AnimationMarker = marker.clone()
+            if mut_item.name == name {
+                mut_item.time = bloodot.core.real32(time)
+            }
+            kept.push(mut_item)
+        }
+        bloodot.scene.animation_store_markers(mut state.store, id, kept)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "set_marker_color" {
+        anim_argc(args, 2u64, 2u64, "Animation.set_marker_color")?
+        let name: str = anim_text_arg(state, args.clone(), 0u64, "Animation.set_marker_color")?
+        let color: bloodot.core.Color = match bloodot.binding.variant_arg(
+            args,
+            1u64,
+            "Animation.set_marker_color",
+        )? {
+            .Color { value } => value,
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Animation.set_marker_color color must be a Color",
+                .Cli,
+            ),
+        }
+        let markers: Vec<bloodot.scene.AnimationMarker> =
+            bloodot.scene.animation_markers(state.store, id)
+        let kept: Vec<bloodot.scene.AnimationMarker> = Vec.new()
+        for marker in markers {
+            let mut_item: bloodot.scene.AnimationMarker = marker.clone()
+            if mut_item.name == name {
+                mut_item.color = color
+            }
+            kept.push(mut_item)
+        }
+        bloodot.scene.animation_store_markers(mut state.store, id, kept)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "copy_track" {
+        anim_argc(args.clone(), 2u64, 2u64, "Animation.copy_track")?
+        let index: i64 = anim_int_arg(args.clone(), 0u64, "Animation.copy_track")?
+        let .Object { id: target_id } = bloodot.binding.variant_arg(
+            args,
+            1u64,
+            "Animation.copy_track",
+        )? else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Animation.copy_track target must be an Animation",
+                .Cli,
+            )
+        }
+        if !state.store.object_is_valid(target_id) {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Animation.copy_track target must be a valid Animation",
+                .Cli,
+            )
+        }
+        match state.store.object_class_name(target_id) {
+            .Some(class_name) => if class_name != "Animation" {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "Animation.copy_track target must be an Animation",
+                    .Cli,
+                )
+            },
+            .None => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Animation.copy_track target must be a valid Animation",
+                .Cli,
+            ),
+        }
+        if target_id == id {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Animation.copy_track target must be a different Animation",
+                .Cli,
+            )
+        }
+        let tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, id)
+        let copied: bloodot.scene.AnimationTrack = anim_track_at(
+            state.store,
+            id,
+            tracks,
+            index,
+            "Animation.copy_track",
+        )?
+        let target_tracks: Vec<bloodot.scene.AnimationTrack> =
+            bloodot.scene.animation_tracks(state.store, target_id)
+        if target_tracks.len() >= bloodot.scene.ANIMATION_MAX_TRACKS {
+            fail bloodot.core.Fault.new(
+                "animation.limit_exceeded",
+                "animation track count exceeds the deterministic limit",
+                .Project,
+            )
+        }
+        if bloodot.scene.animation_total_key_count(state.store, target_id)
+            + copied.keys.len() > bloodot.scene.ANIMATION_MAX_TOTAL_KEYS
+        {
+            fail bloodot.core.Fault.new(
+                "animation.limit_exceeded",
+                "animation key count exceeds the deterministic limit",
+                .Project,
+            )
+        }
+        target_tracks.push(copied)
+        bloodot.scene.animation_store_tracks(mut state.store, target_id, target_tracks)
+        return bloodot.core.Variant.nil()
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '${method}' is not supported on resource 'Animation'",
+        .Unsupported,
+    )
+}

@@ -564,6 +564,18 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Node2D.new()
 			return null
+		if cls_name == "Animation":
+			if into != null:
+				_vars[str(into)] = Animation.new()
+			return null
+		if cls_name == "AnimationLibrary":
+			if into != null:
+				_vars[str(into)] = AnimationLibrary.new()
+			return null
+		if cls_name == "AnimationPlayer":
+			if into != null:
+				_vars[str(into)] = AnimationPlayer.new()
+			return null
 		if cls_name == "Sprite2D":
 			if into != null:
 				_vars[str(into)] = Sprite2D.new()
