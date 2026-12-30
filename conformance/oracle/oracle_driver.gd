@@ -726,6 +726,55 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Texture.new()
 			return null
+		if _is_control_cls(cls_name):
+			var control_instance: Node = null
+			if cls_name == "Control":
+				control_instance = Control.new()
+			elif cls_name == "Container":
+				control_instance = Container.new()
+			elif cls_name == "BoxContainer":
+				control_instance = BoxContainer.new()
+			elif cls_name == "HBoxContainer":
+				control_instance = HBoxContainer.new()
+			elif cls_name == "VBoxContainer":
+				control_instance = VBoxContainer.new()
+			elif cls_name == "MarginContainer":
+				control_instance = MarginContainer.new()
+			elif cls_name == "PanelContainer":
+				control_instance = PanelContainer.new()
+			elif cls_name == "CenterContainer":
+				control_instance = CenterContainer.new()
+			elif cls_name == "GridContainer":
+				control_instance = GridContainer.new()
+			elif cls_name == "Panel":
+				control_instance = Panel.new()
+			elif cls_name == "Label":
+				control_instance = Label.new()
+			elif cls_name == "BaseButton":
+				control_instance = BaseButton.new()
+			elif cls_name == "Button":
+				control_instance = Button.new()
+			elif cls_name == "LineEdit":
+				control_instance = LineEdit.new()
+			if into != null:
+				_vars[str(into)] = control_instance
+			return null
+		if cls_name == "Theme":
+			if into != null:
+				_vars[str(into)] = Theme.new()
+			return null
+		if cls_name == "StyleBox":
+			if into != null:
+				_vars[str(into)] = StyleBox.new()
+			return null
+		if cls_name == "StyleBoxFlat":
+			if into != null:
+				_vars[str(into)] = StyleBoxFlat.new()
+			return null
+		if cls_name == "StyleBoxEmpty":
+			if into != null:
+				_vars[str(into)] = StyleBoxEmpty.new()
+			return null
 		return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
 	if action == "read_text":
 		var path = step.get("path")
@@ -2269,6 +2318,91 @@ func _emit_node_added(node: Node) -> void:
 		_emit_node_added(child)
 
 
+func _is_control_cls(cls_name: String) -> bool:
+	return cls_name in [
+		"Control", "Container", "BoxContainer", "HBoxContainer", "VBoxContainer",
+		"MarginContainer", "PanelContainer", "CenterContainer", "GridContainer",
+		"Panel", "Label", "BaseButton", "Button", "LineEdit",
+	]
+
+
+func _is_canvas_item_prop(prop: String) -> bool:
+	return prop in [
+		"visible", "modulate", "self_modulate", "show_behind_parent", "top_level",
+		"z_as_relative", "y_sort_enabled", "use_parent_material", "material",
+		"clip_children", "oversampling_with_scale", "light_mask", "visibility_layer",
+		"z_index", "texture_filter", "texture_repeat",
+	]
+
+
+func _canvas_item_property_kind(prop: String) -> String:
+	if prop in ["visible", "show_behind_parent", "top_level", "z_as_relative", "y_sort_enabled", "use_parent_material"]:
+		return "bool"
+	if prop in ["modulate", "self_modulate"]:
+		return "color"
+	if prop == "material":
+		return "object"
+	if prop in ["clip_children", "oversampling_with_scale", "light_mask", "visibility_layer", "z_index", "texture_filter", "texture_repeat"]:
+		return "int"
+	return ""
+
+
+func _control_property_kind(cls_name: String, prop: String) -> String:
+	if prop.begins_with("theme_override_colors/"):
+		return "color" if prop.length() > 22 else ""
+	if prop.begins_with("theme_override_constants/"):
+		return "int" if prop.length() > 25 else ""
+	if prop.begins_with("theme_override_fonts/"):
+		return "object" if prop.length() > 22 else ""
+	if prop.begins_with("theme_override_font_sizes/"):
+		return "int" if prop.length() > 27 else ""
+	if prop.begins_with("theme_override_styles/"):
+		return "object" if prop.length() > 23 else ""
+	var canvas_kind := _canvas_item_property_kind(prop)
+	if canvas_kind != "":
+		return canvas_kind
+	if prop in ["custom_minimum_size", "size", "position", "global_position"]:
+		return "vector2"
+	if prop in ["clip_contents"]:
+		return "bool"
+	if prop in ["anchor_left", "anchor_top", "anchor_right", "anchor_bottom",
+			"offset_left", "offset_top", "offset_right", "offset_bottom",
+			"size_flags_stretch_ratio"]:
+		return "float"
+	if prop in ["grow_horizontal", "grow_vertical", "size_flags_horizontal", "size_flags_vertical"]:
+		return "int"
+	if prop == "theme":
+		return "object"
+	if prop == "theme_type_variation":
+		return "string_name"
+	if cls_name in ["BoxContainer", "HBoxContainer", "VBoxContainer", "Button", "LineEdit"] and prop == "alignment":
+		return "int"
+	if cls_name == "GridContainer" and prop == "columns":
+		return "int"
+	if cls_name == "Label":
+		if prop == "text":
+			return "string"
+		if prop in ["horizontal_alignment", "vertical_alignment", "autowrap_mode", "text_overrun_behavior"]:
+			return "int"
+		if prop == "clip_text":
+			return "bool"
+	if cls_name in ["BaseButton", "Button"]:
+		if prop in ["disabled", "toggle_mode", "button_pressed"]:
+			return "bool"
+		if cls_name == "Button" and prop == "text":
+			return "string"
+		if cls_name == "Button" and prop == "clip_text":
+			return "bool"
+	if cls_name == "LineEdit":
+		if prop in ["text", "placeholder_text"]:
+			return "string"
+		if prop in ["alignment", "max_length", "caret_column"]:
+			return "int"
+		if prop == "editable":
+			return "bool"
+	return ""
+
+
 func _node2d_property_kind(prop: String) -> String:
 	if prop in ["visible", "show_behind_parent", "top_level", "z_as_relative", "y_sort_enabled", "use_parent_material"]:
 		return "bool"
@@ -2596,6 +2730,10 @@ func _node_property_read(node, prop: String):
 			return {"error": _err("scenario.property_unsupported", "metadata property name must not be empty")}
 		return {"value": node.get(prop)}
 	var cls_name := str(node.get_class())
+	if _is_control_cls(cls_name):
+		var control_kind := _control_property_kind(cls_name, prop)
+		if control_kind != "":
+			return {"value": node.get(prop)}
 	if _is_node2d_cls(cls_name) and _node2d_property_kind(prop) != "":
 		return {"value": node.get(prop)}
 	if _particle_property_kind(cls_name, prop) != "":
@@ -2663,7 +2801,9 @@ func _node_property_write(node, prop: String, raw):
 		return {"value": node.get_meta(key)}
 	var cls_name := str(node.get_class())
 	var kind := ""
-	if _is_node2d_cls(cls_name):
+	if _is_control_cls(cls_name):
+		kind = _control_property_kind(cls_name, prop)
+	if kind == "" and _is_node2d_cls(cls_name):
 		kind = _node2d_property_kind(prop)
 	if kind == "" and cls_name == "Sprite2D":
 		kind = _sprite2d_property_kind(prop)
@@ -2796,7 +2936,17 @@ func _node_property_write(node, prop: String, raw):
 				object_ok = true
 			if raw is Shape3D and cls_name == "CollisionShape3D":
 				object_ok = true
+			if raw is Theme and prop == "theme":
+				object_ok = true
+			if raw is Font and prop.begins_with("theme_override_fonts/"):
+				object_ok = true
+			if raw is StyleBox and prop.begins_with("theme_override_styles/"):
+				object_ok = true
 			if not object_ok:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "string":
+			if typeof(raw) != TYPE_STRING:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
 		elif kind == "string_name":
@@ -3097,6 +3247,23 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 			return false
 		return parts[2] == "name" or parts[2] == "solo" or parts[2] == "mute" \
 			or parts[2] == "bypass_fx" or parts[2] == "volume_db" or parts[2] == "send"
+	if cls_name == "Theme":
+		if prop in ["default_font", "default_font_size", "default_base_scale"]:
+			return true
+		var parts := prop.split("/")
+		if parts.size() == 2 and parts[0] != "" and parts[1] == "base_type":
+			return true
+		if parts.size() == 3 and parts[0] != "" and parts[2] != "" \
+				and parts[1] in ["colors", "constants", "fonts", "font_sizes", "styles"]:
+			return true
+		return false
+	if cls_name == "StyleBox":
+		return prop in ["content_margin_left", "content_margin_top", "content_margin_right", "content_margin_bottom"]
+	if cls_name == "StyleBoxFlat":
+		if _resource_property_allowed("StyleBox", prop):
+			return true
+		return prop in ["bg_color", "draw_center", "border_width_left", "border_width_top",
+			"border_width_right", "border_width_bottom", "border_color"]
 	return false
 
 
@@ -3124,6 +3291,8 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "CapsuleShape3D" or cls_name == "CylinderShape3D" \
 		or cls_name == "WorldBoundaryShape3D" \
 		or cls_name == "Material" or cls_name == "Shader" or cls_name == "ShaderMaterial" \
+		or cls_name == "Theme" or cls_name == "StyleBox" or cls_name == "StyleBoxFlat" \
+		or cls_name == "StyleBoxEmpty" \
 		or cls_name == "Mesh" or cls_name == "PrimitiveMesh" or cls_name == "BaseMaterial3D" \
 		or cls_name == "StandardMaterial3D" or cls_name == "BoxMesh" \
 		or cls_name == "SphereMesh" or cls_name == "PlaneMesh" or cls_name == "QuadMesh" \
@@ -3629,6 +3798,8 @@ func _animation_node_call(node, method: String, args: Array):
 
 
 func _node_class_method_error(cls_name: String, method: String, args: Array):
+	if _is_control_cls(cls_name) or cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return null
 	if _is_node3d_cls(cls_name):
 		return _node3d_method_error(cls_name, method, args)
 	if cls_name == "WorldEnvironment":
@@ -4032,6 +4203,98 @@ func _physics_node_method_supported(cls_name: String, method: String) -> bool:
 	return false
 
 
+func _control_core_method_supported(method: String) -> bool:
+	return method in [
+		"get_rect", "get_global_rect", "get_position", "set_position", "get_size",
+		"set_size", "get_global_position", "get_custom_minimum_size",
+		"set_custom_minimum_size", "get_minimum_size", "get_combined_minimum_size",
+		"get_parent_area_size", "get_theme", "set_theme", "get_theme_type_variation",
+		"set_theme_type_variation", "add_theme_stylebox_override",
+		"add_theme_font_override", "add_theme_font_size_override",
+		"add_theme_color_override", "add_theme_constant_override",
+		"remove_theme_stylebox_override", "remove_theme_font_override",
+		"remove_theme_font_size_override", "remove_theme_color_override",
+		"remove_theme_constant_override", "has_theme_stylebox_override",
+		"has_theme_font_override", "has_theme_font_size_override",
+		"has_theme_color_override", "has_theme_constant_override",
+		"get_theme_stylebox", "get_theme_font", "get_theme_font_size",
+		"get_theme_color", "get_theme_constant", "get_theme_default_font_size",
+		"get_parent_control",
+	]
+
+
+func _canvas_item_method_supported(method: String) -> bool:
+	return method in [
+		"show", "hide", "is_visible", "is_visible_in_tree", "set_visible",
+		"get_modulate", "set_modulate", "get_self_modulate", "set_self_modulate",
+		"is_draw_behind_parent_enabled", "set_draw_behind_parent",
+		"is_set_as_top_level", "set_as_top_level", "get_clip_children_mode",
+		"set_clip_children_mode", "get_oversampling_with_scale",
+		"set_oversampling_with_scale", "get_light_mask", "set_light_mask",
+		"get_visibility_layer", "set_visibility_layer", "get_visibility_layer_bit",
+		"set_visibility_layer_bit", "get_z_index", "set_z_index", "is_z_relative",
+		"set_z_as_relative", "is_y_sort_enabled", "set_y_sort_enabled",
+		"get_texture_filter", "set_texture_filter", "get_texture_repeat",
+		"set_texture_repeat", "get_use_parent_material", "set_use_parent_material",
+		"get_material", "set_material",
+	]
+
+
+func _ui_class_method_supported(cls_name: String, method: String) -> bool:
+	if not _is_control_cls(cls_name):
+		if cls_name == "Theme":
+			return method in [
+				"set_stylebox", "get_stylebox", "has_stylebox", "clear_stylebox",
+				"set_font", "get_font", "has_font", "clear_font",
+				"set_font_size", "get_font_size", "has_font_size", "clear_font_size",
+				"set_color", "get_color", "has_color", "clear_color",
+				"set_constant", "get_constant", "has_constant", "clear_constant",
+				"set_default_font", "get_default_font", "has_default_font",
+				"set_default_font_size", "get_default_font_size", "has_default_font_size",
+				"set_type_variation", "is_type_variation", "clear_type_variation",
+				"get_type_variation_base",
+			]
+		if cls_name == "StyleBox":
+			return method in ["get_minimum_size", "set_content_margin",
+				"set_content_margin_all", "get_content_margin", "get_margin"]
+		if cls_name == "StyleBoxFlat":
+			return _ui_class_method_supported("StyleBox", method) or method in [
+				"set_bg_color", "get_bg_color", "set_border_color", "get_border_color",
+				"set_border_width_all", "get_border_width_min", "set_border_width",
+				"get_border_width", "set_draw_center", "is_draw_center_enabled",
+			]
+		return false
+	if _control_core_method_supported(method) or _canvas_item_method_supported(method):
+		return true
+	if cls_name in ["BoxContainer", "HBoxContainer", "VBoxContainer"]:
+		return method in ["get_alignment", "set_alignment"]
+	if cls_name == "GridContainer":
+		return method in ["get_columns", "set_columns"]
+	if cls_name == "Label":
+		return method in [
+			"get_text", "set_text", "get_horizontal_alignment", "set_horizontal_alignment",
+			"get_vertical_alignment", "set_vertical_alignment", "get_autowrap_mode",
+			"set_autowrap_mode", "is_clipping_text", "set_clip_text",
+			"get_text_overrun_behavior", "set_text_overrun_behavior",
+		]
+	if cls_name in ["BaseButton", "Button"]:
+		if method in ["is_disabled", "set_disabled", "is_toggle_mode",
+				"set_toggle_mode", "is_pressed", "set_pressed", "set_pressed_no_signal"]:
+			return true
+	if cls_name == "Button":
+		return method in ["get_text", "set_text", "get_text_alignment",
+			"set_text_alignment", "get_clip_text", "set_clip_text"]
+	if cls_name == "LineEdit":
+		return method in [
+			"get_text", "set_text", "clear", "insert_text_at_caret",
+			"delete_char_at_caret", "delete_text", "get_caret_column",
+			"set_caret_column", "get_placeholder", "set_placeholder",
+			"is_editable", "set_editable", "get_max_length", "set_max_length",
+			"get_horizontal_alignment", "set_horizontal_alignment",
+		]
+	return false
+
+
 func _node3d_method_supported(cls_name: String, method: String) -> bool:
 	if cls_name == "Node3D":
 		return method in [
@@ -4256,6 +4519,8 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 		return _node3d_method_supported(cls_name, method)
 	if _particle_node_method_supported(cls_name, method):
 		return true
+	if _ui_class_method_supported(cls_name, method):
+		return true
 	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
 		return _animation_method_supported(method)
 	if _nav_class_method_supported(cls_name, method):
@@ -4376,6 +4641,21 @@ func _node_class_call(node, method: String, args: Array):
 		call_args[0] = float(args[0])
 	elif method == "set_bus" and call_args.size() == 1:
 		call_args[0] = StringName(str(args[0]))
+	elif method == "set_theme_type_variation" and call_args.size() == 1:
+		call_args[0] = StringName(str(args[0]))
+	elif method in ["add_theme_stylebox_override", "add_theme_font_override",
+			"add_theme_font_size_override", "add_theme_color_override",
+			"add_theme_constant_override", "remove_theme_stylebox_override",
+			"remove_theme_font_override", "remove_theme_font_size_override",
+			"remove_theme_color_override", "remove_theme_constant_override",
+			"has_theme_stylebox_override", "has_theme_font_override",
+			"has_theme_font_size_override", "has_theme_color_override",
+			"has_theme_constant_override", "get_theme_stylebox", "get_theme_font",
+			"get_theme_font_size", "get_theme_color", "get_theme_constant"]:
+		if call_args.size() >= 1:
+			call_args[0] = StringName(str(args[0]))
+		if call_args.size() >= 2 and method.begins_with("get_theme_"):
+			call_args[1] = StringName(str(args[1]))
 	elif method in [
 		"set_mass", "set_gravity_scale", "set_linear_damp", "set_angular_damp",
 		"set_angular_velocity", "set_constant_angular_velocity",
@@ -5761,6 +6041,10 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is ImageTexture and method in ["create_from_image", "set_image", "update"]:
 		if args.size() != 1:
 			return {"error": _err("scenario.argument_invalid", "ImageTexture." + method + " requires one image argument")}
+	elif target is Theme and _ui_class_method_supported("Theme", method):
+		pass
+	elif target is StyleBox and _ui_class_method_supported(str(target.get_class()), method):
+		pass
 	else:
 		return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
 	if generic and method == "get":
@@ -5975,6 +6259,17 @@ func _step_load_resource(path: String, into):
 			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
 		if into != null:
 			_vars[str(into)] = stream
+		return null
+	if path.ends_with(".fnt"):
+		if not FileAccess.file_exists(path):
+			return _err("resource.file_missing", "resource '" + path + "' was not found or could not be read")
+		var font := FontFile.new()
+		var font_error: int = font.load_bitmap_font(path)
+		if font_error != OK:
+			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
+		font.resource_path = path
+		if into != null:
+			_vars[str(into)] = font
 		return null
 	if path.ends_with(".gd"):
 		if not FileAccess.file_exists(path):
