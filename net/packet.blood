@@ -1,0 +1,222 @@
+namespace bloodot.net
+
+/// Godot `MultiplayerPeer.TransferMode` values.
+@derive(Copy, Eq)
+pub enum TransferMode {
+    Unreliable,
+    UnreliableOrdered,
+    Reliable,
+}
+
+pub fn TransferMode.from_int(value: i64) -> Option<TransferMode> {
+    if value == 0i64 {
+        .Some(.Unreliable)
+    } else if value == 1i64 {
+        .Some(.UnreliableOrdered)
+    } else if value == 2i64 {
+        .Some(.Reliable)
+    } else {
+        .None
+    }
+}
+
+pub fn TransferMode.to_int(mode: view TransferMode) -> i64 {
+    match mode {
+        .Unreliable => 0i64,
+        .UnreliableOrdered => 1i64,
+        .Reliable => 2i64,
+    }
+}
+
+/// Godot `MultiplayerPeer.ConnectionStatus` values.
+@derive(Copy, Eq)
+pub enum ConnectionStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+pub fn ConnectionStatus.to_int(status: view ConnectionStatus) -> i64 {
+    match status {
+        .Disconnected => 0i64,
+        .Connecting => 1i64,
+        .Connected => 2i64,
+    }
+}
+
+pub const FRAME_KIND_DATA: u8 = 0u8
+pub const FRAME_KIND_ACK: u8 = 1u8
+pub const FRAME_HEADER_BYTES: u64 = 16u64
+
+/// One deterministic wire frame. Reliable data fragments carry ack-eligible sequence numbers;
+/// ack frames echo the fragment identity with an empty payload.
+pub struct WireFrame {
+    pub kind: u8,
+    pub mode: u8,
+    pub channel: u16,
+    pub sequence: u32,
+    pub fragment_index: u16,
+    pub fragment_count: u16,
+    pub payload: Vec<u8>,
+}
+
+fn frame_fault(code: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, .Project)
+}
+
+fn frame_push_u16_le(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xFFu16).to_u8())
+    out.push(((value >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn frame_push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 0xFFu32).to_u8())
+    out.push(((value >> 8u32) & 0xFFu32).to_u8())
+    out.push(((value >> 16u32) & 0xFFu32).to_u8())
+    out.push(((value >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Serializes a wire frame with a fixed 16-byte little-endian header and bounded payload.
+pub fn encode_frame(frame: view WireFrame) -> Vec<u8> fails { bloodot.core.Fault } {
+    if frame.kind != FRAME_KIND_DATA && frame.kind != FRAME_KIND_ACK {
+        fail frame_fault("net.packet_malformed", "unknown frame kind ${frame.kind}")
+    }
+    let mode: Option<TransferMode> = TransferMode.from_int(frame.mode.to_i64())
+    match mode {
+        .Some(_) => {},
+        .None => fail frame_fault("net.invalid_mode", "invalid transfer mode ${frame.mode}"),
+    }
+    if frame.channel.to_u64() >= NET_MAX_CHANNELS {
+        fail frame_fault("net.invalid_channel", "invalid transfer channel ${frame.channel}")
+    }
+    if frame.payload.len() > NET_FRAGMENT_PAYLOAD_BYTES {
+        fail frame_fault(
+            "net.packet_oversized",
+            "frame payload ${frame.payload.len()} exceeds ${NET_FRAGMENT_PAYLOAD_BYTES} bytes",
+        )
+    }
+    if frame.fragment_count == 0u16 || frame.fragment_count.to_u64() > NET_MAX_FRAGMENTS
+        || frame.fragment_index >= frame.fragment_count
+    {
+        fail frame_fault("net.packet_malformed", "invalid fragment index/count in frame")
+    }
+    if frame.kind == FRAME_KIND_ACK && frame.payload.len() != 0u64 {
+        fail frame_fault("net.packet_malformed", "ack frame must not carry payload")
+    }
+    let out: Vec<u8> = Vec.new()
+    out.push(frame.kind)
+    out.push(frame.mode)
+    frame_push_u16_le(mut out, frame.channel)
+    frame_push_u32_le(mut out, frame.sequence)
+    frame_push_u16_le(mut out, frame.fragment_index)
+    frame_push_u16_le(mut out, frame.fragment_count)
+    frame_push_u16_le(mut out, frame.payload.len().to_u16())
+    frame_push_u16_le(mut out, 0u16)
+    for byte in frame.payload {
+        out.push(byte)
+    }
+    out
+}
+
+/// Parses and validates one wire frame. Truncated, reserved, or inconsistent headers are
+/// `net.packet_malformed`; out-of-range mode/channel/payload values keep their specific codes.
+pub fn decode_frame(bytes: [u8]) -> WireFrame fails { bloodot.core.Fault } {
+    if bytes.len() < FRAME_HEADER_BYTES {
+        fail frame_fault("net.packet_malformed", "wire frame header is truncated")
+    }
+    let kind: u8 = bytes[0]
+    if kind != FRAME_KIND_DATA && kind != FRAME_KIND_ACK {
+        fail frame_fault("net.packet_malformed", "unknown frame kind ${kind}")
+    }
+    let mode_raw: u8 = bytes[1]
+    match TransferMode.from_int(mode_raw.to_i64()) {
+        .Some(_) => {},
+        .None => fail frame_fault("net.invalid_mode", "invalid transfer mode ${mode_raw}"),
+    }
+    let channel: u16 = std.bytes.load_u16_le(bytes, 2u64)
+    if channel.to_u64() >= NET_MAX_CHANNELS {
+        fail frame_fault("net.invalid_channel", "invalid transfer channel ${channel}")
+    }
+    let sequence: u32 = std.bytes.load_u32_le(bytes, 4u64)
+    let fragment_index: u16 = std.bytes.load_u16_le(bytes, 8u64)
+    let fragment_count: u16 = std.bytes.load_u16_le(bytes, 10u64)
+    let payload_len: u16 = std.bytes.load_u16_le(bytes, 12u64)
+    let reserved: u16 = std.bytes.load_u16_le(bytes, 14u64)
+    if reserved != 0u16 {
+        fail frame_fault("net.packet_malformed", "wire frame reserved header bits must be zero")
+    }
+    if fragment_count == 0u16 || fragment_count.to_u64() > NET_MAX_FRAGMENTS
+        || fragment_index >= fragment_count
+    {
+        fail frame_fault("net.packet_malformed", "invalid fragmentation metadata in frame")
+    }
+    if payload_len.to_u64() > NET_FRAGMENT_PAYLOAD_BYTES {
+        fail frame_fault(
+            "net.packet_oversized",
+            "frame payload ${payload_len} exceeds ${NET_FRAGMENT_PAYLOAD_BYTES} bytes",
+        )
+    }
+    if bytes.len() != FRAME_HEADER_BYTES + payload_len.to_u64() {
+        fail frame_fault("net.packet_malformed", "wire frame payload length does not match header")
+    }
+    if kind == FRAME_KIND_ACK && payload_len != 0u16 {
+        fail frame_fault("net.packet_malformed", "ack frame must not carry payload")
+    }
+    let payload: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < payload_len.to_u64() {
+        payload.push(bytes[FRAME_HEADER_BYTES + i])
+        i += 1u64
+    }
+    WireFrame { kind, mode: mode_raw, channel, sequence, fragment_index, fragment_count, payload }
+}
+
+/// Splits an application packet into bounded fragments. Empty packets still occupy one fragment.
+pub fn fragment_packet(
+    payload: [u8],
+    mode: TransferMode,
+    channel: u16,
+    sequence: u32,
+) -> Vec<WireFrame> fails { bloodot.core.Fault } {
+    if payload.len() > NET_MAX_PACKET_BYTES {
+        fail frame_fault(
+            "net.packet_oversized",
+            "packet of ${payload.len()} bytes exceeds ${NET_MAX_PACKET_BYTES} bytes",
+        )
+    }
+    if channel.to_u64() >= NET_MAX_CHANNELS {
+        fail frame_fault("net.invalid_channel", "invalid transfer channel ${channel}")
+    }
+    let mode_int: u8 = TransferMode.to_int(mode).to_u8()
+    let count: u64 = if payload.len() == 0u64 {
+        1u64
+    } else {
+        (payload.len() + NET_FRAGMENT_PAYLOAD_BYTES - 1u64) / NET_FRAGMENT_PAYLOAD_BYTES
+    }
+    if count > NET_MAX_FRAGMENTS {
+        fail frame_fault("net.packet_oversized", "packet requires too many fragments")
+    }
+    let frames: Vec<WireFrame> = Vec.new()
+    let frag: u64 = 0u64
+    while frag < count {
+        let start: u64 = frag * NET_FRAGMENT_PAYLOAD_BYTES
+        let end: u64 = std.num.min<u64>(start + NET_FRAGMENT_PAYLOAD_BYTES, payload.len())
+        let body: Vec<u8> = Vec.new()
+        let i: u64 = start
+        while i < end {
+            body.push(payload[i])
+            i += 1u64
+        }
+        frames.push(WireFrame {
+            kind: FRAME_KIND_DATA,
+            mode: mode_int,
+            channel,
+            sequence,
+            fragment_index: frag.to_u16(),
+            fragment_count: count.to_u16(),
+            payload: body,
+        })
+        frag += 1u64
+    }
+    frames
+}
