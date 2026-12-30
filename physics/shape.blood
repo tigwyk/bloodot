@@ -1,0 +1,1540 @@
+namespace bloodot.physics
+
+/// Maximum number of collision objects considered in one world snapshot.
+pub const PHYSICS_MAX_BODIES: u64 = 512u64
+/// Maximum number of collision shapes attached to a single collision object.
+pub const PHYSICS_MAX_SHAPES_PER_BODY: u64 = 32u64
+/// Maximum number of vertices accepted by a convex polygon shape.
+pub const PHYSICS_MAX_POLYGON_POINTS: u64 = 64u64
+/// Maximum number of results returned by one shape/point query.
+pub const PHYSICS_MAX_QUERY_RESULTS: u64 = 128u64
+/// Largest accepted shape dimension (radius, side, height, segment coordinate).
+pub const PHYSICS_MAX_DIMENSION: f64 = 1000000.0
+/// Geometric tolerance used for touching contacts.
+pub const PHYSICS_EPSILON: f64 = 0.0000001
+
+/// Supported 2D collision shape kinds.
+@derive(Copy, Eq)
+pub enum ShapeKind {
+    Circle,
+    Rectangle,
+    Capsule,
+    Segment,
+    WorldBoundary,
+    ConvexPolygon,
+}
+
+/// Validation classification for a shape definition.
+@derive(Copy, Eq)
+pub enum ShapeValidity {
+    Ok,
+    Invalid,
+    Limit,
+}
+
+/// Pure description of one 2D collision shape, independent of resource storage.
+pub struct ShapeDef {
+    pub kind: ShapeKind,
+    pub radius: f64,
+    pub size_x: f64,
+    pub size_y: f64,
+    pub height: f64,
+    pub ax: f64,
+    pub ay: f64,
+    pub bx: f64,
+    pub by: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub distance: f64,
+    pub points: Vec<bloodot.core.Vector2>,
+}
+
+pub fn ShapeDef.circle(radius: f64) -> ShapeDef {
+    ShapeDef {
+        kind: ShapeKind.Circle,
+        radius,
+        size_x: 20.0,
+        size_y: 20.0,
+        height: 30.0,
+        ax: 0.0,
+        ay: 0.0,
+        bx: 0.0,
+        by: 10.0,
+        nx: 0.0,
+        ny: -1.0,
+        distance: 0.0,
+        points: Vec.new(),
+    }
+}
+
+pub fn ShapeDef.rectangle(size_x: f64, size_y: f64) -> ShapeDef {
+    ShapeDef {
+        kind: ShapeKind.Rectangle,
+        radius: 10.0,
+        size_x,
+        size_y,
+        height: 30.0,
+        ax: 0.0,
+        ay: 0.0,
+        bx: 0.0,
+        by: 10.0,
+        nx: 0.0,
+        ny: -1.0,
+        distance: 0.0,
+        points: Vec.new(),
+    }
+}
+
+pub fn ShapeDef.capsule(radius: f64, height: f64) -> ShapeDef {
+    ShapeDef {
+        kind: ShapeKind.Capsule,
+        radius,
+        size_x: 20.0,
+        size_y: 20.0,
+        height,
+        ax: 0.0,
+        ay: 0.0,
+        bx: 0.0,
+        by: 10.0,
+        nx: 0.0,
+        ny: -1.0,
+        distance: 0.0,
+        points: Vec.new(),
+    }
+}
+
+pub fn ShapeDef.segment(ax: f64, ay: f64, bx: f64, by: f64) -> ShapeDef {
+    ShapeDef {
+        kind: ShapeKind.Segment,
+        radius: 0.0,
+        size_x: 20.0,
+        size_y: 20.0,
+        height: 30.0,
+        ax,
+        ay,
+        bx,
+        by,
+        nx: 0.0,
+        ny: -1.0,
+        distance: 0.0,
+        points: Vec.new(),
+    }
+}
+
+pub fn ShapeDef.world_boundary(nx: f64, ny: f64, distance: f64) -> ShapeDef {
+    ShapeDef {
+        kind: ShapeKind.WorldBoundary,
+        radius: 10.0,
+        size_x: 20.0,
+        size_y: 20.0,
+        height: 30.0,
+        ax: 0.0,
+        ay: 0.0,
+        bx: 0.0,
+        by: 10.0,
+        nx,
+        ny,
+        distance,
+        points: Vec.new(),
+    }
+}
+
+pub fn ShapeDef.convex_polygon(points: Vec<bloodot.core.Vector2>) -> ShapeDef {
+    ShapeDef {
+        kind: ShapeKind.ConvexPolygon,
+        radius: 10.0,
+        size_x: 20.0,
+        size_y: 20.0,
+        height: 30.0,
+        ax: 0.0,
+        ay: 0.0,
+        bx: 0.0,
+        by: 10.0,
+        nx: 0.0,
+        ny: -1.0,
+        distance: 0.0,
+        points: points.clone(),
+    }
+}
+
+priv fn ph_finite(value: f64) -> bool {
+    value.is_finite()
+}
+
+priv fn ph_positive_dimension(value: f64) -> ShapeValidity {
+    if !ph_finite(value) || value <= 0.0 {
+        return ShapeValidity.Invalid
+    }
+    if value > PHYSICS_MAX_DIMENSION {
+        return ShapeValidity.Limit
+    }
+    ShapeValidity.Ok
+}
+
+priv fn ph_coordinate(value: f64) -> ShapeValidity {
+    if !ph_finite(value) {
+        return ShapeValidity.Invalid
+    }
+    if std.f64.abs(value) > PHYSICS_MAX_DIMENSION {
+        return ShapeValidity.Limit
+    }
+    ShapeValidity.Ok
+}
+
+priv fn ph_combine(a: ShapeValidity, b: ShapeValidity) -> ShapeValidity {
+    match (a, b) {
+        (.Limit, _) | (_, .Limit) => ShapeValidity.Limit,
+        (.Invalid, _) | (_, .Invalid) => ShapeValidity.Invalid,
+        (.Ok, .Ok) => ShapeValidity.Ok,
+    }
+}
+
+/// Validates shape dimensions against finite positive bounds and deterministic limits.
+pub fn validate_shape(shape: view ShapeDef) -> ShapeValidity {
+    match shape.kind {
+        .Circle => ph_positive_dimension(shape.radius),
+        .Rectangle => ph_combine(
+            ph_positive_dimension(shape.size_x),
+            ph_positive_dimension(shape.size_y),
+        ),
+        .Capsule => {
+            let radius_ok: ShapeValidity = ph_positive_dimension(shape.radius)
+            let height_ok: ShapeValidity = ph_positive_dimension(shape.height)
+            match ph_combine(radius_ok, height_ok) {
+                .Ok => if shape.height < shape.radius * 2.0 {
+                    ShapeValidity.Invalid
+                } else {
+                    ShapeValidity.Ok
+                },
+                other => other,
+            }
+        },
+        .Segment => {
+            let a_ok: ShapeValidity = ph_combine(
+                ph_coordinate(shape.ax),
+                ph_coordinate(shape.ay),
+            )
+            let b_ok: ShapeValidity = ph_combine(
+                ph_coordinate(shape.bx),
+                ph_coordinate(shape.by),
+            )
+            match ph_combine(a_ok, b_ok) {
+                .Ok => if shape.ax == shape.bx && shape.ay == shape.by {
+                    ShapeValidity.Invalid
+                } else {
+                    ShapeValidity.Ok
+                },
+                other => other,
+            }
+        },
+        .WorldBoundary => {
+            let normal_ok: ShapeValidity = ph_combine(
+                ph_coordinate(shape.nx),
+                ph_coordinate(shape.ny),
+            )
+            match ph_combine(normal_ok, ph_coordinate(shape.distance)) {
+                .Ok => if shape.nx * shape.nx + shape.ny * shape.ny <= 0.0 {
+                    ShapeValidity.Invalid
+                } else {
+                    ShapeValidity.Ok
+                },
+                other => other,
+            }
+        },
+        .ConvexPolygon => {
+            if shape.points.len() > PHYSICS_MAX_POLYGON_POINTS {
+                return ShapeValidity.Limit
+            }
+            if shape.points.len() < 3u64 {
+                return ShapeValidity.Invalid
+            }
+            let outcome: ShapeValidity = ShapeValidity.Ok
+            let i: u64 = 0u64
+            while i < shape.points.len() {
+                let point: bloodot.core.Vector2 = shape.points[i]
+                match ph_combine(outcome, ph_combine(ph_coordinate(point.x), ph_coordinate(point.y))) {
+                    .Limit => outcome = ShapeValidity.Limit,
+                    .Invalid => if outcome != ShapeValidity.Limit {
+                        outcome = ShapeValidity.Invalid
+                    },
+                    .Ok => (),
+                }
+                i += 1u64
+            }
+            if outcome != ShapeValidity.Ok {
+                return outcome
+            }
+            if ph_polygon_area(shape.points) <= 0.0000000001 {
+                return ShapeValidity.Invalid
+            }
+            ShapeValidity.Ok
+        },
+    }
+}
+
+/// 2D affine transform matching Godot's `Transform2D` column layout (`x` axis, `y` axis, origin).
+@derive(Copy)
+pub struct Xform {
+    pub xx: f64,
+    pub xy: f64,
+    pub yx: f64,
+    pub yy: f64,
+    pub ox: f64,
+    pub oy: f64,
+}
+
+pub fn Xform.identity() -> Xform {
+    Xform { xx: 1.0, xy: 0.0, yx: 0.0, yy: 1.0, ox: 0.0, oy: 0.0 }
+}
+
+pub fn Xform.new(xx: f64, xy: f64, yx: f64, yy: f64, ox: f64, oy: f64) -> Xform {
+    Xform { xx, xy, yx, yy, ox, oy }
+}
+
+pub fn Xform.translated(t: Xform, dx: f64, dy: f64) -> Xform {
+    Xform { xx: t.xx, xy: t.xy, yx: t.yx, yy: t.yy, ox: t.ox + dx, oy: t.oy + dy }
+}
+
+pub fn Xform.mul(a: Xform, b: Xform) -> Xform {
+    Xform {
+        xx: a.xx * b.xx + a.yx * b.xy,
+        xy: a.xy * b.xx + a.yy * b.xy,
+        yx: a.xx * b.yx + a.yx * b.yy,
+        yy: a.xy * b.yx + a.yy * b.yy,
+        ox: a.xx * b.ox + a.yx * b.oy + a.ox,
+        oy: a.xy * b.ox + a.yy * b.oy + a.oy,
+    }
+}
+
+pub fn Xform.from_trs(
+    ox: f64,
+    oy: f64,
+    rotation: f64,
+    scale_x: f64,
+    scale_y: f64,
+) -> Xform {
+    let c: f64 = std.f64.cos(rotation)
+    let s: f64 = std.f64.sin(rotation)
+    Xform {
+        xx: c * scale_x,
+        xy: s * scale_x,
+        yx: -s * scale_y,
+        yy: c * scale_y,
+        ox,
+        oy,
+    }
+}
+
+pub fn xform_point(t: Xform, x: f64, y: f64) -> bloodot.core.Vector2 {
+    bloodot.core.Vector2.new(t.xx * x + t.yx * y + t.ox, t.xy * x + t.yy * y + t.oy)
+}
+
+pub fn xform_vector(t: Xform, x: f64, y: f64) -> bloodot.core.Vector2 {
+    bloodot.core.Vector2.new(t.xx * x + t.yx * y, t.xy * x + t.yy * y)
+}
+
+pub fn xform_scale(t: Xform) -> f64 {
+    let sx: f64 = std.f64.sqrt(t.xx * t.xx + t.xy * t.xy)
+    let sy: f64 = std.f64.sqrt(t.yx * t.yx + t.yy * t.yy)
+    if sx >= sy { sx } else { sy }
+}
+
+/// Result of a shape overlap test. `normal` points from collider B toward collider A (the
+/// direction A must move to separate); `depth` is the penetration depth along `normal`.
+@derive(Copy)
+pub struct Contact {
+    pub nx: f64,
+    pub ny: f64,
+    pub depth: f64,
+    pub px: f64,
+    pub py: f64,
+}
+
+pub fn Contact.new(nx: f64, ny: f64, depth: f64, px: f64, py: f64) -> Contact {
+    Contact { nx, ny, depth, px, py }
+}
+
+pub fn Contact.flipped(c: Contact) -> Contact {
+    Contact { nx: -c.nx, ny: -c.ny, depth: c.depth, px: c.px, py: c.py }
+}
+
+priv fn ph_len(x: f64, y: f64) -> f64 {
+    std.f64.sqrt(x * x + y * y)
+}
+
+priv fn ph_norm(x: f64, y: f64, fallback_x: f64, fallback_y: f64) -> (f64, f64) {
+    let length: f64 = ph_len(x, y)
+    if length <= 0.000000000001 {
+        return (fallback_x, fallback_y)
+    }
+    (x / length, y / length)
+}
+
+pub fn polygon_area(points: view Vec<bloodot.core.Vector2>) -> f64 {
+    ph_polygon_area(points)
+}
+
+priv fn ph_polygon_area(points: view Vec<bloodot.core.Vector2>) -> f64 {
+    if points.len() < 3u64 {
+        return 0.0
+    }
+    let sum: f64 = 0.0
+    let count: u64 = points.len()
+    let i: u64 = 0u64
+    while i < count {
+        let a: bloodot.core.Vector2 = points[i]
+        let b: bloodot.core.Vector2 = points[(i + 1u64) % count]
+        sum += a.x * b.y - b.x * a.y
+        i += 1u64
+    }
+    0.5 * sum
+}
+
+priv fn ph_polygon_centroid(points: view Vec<bloodot.core.Vector2>) -> (f64, f64) {
+    if points.len() == 0u64 {
+        return (0.0, 0.0)
+    }
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let i: u64 = 0u64
+    while i < points.len() {
+        let point: bloodot.core.Vector2 = points[i]
+        sx += point.x
+        sy += point.y
+        i += 1u64
+    }
+    let n: f64 = points.len().to_f64()
+    (sx / n, sy / n)
+}
+
+priv fn ph_closest_on_segment(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    px: f64,
+    py: f64,
+) -> (f64, f64) {
+    let dx: f64 = bx - ax
+    let dy: f64 = by - ay
+    let denom: f64 = dx * dx + dy * dy
+    if denom <= 0.0000000000000001 {
+        return (ax, ay)
+    }
+    let t: f64 = ((px - ax) * dx + (py - ay) * dy) / denom
+    let clamped: f64 = if t < 0.0 {
+        0.0
+    } else if t > 1.0 {
+        1.0
+    } else {
+        t
+    }
+    (ax + dx * clamped, ay + dy * clamped)
+}
+
+priv fn ph_closest_on_polygon(
+    points: view Vec<bloodot.core.Vector2>,
+    px: f64,
+    py: f64,
+) -> (f64, f64) {
+    if points.len() == 0u64 {
+        return (px, py)
+    }
+    let best_x: f64 = 0.0
+    let best_y: f64 = 0.0
+    let best_d: f64 = -1.0
+    let i: u64 = 0u64
+    while i < points.len() {
+        let a: bloodot.core.Vector2 = points[i]
+        let b: bloodot.core.Vector2 = points[(i + 1u64) % points.len()]
+        let q: (f64, f64) = ph_closest_on_segment(a.x, a.y, b.x, b.y, px, py)
+        let d: f64 = (px - q.0) * (px - q.0) + (py - q.1) * (py - q.1)
+        if best_d < 0.0 || d < best_d {
+            best_d = d
+            best_x = q.0
+            best_y = q.1
+        }
+        i += 1u64
+    }
+    (best_x, best_y)
+}
+
+/// Tests whether a point is inside or on the boundary of a polygon.
+pub fn point_in_polygon(points: view Vec<bloodot.core.Vector2>, px: f64, py: f64) -> bool {
+    if points.len() < 3u64 {
+        return false
+    }
+    let inside: bool = false
+    let count: u64 = points.len()
+    let i: u64 = 0u64
+    while i < count {
+        let a: bloodot.core.Vector2 = points[i]
+        let b: bloodot.core.Vector2 = points[(i + 1u64) % count]
+        if ph_point_on_segment(a.x, a.y, b.x, b.y, px, py) {
+            return true
+        }
+        let crosses: bool = (a.y > py) != (b.y > py)
+        if crosses {
+            let x_cross: f64 = a.x + (py - a.y) * (b.x - a.x) / (b.y - a.y)
+            if px < x_cross {
+                inside = !inside
+            }
+        }
+        i += 1u64
+    }
+    inside
+}
+
+priv fn ph_point_on_segment(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    px: f64,
+    py: f64,
+) -> bool {
+    let q: (f64, f64) = ph_closest_on_segment(ax, ay, bx, by, px, py)
+    let dx: f64 = px - q.0
+    let dy: f64 = py - q.1
+    dx * dx + dy * dy <= PHYSICS_EPSILON * PHYSICS_EPSILON
+}
+
+/// World-space geometry for one shape transformed by an affine transform.
+priv struct PhCircle {
+    pub cx: f64,
+    pub cy: f64,
+    pub r: f64,
+}
+
+priv struct PhCapsule {
+    pub ax: f64,
+    pub ay: f64,
+    pub bx: f64,
+    pub by: f64,
+    pub r: f64,
+}
+
+priv struct PhBoundary {
+    pub nx: f64,
+    pub ny: f64,
+    pub distance: f64,
+}
+
+priv struct PhWorld {
+    pub kind: ShapeKind,
+    pub circle: PhCircle,
+    pub capsule: PhCapsule,
+    pub polygon: Vec<bloodot.core.Vector2>,
+    pub boundary: PhBoundary,
+}
+
+priv fn ph_world(shape: view ShapeDef, xform: Xform) -> PhWorld {
+    let scale: f64 = xform_scale(xform)
+    let circle: PhCircle = PhCircle {
+        cx: 0.0,
+        cy: 0.0,
+        r: shape.radius * scale,
+    }
+    let capsule: PhCapsule = PhCapsule {
+        ax: 0.0,
+        ay: 0.0,
+        bx: 0.0,
+        by: 0.0,
+        r: shape.radius * scale,
+    }
+    let boundary: PhBoundary = PhBoundary { nx: 0.0, ny: -1.0, distance: shape.distance }
+    let polygon: Vec<bloodot.core.Vector2> = Vec.new()
+    match shape.kind {
+        .Circle => {
+            let c: bloodot.core.Vector2 = xform_point(xform, 0.0, 0.0)
+            return PhWorld {
+                kind: ShapeKind.Circle,
+                circle: PhCircle { cx: c.x, cy: c.y, r: shape.radius * scale },
+                capsule,
+                polygon,
+                boundary,
+            }
+        },
+        .Rectangle => {
+            let hx: f64 = shape.size_x * 0.5
+            let hy: f64 = shape.size_y * 0.5
+            polygon.push(xform_point(xform, -hx, -hy))
+            polygon.push(xform_point(xform, hx, -hy))
+            polygon.push(xform_point(xform, hx, hy))
+            polygon.push(xform_point(xform, -hx, hy))
+            return PhWorld {
+                kind: ShapeKind.Rectangle,
+                circle,
+                capsule,
+                polygon,
+                boundary,
+            }
+        },
+        .ConvexPolygon => {
+            let pi: u64 = 0u64
+            while pi < shape.points.len() {
+                let point: bloodot.core.Vector2 = shape.points[pi]
+                polygon.push(xform_point(xform, point.x, point.y))
+                pi += 1u64
+            }
+            return PhWorld {
+                kind: ShapeKind.ConvexPolygon,
+                circle,
+                capsule,
+                polygon,
+                boundary,
+            }
+        },
+        .Capsule => {
+            let half_seg: f64 = shape.height * 0.5 - shape.radius
+            let offset: f64 = if half_seg < 0.0 { 0.0 } else { half_seg }
+            let a: bloodot.core.Vector2 = xform_point(xform, 0.0, -offset)
+            let b: bloodot.core.Vector2 = xform_point(xform, 0.0, offset)
+            return PhWorld {
+                kind: ShapeKind.Capsule,
+                circle,
+                capsule: PhCapsule {
+                    ax: a.x,
+                    ay: a.y,
+                    bx: b.x,
+                    by: b.y,
+                    r: shape.radius * scale,
+                },
+                polygon,
+                boundary,
+            }
+        },
+        .Segment => {
+            let a: bloodot.core.Vector2 = xform_point(xform, shape.ax, shape.ay)
+            let b: bloodot.core.Vector2 = xform_point(xform, shape.bx, shape.by)
+            return PhWorld {
+                kind: ShapeKind.Segment,
+                circle,
+                capsule: PhCapsule { ax: a.x, ay: a.y, bx: b.x, by: b.y, r: 0.0 },
+                polygon,
+                boundary,
+            }
+        },
+        .WorldBoundary => {
+            let local_len: f64 = ph_len(shape.nx, shape.ny)
+            let n_local_x: f64 = shape.nx / local_len
+            let n_local_y: f64 = shape.ny / local_len
+            let n_vec: bloodot.core.Vector2 = xform_vector(xform, n_local_x, n_local_y)
+            let n: (f64, f64) = ph_norm(n_vec.x, n_vec.y, n_local_x, n_local_y)
+            let s: f64 = xform_scale(xform)
+            if s <= 0.0 {
+                return PhWorld {
+                    kind: ShapeKind.WorldBoundary,
+                    circle,
+                    capsule,
+                    polygon,
+                    boundary: PhBoundary { nx: n.0, ny: n.1, distance: shape.distance },
+                }
+            }
+            // Under rotation+uniform scale, world plane is n_w . p = d / s + n_w . origin.
+            let distance_world: f64 = shape.distance / s + n.0 * xform.ox + n.1 * xform.oy
+            return PhWorld {
+                kind: ShapeKind.WorldBoundary,
+                circle,
+                capsule,
+                polygon,
+                boundary: PhBoundary { nx: n.0, ny: n.1, distance: distance_world },
+            }
+        },
+    }
+}
+
+priv fn ph_contact_circle_circle(a: PhCircle, b: PhCircle, tol: f64) -> Option<Contact> {
+    let dx: f64 = a.cx - b.cx
+    let dy: f64 = a.cy - b.cy
+    let dist: f64 = ph_len(dx, dy)
+    let sum: f64 = a.r + b.r
+    let depth: f64 = sum - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: (f64, f64) = ph_norm(dx, dy, 0.0, -1.0)
+    .Some(Contact.new(
+        n.0,
+        n.1,
+        depth,
+        b.cx + n.0 * b.r,
+        b.cy + n.1 * b.r,
+    ))
+}
+
+priv fn ph_contact_circle_polygon(
+    circle: PhCircle,
+    polygon: view Vec<bloodot.core.Vector2>,
+    tol: f64,
+) -> Option<Contact> {
+    if polygon.len() < 3u64 {
+        return .None
+    }
+    let inside: bool = point_in_polygon(polygon, circle.cx, circle.cy)
+    let q: (f64, f64) = ph_closest_on_polygon(polygon, circle.cx, circle.cy)
+    if inside {
+        let dx: f64 = q.0 - circle.cx
+        let dy: f64 = q.1 - circle.cy
+        let dist: f64 = ph_len(dx, dy)
+        let centroid: (f64, f64) = ph_polygon_centroid(polygon)
+        let fallback: (f64, f64) = ph_norm(
+            circle.cx - centroid.0,
+            circle.cy - centroid.1,
+            0.0,
+            -1.0,
+        )
+        let n: (f64, f64) = ph_norm(dx, dy, fallback.0, fallback.1)
+        return .Some(Contact.new(n.0, n.1, circle.r + dist, q.0, q.1))
+    }
+    let dx: f64 = circle.cx - q.0
+    let dy: f64 = circle.cy - q.1
+    let dist: f64 = ph_len(dx, dy)
+    let depth: f64 = circle.r - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: (f64, f64) = ph_norm(dx, dy, 0.0, -1.0)
+    .Some(Contact.new(n.0, n.1, depth, q.0, q.1))
+}
+
+priv fn ph_contact_polygon_polygon(
+    a: view Vec<bloodot.core.Vector2>,
+    b: view Vec<bloodot.core.Vector2>,
+    tol: f64,
+) -> Option<Contact> {
+    if a.len() < 3u64 || b.len() < 3u64 {
+        return .None
+    }
+    let ca: (f64, f64) = ph_polygon_centroid(a)
+    let cb: (f64, f64) = ph_polygon_centroid(b)
+    let best_overlap: f64 = 0.0
+    let best_nx: f64 = 0.0
+    let best_ny: f64 = -1.0
+    let has_best: bool = false
+    let total_edges: u64 = a.len() + b.len()
+    let k: u64 = 0u64
+    while k < total_edges {
+        let use_a: bool = k < a.len()
+        let poly: view Vec<bloodot.core.Vector2> = if use_a { a } else { b }
+        let i: u64 = if use_a { k } else { k - a.len() }
+        let p1: bloodot.core.Vector2 = poly[i]
+        let p2: bloodot.core.Vector2 = poly[(i + 1u64) % poly.len()]
+        let edge_x: f64 = p2.x - p1.x
+        let edge_y: f64 = p2.y - p1.y
+        let axis: (f64, f64) = ph_norm(-edge_y, edge_x, 0.0, -1.0)
+        let sep: f64 = ph_sat_overlap(a, b, axis.0, axis.1)
+        if sep < -tol {
+            return .None
+        }
+        if !has_best || sep < best_overlap {
+            let sign: f64 = if (ca.0 - cb.0) * axis.0 + (ca.1 - cb.1) * axis.1 >= 0.0 {
+                1.0
+            } else {
+                -1.0
+            }
+            best_overlap = sep
+            best_nx = axis.0 * sign
+            best_ny = axis.1 * sign
+            has_best = true
+        }
+        k += 1u64
+    }
+    if !has_best {
+        return .None
+    }
+    // Contact point: midpoint between each polygon's support feature along the normal.
+    let pa: (f64, f64) = ph_support_point(a, best_nx, best_ny, true)
+    let pb: (f64, f64) = ph_support_point(b, best_nx, best_ny, false)
+    .Some(Contact.new(
+        best_nx,
+        best_ny,
+        best_overlap,
+        0.5 * (pa.0 + pb.0),
+        0.5 * (pa.1 + pb.1),
+    ))
+}
+
+priv fn ph_sat_overlap(
+    a: view Vec<bloodot.core.Vector2>,
+    b: view Vec<bloodot.core.Vector2>,
+    nx: f64,
+    ny: f64,
+) -> f64 {
+    let a_min: f64 = a[0u64].x * nx + a[0u64].y * ny
+    let a_max: f64 = a_min
+    let ai: u64 = 0u64
+    while ai < a.len() {
+        let p: bloodot.core.Vector2 = a[ai]
+        let d: f64 = p.x * nx + p.y * ny
+        if d < a_min {
+            a_min = d
+        }
+        if d > a_max {
+            a_max = d
+        }
+        ai += 1u64
+    }
+    let b_min: f64 = b[0u64].x * nx + b[0u64].y * ny
+    let b_max: f64 = b_min
+    let bi: u64 = 0u64
+    while bi < b.len() {
+        let p: bloodot.core.Vector2 = b[bi]
+        let d: f64 = p.x * nx + p.y * ny
+        if d < b_min {
+            b_min = d
+        }
+        if d > b_max {
+            b_max = d
+        }
+        bi += 1u64
+    }
+    let lo: f64 = if a_min > b_min { a_min } else { b_min }
+    let hi: f64 = if a_max < b_max { a_max } else { b_max }
+    hi - lo
+}
+
+priv fn ph_support_point(
+    poly: view Vec<bloodot.core.Vector2>,
+    nx: f64,
+    ny: f64,
+    minimize: bool,
+) -> (f64, f64) {
+    let min_d: f64 = poly[0u64].x * nx + poly[0u64].y * ny
+    let max_d: f64 = min_d
+    let pi: u64 = 0u64
+    while pi < poly.len() {
+        let p: bloodot.core.Vector2 = poly[pi]
+        let d: f64 = p.x * nx + p.y * ny
+        if d < min_d {
+            min_d = d
+        }
+        if d > max_d {
+            max_d = d
+        }
+        pi += 1u64
+    }
+    let support_d: f64 = if minimize { min_d } else { max_d }
+    let count: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let pj: u64 = 0u64
+    while pj < poly.len() {
+        let p: bloodot.core.Vector2 = poly[pj]
+        let d: f64 = p.x * nx + p.y * ny
+        if std.f64.abs(d - support_d) <= 0.000001 {
+            count += 1.0
+            sx += p.x
+            sy += p.y
+        }
+        pj += 1u64
+    }
+    if count <= 0.0 {
+        (poly[0u64].x, poly[0u64].y)
+    } else {
+        (sx / count, sy / count)
+    }
+}
+
+priv fn ph_contact_circle_segment(
+    circle: PhCircle,
+    seg: PhCapsule,
+    tol: f64,
+) -> Option<Contact> {
+    let q: (f64, f64) = ph_closest_on_segment(seg.ax, seg.ay, seg.bx, seg.by, circle.cx, circle.cy)
+    let dx: f64 = circle.cx - q.0
+    let dy: f64 = circle.cy - q.1
+    let dist: f64 = ph_len(dx, dy)
+    let sum: f64 = circle.r + seg.r
+    let depth: f64 = sum - dist
+    if depth < -tol {
+        return .None
+    }
+    let seg_dx: f64 = seg.bx - seg.ax
+    let seg_dy: f64 = seg.by - seg.ay
+    let fallback: (f64, f64) = ph_norm(seg_dy, -seg_dx, 0.0, -1.0)
+    let n: (f64, f64) = ph_norm(dx, dy, fallback.0, fallback.1)
+    .Some(Contact.new(n.0, n.1, depth, q.0, q.1))
+}
+
+priv fn ph_contact_segment_segment(
+    a: PhCapsule,
+    b: PhCapsule,
+    tol: f64,
+) -> Option<Contact> {
+    let d: (f64, f64, f64, f64, f64) = ph_segment_segment_closest(
+        a.ax,
+        a.ay,
+        a.bx,
+        a.by,
+        b.ax,
+        b.ay,
+        b.bx,
+        b.by,
+    )
+    let dist: f64 = d.0
+    let sum: f64 = a.r + b.r
+    let depth: f64 = sum - dist
+    if depth < -tol {
+        return .None
+    }
+    let nx_raw: f64 = d.1 - d.3
+    let ny_raw: f64 = d.2 - d.4
+    let adx: f64 = a.bx - a.ax
+    let ady: f64 = a.by - a.ay
+    let fallback: (f64, f64) = ph_norm(-ady, adx, 0.0, -1.0)
+    let n: (f64, f64) = ph_norm(nx_raw, ny_raw, fallback.0, fallback.1)
+    .Some(Contact.new(n.0, n.1, depth, 0.5 * (d.1 + d.3), 0.5 * (d.2 + d.4)))
+}
+
+priv fn ph_segment_segment_closest(
+    p1x: f64,
+    p1y: f64,
+    q1x: f64,
+    q1y: f64,
+    p2x: f64,
+    p2y: f64,
+    q2x: f64,
+    q2y: f64,
+) -> (f64, f64, f64, f64, f64) {
+    // Closest points between segments p1->q1 and p2->q2 (Ericson, clamped).
+    let d1x: f64 = q1x - p1x
+    let d1y: f64 = q1y - p1y
+    let d2x: f64 = q2x - p2x
+    let d2y: f64 = q2y - p2y
+    let rx: f64 = p1x - p2x
+    let ry: f64 = p1y - p2y
+    let a: f64 = d1x * d1x + d1y * d1y
+    let e: f64 = d2x * d2x + d2y * d2y
+    let f: f64 = d2x * rx + d2y * ry
+    let s: f64 = 0.0
+    let t: f64 = 0.0
+    if a <= 0.000000000001 && e <= 0.000000000001 {
+        return (ph_len(rx, ry), p1x, p1y, p2x, p2y)
+    }
+    if a <= 0.000000000001 {
+        let t_clamped: f64 = ph_clamp(f / e, 0.0, 1.0)
+        return ph_seg_pair_result(p1x, p1y, p2x + d2x * t_clamped, p2y + d2y * t_clamped)
+    }
+    if e <= 0.000000000001 {
+        let c: f64 = d1x * rx + d1y * ry
+        let s_clamped: f64 = ph_clamp(-c / a, 0.0, 1.0)
+        return ph_seg_pair_result(p1x + d1x * s_clamped, p1y + d1y * s_clamped, p2x, p2y)
+    }
+    let c: f64 = d1x * rx + d1y * ry
+    let b: f64 = d1x * d2x + d1y * d2y
+    let denom: f64 = a * e - b * b
+    let s_init: f64 = if denom > 0.000000000001 {
+        ph_clamp((b * f - c * e) / denom, 0.0, 1.0)
+    } else {
+        0.0
+    }
+    let t_nom: f64 = b * s_init + f
+    let t_clamped: f64 = if t_nom < 0.0 {
+        0.0
+    } else if t_nom > e {
+        1.0
+    } else {
+        t_nom / e
+    }
+    let s_nom: f64 = -c + b * t_clamped
+    let s_clamped: f64 = if s_nom < 0.0 {
+        0.0
+    } else if s_nom > a {
+        1.0
+    } else {
+        s_nom / a
+    }
+    let t_final_nom: f64 = b * s_clamped + f
+    let t_final: f64 = if t_final_nom < 0.0 {
+        0.0
+    } else if t_final_nom > e {
+        1.0
+    } else {
+        t_final_nom / e
+    }
+    ph_seg_pair_result(
+        p1x + d1x * s_clamped,
+        p1y + d1y * s_clamped,
+        p2x + d2x * t_final,
+        p2y + d2y * t_final,
+    )
+}
+
+priv fn ph_seg_pair_result(
+    p1x: f64,
+    p1y: f64,
+    p2x: f64,
+    p2y: f64,
+) -> (f64, f64, f64, f64, f64) {
+    (ph_len(p1x - p2x, p1y - p2y), p1x, p1y, p2x, p2y)
+}
+
+priv fn ph_clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn ph_contact_polygon_capsule(
+    polygon: view Vec<bloodot.core.Vector2>,
+    capsule: PhCapsule,
+    tol: f64,
+) -> Option<Contact> {
+    if polygon.len() < 3u64 {
+        return .None
+    }
+    // Endpoint containment: capsule growing out of the polygon interior.
+    if point_in_polygon(polygon, capsule.ax, capsule.ay) {
+        let q: (f64, f64) = ph_closest_on_polygon(polygon, capsule.ax, capsule.ay)
+        let dx: f64 = q.0 - capsule.ax
+        let dy: f64 = q.1 - capsule.ay
+        let dist: f64 = ph_len(dx, dy)
+        let centroid: (f64, f64) = ph_polygon_centroid(polygon)
+        let fallback: (f64, f64) = ph_norm(
+            capsule.ax - centroid.0,
+            capsule.ay - centroid.1,
+            0.0,
+            -1.0,
+        )
+        let n: (f64, f64) = ph_norm(dx, dy, fallback.0, fallback.1)
+        return .Some(Contact.new(n.0, n.1, capsule.r + dist, q.0, q.1))
+    }
+    if point_in_polygon(polygon, capsule.bx, capsule.by) {
+        let q: (f64, f64) = ph_closest_on_polygon(polygon, capsule.bx, capsule.by)
+        let dx: f64 = q.0 - capsule.bx
+        let dy: f64 = q.1 - capsule.by
+        let dist: f64 = ph_len(dx, dy)
+        let centroid: (f64, f64) = ph_polygon_centroid(polygon)
+        let fallback: (f64, f64) = ph_norm(
+            capsule.bx - centroid.0,
+            capsule.by - centroid.1,
+            0.0,
+            -1.0,
+        )
+        let n: (f64, f64) = ph_norm(dx, dy, fallback.0, fallback.1)
+        return .Some(Contact.new(n.0, n.1, capsule.r + dist, q.0, q.1))
+    }
+    // Closest distance between capsule segment and polygon edges/vertices.
+    let count: u64 = polygon.len()
+    let best_d: f64 = -1.0
+    let best_sx: f64 = capsule.ax
+    let best_sy: f64 = capsule.ay
+    let best_px: f64 = capsule.ax
+    let best_py: f64 = capsule.ay
+    let i: u64 = 0u64
+    while i < count {
+        let p1: bloodot.core.Vector2 = polygon[i]
+        let p2: bloodot.core.Vector2 = polygon[(i + 1u64) % count]
+        let d: (f64, f64, f64, f64, f64) = ph_segment_segment_closest(
+            capsule.ax,
+            capsule.ay,
+            capsule.bx,
+            capsule.by,
+            p1.x,
+            p1.y,
+            p2.x,
+            p2.y,
+        )
+        if best_d < 0.0 || d.0 < best_d {
+            best_d = d.0
+            best_sx = d.1
+            best_sy = d.2
+            best_px = d.3
+            best_py = d.4
+        }
+        i += 1u64
+    }
+    if best_d < 0.0 || best_d > capsule.r + tol {
+        return .None
+    }
+    let dx: f64 = best_sx - best_px
+    let dy: f64 = best_sy - best_py
+    let n: (f64, f64) = ph_norm(dx, dy, 0.0, -1.0)
+    // If the segment fully crosses the polygon, the closest distance is zero; classify as a
+    // shallow contact rather than a deep one.
+    let depth: f64 = capsule.r - best_d
+    .Some(Contact.new(n.0, n.1, depth, best_px, best_py))
+}
+
+priv fn ph_boundary_clearance(
+    boundary: PhBoundary,
+    kind: ShapeKind,
+    circle: PhCircle,
+    capsule: PhCapsule,
+    polygon: view Vec<bloodot.core.Vector2>,
+    xform: Xform,
+) -> (f64, f64, f64) {
+    // Returns (signed clearance, deepest point x, deepest point y) where negative means
+    // penetration behind the boundary.
+    match kind {
+        .Circle => {
+            let s: f64 = boundary.nx * circle.cx + boundary.ny * circle.cy - boundary.distance - circle.r
+            (s, circle.cx - boundary.nx * circle.r, circle.cy - boundary.ny * circle.r)
+        },
+        .Rectangle | .ConvexPolygon => {
+            if polygon.len() == 0u64 {
+                return (1.0, 0.0, 0.0)
+            }
+            let best_s: f64 = boundary.nx * polygon[0u64].x + boundary.ny * polygon[0u64].y - boundary.distance
+            let bx: f64 = polygon[0u64].x
+            let by: f64 = polygon[0u64].y
+            let pi: u64 = 0u64
+            while pi < polygon.len() {
+                let p: bloodot.core.Vector2 = polygon[pi]
+                let s: f64 = boundary.nx * p.x + boundary.ny * p.y - boundary.distance
+                if s < best_s {
+                    best_s = s
+                }
+                pi += 1u64
+            }
+            let count: f64 = 0.0
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            let pj: u64 = 0u64
+            while pj < polygon.len() {
+                let p: bloodot.core.Vector2 = polygon[pj]
+                let s: f64 = boundary.nx * p.x + boundary.ny * p.y - boundary.distance
+                if std.f64.abs(s - best_s) <= 0.000001 {
+                    count += 1.0
+                    sx += p.x
+                    sy += p.y
+                }
+                pj += 1u64
+            }
+            if count > 0.0 {
+                (best_s, sx / count, sy / count)
+            } else {
+                (best_s, bx, by)
+            }
+        },
+        .Capsule | .Segment => {
+            let sa: f64 = boundary.nx * capsule.ax + boundary.ny * capsule.ay - boundary.distance - capsule.r
+            let sb: f64 = boundary.nx * capsule.bx + boundary.ny * capsule.by - boundary.distance - capsule.r
+            if sa <= sb {
+                (sa, capsule.ax - boundary.nx * capsule.r, capsule.ay - boundary.ny * capsule.r)
+            } else {
+                (sb, capsule.bx - boundary.nx * capsule.r, capsule.by - boundary.ny * capsule.r)
+            }
+        },
+        .WorldBoundary => (1.0, xform.ox, xform.oy),
+    }
+}
+
+priv fn ph_contact_boundary_other(
+    boundary: PhBoundary,
+    other: view PhWorld,
+    other_xform: Xform,
+    tol: f64,
+) -> Option<Contact> {
+    let clearance: (f64, f64, f64) = ph_boundary_clearance(
+        boundary,
+        other.kind,
+        other.circle,
+        other.capsule,
+        other.polygon,
+        other_xform,
+    )
+    if clearance.0 > tol {
+        return .None
+    }
+    .Some(Contact.new(
+        boundary.nx,
+        boundary.ny,
+        -clearance.0,
+        clearance.1,
+        clearance.2,
+    ))
+}
+
+/// Tests overlap between two shape definitions in world space and returns the contact that pushes
+/// shape A out of shape B, or `.None` when separated beyond `tol`.
+pub fn collide(
+    shape_a: view ShapeDef,
+    xform_a: Xform,
+    shape_b: view ShapeDef,
+    xform_b: Xform,
+    tol: f64,
+) -> Option<Contact> {
+    let wa: PhWorld = ph_world(shape_a, xform_a)
+    let wb: PhWorld = ph_world(shape_b, xform_b)
+    ph_collide_world(wa, wb, xform_a, xform_b, tol)
+}
+
+priv fn ph_collide_world(
+    a: PhWorld,
+    b: PhWorld,
+    xform_a: Xform,
+    xform_b: Xform,
+    tol: f64,
+) -> Option<Contact> {
+    // Boundary cases first: contact returned pushes the non-boundary shape out, so flip when A is
+    // the boundary itself.
+    if a.kind == .WorldBoundary && b.kind == .WorldBoundary {
+        return .None
+    }
+    if b.kind == .WorldBoundary {
+        return ph_contact_boundary_other(b.boundary, a, xform_a, tol)
+    }
+    if a.kind == .WorldBoundary {
+        let c: Option<Contact> = ph_contact_boundary_other(a.boundary, b, xform_b, tol)
+        match c {
+            .Some(value) => return .Some(Contact.flipped(value)),
+            .None => return .None,
+        }
+    }
+    if a.kind == .Circle && b.kind == .Circle {
+        return ph_contact_circle_circle(a.circle, b.circle, tol)
+    }
+    if a.kind == .Circle && (b.kind == .Rectangle || b.kind == .ConvexPolygon) {
+        return ph_contact_circle_polygon(a.circle, b.polygon, tol)
+    }
+    if (a.kind == .Rectangle || a.kind == .ConvexPolygon) && b.kind == .Circle {
+        let c: Option<Contact> = ph_contact_circle_polygon(b.circle, a.polygon, tol)
+        match c {
+            .Some(value) => return .Some(Contact.flipped(value)),
+            .None => return .None,
+        }
+    }
+    if (a.kind == .Rectangle || a.kind == .ConvexPolygon)
+        && (b.kind == .Rectangle || b.kind == .ConvexPolygon)
+    {
+        return ph_contact_polygon_polygon(a.polygon, b.polygon, tol)
+    }
+    if a.kind == .Circle && (b.kind == .Capsule || b.kind == .Segment) {
+        return ph_contact_circle_segment(a.circle, b.capsule, tol)
+    }
+    if (a.kind == .Capsule || a.kind == .Segment) && b.kind == .Circle {
+        let c: Option<Contact> = ph_contact_circle_segment(b.circle, a.capsule, tol)
+        match c {
+            .Some(value) => return .Some(Contact.flipped(value)),
+            .None => return .None,
+        }
+    }
+    if (a.kind == .Capsule || a.kind == .Segment)
+        && (b.kind == .Capsule || b.kind == .Segment)
+    {
+        return ph_contact_segment_segment(a.capsule, b.capsule, tol)
+    }
+    if (a.kind == .Rectangle || a.kind == .ConvexPolygon)
+        && (b.kind == .Capsule || b.kind == .Segment)
+    {
+        let c: Option<Contact> = ph_contact_polygon_capsule(a.polygon, b.capsule, tol)
+        match c {
+            .Some(value) => return .Some(Contact.flipped(value)),
+            .None => return .None,
+        }
+    }
+    if (a.kind == .Capsule || a.kind == .Segment)
+        && (b.kind == .Rectangle || b.kind == .ConvexPolygon)
+    {
+        return ph_contact_polygon_capsule(b.polygon, a.capsule, tol)
+    }
+    .None
+}
+
+/// Tests whether a world-space point lies inside or on a shape.
+pub fn shape_contains_point(shape: view ShapeDef, xform: Xform, px: f64, py: f64) -> bool {
+    let w: PhWorld = ph_world(shape, xform)
+    match w.kind {
+        .Circle => {
+            let dx: f64 = px - w.circle.cx
+            let dy: f64 = py - w.circle.cy
+            dx * dx + dy * dy <= (w.circle.r + PHYSICS_EPSILON) * (w.circle.r + PHYSICS_EPSILON)
+        },
+        .Rectangle | .ConvexPolygon => point_in_polygon(w.polygon, px, py),
+        .Capsule | .Segment => {
+            let q: (f64, f64) = ph_closest_on_segment(
+                w.capsule.ax,
+                w.capsule.ay,
+                w.capsule.bx,
+                w.capsule.by,
+                px,
+                py,
+            )
+            let dx: f64 = px - q.0
+            let dy: f64 = py - q.1
+            let r: f64 = w.capsule.r + PHYSICS_EPSILON
+            dx * dx + dy * dy <= r * r
+        },
+        .WorldBoundary => {
+            let signed: f64 = w.boundary.nx * px + w.boundary.ny * py - w.boundary.distance
+            signed <= PHYSICS_EPSILON
+        },
+    }
+}
+
+/// One ray intersection result in world space.
+@derive(Copy)
+pub struct RayHit {
+    pub shape_index: u64,
+    pub t: f64,
+    pub px: f64,
+    pub py: f64,
+    pub nx: f64,
+    pub ny: f64,
+}
+
+priv struct PhRayHit {
+    pub t: f64,
+    pub px: f64,
+    pub py: f64,
+    pub nx: f64,
+    pub ny: f64,
+}
+
+priv fn ph_ray_circle(
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    c: PhCircle,
+    hit_from_inside: bool,
+) -> Option<PhRayHit> {
+    let mx: f64 = ox - c.cx
+    let my: f64 = oy - c.cy
+    let a: f64 = dx * dx + dy * dy
+    if a <= 0.0000000000000001 {
+        return .None
+    }
+    let b: f64 = 2.0 * (mx * dx + my * dy)
+    let cc: f64 = mx * mx + my * my - c.r * c.r
+    let disc: f64 = b * b - 4.0 * a * cc
+    if cc < 0.0 {
+        if !hit_from_inside {
+            return .None
+        }
+        let n: (f64, f64) = ph_norm(-dx, -dy, 0.0, 1.0)
+        return .Some(PhRayHit { t: 0.0, px: ox, py: oy, nx: n.0, ny: n.1 })
+    }
+    if disc < 0.0 {
+        return .None
+    }
+    let sq: f64 = std.f64.sqrt(disc)
+    let t: f64 = (-b - sq) / (2.0 * a)
+    if t < 0.0 || t > 1.0 {
+        return .None
+    }
+    let px: f64 = ox + dx * t
+    let py: f64 = oy + dy * t
+    let n: (f64, f64) = ph_norm(px - c.cx, py - c.cy, 0.0, -1.0)
+    .Some(PhRayHit { t, px, py, nx: n.0, ny: n.1 })
+}
+
+priv fn ph_ray_polygon(
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    polygon: view Vec<bloodot.core.Vector2>,
+    hit_from_inside: bool,
+) -> Option<PhRayHit> {
+    if polygon.len() < 3u64 {
+        return .None
+    }
+    let inside: bool = point_in_polygon(polygon, ox, oy)
+    if inside {
+        if !hit_from_inside {
+            return .None
+        }
+        let n: (f64, f64) = ph_norm(-dx, -dy, 0.0, 1.0)
+        return .Some(PhRayHit { t: 0.0, px: ox, py: oy, nx: n.0, ny: n.1 })
+    }
+    let best_t: f64 = 2.0
+    let best_x: f64 = 0.0
+    let best_y: f64 = 0.0
+    let best_nx: f64 = 0.0
+    let best_ny: f64 = 0.0
+    let count: u64 = polygon.len()
+    let i: u64 = 0u64
+    while i < count {
+        let p1: bloodot.core.Vector2 = polygon[i]
+        let p2: bloodot.core.Vector2 = polygon[(i + 1u64) % count]
+        let ex: f64 = p2.x - p1.x
+        let ey: f64 = p2.y - p1.y
+        let denom: f64 = dx * ey - dy * ex
+        if std.f64.abs(denom) > 0.0000000000000001 {
+            let qx: f64 = p1.x - ox
+            let qy: f64 = p1.y - oy
+            let t: f64 = (qx * ey - qy * ex) / denom
+            let u: f64 = (qx * dy - qy * dx) / denom
+            if t >= 0.0 && t <= 1.0 && u >= -0.0000000001 && u <= 1.0000000001 && t < best_t {
+                let n_edge: (f64, f64) = ph_norm(-ey, ex, 0.0, -1.0)
+                let to_origin_x: f64 = ox - p1.x
+                let to_origin_y: f64 = oy - p1.y
+                let sign: f64 = if n_edge.0 * to_origin_x + n_edge.1 * to_origin_y >= 0.0 {
+                    1.0
+                } else {
+                    -1.0
+                }
+                best_t = t
+                best_x = ox + dx * t
+                best_y = oy + dy * t
+                best_nx = n_edge.0 * sign
+                best_ny = n_edge.1 * sign
+            }
+        }
+        i += 1u64
+    }
+    if best_t > 1.0 {
+        return .None
+    }
+    .Some(PhRayHit {
+        t: best_t,
+        px: best_x,
+        py: best_y,
+        nx: best_nx,
+        ny: best_ny,
+    })
+}
+
+priv fn ph_ray_segment(
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+) -> Option<PhRayHit> {
+    let ex: f64 = bx - ax
+    let ey: f64 = by - ay
+    let denom: f64 = dx * ey - dy * ex
+    if std.f64.abs(denom) <= 0.0000000000000001 {
+        return .None
+    }
+    let qx: f64 = ax - ox
+    let qy: f64 = ay - oy
+    let t: f64 = (qx * ey - qy * ex) / denom
+    let u: f64 = (qx * dy - qy * dx) / denom
+    if t < 0.0 || t > 1.0 || u < 0.0 || u > 1.0 {
+        return .None
+    }
+    let n: (f64, f64) = ph_norm(-ey, ex, 0.0, -1.0)
+    let sign: f64 = if n.0 * (ox - ax) + n.1 * (oy - ay) >= 0.0 { 1.0 } else { -1.0 }
+    .Some(PhRayHit {
+        t,
+        px: ox + dx * t,
+        py: oy + dy * t,
+        nx: n.0 * sign,
+        ny: n.1 * sign,
+    })
+}
+
+priv fn ph_ray_capsule(
+    ox: f64,
+    oy: f64,
+    dx: f64,
+    dy: f64,
+    cap: PhCapsule,
+    hit_from_inside: bool,
+) -> Option<PhRayHit> {
+    let a_circle: PhCircle = PhCircle { cx: cap.ax, cy: cap.ay, r: cap.r }
+    let b_circle: PhCircle = PhCircle { cx: cap.bx, cy: cap.by, r: cap.r }
+    let hit_a: Option<PhRayHit> = ph_ray_circle(ox, oy, dx, dy, a_circle, hit_from_inside)
+    let hit_b: Option<PhRayHit> = ph_ray_circle(ox, oy, dx, dy, b_circle, hit_from_inside)
+    let best_hit: Option<PhRayHit> = ph_ray_best(hit_a, hit_b)
+    // Band rectangle around the segment.
+    let sx: f64 = cap.bx - cap.ax
+    let sy: f64 = cap.by - cap.ay
+    let seg_len: f64 = ph_len(sx, sy)
+    if seg_len > 0.0000001 && cap.r > 0.0 {
+        let perp: (f64, f64) = ph_norm(-sy, sx, 0.0, -1.0)
+        let px: f64 = perp.0 * cap.r
+        let py: f64 = perp.1 * cap.r
+        let quad: Vec<bloodot.core.Vector2> = Vec.new()
+        quad.push(bloodot.core.Vector2.new(cap.ax + px, cap.ay + py))
+        quad.push(bloodot.core.Vector2.new(cap.bx + px, cap.by + py))
+        quad.push(bloodot.core.Vector2.new(cap.bx - px, cap.by - py))
+        quad.push(bloodot.core.Vector2.new(cap.ax - px, cap.ay - py))
+        let hit_quad: Option<PhRayHit> = ph_ray_polygon(ox, oy, dx, dy, quad, hit_from_inside)
+        return ph_ray_best(best_hit, hit_quad)
+    }
+    best_hit
+}
+
+priv fn ph_ray_best(a: Option<PhRayHit>, b: Option<PhRayHit>) -> Option<PhRayHit> {
+    match (a, b) {
+        (.None, .None) => .None,
+        (.Some(hit), .None) | (.None, .Some(hit)) => .Some(hit),
+        (.Some(ha), .Some(hb)) => if ha.t <= hb.t { .Some(ha) } else { .Some(hb) },
+    }
+}
+
+/// Casts a ray from (`ox`,`oy`) toward (`tx`,`ty`) against one shape in world space.
+pub fn ray_shape_hit(
+    shape: view ShapeDef,
+    xform: Xform,
+    ox: f64,
+    oy: f64,
+    tx: f64,
+    ty: f64,
+    hit_from_inside: bool,
+) -> Option<RayHit> {
+    let dx: f64 = tx - ox
+    let dy: f64 = ty - oy
+    let w: PhWorld = ph_world(shape, xform)
+    let hit: Option<PhRayHit> = match w.kind {
+        .Circle => ph_ray_circle(ox, oy, dx, dy, w.circle, hit_from_inside),
+        .Rectangle | .ConvexPolygon => ph_ray_polygon(ox, oy, dx, dy, w.polygon, hit_from_inside),
+        .Capsule => ph_ray_capsule(ox, oy, dx, dy, w.capsule, hit_from_inside),
+        .Segment => ph_ray_segment(
+            ox,
+            oy,
+            dx,
+            dy,
+            w.capsule.ax,
+            w.capsule.ay,
+            w.capsule.bx,
+            w.capsule.by,
+        ),
+        .WorldBoundary => {
+            let denom: f64 = w.boundary.nx * dx + w.boundary.ny * dy
+            let s0: f64 = w.boundary.nx * ox + w.boundary.ny * oy - w.boundary.distance
+            if s0 < 0.0 {
+                if hit_from_inside {
+                    .Some(PhRayHit {
+                        t: 0.0,
+                        px: ox,
+                        py: oy,
+                        nx: w.boundary.nx,
+                        ny: w.boundary.ny,
+                    })
+                } else {
+                    .None
+                }
+            } else if denom < -0.000000000001 {
+                let t: f64 = -s0 / denom
+                if t >= 0.0 && t <= 1.0 {
+                    .Some(PhRayHit {
+                        t,
+                        px: ox + dx * t,
+                        py: oy + dy * t,
+                        nx: w.boundary.nx,
+                        ny: w.boundary.ny,
+                    })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+    }
+    match hit {
+        .Some(value) => .Some(RayHit {
+            shape_index: 0u64,
+            t: value.t,
+            px: value.px,
+            py: value.py,
+            nx: value.nx,
+            ny: value.ny,
+        }),
+        .None => .None,
+    }
+}

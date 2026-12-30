@@ -40,6 +40,14 @@ class WatchSink extends RefCounted:
 		driver._record_watched_signal(label)
 
 
+class PhysicsSignalSink extends RefCounted:
+	var driver
+	var label: String
+
+	func record(other = null, _d = null) -> void:
+		driver._record_physics_signal(label, other)
+
+
 class ScriptCaptureLogger extends Logger:
 	var driver
 
@@ -93,6 +101,18 @@ class ProbeNode extends Node:
 
 func _record_watched_signal(label: String) -> void:
 	_trace_lines.append('{"v":1,"event":"signal_emitted","name":' + _js(label) + "}")
+	var current: int = int(_signal_counts.get(label, 0))
+	_signal_counts[label] = current + 1
+
+
+func _record_physics_signal(label: String, other) -> void:
+	var other_path := ""
+	if other != null and typeof(other) == TYPE_OBJECT and is_instance_valid(other) and other is Node:
+		other_path = str(other.get_path())
+	_trace_lines.append(
+		'{"v":1,"event":"physics_signal","name":' + _js(label)
+		+ ',"other":' + _js(other_path) + "}"
+	)
 	var current: int = int(_signal_counts.get(label, 0))
 	_signal_counts[label] = current + 1
 
@@ -455,6 +475,14 @@ func _execute_step(step: Dictionary, action: String):
 		return _step_snapshot(str(name), step)
 	if action == "watch_signal":
 		return _step_watch_signal(step)
+	if action == "watch_physics_signal":
+		return _step_watch_physics_signal(step)
+	if action == "physics_raycast":
+		return _step_physics_raycast(step)
+	if action == "physics_point_query":
+		return _step_physics_point_query(step)
+	if action == "physics_shape_query":
+		return _step_physics_shape_query(step)
 	if action == "probe":
 		return _step_probe(step)
 	if action == "expect_diagnostic":
@@ -474,6 +502,26 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "Gradient":
 			if into != null:
 				_vars[str(into)] = Gradient.new()
+			return null
+		if cls_name == "CircleShape2D":
+			if into != null:
+				_vars[str(into)] = CircleShape2D.new()
+			return null
+		if cls_name == "RectangleShape2D":
+			if into != null:
+				_vars[str(into)] = RectangleShape2D.new()
+			return null
+		if cls_name == "CapsuleShape2D":
+			if into != null:
+				_vars[str(into)] = CapsuleShape2D.new()
+			return null
+		if cls_name == "SegmentShape2D":
+			if into != null:
+				_vars[str(into)] = SegmentShape2D.new()
+			return null
+		if cls_name == "WorldBoundaryShape2D":
+			if into != null:
+				_vars[str(into)] = WorldBoundaryShape2D.new()
 			return null
 		if cls_name == "Resource":
 			if into != null:
@@ -1539,6 +1587,299 @@ func _step_watch_signal(step: Dictionary):
 	return null
 
 
+func _step_watch_physics_signal(step: Dictionary):
+	var target = _parse_target(step, "watch_physics_signal")
+	if target == null:
+		return _err("scenario.malformed", "watch_physics_signal requires 'target' or 'target_var'")
+	var sig_value = step.get("signal")
+	if typeof(sig_value) != TYPE_STRING or str(sig_value) == "":
+		return _err("scenario.malformed", "watch_physics_signal requires field 'signal'")
+	var label_value = step.get("name")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "watch_physics_signal requires field 'name'")
+	var target_obj
+	if target["kind"] == "node":
+		var node = _find_node(str(target["path"]))
+		if node == null:
+			return _err("scenario.target_not_found", "node target '" + str(target["path"]) + "' was not found")
+		target_obj = node
+	else:
+		var var_name := str(target["name"])
+		if not _vars.has(var_name):
+			return _err("scenario.variable_missing", "scenario variable '" + var_name + "' is not defined")
+		var raw_target = _vars[var_name]
+		if typeof(raw_target) != TYPE_OBJECT:
+			return _err("scenario.argument_invalid", "watch_physics_signal target variable '" + var_name + "' must be an object")
+		if not is_instance_valid(raw_target):
+			return _err("scenario.target_invalid", "scenario object is no longer valid")
+		target_obj = raw_target
+	var sig := str(sig_value)
+	if not target_obj.has_signal(sig):
+		return _err("scenario.argument_invalid", "object has no signal '" + sig + "'")
+	var sink = PhysicsSignalSink.new()
+	sink.driver = self
+	sink.label = str(label_value)
+	_watch_sinks.append(sink)
+	var code = target_obj.connect(sig, Callable(sink, "record").bind(str(label_value)), 0)
+	if code != OK:
+		return _err("scenario.argument_invalid", "could not watch signal '" + sig + "'")
+	if not _signal_counts.has(sink.label):
+		_signal_counts[sink.label] = 0
+	return null
+
+
+func _query_num(step: Dictionary, key: String, default_value: float):
+	if not step.has(key):
+		return {"ok": true, "value": default_value}
+	var raw = step.get(key)
+	if typeof(raw) != TYPE_INT and typeof(raw) != TYPE_FLOAT:
+		return {"ok": false}
+	return {"ok": true, "value": float(raw)}
+
+
+func _query_int(step: Dictionary, key: String, default_value: int):
+	if not step.has(key):
+		return {"ok": true, "value": default_value}
+	var raw = step.get(key)
+	if not _is_integer(raw):
+		return {"ok": false}
+	return {"ok": true, "value": int(raw)}
+
+
+func _query_bool(step: Dictionary, key: String, default_value: bool):
+	if not step.has(key):
+		return {"ok": true, "value": default_value}
+	var raw = step.get(key)
+	if typeof(raw) != TYPE_BOOL:
+		return {"ok": false}
+	return {"ok": true, "value": bool(raw)}
+
+
+func _bloodot_float(value: float) -> String:
+	if value == floor(value) and value >= -9007199254740991.0 and value <= 9007199254740991.0:
+		return str(int(value))
+	var text := String.num(value, 18)
+	if text.find(".") >= 0:
+		while text.ends_with("0"):
+			text = text.substr(0, text.length() - 1)
+		if text.ends_with("."):
+			text = text.substr(0, text.length() - 1)
+	return text
+
+
+func _physics_query_event(label: String, kind: String, hits: Array) -> String:
+	return '{"v":1,"event":"physics_query","label":' + _js(label) + ',"kind":' + _js(kind) + ',"hits":[' + ",".join(hits) + "]}"
+
+
+func _physics_ray_hit_json(path: String, shape_index: int, point: Vector2, normal: Vector2) -> String:
+	return '{"path":' + _js(path) + ',"shape":' + str(shape_index) \
+		+ ',"point":[' + _bloodot_float(point.x) + "," + _bloodot_float(point.y) + "]" \
+		+ ',"normal":[' + _bloodot_float(normal.x) + "," + _bloodot_float(normal.y) + "]}"
+
+
+func _physics_overlap_hit_json(path: String, shape_index: int) -> String:
+	return '{"path":' + _js(path) + ',"shape":' + str(shape_index) + "}"
+
+
+func _physics_overlap_hits(results: Array) -> Array:
+	var entries := []
+	for result in results:
+		var cid := int(result.get("collider_id", 0))
+		var collider = instance_from_id(cid)
+		var path := ""
+		if collider != null and collider is Node:
+			path = str(collider.get_path())
+		entries.append({"path": path, "shape": int(result.get("shape", 0))})
+	entries.sort_custom(func(a, b):
+		if a["path"] < b["path"]:
+			return true
+		if a["path"] > b["path"]:
+			return false
+		return a["shape"] < b["shape"])
+	var hits := []
+	for entry in entries:
+		hits.append(_physics_overlap_hit_json(entry["path"], entry["shape"]))
+	return hits
+
+
+func _step_physics_raycast(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_raycast requires field 'label'")
+	var field_names := ["from_x", "from_y", "to_x", "to_y"]
+	var fields := {}
+	for field in field_names:
+		var parsed = _query_num(step, field, 0.0)
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_raycast field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'areas' must be a bool")
+	var inside_field = _query_bool(step, "hit_from_inside", false)
+	if not inside_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'hit_from_inside' must be a bool")
+	var space = _physics_space()
+	var query := PhysicsRayQueryParameters2D.create(
+		Vector2(fields["from_x"], fields["from_y"]),
+		Vector2(fields["to_x"], fields["to_y"]),
+		mask
+	)
+	query.collide_with_bodies = bool(bodies_field["value"])
+	query.collide_with_areas = bool(areas_field["value"])
+	query.hit_from_inside = bool(inside_field["value"])
+	var result = space.intersect_ray(query)
+	var hits := []
+	if not result.is_empty():
+		var collider = result.get("collider")
+		var path := ""
+		if collider != null and collider is Node:
+			path = str(collider.get_path())
+		hits.append(
+			_physics_ray_hit_json(
+				path,
+				int(result.get("shape", 0)),
+				result.get("position", Vector2.ZERO),
+				result.get("normal", Vector2.ZERO)
+			)
+		)
+	_trace_lines.append(_physics_query_event(str(label_value), "ray", hits))
+	return null
+
+
+func _step_physics_point_query(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_point_query requires field 'label'")
+	var x_field = _query_num(step, "x", 0.0)
+	if not x_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'x' must be a number")
+	var y_field = _query_num(step, "y", 0.0)
+	if not y_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'y' must be a number")
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'areas' must be a bool")
+	var space = _physics_space()
+	var params := PhysicsPointQueryParameters2D.new()
+	params.position = Vector2(x_field["value"], y_field["value"])
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_point(params, 128)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "point", hits))
+	return null
+
+
+func _step_physics_shape_query(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_shape_query requires field 'label'")
+	var cls_value = step.get("shape_class")
+	if typeof(cls_value) != TYPE_STRING or str(cls_value) == "":
+		return _err("scenario.malformed", "physics_shape_query requires field 'shape_class'")
+	var defaults := {
+		"radius": 10.0,
+		"width": 20.0,
+		"height": 30.0,
+		"a_x": 0.0,
+		"a_y": 0.0,
+		"b_x": 0.0,
+		"b_y": 10.0,
+		"normal_x": 0.0,
+		"normal_y": -1.0,
+		"distance": 0.0,
+		"x": 0.0,
+		"y": 0.0,
+		"rotation": 0.0,
+	}
+	var fields := {}
+	for field in defaults.keys():
+		var parsed = _query_num(step, field, float(defaults[field]))
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_shape_query field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'areas' must be a bool")
+	var max_field = _query_int(step, "max_results", 32)
+	if not max_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'max_results' must be an integer")
+	var max_results: int = int(max_field["value"])
+	if max_results <= 0 or max_results > 128:
+		return _err("physics.limit_exceeded", "physics query max_results must be between 1 and 128")
+	var cls_name := str(cls_value)
+	var shape: Shape2D
+	if cls_name == "CircleShape2D":
+		var circle := CircleShape2D.new()
+		circle.radius = float(fields["radius"])
+		shape = circle
+	elif cls_name == "RectangleShape2D":
+		var rect := RectangleShape2D.new()
+		rect.size = Vector2(fields["width"], fields["height"])
+		shape = rect
+	elif cls_name == "CapsuleShape2D":
+		var capsule := CapsuleShape2D.new()
+		capsule.radius = float(fields["radius"])
+		capsule.height = float(fields["height"])
+		shape = capsule
+	elif cls_name == "SegmentShape2D":
+		var segment := SegmentShape2D.new()
+		segment.a = Vector2(fields["a_x"], fields["a_y"])
+		segment.b = Vector2(fields["b_x"], fields["b_y"])
+		shape = segment
+	elif cls_name == "WorldBoundaryShape2D":
+		var boundary := WorldBoundaryShape2D.new()
+		boundary.normal = Vector2(fields["normal_x"], fields["normal_y"])
+		boundary.distance = float(fields["distance"])
+		shape = boundary
+	else:
+		return _err("physics.unsupported_shape", "shape class '" + cls_name + "' is not supported in this stage")
+	var space = _physics_space()
+	var params := PhysicsShapeQueryParameters2D.new()
+	params.shape = shape
+	params.transform = Transform2D(float(fields["rotation"]), Vector2(fields["x"], fields["y"]))
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_shape(params, max_results)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "shape", hits))
+	return null
+
+
+func _physics_space():
+	return root.find_world_2d().direct_space_state
+
+
 func _optional_field_int(step: Dictionary, field: String):
 	if not step.has(field):
 		return {"ok": true, "value": null}
@@ -1635,7 +1976,54 @@ func _node2d_property_kind(prop: String) -> String:
 
 
 func _is_node2d_cls(cls_name: String) -> bool:
-	return cls_name == "Node2D" or cls_name == "Sprite2D" or cls_name == "Camera2D"
+	return cls_name == "Node2D" or cls_name == "Sprite2D" or cls_name == "Camera2D" \
+		or cls_name == "StaticBody2D" or cls_name == "RigidBody2D" \
+		or cls_name == "CharacterBody2D" or cls_name == "Area2D" \
+		or cls_name == "CollisionShape2D"
+
+
+func _physics_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D"]:
+		if prop == "collision_layer" or prop == "collision_mask":
+			return "int"
+	if cls_name == "StaticBody2D":
+		if prop == "constant_linear_velocity":
+			return "vector2"
+		if prop == "constant_angular_velocity":
+			return "float"
+	if cls_name == "RigidBody2D":
+		if prop in ["linear_velocity", "constant_force"]:
+			return "vector2"
+		if prop in ["lock_rotation", "freeze", "contact_monitor"]:
+			return "bool"
+		if prop in ["linear_damp_mode", "angular_damp_mode", "freeze_mode", "max_contacts_reported"]:
+			return "int"
+		if prop in ["mass", "gravity_scale", "linear_damp", "angular_velocity", "angular_damp", "constant_torque"]:
+			return "float"
+	if cls_name == "CharacterBody2D":
+		if prop in ["up_direction", "velocity"]:
+			return "vector2"
+		if prop in ["slide_on_ceiling", "floor_stop_on_slope", "floor_constant_speed", "floor_block_on_wall"]:
+			return "bool"
+		if prop in ["motion_mode", "max_slides", "platform_on_leave", "platform_floor_layers", "platform_wall_layers"]:
+			return "int"
+		if prop in ["wall_min_slide_angle", "floor_max_angle", "floor_snap_length", "safe_margin"]:
+			return "float"
+	if cls_name == "Area2D":
+		if prop in ["gravity_direction", "gravity_point_center"]:
+			return "vector2"
+		if prop in ["monitoring", "monitorable", "gravity_point"]:
+			return "bool"
+		if prop in ["priority", "gravity_space_override"]:
+			return "int"
+		if prop in ["gravity", "gravity_point_unit_distance"]:
+			return "float"
+	if cls_name == "CollisionShape2D":
+		if prop == "shape":
+			return "object"
+		if prop == "disabled":
+			return "bool"
+	return ""
 
 
 func _camera2d_property_kind(prop: String) -> String:
@@ -1757,6 +2145,8 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "SubViewport" and _viewport_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
+	if _physics_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
 
@@ -1810,6 +2200,8 @@ func _node_property_write(node, prop: String, raw):
 		kind = _audio_player_property_kind(prop)
 	elif kind == "" and cls_name == "SubViewport":
 		kind = _viewport_property_kind(cls_name, prop)
+	if kind == "":
+		kind = _physics_property_kind(cls_name, prop)
 	if kind != "":
 		if cls_name == "SubViewport" and prop == "size":
 			if typeof(raw) != TYPE_VECTOR2I:
@@ -1862,6 +2254,8 @@ func _node_property_write(node, prop: String, raw):
 			if raw is Texture2D and cls_name == "Sprite2D":
 				object_ok = true
 			if raw is AudioStream and cls_name == "AudioStreamPlayer":
+				object_ok = true
+			if raw is Shape2D and cls_name == "CollisionShape2D":
 				object_ok = true
 			if not object_ok:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
@@ -2029,6 +2423,16 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "data"
 	if cls_name == "Texture2D" or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D":
 		return prop == "image"
+	if cls_name == "CircleShape2D":
+		return prop == "radius"
+	if cls_name == "RectangleShape2D":
+		return prop == "size"
+	if cls_name == "CapsuleShape2D":
+		return prop == "radius" or prop == "height"
+	if cls_name == "SegmentShape2D":
+		return prop == "a" or prop == "b"
+	if cls_name == "WorldBoundaryShape2D":
+		return prop == "normal" or prop == "distance"
 	if cls_name == "AudioBusLayout":
 		if not prop.begins_with("bus/"):
 			return false
@@ -2049,7 +2453,10 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "AudioBusLayout" or cls_name == "ViewportTexture" \
 		or cls_name == "Image" or cls_name == "Texture" or cls_name == "Texture2D" \
 		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D" \
-		or cls_name == "GDScript" or cls_name == "Script"
+		or cls_name == "GDScript" or cls_name == "Script" \
+		or cls_name == "CircleShape2D" or cls_name == "RectangleShape2D" \
+		or cls_name == "CapsuleShape2D" or cls_name == "SegmentShape2D" \
+		or cls_name == "WorldBoundaryShape2D"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -2446,6 +2853,100 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		if int(args[0]) < 0 or int(args[0]) > 4:
 			return _err("scenario.argument_invalid", "SubViewport.set_update_mode must be between 0 and 4")
 		return null
+	if method in [
+		"get_collision_layer", "get_collision_mask", "get_gravity", "get_world_2d",
+		"get_constant_linear_velocity", "get_constant_angular_velocity",
+		"get_mass", "get_gravity_scale", "get_linear_velocity", "get_linear_damp",
+		"get_linear_damp_mode", "get_angular_velocity", "get_angular_damp",
+		"get_angular_damp_mode", "is_lock_rotation_enabled", "is_freeze_enabled",
+		"get_freeze_mode", "is_contact_monitor_enabled", "get_max_contacts_reported",
+		"get_constant_force", "get_constant_torque", "get_contact_count",
+		"get_colliding_bodies", "move_and_slide", "apply_floor_snap",
+		"is_on_floor", "is_on_floor_only", "is_on_wall", "is_on_wall_only",
+		"is_on_ceiling", "is_on_ceiling_only", "get_floor_normal",
+		"get_wall_normal", "get_last_motion", "get_position_delta",
+		"get_real_velocity", "get_platform_velocity", "get_slide_collision_count",
+		"get_last_slide_collision", "get_velocity", "get_safe_margin",
+		"get_max_slides", "get_floor_max_angle", "get_floor_snap_length",
+		"get_wall_min_slide_angle", "get_up_direction", "get_motion_mode",
+		"get_platform_on_leave", "get_platform_floor_layers",
+		"get_platform_wall_layers", "is_floor_stop_on_slope_enabled",
+		"is_floor_constant_speed_enabled", "is_floor_block_on_wall_enabled",
+		"is_slide_on_ceiling_enabled", "is_monitoring", "is_monitorable",
+		"get_priority", "is_gravity_a_point", "get_gravity_point_unit_distance",
+		"get_gravity_point_center", "get_gravity_direction",
+		"get_gravity_space_override_mode", "get_overlapping_bodies",
+		"get_overlapping_areas", "has_overlapping_bodies",
+		"has_overlapping_areas", "get_shape", "is_disabled",
+	]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method in [
+		"set_collision_layer", "set_collision_mask", "get_collision_layer_value",
+		"get_collision_mask_value", "set_linear_damp_mode",
+		"set_angular_damp_mode", "set_max_contacts_reported", "set_freeze_mode",
+		"set_max_slides", "set_motion_mode", "set_platform_on_leave",
+		"set_platform_floor_layers", "set_platform_wall_layers", "set_priority",
+		"set_gravity_space_override_mode", "get_slide_collision",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in [
+		"set_mass", "set_gravity_scale", "set_linear_damp", "set_angular_damp",
+		"set_angular_velocity", "set_constant_angular_velocity",
+		"set_constant_torque", "set_floor_max_angle", "set_floor_snap_length",
+		"set_wall_min_slide_angle", "set_safe_margin", "set_gravity",
+		"set_gravity_point_unit_distance",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in [
+		"set_contact_monitor", "set_lock_rotation_enabled", "set_freeze_enabled",
+		"set_monitoring", "set_monitorable", "set_gravity_is_point",
+		"set_disabled", "set_slide_on_ceiling_enabled",
+		"set_floor_stop_on_slope_enabled", "set_floor_constant_speed_enabled",
+		"set_floor_block_on_wall_enabled",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method in [
+		"set_linear_velocity", "set_constant_force",
+		"set_constant_linear_velocity", "set_up_direction", "set_velocity",
+		"set_gravity_direction", "set_gravity_point_center",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector2 argument")
+		return null
+	if method == "set_collision_layer_value" or method == "set_collision_mask_value":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires an integer and a bool")
+		return null
+	if method == "set_shape":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Shape2D)):
+			return _err("scenario.argument_invalid", "method 'set_shape' requires one Shape2D or null")
+		return null
+	if method == "move_and_collide":
+		if args.size() < 1 or args.size() > 3:
+			return _err("scenario.argument_invalid", "move_and_collide requires motion and optional test_only and safe_margin")
+		if typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "move_and_collide argument 0 must be a Vector2")
+		if args.size() >= 2 and typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "move_and_collide argument 1 must be a bool")
+		if args.size() >= 3 and typeof(args[2]) != TYPE_INT and typeof(args[2]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "move_and_collide argument 2 must be a number")
+		return null
+	if method == "get_floor_angle":
+		if args.size() > 1 or (args.size() == 1 and typeof(args[0]) != TYPE_VECTOR2):
+			return _err("scenario.argument_invalid", "get_floor_angle accepts at most one Vector2")
+		return null
+	if method == "overlaps_body" or method == "overlaps_area":
+		if args.size() != 1 or typeof(args[0]) != TYPE_OBJECT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one object argument")
+		return null
 	if _is_node2d_cls(cls_name) or cls_name == "Timer" or cls_name == "CanvasLayer":
 		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
 	if cls_name == "SubViewport":
@@ -2477,7 +2978,82 @@ func _audio_stream_method_supported(method: String) -> bool:
 		or method == "set_stereo"
 
 
+func _physics_node_method_supported(cls_name: String, method: String) -> bool:
+	if method in [
+		"get_collision_layer", "set_collision_layer", "get_collision_mask",
+		"set_collision_mask", "get_collision_layer_value",
+		"set_collision_layer_value", "get_collision_mask_value",
+		"set_collision_mask_value",
+	]:
+		return cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D"]
+	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D"] \
+			and method in ["move_and_collide", "get_gravity"]:
+		return true
+	if cls_name == "StaticBody2D" and method in [
+		"get_constant_linear_velocity", "set_constant_linear_velocity",
+		"get_constant_angular_velocity", "set_constant_angular_velocity",
+	]:
+		return true
+	if cls_name == "RigidBody2D":
+		return method in [
+			"get_mass", "set_mass", "get_gravity_scale", "set_gravity_scale",
+			"get_linear_velocity", "set_linear_velocity", "get_linear_damp",
+			"set_linear_damp", "get_linear_damp_mode", "set_linear_damp_mode",
+			"get_angular_velocity", "set_angular_velocity", "get_angular_damp",
+			"set_angular_damp", "get_angular_damp_mode", "set_angular_damp_mode",
+			"is_lock_rotation_enabled", "set_lock_rotation_enabled",
+			"is_freeze_enabled", "set_freeze_enabled", "get_freeze_mode",
+			"set_freeze_mode", "is_contact_monitor_enabled",
+			"set_contact_monitor", "get_max_contacts_reported",
+			"set_max_contacts_reported", "get_constant_force",
+			"set_constant_force", "get_constant_torque", "set_constant_torque",
+			"get_contact_count", "get_colliding_bodies",
+		]
+	if cls_name == "CharacterBody2D":
+		return method in [
+			"move_and_slide", "apply_floor_snap", "is_on_floor", "is_on_floor_only",
+			"is_on_wall", "is_on_wall_only", "is_on_ceiling",
+			"is_on_ceiling_only", "get_floor_normal", "get_wall_normal",
+			"get_last_motion", "get_position_delta", "get_real_velocity",
+			"get_platform_velocity", "get_floor_angle", "get_slide_collision_count",
+			"get_slide_collision", "get_last_slide_collision", "get_velocity",
+			"set_velocity", "get_safe_margin", "set_safe_margin",
+			"get_max_slides", "set_max_slides", "get_floor_max_angle",
+			"set_floor_max_angle", "get_floor_snap_length",
+			"set_floor_snap_length", "get_wall_min_slide_angle",
+			"set_wall_min_slide_angle", "get_up_direction", "set_up_direction",
+			"get_motion_mode", "set_motion_mode", "get_platform_on_leave",
+			"set_platform_on_leave", "get_platform_floor_layers",
+			"set_platform_floor_layers", "get_platform_wall_layers",
+			"set_platform_wall_layers", "is_floor_stop_on_slope_enabled",
+			"set_floor_stop_on_slope_enabled",
+			"is_floor_constant_speed_enabled",
+			"set_floor_constant_speed_enabled", "is_floor_block_on_wall_enabled",
+			"set_floor_block_on_wall_enabled", "is_slide_on_ceiling_enabled",
+			"set_slide_on_ceiling_enabled",
+		]
+	if cls_name == "Area2D":
+		return method in [
+			"is_monitoring", "set_monitoring", "is_monitorable",
+			"set_monitorable", "get_priority", "set_priority", "get_gravity",
+			"set_gravity", "is_gravity_a_point", "set_gravity_is_point",
+			"get_gravity_point_unit_distance",
+			"set_gravity_point_unit_distance", "get_gravity_point_center",
+			"set_gravity_point_center", "get_gravity_direction",
+			"set_gravity_direction", "get_gravity_space_override_mode",
+			"set_gravity_space_override_mode", "get_overlapping_bodies",
+			"get_overlapping_areas", "has_overlapping_bodies",
+			"has_overlapping_areas", "overlaps_body", "overlaps_area",
+		]
+	if cls_name == "CollisionShape2D":
+		return method in ["get_shape", "set_shape", "is_disabled", "set_disabled"]
+	return false
+
+
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D", "CollisionShape2D"]:
+		return _node_class_method_supported("Node2D", method) \
+			or _physics_node_method_supported(cls_name, method)
 	if cls_name == "SubViewport":
 		return method in [
 			"get_texture", "has_transparent_background", "set_transparent_background",
@@ -2531,7 +3107,7 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 			"get_global_rotation_degrees", "set_global_scale", "get_global_scale",
 			"set_global_skew", "get_global_skew", "translate", "global_translate",
 			"rotate", "apply_scale", "move_local_x", "move_local_y", "to_local",
-			"to_global",
+			"to_global", "get_world_2d",
 		]
 	if cls_name == "Timer":
 		return method in [
@@ -2566,6 +3142,37 @@ func _node_class_call(node, method: String, args: Array):
 		call_args[0] = float(args[0])
 	elif method == "set_bus" and call_args.size() == 1:
 		call_args[0] = StringName(str(args[0]))
+	elif method in [
+		"set_mass", "set_gravity_scale", "set_linear_damp", "set_angular_damp",
+		"set_angular_velocity", "set_constant_angular_velocity",
+		"set_constant_torque", "set_floor_max_angle", "set_floor_snap_length",
+		"set_wall_min_slide_angle", "set_safe_margin", "set_gravity",
+		"set_gravity_point_unit_distance",
+	]:
+		call_args[0] = float(args[0])
+	elif method in [
+		"set_linear_damp_mode", "set_angular_damp_mode",
+		"set_max_contacts_reported", "set_freeze_mode", "set_collision_layer",
+		"set_collision_mask", "set_max_slides", "set_motion_mode",
+		"set_platform_on_leave", "set_platform_floor_layers",
+		"set_platform_wall_layers", "set_priority",
+		"set_gravity_space_override_mode", "get_collision_layer_value",
+		"get_collision_mask_value", "get_slide_collision",
+	]:
+		call_args[0] = int(args[0])
+	elif method in [
+		"set_contact_monitor", "set_lock_rotation_enabled", "set_freeze_enabled",
+		"set_monitoring", "set_monitorable", "set_gravity_is_point",
+		"set_disabled", "set_slide_on_ceiling_enabled",
+		"set_floor_stop_on_slope_enabled", "set_floor_constant_speed_enabled",
+		"set_floor_block_on_wall_enabled",
+	]:
+		call_args[0] = bool(args[0])
+	elif method == "set_collision_layer_value" or method == "set_collision_mask_value":
+		call_args[0] = int(args[0])
+		call_args[1] = bool(args[1])
+	elif method == "move_and_collide" and call_args.size() >= 3:
+		call_args[2] = float(args[2])
 	return {"value": node.callv(method, call_args)}
 
 
