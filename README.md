@@ -325,20 +325,18 @@ networking transport/script determinism checks; and a fixture/conformance tree i
 check. It requires no Godot binary, display server, audio device, or network access.
 Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 (Stage 5 integration branch):
 `blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
-(600/600 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
-pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 269
+(608/608 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
+pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 276
 registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
 shared-cache/import-cache concurrency and corruption recovery, isolated caches,
 CLI/diagnostic exit-status probes, and `scripts/tier-one.sh` passed (`tier-one: ok
-(Darwin arm64)`). Pinned-oracle verification on the same tip verified 160 oracle-derived
-cases against Godot `4.9.dev.custom_build.b729a56c8` and 109 Bloodot-only runtime goldens
-against the release runtime (`160 oracle`, `109 bloodot-only`). Known Partial slices: ticket 04
-editor CLI/scenario actions, ticket 07 PCK mount/templates, and ticket 11 multiplayer/RPC/
-replication have compile-clean implementations but no registered conformance fixtures/goldens/
-cases or supported-surface manifest evidence yet; their oracle-vs-runtime evidence remains
-absent until that work lands. Linux x64 was **not executed** in this environment and remains
-**unverified**; the same offline script is documented for Linux x64 with Blood `0.0.23` and
-Clang 16 or newer (the Linux toolchain is not bundled in the macOS development environment).
+(Darwin arm64)`). Pinned-oracle verification on the same tip verified 162 oracle-derived
+cases against Godot `4.9.dev.custom_build.b729a56c8` and 114 Bloodot-only runtime goldens
+against the release runtime (`162 oracle`, `114 bloodot-only`). All Stage 5 tickets 01–13 are
+resolved; known limitations and deliberately unsupported members are recorded in the Stage 5
+sections and supported-surface manifest. Linux x64 was **not executed** in this environment and
+remains **unverified**; the same offline script is documented for Linux x64 with Blood `0.0.23`
+and Clang 16 or newer (the Linux toolchain is not bundled in the macOS development environment).
 Release binaries link only the platform C runtime (macOS `libSystem`, Linux `libc`); no
 upstream Godot C++ is linked.
 
@@ -493,13 +491,15 @@ explicit oracle jobs below.
 ## Command line
 
 ```text
-bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
+bloodot run [--headless] --path <project> [--main-pack <pck>] [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--quit-after <frames>] [--seed <u64>] [--trace <file>]
   [--windowed|--fullscreen] [--resolution <W>x<H>] [--position <X>,<Y>]
   [--rendering-driver software] [--audio-driver dummy|system]
   [--write-movie <base>.png]
-bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
+bloodot scenario --headless --path <project> [--main-pack <pck>] --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>] [--authoring-dir <dir>]
 bloodot import --path <project> [--check|--dry-run|--rebuild-cache] [--write-metadata] [--cache-dir <dir>]
 bloodot export --path <project> --pack <file> [--preset <name>]
+bloodot export --path <project> --template <template> --bundle <file> [--build debug|release] [--preset <name>]
+bloodot editor --path <project> --commands <file> [--out <dir>]
 bloodot project create --path <dir> [--name <name>] [--template 2d|3d] [--script]
 bloodot project info --path <project>
 bloodot project validate --path <project>
@@ -509,14 +509,24 @@ bloodot capabilities
 bloodot platform [--target <id>] [--feature <tag>] [--require-executable|--require-verified]
 ```
 
-- `--path <project>` or `--path=<project>` is required by `run`, `scenario`, `export`, and
-  `gdextension` and names the directory containing `project.godot`.
+- `--path <project>` or `--path=<project>` is required by `run`, `scenario`, `export`, `editor`,
+  and `gdextension` and names the directory containing `project.godot`. `run` and `scenario`
+  accept `--main-pack <pck>` (or `--main-pack=<pck>`) instead of `--path` to mount a Godot PCK v4
+  file read-only; specifying both, neither, or an invalid pack fails with
+  `cli.main_pack_conflict`, `cli.path_required`/missing options, or `pck.*`/`pck.project_missing`,
+  and pack files remain unchanged.
 - `--pack <file>` or `--pack=<file>` is required by `export` and names a PCK output path outside
   the project tree; project-contained or VFS output paths fail with `cli.pack_invalid` and no
   partial output is written.
 - `--preset <name>` or `--preset=<name>` selects a named `export_presets.cfg` preset; omission
   selects the unique runnable preset, and missing/ambiguous selections fail with
   `export.preset_required`/`export.preset_ambiguous`.
+- `export --template <template> --bundle <file> [--build debug|release]` validates a template
+  archive descriptor (target, architecture, feature tags, runtime compatibility, entry metadata,
+  digests, and size bounds), assemble/bundles the validated template metadata with a built pack
+  and manifest, and verifies bundle readback atomically; mismatches, tampering, missing files,
+  unsupported targets, and CLI conflicts fail with `template.*`, `bundle.*`, `platform.*`, or
+  `cli.*` diagnostics without leaving partial output.
 - `gdextension list` prints a deterministic JSON discovery report and is read-only unless
   `--write` atomically rewrites `.godot/extension_list.cfg` with sorted unique discovered
   `res://...gdextension` paths (removing the file when empty). `gdextension validate` prints a
@@ -607,6 +617,17 @@ bloodot platform [--target <id>] [--feature <tag>] [--require-executable|--requi
   invalid names, duplicate names, unsupported targets, and unsafe paths fail with
   `capture.name_invalid`/`capture.name_duplicate`/`capture.target_unsupported`/
   `capture.path_invalid` without leaving a trace.
+- `--authoring-dir <dir>` or `--authoring-dir=<dir>` is accepted by `scenario` and names an
+  explicit writable directory outside the project (`editor.path_invalid` on invalid paths) for
+  `editor_*` save actions; non-writing editor actions never modify project files and
+  saving without an isolated authoring directory fails instead of writing in place.
+- `bloodot editor --path <project> --commands <file> [--out <dir>]` runs a deterministic
+  headless command batch parsed from the JSON document `{"schema":1,"commands":[...]}` (same
+  command objects as `editor_*` scenario actions) covering project/scene/resource open/create,
+  node/property/resource/connection/script mutations, undo/redo, validation, save, and inspect.
+  Without `--out`, save commands refuse to write into the project; with `--out`, writes are
+  staged/rolled back transactionally into that isolated directory and project inputs stay
+  byte-for-byte unchanged.
 - `platform` prints the machine-readable platform report: modeled target profiles, built-in
   feature tags, honest host target/status, verified-executable, unverified-executable, and
   metadata-only target lists. `--target <id>` (or `--target=<id>`) prints one target profile
@@ -620,6 +641,9 @@ bloodot platform [--target <id>] [--feature <tag>] [--require-executable|--requi
   exit 3). Conflicting `--target`/`--feature` or requirement flags without `--target` fail with
   `cli.invalid_value` (exit 2). Platform queries need no project flags.
 - `-h` / `--help` prints usage and exits 0.
+- `editor` runs headless authoring commands against a project; commands are schema-1 JSON
+  entries matching the scenario `editor_*` actions and emit normalized `authoring.*`/`editor.*`
+  events.
 - `project create` scaffolds `project.godot`, `main.tscn`, and optional `main.gd` in a new or
   empty target directory using deterministic canonical writer output and a staged transactional
   rename/rollback; `--name` defaults to `Bloodot Project`, `--template` accepts `2d` (default,
@@ -1714,8 +1738,9 @@ and limits with linked evidence; `bloodot capabilities` embeds the same report.
   `StreamPeerBuffer` is constructible through `instantiate` and GDScript `StreamPeerBuffer.new()`;
   virtual `MultiplayerPeer` objects are created by the `net_create_peer` scenario action and expose
   the MultiplayerPeer and PacketPeer methods/properties through the shared binding layer.
-  `MultiplayerPeer` connection signals (`peer_connected`/`peer_disconnected`) remain listed as
-  unsupported members until the multiplayer API/RPC/spawner ticket integrates them.
+  `MultiplayerPeer` connection signals (`peer_connected`/`peer_disconnected`) remain unsupported
+  class signal bindings; deterministic transport emits normalized `net.peer_connected`/
+  `net.peer_disconnected` events instead (multiplayer API classes are documented below).
 - `StreamPeer`/`StreamPeerBuffer`: little- and big-endian 8/16/32/64-bit signed and unsigned
   integers, half/float/double bit patterns, Godot-compatible `put_string` (non-ASCII code units
   become ASCII spaces) and UTF-8 strings, raw/partial byte reads and writes, seek/resize/clear/
@@ -1760,8 +1785,7 @@ and limits with linked evidence; `bloodot capabilities` embeds the same report.
   `net.*` code; `stage5-net-script` proves GDScript access to `StreamPeerBuffer`. Known
   divergences: this is a deterministic virtual transport rather than real ENet/UDP/TCP/TLS/HTTP/
   WebSocket networking, `generate_unique_id` is deterministic, and object-bearing variant modes
-  and `MultiplayerPeer` connection signals are deferred to the multiplayer API/RPC/spawner
-  ticket.
+  and `MultiplayerPeer` connection signals remain unsupported.
 
 ## Scenario schema v1
 
@@ -3183,12 +3207,18 @@ malformed/unsupported loads, and transactional save success/rollback including i
 failures. `metadata/editor_surface.json` records the editor surface, diagnostics, and limits.
 
 `bloodot editor --path <project> --commands <file> [--out <dir>]` runs headless authoring
-commands parsed from newline-delimited command text (`runtime/editor_cli.blood`), and scenario
-actions named `editor_*` apply the same operations and emit normalized `authoring.*`/`editor.*`
-trace events. `--authoring-dir <dir>` validates an explicit writable authoring output directory
-for scenario runs; non-writing operations never modify project files. The editor CLI/scenario
-integration is currently a Partial implementation: conformance fixtures/goldens and manifest
-entries for this ticket are not yet registered.
+commands parsed from the schema-1 JSON document `{"schema":1,"commands":[...]}`
+(`runtime/editor_cli.blood`), and scenario actions named `editor_*` apply the same operations
+and emit normalized `authoring.*`/`editor.*` trace events. `--authoring-dir <dir>` validates an
+explicit writable authoring output directory for scenario runs; non-writing operations never
+modify project files, and explicit saves are isolated and transactional. Registered
+`stage5-editor-authored` is oracle-derived: its fixture matches `bloodot editor` save output and
+the pinned oracle loads the authored project/scene to compare observable state. Registered
+`stage5-editor-actions` (Bloodot-only `bloodot-runtime`) exercises CLI and scenario command
+batches, undo/redo, validation, atomic saves, malformed inputs, and deterministic repeated runs.
+`fixtures/stage5-editor/` and `fixtures/stage5-editor-authored/` back the cases;
+`runtime/editor_cli_tests.blood` covers CLI/scenario behavior and diagnostics, and
+`metadata/editor_surface.json` records the surface.
 
 ## Stage 5 project manager
 
@@ -3308,31 +3338,54 @@ The registered `stage5-import-pipeline` and `stage5-import-diagnostics` cases us
 `bloodot-runtime` generator (Bloodot-only golden labels, not oracle outputs) over
 `fixtures/stage5-import/` and `fixtures/stage5-import-bad/`.
 
-## Stage 5 export PCK mount, templates, and bundles (Partial)
+## Stage 5 export PCK mount, templates, and bundles
 
 `runtime/pack_mount.blood` implements read-only PCK v4 mounting through `bloodot run --main-pack
 <pck>` and `bloodot scenario --main-pack <pck>` with isolated cache/capture/trace paths and
-pack/project immutability checks. `export/templates.blood` adds template descriptor/archive
-validation and deterministic bundle assembly through
+pack/project immutability checks. Mounted packs resolve `res://` project settings, main scene,
+scripts, resources, remaps, and binary assets read-only while rejecting missing/duplicate/corrupt
+or unsupported entries with stable `pck.*` diagnostics. `export/templates.blood` adds template
+descriptor/archive validation and deterministic bundle assembly through
 `bloodot export --path <project> --template <template> --bundle <file> [--build debug|release]`,
-including manifest/pack verification and transactional output. The CLI parser and runtime wiring
-are compile/lint clean, but the ticket is **Partial**: conformance fixtures/goldens/cases,
-`schema` metadata entries for template/bundle formats and `template.*` diagnostics, and focused
-runtime tests for pack mounting and template validation are not yet registered.
+including manifest/pack verification and transactional output with `template.*`/`bundle.*`/
+`platform.*` diagnostics. `metadata/export_templates_surface.json` records the surface, formats,
+flags, limits, and diagnostics.
 
-## Stage 5 multiplayer, RPC, and replication (Partial)
+The registered `stage5-pack-mount` case mounts the checked-in
+`fixtures/stage5-pack/game.pck` (written by the deterministic Bloodot PCK writer; PCK writer byte
+parity with the pinned oracle is covered by the oracle-derived `stage5-pck-packer` case) via
+`--main-pack`. Its golden records `main_pack`, verifies pack immutability, and is honestly
+labeled Bloodot-only (`generator: "bloodot-runtime"`) because oracle generation does not support
+`main_pack` cases. Focused tests in `export/templates_tests.blood` and
+`runtime/export_template_tests.blood` cover archive determinism/validation, bundle
+round-trip/tamper diagnostics, `run`/`scenario --main-pack` project-trace parity, repeated-run
+determinism, and CLI exit-status probes.
+
+## Stage 5 multiplayer, RPC, and replication
 
 `net/multiplayer.blood`, `binding/multiplayer.blood`, and `runtime/multiplayer.blood` add
 deterministic peer/authority/RPC state, `MultiplayerAPI`/`SceneMultiplayer`/
-`OfflineMultiplayerPeer` binding and reflection, `@rpc` metadata and `rpc`/`rpc_id` dispatch,
-`MultiplayerSpawner`/`MultiplayerSynchronizer` replication, fixed-frame polling hooks, and
-additive scenario actions (`multiplayer_set_peer`, `multiplayer_poll`, `multiplayer_step`,
-`multiplayer_rpc`, `multiplayer_state`, `multiplayer_replica_state`, `multiplayer_spawn`,
-`multiplayer_despawn`, `multiplayer_sync`, `multiplayer_visibility`). The ticket is **Partial**:
-the implementation compiles and lints cleanly, but multiplayer conformance fixtures, goldens,
-registered cases, focused tests, and `metadata/supported_surface.json` entries/evidence for the
-new classes and `multiplayer.*` diagnostics are not yet registered. All oracle-vs-runtime labels
-for this slice remain honest Bloodot-only until those fixtures land.
+`OfflineMultiplayerPeer` binding and reflection, `@rpc` metadata and `rpc`/`rpc_id` dispatch
+with authority/any-peer/disabled modes, call-local/call-remote filtering, channels, transfer
+modes, argument validation, and authority errors, `MultiplayerSpawner`/`MultiplayerSynchronizer`
+spawn/despawn/property/delta/visibility/authority replication with spawn limits and signals, and
+fixed-frame polling hooks. Scenario actions include `multiplayer_set_peer`, `multiplayer_poll`,
+`multiplayer_step`, `multiplayer_rpc`, `multiplayer_state`, `multiplayer_replica_state`,
+`multiplayer_spawn`, `multiplayer_despawn`, `multiplayer_sync`, and `multiplayer_visibility`,
+emitting normalized `multiplayer_rpc_trace`/`multiplayer_replication_state` events with
+`multiplayer.*` diagnostics for unsupported features, malformed packets, limits, and
+authorization failures. `metadata/multiplayer_surface.json` records classes, formats, flags,
+limits, and all 16 `multiplayer.*` diagnostics with linked evidence.
+
+Registered conformance cases: `stage5-multiplayer-offline` is oracle-derived (GDScript
+`run_offline_probe` exercises OfflineMultiplayerPeer/SceneMultiplayer/SceneReplicationConfig
+against the pinned oracle and Bloodot runtime), while `stage5-multiplayer-rpc`,
+`stage5-multiplayer-replication`, and `stage5-multiplayer-diagnostics` are honestly labeled
+Bloodot-only (`generator: "bloodot-runtime"`) over deterministic virtual peers.
+`net/multiplayer_tests.blood` and `runtime/multiplayer_tests.blood` cover wire/config
+round-trips, modes, authorization, limits, scenario/golden trace parity, repeated-run byte
+identity, and fixture immutability. Supported-surface lists intentionally omit unsupported
+members (raw `send_bytes`, auth handshake, and some lifecycle signals).
 
 ## Out of scope
 

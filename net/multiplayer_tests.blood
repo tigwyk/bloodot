@@ -1,0 +1,146 @@
+namespace bloodot.net
+
+priv fn mpt_decode_error(bytes: [u8]) -> str {
+    try {
+        let _ = decode_multiplayer_message(bytes)?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+}
+
+priv fn mpt_add_error(mut cfg: ReplicationConfig, path: str, index: i64) -> str {
+    try {
+        ReplicationConfig.add_property(mut cfg, path, index)?
+        "none"
+    } catch {
+        bloodot.core.Fault { code, .. } => code,
+    }
+}
+
+test "multiplayer wire messages and replication configs round-trip deterministically" {
+    let cfg: RpcConfig = RpcConfig.new()
+    assert cfg.mode is .Authority
+    assert !cfg.call_local
+    assert cfg.transfer_mode is .Reliable
+    assert cfg.channel == 0i64
+    assert RpcMode.from_int(0i64) is .Some(.Disabled)
+    assert RpcMode.from_int(1i64) is .Some(.AnyPeer)
+    assert RpcMode.from_int(2i64) is .Some(.Authority)
+    assert RpcMode.from_int(3i64) is .None
+    let any_mode: RpcMode = .AnyPeer
+    assert RpcMode.to_int(any_mode) == 1i64
+    assert TransferMode.from_int(2i64) is .Some(.Reliable)
+    let ordered_mode: TransferMode = .UnreliableOrdered
+    assert TransferMode.to_int(ordered_mode) == 1i64
+
+    let authority_cfg: RpcConfig = RpcConfig {
+        mode: .Authority,
+        call_local: false,
+        transfer_mode: .Reliable,
+        channel: 0i64,
+    }
+    assert rpc_authorized(authority_cfg, 1i64, 1i64) == (true, "")
+    assert rpc_authorized(authority_cfg, 2i64, 1i64) == (false, "unauthorized")
+    let disabled_cfg: RpcConfig = RpcConfig {
+        mode: .Disabled,
+        call_local: false,
+        transfer_mode: .Reliable,
+        channel: 0i64,
+    }
+    assert rpc_authorized(disabled_cfg, 1i64, 1i64) == (false, "disabled")
+    assert rpc_targets_local(1i64, 0i64)
+    assert rpc_targets_local(1i64, 1i64)
+    assert !rpc_targets_local(1i64, 2i64)
+    assert rpc_targets_local(1i64, -2i64)
+    assert !rpc_targets_local(1i64, -1i64)
+
+    let arg_bytes: Vec<u8> = Vec.new()
+    arg_bytes.push(42u8)
+    let args: Vec<Vec<u8>> = Vec.new()
+    args.push(arg_bytes.clone())
+    let rpc_msg: MultiplayerMessage = .Rpc(RpcMessage {
+        sender: 2i64,
+        node_path: "/root/Main",
+        method: "ping",
+        args: args.clone(),
+    })
+    let rpc_encoded: Vec<u8> = encode_multiplayer_message(rpc_msg)?
+    let rpc_decoded: MultiplayerMessage = decode_multiplayer_message(rpc_encoded.view_of())?
+    match rpc_decoded {
+        .Rpc(msg) => {
+            assert msg.sender == 2i64
+            assert msg.node_path == "/root/Main"
+            assert msg.method == "ping"
+            assert msg.args.len() == 1u64
+            assert msg.args[0u64][0u64] == 42u8
+        },
+        .Spawn(_) | .Despawn(_) | .Sync(_) | .Delta(_) => assert false,
+    }
+    assert encode_multiplayer_message(rpc_decoded)? == rpc_encoded
+
+    let props: Vec<ReplicaProperty> = Vec.new()
+    props.push(ReplicaProperty { path: "last_value", value: arg_bytes.clone() })
+    let sync_msg: MultiplayerMessage = .Sync(SyncMessage {
+        sender: 1i64,
+        synchronizer_path: "/root/Main/Sync",
+        node_path: "/root/Main",
+        authority: 1i64,
+        properties: props.clone(),
+    })
+    let sync_encoded: Vec<u8> = encode_multiplayer_message(sync_msg)?
+    let sync_decoded: MultiplayerMessage = decode_multiplayer_message(sync_encoded.view_of())?
+    match sync_decoded {
+        .Sync(msg) => {
+            assert msg.sender == 1i64
+            assert msg.synchronizer_path == "/root/Main/Sync"
+            assert msg.node_path == "/root/Main"
+            assert msg.properties.len() == 1u64
+            assert msg.properties[0u64].path == "last_value"
+        },
+        .Rpc(_) | .Spawn(_) | .Despawn(_) | .Delta(_) => assert false,
+    }
+    assert encode_multiplayer_message(sync_decoded)? == sync_encoded
+
+    let bad: Vec<u8> = std.bytes.of_str("not a multiplayer packet")
+    assert mpt_decode_error(bad.view_of()) == "multiplayer.malformed_packet"
+    let empty: Vec<u8> = Vec.new()
+    assert mpt_decode_error(empty.view_of()) == "multiplayer.malformed_packet"
+
+    let repl: ReplicationConfig = ReplicationConfig.new()
+    ReplicationConfig.add_property(mut repl, "last_value", -1i64)?
+    assert repl.properties.len() == 1u64
+    assert ReplicationConfig.has_property(repl, "last_value")
+    assert ReplicationConfig.property_get_index(repl, "last_value") == 0i64
+    assert ReplicationConfig.property_get_spawn(repl, "last_value")
+    assert ReplicationConfig.property_get_sync(repl, "last_value")
+    assert !ReplicationConfig.property_get_watch(repl, "last_value")
+    assert ReplicationConfig.property_get_replication_mode(repl, "last_value") is .Always
+    ReplicationConfig.property_set_spawn(mut repl, "last_value", false)
+    assert !ReplicationConfig.property_get_spawn(repl, "last_value")
+    ReplicationConfig.property_set_watch(mut repl, "last_value", true)
+    assert ReplicationConfig.property_get_replication_mode(repl, "last_value") is .OnChange
+    assert !ReplicationConfig.property_get_sync(repl, "last_value")
+    ReplicationConfig.property_set_sync(mut repl, "last_value", true)
+    assert ReplicationConfig.property_get_replication_mode(repl, "last_value") is .Always
+    ReplicationConfig.property_set_replication_mode(mut repl, "last_value", .OnChange)
+    assert ReplicationConfig.property_get_watch(repl, "last_value")
+    assert mpt_add_error(mut repl, "last_value", -1i64) == "multiplayer.replication_config_invalid"
+    assert mpt_add_error(mut repl, "", -1i64) == "multiplayer.replication_config_invalid"
+    assert mpt_add_error(mut repl, "other", 5i64) == "multiplayer.replication_config_invalid"
+    ReplicationConfig.add_property(mut repl, "spawn_count", 0i64)?
+    assert ReplicationConfig.property_get_index(repl, "spawn_count") == 0i64
+    assert ReplicationConfig.property_get_index(repl, "last_value") == 1i64
+    ReplicationConfig.remove_property(mut repl, "spawn_count")
+    assert !ReplicationConfig.has_property(repl, "spawn_count")
+    assert ReplicationConfig.property_get_index(repl, "last_value") == 0i64
+
+    let full: ReplicationConfig = ReplicationConfig.new()
+    let i: u64 = 0u64
+    while i < MULTIPLAYER_MAX_REPLICATION_PROPERTIES {
+        ReplicationConfig.add_property(mut full, "prop_${i}", -1i64)?
+        i += 1u64
+    }
+    assert full.properties.len() == MULTIPLAYER_MAX_REPLICATION_PROPERTIES
+    assert mpt_add_error(mut full, "overflow", -1i64) == "multiplayer.replication_limit"
+}
