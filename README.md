@@ -1141,7 +1141,7 @@ runtime, CLI, capture, and resource codes:
 - `.tscn` documents use `[gd_scene format=3|4]`, a root `[node name="..." type="Node"]` section,
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
-  `groups`, and `instance=ExtResource("id")`; node classes are the supported node classes in
+  `unique_id`, `groups`, and `instance=ExtResource("id")`; node classes are the supported node classes in
   `metadata/supported_surface.json`, including `Node`, `Node2D`, `Sprite2D`, `Camera2D`,
   `CanvasLayer`, `SubViewport`, `Timer`, `AudioStreamPlayer`, `TileMapLayer`,
   `AnimationPlayer`, `AnimationTree`, physics bodies/shapes/areas/joints/navigation regions and
@@ -1149,6 +1149,11 @@ runtime, CLI, capture, and resource codes:
   `Camera3D`/lights/`WorldEnvironment`/`Skeleton3D`, `CPUParticles2D`/`CPUParticles3D`/
   `GPUParticles2D`/`GPUParticles3D`, and 2D/3D gameplay helper nodes.
   Supported audio stream properties and methods are listed under "Audio streams" below.
+  The Godot 4.x node attribute `unique_id=<0..2147483647>` is accepted in any header attribute
+  order, preserved in the text scene and editor models, validated with `scene.malformed` for
+  non-integer or out-of-range values, and emitted canonically after `index` and before `groups`/
+  `instance` by the text writer; unsupported node attributes continue to fail with
+  `scene.unsupported`.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
   `process_priority`, `process_physics_priority`), `CanvasItem` visibility/modulate/ordering
@@ -2826,7 +2831,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-*`, `write-movie`,
   `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
   `scenario-input-injection`, `project-setting-normalization`, `joypad-inputmap-bindings`,
-  upstream corpus flags, and the remaining presentation/binary flags). Supported classes include
+  `scene-node-unique-id`, upstream corpus flags, and the remaining presentation/binary flags).
+  Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
   `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
   `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
@@ -3096,7 +3102,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `[gd_resource type="..." format=3|4]` headers (with optional canonical `uid`), `ext_resource`
   and `sub_resource` declarations, one root `[node name="..." type="Node"]` for scenes or one
   `[resource]` section for resources, quoted/escaped/dotted property names, comments and blank
-  lines, and multi-line property values. Resource classes are the supported resource classes in
+  lines, multi-line property values, and node header attributes including `unique_id` (preserved
+  through load/save). Resource classes are the supported resource classes in
   `metadata/supported_surface.json` (including `Resource`, `Gradient`, `PackedScene`, `TileSet`/
   `TileSetAtlasSource`, presentation/audio resources, animation/tree resources, UI Theme/StyleBox,
   Font/FontFile, Shader/Material/Sky/Environment, 3D meshes/materials/skins, navigation/physics
@@ -3190,17 +3197,21 @@ with `format.limit_exceeded`, `format.unsupported_value` (`ExitClass.Unsupported
 containers, and references. `conformance/text_writer_tests.blood` proves every parseable
 existing fixture round-trips deterministically and that `fixtures/stage5-text-roundtrip/`
 (`project.godot`, `main.tscn`, `sub.tscn`, `gradient.tres`) is byte-identical to writer
-output. The registered oracle-derived `stage5-text-roundtrip` case loads that fixture in both
-the pinned Godot oracle and Bloodot runtime and verifies project settings, resources, scene
-references, node overrides, groups, and bound connection delivery.
+ output. The registered oracle-derived `stage5-text-roundtrip` case loads that fixture in both
+ the pinned Godot oracle and Bloodot runtime and verifies project settings, resources, scene
+ references, node overrides, groups, and bound connection delivery.
+ `fixtures/stage6-scene-unique-id/main.tscn` is canonical writer output with `unique_id` node
+ headers, and the oracle-derived `stage6-scene-unique-id` case loads it in both the pinned Godot
+ oracle and Bloodot runtime.
 
 ## Stage 5 editor document core
 
 `bloodot.editor` owns deterministic authoring state without host capabilities or FFI.
 `EditorDocument` models project settings (`EditorConfigSection`/`EditorConfigEntry`), scenes
 and text resources (UIDs, ext/subresources, resource/node/subresource properties, node trees
-with parent/owner/children links and sibling order, groups, instances, connections, and
-script properties) and loads/saves them through the canonical `bloodot.formats` writers.
+with parent/owner/children links and sibling order, `unique_id`, groups, instances,
+connections, and script properties) and loads/saves them through the canonical
+`bloodot.formats` writers.
 `EditorSession` holds documents with per-document dirty tracking, validation results, and a
 bounded deterministic command history (`EDITOR_MAX_HISTORY`). `EditorCommand` covers scene
 creation, node add/remove/rename/reparent/reorder/type/owner/unique-name/groups, property
