@@ -484,6 +484,12 @@ func _execute_step(step: Dictionary, action: String):
 		return _step_physics_point_query(step)
 	if action == "physics_shape_query":
 		return _step_physics_shape_query(step)
+	if action == "physics_raycast_3d":
+		return _step_physics_raycast_3d(step)
+	if action == "physics_point_query_3d":
+		return _step_physics_point_query_3d(step)
+	if action == "physics_shape_query_3d":
+		return _step_physics_shape_query_3d(step)
 	if action == "probe":
 		return _step_probe(step)
 	if action == "expect_diagnostic":
@@ -551,6 +557,26 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "WorldBoundaryShape2D":
 			if into != null:
 				_vars[str(into)] = WorldBoundaryShape2D.new()
+			return null
+		if cls_name == "BoxShape3D":
+			if into != null:
+				_vars[str(into)] = BoxShape3D.new()
+			return null
+		if cls_name == "SphereShape3D":
+			if into != null:
+				_vars[str(into)] = SphereShape3D.new()
+			return null
+		if cls_name == "CapsuleShape3D":
+			if into != null:
+				_vars[str(into)] = CapsuleShape3D.new()
+			return null
+		if cls_name == "CylinderShape3D":
+			if into != null:
+				_vars[str(into)] = CylinderShape3D.new()
+			return null
+		if cls_name == "WorldBoundaryShape3D":
+			if into != null:
+				_vars[str(into)] = WorldBoundaryShape3D.new()
 			return null
 		if cls_name == "Resource":
 			if into != null:
@@ -1977,6 +2003,191 @@ func _physics_space():
 	return root.find_world_2d().direct_space_state
 
 
+func _physics_space_3d():
+	return root.find_world_3d().direct_space_state
+
+
+func _physics_ray_hit_json_3d(path: String, shape_index: int, point: Vector3, normal: Vector3) -> String:
+	return '{"path":' + _js(path) + ',"shape":' + str(shape_index) \
+		+ ',"point":[' + _bloodot_float(point.x) + "," + _bloodot_float(point.y) + "," + _bloodot_float(point.z) + "]" \
+		+ ',"normal":[' + _bloodot_float(normal.x) + "," + _bloodot_float(normal.y) + "," + _bloodot_float(normal.z) + "]}"
+
+
+func _step_physics_raycast_3d(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_raycast_3d requires field 'label'")
+	var field_names := ["from_x", "from_y", "from_z", "to_x", "to_y", "to_z"]
+	var fields := {}
+	for field in field_names:
+		var parsed = _query_num(step, field, 0.0)
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_raycast_3d field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'areas' must be a bool")
+	var inside_field = _query_bool(step, "hit_from_inside", false)
+	if not inside_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'hit_from_inside' must be a bool")
+	var space = _physics_space_3d()
+	var query := PhysicsRayQueryParameters3D.create(
+		Vector3(fields["from_x"], fields["from_y"], fields["from_z"]),
+		Vector3(fields["to_x"], fields["to_y"], fields["to_z"]),
+		mask
+	)
+	query.collide_with_bodies = bool(bodies_field["value"])
+	query.collide_with_areas = bool(areas_field["value"])
+	query.hit_from_inside = bool(inside_field["value"])
+	var result = space.intersect_ray(query)
+	var hits := []
+	if not result.is_empty():
+		var collider = result.get("collider")
+		var path := ""
+		if collider != null and collider is Node:
+			path = str(collider.get_path())
+		hits.append(
+			_physics_ray_hit_json_3d(
+				path,
+				int(result.get("shape", 0)),
+				result.get("position", Vector3.ZERO),
+				result.get("normal", Vector3.ZERO)
+			)
+		)
+	_trace_lines.append(_physics_query_event(str(label_value), "ray3d", hits))
+	return null
+
+
+func _step_physics_point_query_3d(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_point_query_3d requires field 'label'")
+	var x_field = _query_num(step, "x", 0.0)
+	var y_field = _query_num(step, "y", 0.0)
+	var z_field = _query_num(step, "z", 0.0)
+	if not x_field["ok"] or not y_field["ok"] or not z_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d fields x, y, z must be numbers")
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d field 'areas' must be a bool")
+	var space = _physics_space_3d()
+	var params := PhysicsPointQueryParameters3D.new()
+	params.position = Vector3(x_field["value"], y_field["value"], z_field["value"])
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_point(params, 128)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "point3d", hits))
+	return null
+
+
+func _step_physics_shape_query_3d(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_shape_query_3d requires field 'label'")
+	var cls_value = step.get("shape_class")
+	if typeof(cls_value) != TYPE_STRING or str(cls_value) == "":
+		return _err("scenario.malformed", "physics_shape_query_3d requires field 'shape_class'")
+	var defaults := {
+		"radius": 0.5,
+		"height": 2.0,
+		"sx": 1.0,
+		"sy": 1.0,
+		"sz": 1.0,
+		"normal_x": 0.0,
+		"normal_y": 1.0,
+		"normal_z": 0.0,
+		"distance": 0.0,
+		"x": 0.0,
+		"y": 0.0,
+		"z": 0.0,
+		"rotation_x": 0.0,
+		"rotation_y": 0.0,
+		"rotation_z": 0.0,
+	}
+	var fields := {}
+	for field in defaults.keys():
+		var parsed = _query_num(step, field, float(defaults[field]))
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_shape_query_3d field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'areas' must be a bool")
+	var max_field = _query_int(step, "max_results", 32)
+	if not max_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'max_results' must be an integer")
+	var max_results: int = int(max_field["value"])
+	if max_results <= 0 or max_results > 128:
+		return _err("physics.limit_exceeded", "physics query max_results must be between 1 and 128")
+	var cls_name := str(cls_value)
+	var shape: Shape3D
+	if cls_name == "SphereShape3D":
+		var sphere := SphereShape3D.new()
+		sphere.radius = float(fields["radius"])
+		shape = sphere
+	elif cls_name == "BoxShape3D":
+		var box := BoxShape3D.new()
+		box.size = Vector3(fields["sx"], fields["sy"], fields["sz"])
+		shape = box
+	elif cls_name == "CapsuleShape3D":
+		var capsule := CapsuleShape3D.new()
+		capsule.radius = float(fields["radius"])
+		capsule.height = float(fields["height"])
+		shape = capsule
+	elif cls_name == "CylinderShape3D":
+		var cylinder := CylinderShape3D.new()
+		cylinder.radius = float(fields["radius"])
+		cylinder.height = float(fields["height"])
+		shape = cylinder
+	elif cls_name == "WorldBoundaryShape3D":
+		var boundary := WorldBoundaryShape3D.new()
+		boundary.plane = Plane(Vector3(fields["normal_x"], fields["normal_y"], fields["normal_z"]), float(fields["distance"]))
+		shape = boundary
+	else:
+		return _err("physics.unsupported_shape", "shape class '" + cls_name + "' is not supported in this stage")
+	var space = _physics_space_3d()
+	var params := PhysicsShapeQueryParameters3D.new()
+	params.shape = shape
+	var basis := Basis.from_euler(Vector3(fields["rotation_x"], fields["rotation_y"], fields["rotation_z"]), 2)
+	params.transform = Transform3D(basis, Vector3(fields["x"], fields["y"], fields["z"]))
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_shape(params, max_results)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "shape3d", hits))
+	return null
+
+
 func _optional_field_int(step: Dictionary, field: String):
 	if not step.has(field):
 		return {"ok": true, "value": null}
@@ -2140,7 +2351,7 @@ func _is_node2d_cls(cls_name: String) -> bool:
 
 
 func _is_node3d_cls(cls_name: String) -> bool:
-	return cls_name == "Node3D" or cls_name == "Camera3D" or cls_name == "MeshInstance3D"
+	return cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]
 
 
 func _node3d_property_kind(cls_name: String, prop: String) -> String:
@@ -2214,6 +2425,54 @@ func _physics_property_kind(cls_name: String, prop: String) -> String:
 			return "object"
 		if prop == "disabled":
 			return "bool"
+	if cls_name in ["CollisionObject3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D"]:
+		if prop == "collision_layer" or prop == "collision_mask":
+			return "int"
+	if cls_name == "StaticBody3D":
+		if prop in ["constant_linear_velocity", "constant_angular_velocity"]:
+			return "vector3"
+	if cls_name == "RigidBody3D":
+		if prop in ["linear_velocity", "angular_velocity", "constant_force", "constant_torque"]:
+			return "vector3"
+		if prop in ["lock_rotation", "freeze", "contact_monitor"]:
+			return "bool"
+		if prop in ["linear_damp_mode", "angular_damp_mode", "freeze_mode", "max_contacts_reported"]:
+			return "int"
+		if prop in ["mass", "gravity_scale", "linear_damp", "angular_damp"]:
+			return "float"
+	if cls_name == "CharacterBody3D":
+		if prop in ["up_direction", "velocity"]:
+			return "vector3"
+		if prop in ["slide_on_ceiling", "floor_stop_on_slope", "floor_constant_speed", "floor_block_on_wall"]:
+			return "bool"
+		if prop in ["motion_mode", "max_slides", "platform_on_leave", "platform_floor_layers", "platform_wall_layers"]:
+			return "int"
+		if prop in ["wall_min_slide_angle", "floor_max_angle", "floor_snap_length", "safe_margin"]:
+			return "float"
+	if cls_name == "Area3D":
+		if prop in ["gravity_direction", "gravity_point_center"]:
+			return "vector3"
+		if prop in ["monitoring", "monitorable", "gravity_point"]:
+			return "bool"
+		if prop in ["priority", "gravity_space_override"]:
+			return "int"
+		if prop in ["gravity", "gravity_point_unit_distance"]:
+			return "float"
+	if cls_name == "CollisionShape3D":
+		if prop == "shape":
+			return "object"
+		if prop == "disabled":
+			return "bool"
+	if cls_name in ["Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]:
+		if prop in ["node_a", "node_b"]:
+			return "node_path"
+		if prop in ["solver_priority"]:
+			return "int"
+		if prop in ["exclude_nodes_from_collision"]:
+			return "bool"
+	if cls_name == "ConeTwistJoint3D":
+		if prop in ["swing_span", "twist_span", "bias", "softness", "relaxation"]:
+			return "float"
 	return ""
 
 
@@ -2484,6 +2743,10 @@ func _node_property_write(node, prop: String, raw):
 			if typeof(raw) != TYPE_BASIS:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
+		elif kind == "plane":
+			if typeof(raw) != TYPE_PLANE:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
 		elif kind == "quaternion":
 			if typeof(raw) != TYPE_QUATERNION:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
@@ -2509,6 +2772,8 @@ func _node_property_write(node, prop: String, raw):
 			if raw is Gradient and cls_name == "CPUParticles2D" and prop in ["color_ramp", "color_initial_ramp"]:
 				object_ok = true
 			if raw is Curve and cls_name == "CPUParticles2D" and (prop.ends_with("_curve") or prop in ["scale_curve_x", "scale_curve_y"]):
+				object_ok = true
+			if raw is Shape3D and cls_name == "CollisionShape3D":
 				object_ok = true
 			if not object_ok:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
@@ -2787,6 +3052,14 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "a" or prop == "b"
 	if cls_name == "WorldBoundaryShape2D":
 		return prop == "normal" or prop == "distance"
+	if cls_name == "BoxShape3D":
+		return prop == "size"
+	if cls_name == "SphereShape3D":
+		return prop == "radius"
+	if cls_name == "CapsuleShape3D" or cls_name == "CylinderShape3D":
+		return prop == "radius" or prop == "height"
+	if cls_name == "WorldBoundaryShape3D":
+		return prop == "plane"
 	if cls_name == "AudioBusLayout":
 		if not prop.begins_with("bus/"):
 			return false
@@ -2820,6 +3093,9 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "CircleShape2D" or cls_name == "RectangleShape2D" \
 		or cls_name == "CapsuleShape2D" or cls_name == "SegmentShape2D" \
 		or cls_name == "WorldBoundaryShape2D" \
+		or cls_name == "BoxShape3D" or cls_name == "SphereShape3D" \
+		or cls_name == "CapsuleShape3D" or cls_name == "CylinderShape3D" \
+		or cls_name == "WorldBoundaryShape3D" \
 		or cls_name == "Material" or cls_name == "Shader" or cls_name == "ShaderMaterial" \
 		or cls_name == "Mesh" or cls_name == "PrimitiveMesh" or cls_name == "BaseMaterial3D" \
 		or cls_name == "StandardMaterial3D" or cls_name == "BoxMesh" \
@@ -3732,7 +4008,8 @@ func _node3d_method_supported(cls_name: String, method: String) -> bool:
 			"get_global_rotation", "set_global_rotation_degrees",
 			"get_global_rotation_degrees", "set_as_top_level", "is_set_as_top_level",
 			"translate", "global_translate", "rotate", "rotate_object_local",
-			"to_local", "to_global",
+			"to_local", "to_global", "get_world_3d", "get_parent_node_3d",
+			"show", "hide", "is_visible", "is_visible_in_tree",
 		]
 	if cls_name == "Camera3D":
 		return _node3d_method_supported("Node3D", method) or method in [
@@ -3752,8 +4029,85 @@ func _node3d_method_supported(cls_name: String, method: String) -> bool:
 			"get_layer_mask_value", "set_material_override",
 			"get_material_override", "set_mesh", "get_mesh",
 		]
+	if cls_name in ["StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]:
+		if _node3d_method_supported("Node3D", method):
+			return true
+	if method in [
+		"get_collision_layer", "set_collision_layer", "get_collision_mask",
+		"set_collision_mask", "get_collision_layer_value",
+		"set_collision_layer_value", "get_collision_mask_value",
+		"set_collision_mask_value",
+	]:
+		return cls_name in ["StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D"]
+	if cls_name in ["StaticBody3D", "RigidBody3D", "CharacterBody3D"] \
+			and method in ["move_and_collide", "get_gravity"]:
+		return true
+	if cls_name == "StaticBody3D":
+		return method in [
+			"get_constant_linear_velocity", "set_constant_linear_velocity",
+			"get_constant_angular_velocity", "set_constant_angular_velocity",
+		]
+	if cls_name == "RigidBody3D":
+		return method in [
+			"get_mass", "set_mass", "get_gravity_scale", "set_gravity_scale",
+			"get_linear_velocity", "set_linear_velocity", "get_linear_damp",
+			"set_linear_damp", "get_linear_damp_mode", "set_linear_damp_mode",
+			"get_angular_velocity", "set_angular_velocity", "get_angular_damp",
+			"set_angular_damp", "get_angular_damp_mode", "set_angular_damp_mode",
+			"is_lock_rotation_enabled", "set_lock_rotation_enabled",
+			"is_freeze_enabled", "set_freeze_enabled", "get_freeze_mode",
+			"set_freeze_mode", "is_contact_monitor_enabled",
+			"set_contact_monitor", "get_max_contacts_reported",
+			"set_max_contacts_reported", "get_constant_force",
+			"set_constant_force", "get_constant_torque", "set_constant_torque",
+			"get_contact_count", "get_colliding_bodies",
+		]
+	if cls_name == "CharacterBody3D":
+		return method in [
+			"move_and_slide", "apply_floor_snap", "is_on_floor", "is_on_wall",
+			"is_on_ceiling", "get_floor_normal", "get_wall_normal",
+			"get_ceiling_normal", "get_last_motion", "get_position_delta",
+			"get_real_velocity", "get_platform_velocity",
+			"get_slide_collision_count", "get_slide_collision",
+			"get_last_slide_collision", "get_velocity", "set_velocity",
+			"get_safe_margin", "set_safe_margin", "get_max_slides",
+			"set_max_slides", "get_floor_max_angle", "set_floor_max_angle",
+			"get_floor_snap_length", "set_floor_snap_length",
+			"get_wall_min_slide_angle", "set_wall_min_slide_angle",
+			"get_up_direction", "set_up_direction", "get_motion_mode",
+			"set_motion_mode", "get_platform_on_leave", "set_platform_on_leave",
+			"get_platform_floor_layers", "set_platform_floor_layers",
+			"get_platform_wall_layers", "set_platform_wall_layers",
+			"is_floor_stop_on_slope_enabled", "set_floor_stop_on_slope_enabled",
+			"is_floor_constant_speed_enabled",
+			"set_floor_constant_speed_enabled", "is_floor_block_on_wall_enabled",
+			"set_floor_block_on_wall_enabled", "is_slide_on_ceiling_enabled",
+			"set_slide_on_ceiling_enabled",
+		]
+	if cls_name == "Area3D":
+		return method in [
+			"is_monitoring", "set_monitoring", "is_monitorable",
+			"set_monitorable", "get_priority", "set_priority", "get_gravity",
+			"set_gravity", "is_gravity_a_point", "set_gravity_is_point",
+			"get_gravity_point_unit_distance",
+			"set_gravity_point_unit_distance", "get_gravity_point_center",
+			"set_gravity_point_center", "get_gravity_direction",
+			"set_gravity_direction", "get_gravity_space_override_mode",
+			"set_gravity_space_override_mode", "get_overlapping_bodies",
+			"get_overlapping_areas", "has_overlapping_bodies",
+			"has_overlapping_areas", "overlaps_body", "overlaps_area",
+		]
+	if cls_name == "CollisionShape3D":
+		return method in ["get_shape", "set_shape", "is_disabled", "set_disabled"]
+	if cls_name in ["Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]:
+		return method in [
+			"get_node_a", "set_node_a", "get_node_b", "set_node_b",
+			"get_solver_priority", "set_solver_priority",
+			"get_exclude_nodes_from_collision", "set_exclude_nodes_from_collision",
+			"set_param", "get_param", "set_flag", "get_flag",
+			"get_applied_force", "get_applied_torque",
+		]
 	return false
-
 
 func _node3d_method_error(cls_name: String, method: String, args: Array):
 	var zero_args := [
@@ -4939,6 +5293,24 @@ func _nav_object_method_supported(target, method: String) -> bool:
 	return false
 
 
+func _physics3d_object_method_allowed(target, method: String) -> bool:
+	if target is World3D:
+		return method == "get_direct_space_state"
+	if target is PhysicsDirectSpaceState3D:
+		return method in ["intersect_ray", "intersect_point", "intersect_shape", "collide_shape", "get_rest_info"]
+	if target is PhysicsRayQueryParameters3D:
+		return method in ["set_from", "get_from", "set_to", "get_to", "set_collision_mask", "get_collision_mask", "set_exclude", "get_exclude", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_collide_with_areas", "is_collide_with_areas_enabled", "set_hit_from_inside", "is_hit_from_inside_enabled", "set_hit_back_faces", "is_hit_back_faces_enabled"]
+	if target is PhysicsShapeQueryParameters3D:
+		return method in ["set_shape", "get_shape", "set_transform", "get_transform", "set_motion", "get_motion", "set_margin", "get_margin", "set_collision_mask", "get_collision_mask", "set_exclude", "get_exclude", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_collide_with_areas", "is_collide_with_areas_enabled"]
+	if target is PhysicsPointQueryParameters3D:
+		return method in ["set_position", "get_position", "set_collision_mask", "get_collision_mask", "set_exclude", "get_exclude", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_collide_with_areas", "is_collide_with_areas_enabled"]
+	if target is KinematicCollision3D:
+		return method in ["get_travel", "get_remainder", "get_depth", "get_collision_count", "get_position", "get_normal", "get_angle", "get_local_shape", "get_collider", "get_collider_id", "get_collider_shape", "get_collider_shape_index", "get_collider_velocity"]
+	return false
+
+
+
+
 func _mesh3d_method_supported(cls_name: String, method: String) -> bool:
 	if method in ["get_surface_count", "get_aabb", "surface_get_arrays", "surface_set_material", "surface_get_material"]:
 		return true
@@ -5062,6 +5434,8 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is ViewportTexture and method == "set_viewport_path_in_scene":
 		if args.size() != 1 or (typeof(args[0]) != TYPE_NODE_PATH and typeof(args[0]) != TYPE_STRING):
 			return {"error": _err("scenario.argument_invalid", "ViewportTexture.set_viewport_path_in_scene requires a NodePath argument")}
+	elif _physics3d_object_method_allowed(target, method):
+		pass
 	elif target is Resource and resource_only:
 		pass
 	elif (target is Curve or target is Curve2D or target is Curve3D) \
