@@ -23,7 +23,12 @@ blood build bloodot.runtime.main -o /tmp/bloodot-stage6
 - **Strict**: untouched project, `project validate` and `run --headless --quit-after 5 --fixed-fps 60 --seed 0`.
 - **Probe**: temp copy with only `project.setting_unsupported` keys repeatedly stripped, to expose the next blocker. Probe results are diagnostic only; the mutilated copy is not a compatibility claim.
 
-All nine corpus trees remained byte-identical after the baseline run (`immutable: true`).
+ All nine corpus trees remained byte-identical after the baseline run (`immutable: true`).
+
+Post-ticket-01 strict rerun (2026-12-30): all nine projects advance past project settings and
+InputMap parsing. The next blockers are `.tscn` `unique_id` (all projects, plus `MeshLibrary` in
+`kinematic-character-3d` validate), GDScript typed `for` loops (`input-mapping` run), and
+`ResourceLoader` (`autoload` run).
 
 ## Strict and probe results
 
@@ -101,7 +106,7 @@ Full results (including `DisplayServer`/`Time`/`OS` host APIs, `ENet`/multiplaye
 
 | Rank | Issue | Priority | Status | Primary corpus/gate impact |
 | ---: | --- | --- | --- | --- |
-| 1 | [01 Standard project settings and InputMap](issues/01-project-settings-and-inputmap-compatibility.md) | P0 | ready-for-agent | Blocks startup of all 9 projects |
+| 1 | [01 Standard project settings and InputMap](issues/01-project-settings-and-inputmap-compatibility.md) | P0 | resolved | Project settings/InputMap no longer block startup of any corpus project |
 | 2 | [02 `.tscn` `unique_id` attribute](issues/02-scene-unique-id-attribute-compatibility.md) | P0 | ready-for-agent | Blocks scenes in `input-mapping`, `autoload`, `control-gallery`, `os-test` |
 | 3 | [03 GDScript typed loop variables and corpus syntax](issues/03-gdscript-typed-loop-and-corpus-syntax.md) | P0 | ready-for-agent | Blocks `input-mapping` script compile/run |
 | 4 | [04 FileAccess, JSON, and ConfigFile host I/O](issues/04-script-host-io-fileaccess-json-configfile.md) | P0 | ready-for-agent | Blocks `serialization`, `input-mapping` |

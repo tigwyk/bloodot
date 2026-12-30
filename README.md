@@ -836,8 +836,8 @@ runtime, CLI, capture, and resource codes:
   `autoload.base_invalid`.
   Stage 4 startup/global diagnostics also include `ui.theme_malformed` (project
   `gui/theme/custom` is not a Theme resource), `project.setting_unsupported` (unsupported
-  physics engine/interpolation or UI project setting), and `project.setting_invalid` (invalid
-  physics ticks/steps/gravity/damping or UI setting). Stage 4 nonfatal scenario diagnostics are
+  physics engine or UI project setting), and `project.setting_invalid` (invalid physics
+  ticks/steps/gravity/damping or UI setting). Stage 4 nonfatal scenario diagnostics are
   emitted as `diagnostic` trace events through `expect_diagnostic` and keep exit status 0;
   fatal project/startup failures use status 1 (invalid/malformed) or 3 (unsupported) as in the
   exit-status table.
@@ -898,18 +898,30 @@ runtime, CLI, capture, and resource codes:
   `display/window/size/resizable` (`true` default), `borderless` (`false` default), and
   `always_on_top` (`false` default). Stretch settings are `display/window/stretch/mode`
   (`"disabled"` default, `"canvas_items"`, `"viewport"`), `display/window/stretch/aspect`
-  (`"ignore"`, `"keep"` default, `"keep_width"`, `"keep_height"`, `"expand"`), and
-  `display/window/stretch/scale` (finite positive number, default `1.0`); invalid values report
-  `project.setting_invalid`, while explicit `display/window/stretch/scale_mode` reports
-  `project.setting_unsupported` because integer scaling is not supported. The window title comes
-  from `application/config/name`.
+  (`"ignore"`, `"keep"` default, `"keep_width"`, `"keep_height"`, `"expand"`),
+  `display/window/stretch/scale` (finite positive number, default `1.0`), and
+  `display/window/stretch/scale_mode` (`"fractional"` default or `"integer"`; integer scaling is
+  normalized to fractional with a `project_setting_normalized` trace event); invalid values
+  report `project.setting_invalid`. `display/window/vsync/vsync_mode` accepts `0..3` (`0`
+  matches the deterministic disabled behavior; `1..3` normalize to disabled with a
+  `project_setting_normalized` trace event). The window title comes from
+  `application/config/name`.
   Supported rendering settings are `rendering/environment/defaults/default_clear_color`,
   `rendering/viewport/transparent_background`,
+  `rendering/renderer/rendering_method` (`"forward_plus"`, `"mobile"`, `"gl_compatibility"`, or
+  `"dummy"`, normalized to the software renderer with a `project_setting_normalized` trace
+  event), its `.mobile` feature override (validated metadata-only),
+  `rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality` (`0..5`, default
+  `2`), `rendering/textures/default_filters/anisotropic_filtering_level` (`0..4`, default `2`),
+  `rendering/anti_aliasing/quality/msaa_3d` (`0..3`, default `0`), their `.mobile` overrides,
   `rendering/textures/canvas_textures/default_texture_filter` (`0..3`, default `1` linear),
   `rendering/textures/canvas_textures/default_texture_repeat` (`0..2`, default `0` disabled),
   `rendering/2d/snap/snap_2d_transforms_to_pixel` (bool, default `false`), and
   `rendering/2d/snap/snap_2d_vertices_to_pixel` (bool, default `false`). Invalid values report
-  `project.setting_invalid`. Audio mix rate is taken from `audio/driver/mix_rate` (default
+  `project.setting_invalid`. Metadata-only quality, filter, and feature-override settings are
+  accepted with their configured values preserved; settings that select engine behavior are
+  accepted only with an explicit trace entry, and unrepresentable behavior fails with
+  `project.setting_unsupported`. Audio mix rate is taken from `audio/driver/mix_rate` (default
   `44100`, valid range `1..192000`) and the default bus layout path from
   `audio/buses/default_bus_layout` (default `res://default_bus_layout.tres`, an empty string or
   safe `res://` path); the default layout loads at startup when present and a missing default
@@ -924,9 +936,14 @@ runtime, CLI, capture, and resource codes:
   `key_label`, `location`, and `shift_pressed`/`alt_pressed`/`ctrl_pressed`/`meta_pressed`
   modifier flags (bit masks `1<<25`, `1<<26`, `1<<28`, `1<<27`). `InputEventMouseButton` supports
   `device` (default `32`; `0` normalizes to the mouse device), `button_index` (`1..9`), and the
-  modifier flags. `InputEventMouseMotion` supports `device`/modifiers. Other `InputEvent`
-  classes fail project load with `project.input_event_unsupported` (exit 3), and malformed
-  actions, deadzones, or event properties fail with `project.setting_invalid`. Only
+  modifier flags. `InputEventMouseMotion` supports `device`/modifiers.
+  `InputEventJoypadButton` supports `device` (default `0`, including `-1` for all devices),
+  `button_index` (`0..127`, default `0`), and modifier flags; `InputEventJoypadMotion` supports
+  `device`, `axis` (`0..9`, default `0`), `axis_value` (finite `-1.0..1.0`, default `0.0`), and
+  modifier flags. Joypad bindings are preserved in project settings and the runtime input map
+  even though live device input remains bounded to the supported input surface. Other
+  `InputEvent` classes fail project load with `project.input_event_unsupported` (exit 3), and
+  malformed actions, deadzones, or event properties fail with `project.setting_invalid`. Only
   project-defined actions are loaded; built-in `ui_*` actions and `InputEvent` resources are not
   synthesized.
 
@@ -1429,9 +1446,11 @@ classes/members and limit violations report the stable codes listed under Diagno
   `physics/3d` `default_gravity`, `default_gravity_vector`, `default_linear_damp`, and
   `default_angular_damp`, and `physics/2d/physics_engine`
   (`DEFAULT`/`GodotPhysics2D`) / `physics/3d/physics_engine`
-  (`DEFAULT`/`GodotPhysics3D`). `physics/common/physics_interpolation=true` and other engines
-  (for example Jolt) fail with `project.setting_unsupported`; invalid numeric values fail
-  `project.setting_invalid`.
+  (`DEFAULT`/`GodotPhysics3D`/`Jolt Physics`). `Jolt Physics` 3D selections and
+  `physics/common/physics_interpolation=true` are accepted and explicitly normalized to the
+  deterministic Godot physics 3D / fixed-step behavior with `project_setting_normalized` trace
+  events; 2D Jolt and other unknown engine names fail with `project.setting_unsupported`, and
+  invalid numeric values fail `project.setting_invalid`.
 - Supported collision nodes are `StaticBody2D`/`StaticBody3D`, `RigidBody2D`/`RigidBody3D`,
   `CharacterBody2D`/`CharacterBody3D`, `Area2D`/`Area3D`, and
   `CollisionShape2D`/`CollisionShape3D`; 2D shapes are `CircleShape2D`, `RectangleShape2D`,
@@ -1479,7 +1498,7 @@ classes/members and limit violations report the stable codes listed under Diagno
   fails explicitly with `physics.joint_param_unsupported`; unsupported cylinder shape pairs
   fail with `physics.unsupported_shape_pair`), `cast_motion`/`*_into` direct-space variants and
   members listed as unsupported in the capability report fail explicitly, and physics
-  interpolation/Jolt are rejected.
+  interpolation/Jolt selections are explicitly normalized rather than implemented.
 
 ### Navigation 2D and 3D
 
@@ -2284,6 +2303,7 @@ generation counters never appear.
 | --- | --- |
 | `run_started` | `mode` (`"headless"`) |
 | `project_loaded` | `project` (project name, `""` if unset), `main_scene` (effective `res://...` main scene, including a `--scene` override) |
+| `project_setting_normalized` | `key` (full project setting key), `value` (configured value text preserved in the project file), `effective` (effective Bloodot value), `reason` (`stretch_scale_mode`, `vsync_mode`, `renderer_backend`, `physics_interpolation`, or `physics_engine`); emitted after `project_loaded` in parser order (scale mode, vsync, renderer, physics interpolation, 3D physics engine) |
 | `script_loaded` | `path` (normalized `res://...` path); emitted for project scripts compiled during startup/autoload/main-scene load and for `load_script`/`run_script` |
 | `script_checked` | `path` (normalized `res://...` path); emitted by `check_script` |
 | `script_output` | `text` (one captured `print`/`prints`/`printt`/`printraw` output string) |
@@ -2805,8 +2825,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `node2d-state`, `deterministic-runs`, `canvasitem-*`, `camera2d-framing`,
   `canvaslayer-layering`, `root-stretch`, `root-window-resize`, `audio-*`, `write-movie`,
   `capture-output-safety`, `keyboard-mouse-input`, `inputmap-actions`, `pointer-mapping`,
-  `scenario-input-injection`, upstream corpus flags, and the remaining presentation/binary
-  flags). Supported classes include
+  `scenario-input-injection`, `project-setting-normalization`, `joypad-inputmap-bindings`,
+  upstream corpus flags, and the remaining presentation/binary flags). Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`, `Node`,
   `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
   `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
@@ -2824,9 +2844,9 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   formats are `wav_source`, `flac_source`, `audio_import_sidecar`, `audio_import_cache`, and
   `audio_bus_layout`; font formats are `font_bmfont_source`, `font_import_sidecar`, and
   `font_import_cache`; capture and movie output formats are `png_capture`, `wav_capture`, and
-  `movie_png_wav`; `input_map_project_settings` records project `[input]` action/binding
-  support; `autoload_project_settings` and the `autoload-singletons` flag record project
-  `[autoload]`/`[autoload_prepend]` singleton support; `gd_script_source`,
+  `movie_png_wav`; `input_map_project_settings` records project `[input]` action/binding support,
+  including keyboard, mouse, and joypad events; `autoload_project_settings` and the
+  `autoload-singletons` flag record project `[autoload]`/`[autoload_prepend]` singleton support; `gd_script_source`,
   `gd_script_uid_sidecar`, and `global_script_class_cache` record `.gd` source, `.gd.uid`, and
   read-only `.godot/global_script_class_cache.cfg` support; unsupported
   direct members such as `AudioStreamPlayer.get_stream_playback`, `AudioStreamWAV.get_tags`,
@@ -3415,8 +3435,9 @@ members (raw `send_bytes`, auth handshake, and some lifecycle signals).
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
 - Native classes/members outside the supported surface and Stage 4 subsets explicitly excluded
-  by subsystem docs: full Godot PhysicsServer/Jolt/physics interpolation and 2D joints/full 3D
-  constraint solver; threaded/asynchronous NavigationServer maps and RVO parity; unlisted UI
+  by subsystem docs: full Godot PhysicsServer/Jolt solver and physics interpolation parity beyond
+  explicit normalization, and 2D joints/full 3D constraint solver;
+  threaded/asynchronous NavigationServer maps and RVO parity; unlisted UI
   widgets, complex theme/stylebox types, drag-and-drop/IME/clipboard/menus, and touch/joystick
   focus; dynamic fonts/complex shaping/RTL/emoji/system fonts and binary BMFont; GPU-compute
   particle shaders, trails, sub-emitters, collision/attractor fields, and advanced particle

@@ -11,10 +11,11 @@ pub enum ProjectInputEventKind {
     Key,
     MouseButton,
     MouseMotion,
+    JoypadButton,
+    JoypadMotion,
 }
 
 /// One project-defined `InputMap` action binding.
-@derive(Copy)
 pub struct ProjectInputBinding {
     pub kind: ProjectInputEventKind,
     pub device: i32,
@@ -23,6 +24,10 @@ pub struct ProjectInputBinding {
     pub key_label: i64,
     pub location: i64,
     pub button: i64,
+    /// Joypad axis (`0..9`) for `InputEventJoypadMotion` bindings.
+    pub axis: i64,
+    /// Joypad axis direction (`-1.0..1.0`) for `InputEventJoypadMotion` bindings.
+    pub axis_value: f64,
     /// Godot `KeyModifierMask` bits (`SHIFT`, `ALT`, `META`, `CTRL`).
     pub modifiers: u32,
 }
@@ -52,6 +57,18 @@ pub struct ProjectAutoload {
     /// Whether the entry carried Godot's `*` marker that exposes it as a global.
     pub singleton: bool,
     pub prepend: bool,
+}
+
+/// One accepted `project.godot` setting whose effective value is normalized by Bloodot.
+pub struct ProjectSettingNormalization {
+    /// Full slash-separated project setting key.
+    pub key: str,
+    /// Canonical text of the configured value preserved in the project file.
+    pub value: str,
+    /// Effective value used by the Bloodot runtime.
+    pub effective: str,
+    /// Stable reason token describing the normalization.
+    pub reason: str,
 }
 
 /// The project.godot settings consumed by Stage 1 and Stage 2 headless rendering.
@@ -124,6 +141,8 @@ pub struct ProjectSettings {
     pub translation_paths: Vec<str>,
     /// `internationalization/locale/translation_remaps` validated remap table.
     pub translation_remaps: Vec<TranslationRemap>,
+    /// Accepted settings whose effective behavior is explicitly normalized, in parser order.
+    pub normalized_settings: Vec<ProjectSettingNormalization>,
     priv config: ConfigFile,
 }
 
@@ -490,8 +509,18 @@ priv fn presentation_key_supported(key: str) -> bool {
         || key == "display/window/stretch/mode"
         || key == "display/window/stretch/aspect"
         || key == "display/window/stretch/scale"
+        || key == "display/window/stretch/scale_mode"
+        || key == "display/window/vsync/vsync_mode"
         || key == "rendering/environment/defaults/default_clear_color"
         || key == "rendering/viewport/transparent_background"
+        || key == "rendering/renderer/rendering_method"
+        || key == "rendering/renderer/rendering_method.mobile"
+        || key == "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality"
+        || key == "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile"
+        || key == "rendering/textures/default_filters/anisotropic_filtering_level"
+        || key == "rendering/textures/default_filters/anisotropic_filtering_level.mobile"
+        || key == "rendering/anti_aliasing/quality/msaa_3d"
+        || key == "rendering/anti_aliasing/quality/msaa_3d.mobile"
         || key == "rendering/textures/canvas_textures/default_texture_filter"
         || key == "rendering/textures/canvas_textures/default_texture_repeat"
         || key == "rendering/2d/snap/snap_2d_transforms_to_pixel"
@@ -680,6 +709,19 @@ priv fn input_int(store: view bloodot.core.ValueStore, props: view bloodot.core.
     }
 }
 
+priv fn input_float(store: view bloodot.core.ValueStore, props: view bloodot.core.Variant, key: str, default: f64) -> Option<f64> {
+    let .Dictionary { id } = props else {
+        return .None
+    }
+    let wanted: bloodot.core.Variant = bloodot.core.Variant.from_string(project_gs(key))
+    match store.dict_get(id, wanted) {
+        .None => .Some(default),
+        .Some(.Float { value }) => if value.is_finite() { .Some(value) } else { .None },
+        .Some(.Int { value }) => .Some(value.to_f64()),
+        .Some(_) => .None,
+    }
+}
+
 priv fn input_bool(store: view bloodot.core.ValueStore, props: view bloodot.core.Variant, key: str, default: bool) -> Option<bool> {
     let .Dictionary { id } = props else {
         return .None
@@ -798,6 +840,8 @@ priv fn parse_project_input_binding(
             key_label: label,
             location,
             button: 0i64,
+            axis: 0i64,
+            axis_value: 0.0,
             modifiers,
         }
     } else if class_name == "InputEventMouseButton" {
@@ -825,6 +869,8 @@ priv fn parse_project_input_binding(
             key_label: 0i64,
             location: 0i64,
             button,
+            axis: 0i64,
+            axis_value: 0.0,
             modifiers,
         }
     } else if class_name == "InputEventMouseMotion" {
@@ -845,6 +891,71 @@ priv fn parse_project_input_binding(
             key_label: 0i64,
             location: 0i64,
             button: 0i64,
+            axis: 0i64,
+            axis_value: 0.0,
+            modifiers,
+        }
+    } else if class_name == "InputEventJoypadButton" {
+        let device_raw: i64 = match input_int(store, props, "device", 0i64) {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadButton device must be an integer", .Project),
+        }
+        let button: i64 = match input_int(store, props, "button_index", 0i64) {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadButton button_index must be an integer", .Project),
+        }
+        if button < 0i64 || button > 127i64 {
+            fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadButton button_index must be between 0 and 127", .Project)
+        }
+        let modifiers: u32 = match input_modifiers(store, props) {
+            .Some(mask) => mask,
+            .None => fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadButton modifier properties must be booleans", .Project),
+        }
+        return ProjectInputBinding {
+            kind: .JoypadButton,
+            device: device_raw.to_i32(),
+            keycode: 0i64,
+            physical_keycode: 0i64,
+            key_label: 0i64,
+            location: 0i64,
+            button,
+            axis: 0i64,
+            axis_value: 0.0,
+            modifiers,
+        }
+    } else if class_name == "InputEventJoypadMotion" {
+        let device_raw: i64 = match input_int(store, props, "device", 0i64) {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadMotion device must be an integer", .Project),
+        }
+        let axis: i64 = match input_int(store, props, "axis", 0i64) {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadMotion axis must be an integer", .Project),
+        }
+        if axis < 0i64 || axis > 9i64 {
+            fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadMotion axis must be between 0 and 9", .Project)
+        }
+        let axis_value: f64 = match input_float(store, props, "axis_value", 0.0) {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadMotion axis_value must be a finite number", .Project),
+        }
+        if axis_value < -1.0 || axis_value > 1.0 {
+            fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadMotion axis_value must be between -1.0 and 1.0", .Project)
+        }
+        let modifiers: u32 = match input_modifiers(store, props) {
+            .Some(mask) => mask,
+            .None => fail bloodot.core.Fault.new("project.setting_invalid", "InputEventJoypadMotion modifier properties must be booleans", .Project),
+        }
+        return ProjectInputBinding {
+            kind: .JoypadMotion,
+            device: device_raw.to_i32(),
+            keycode: 0i64,
+            physical_keycode: 0i64,
+            key_label: 0i64,
+            location: 0i64,
+            button: 0i64,
+            axis,
+            axis_value,
             modifiers,
         }
     }
@@ -1691,6 +1802,44 @@ pub fn parse_project(
             .Project,
         )
     }
+    let stretch_scale_mode: str = setting_string(
+        config,
+        "display/window/stretch/scale_mode",
+        "fractional",
+        "string",
+    )?
+    if stretch_scale_mode != "fractional" && stretch_scale_mode != "integer" {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "display/window/stretch/scale_mode must be fractional or integer",
+            .Project,
+        )
+    }
+    let normalized_settings: Vec<ProjectSettingNormalization> = Vec.new()
+    if stretch_scale_mode == "integer" {
+        normalized_settings.push(ProjectSettingNormalization {
+            key: "display/window/stretch/scale_mode",
+            value: "integer",
+            effective: "fractional",
+            reason: "stretch_scale_mode",
+        })
+    }
+    let vsync_mode: i64 = setting_int(config, "display/window/vsync/vsync_mode", 0i64)?
+    if vsync_mode < 0i64 || vsync_mode > 3i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "display/window/vsync/vsync_mode must be between 0 and 3",
+            .Project,
+        )
+    }
+    if vsync_mode != 0i64 {
+        normalized_settings.push(ProjectSettingNormalization {
+            key: "display/window/vsync/vsync_mode",
+            value: "${vsync_mode}",
+            effective: "disabled",
+            reason: "vsync_mode",
+        })
+    }
     let default_clear_color: bloodot.core.Color = setting_color(
         config,
         "rendering/environment/defaults/default_clear_color",
@@ -1735,6 +1884,118 @@ pub fn parse_project(
         "rendering/2d/snap/snap_2d_vertices_to_pixel",
         false,
     )?
+    let renderer_method: str = setting_string(
+        config,
+        "rendering/renderer/rendering_method",
+        "",
+        "string",
+    )?
+    if renderer_method.len() > 0u64
+        && renderer_method != "forward_plus"
+        && renderer_method != "mobile"
+        && renderer_method != "gl_compatibility"
+        && renderer_method != "dummy"
+    {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/renderer/rendering_method must be forward_plus, mobile, gl_compatibility, or dummy",
+            .Project,
+        )
+    }
+    if renderer_method.len() > 0u64 {
+        normalized_settings.push(ProjectSettingNormalization {
+            key: "rendering/renderer/rendering_method",
+            value: renderer_method.clone(),
+            effective: "software",
+            reason: "renderer_backend",
+        })
+    }
+    let renderer_method_mobile: str = setting_string(
+        config,
+        "rendering/renderer/rendering_method.mobile",
+        "",
+        "string",
+    )?
+    if renderer_method_mobile.len() > 0u64
+        && renderer_method_mobile != "forward_plus"
+        && renderer_method_mobile != "mobile"
+        && renderer_method_mobile != "gl_compatibility"
+        && renderer_method_mobile != "dummy"
+    {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/renderer/rendering_method.mobile must be forward_plus, mobile, gl_compatibility, or dummy",
+            .Project,
+        )
+    }
+    let soft_shadow_quality: i64 = setting_int(
+        config,
+        "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality",
+        2i64,
+    )?
+    if soft_shadow_quality < 0i64 || soft_shadow_quality > 5i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality must be between 0 and 5",
+            .Project,
+        )
+    }
+    let soft_shadow_quality_mobile: i64 = setting_int(
+        config,
+        "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile",
+        0i64,
+    )?
+    if soft_shadow_quality_mobile < 0i64 || soft_shadow_quality_mobile > 5i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality.mobile must be between 0 and 5",
+            .Project,
+        )
+    }
+    let anisotropic_filtering_level: i64 = setting_int(
+        config,
+        "rendering/textures/default_filters/anisotropic_filtering_level",
+        2i64,
+    )?
+    if anisotropic_filtering_level < 0i64 || anisotropic_filtering_level > 4i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/textures/default_filters/anisotropic_filtering_level must be between 0 and 4",
+            .Project,
+        )
+    }
+    let anisotropic_filtering_level_mobile: i64 = setting_int(
+        config,
+        "rendering/textures/default_filters/anisotropic_filtering_level.mobile",
+        2i64,
+    )?
+    if anisotropic_filtering_level_mobile < 0i64 || anisotropic_filtering_level_mobile > 4i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/textures/default_filters/anisotropic_filtering_level.mobile must be between 0 and 4",
+            .Project,
+        )
+    }
+    let msaa_3d: i64 = setting_int(config, "rendering/anti_aliasing/quality/msaa_3d", 0i64)?
+    if msaa_3d < 0i64 || msaa_3d > 3i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/anti_aliasing/quality/msaa_3d must be between 0 and 3",
+            .Project,
+        )
+    }
+    let msaa_3d_mobile: i64 = setting_int(
+        config,
+        "rendering/anti_aliasing/quality/msaa_3d.mobile",
+        0i64,
+    )?
+    if msaa_3d_mobile < 0i64 || msaa_3d_mobile > 3i64 {
+        fail bloodot.core.Fault.new(
+            "project.setting_invalid",
+            "rendering/anti_aliasing/quality/msaa_3d.mobile must be between 0 and 3",
+            .Project,
+        )
+    }
     let mix_rate_value: i64 = setting_int(config, "audio/driver/mix_rate", 44_100i64)?
     if mix_rate_value < 1i64 || mix_rate_value > 192_000i64 {
         fail bloodot.core.Fault.new(
@@ -1770,11 +2031,12 @@ pub fn parse_project(
     let physics_max_steps_per_frame: u64 = physics_max_steps_raw.to_u64()
     let physics_interpolation: bool = setting_bool(config, "physics/common/physics_interpolation", false)?
     if physics_interpolation {
-        fail bloodot.core.Fault.new(
-            "project.setting_unsupported",
-            "physics/common/physics_interpolation is not supported in this stage",
-            .Unsupported,
-        )
+        normalized_settings.push(ProjectSettingNormalization {
+            key: "physics/common/physics_interpolation",
+            value: "true",
+            effective: "disabled",
+            reason: "physics_interpolation",
+        })
     }
     let default_gravity: f64 = setting_float(config, "physics/2d/default_gravity", 980.0)?
     if !default_gravity.is_finite() || default_gravity < 0.0 {
@@ -1843,7 +2105,14 @@ pub fn parse_project(
         )
     }
     let physics_engine_3d: str = setting_string(config, "physics/3d/physics_engine", "DEFAULT", "string")?
-    if physics_engine_3d != "DEFAULT" && physics_engine_3d != "GodotPhysics3D" {
+    if physics_engine_3d == "Jolt Physics" {
+        normalized_settings.push(ProjectSettingNormalization {
+            key: "physics/3d/physics_engine",
+            value: "Jolt Physics",
+            effective: "GodotPhysics3D",
+            reason: "physics_engine",
+        })
+    } else if physics_engine_3d != "DEFAULT" && physics_engine_3d != "GodotPhysics3D" {
         fail bloodot.core.Fault.new(
             "project.setting_unsupported",
             "physics/3d/physics_engine '$physics_engine_3d' is not supported in this stage",
@@ -2008,6 +2277,7 @@ pub fn parse_project(
         translation_locale_fallback,
         translation_paths,
         translation_remaps,
+        normalized_settings,
         config,
     }
 }
