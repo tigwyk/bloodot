@@ -20,6 +20,16 @@ pub const GLTF_MAX_VERTICES: u64 = 65_536u64
 pub const GLTF_MAX_INDICES: u64 = 196_608u64
 pub const GLTF_MAX_TRIANGLES: u64 = 262_144u64
 pub const GLTF_MAX_TOTAL_TEXTURE_PIXELS: u64 = 8_388_608u64
+pub const GLTF_MAX_SKINS: u64 = 64u64
+pub const GLTF_MAX_JOINTS_PER_SKIN: u64 = 256u64
+pub const GLTF_MAX_TOTAL_JOINTS: u64 = 1_024u64
+pub const GLTF_MAX_ANIMATIONS: u64 = 64u64
+pub const GLTF_MAX_ANIMATION_CHANNELS: u64 = 256u64
+pub const GLTF_MAX_ANIMATION_SAMPLERS: u64 = 256u64
+pub const GLTF_MAX_ANIMATION_TRACKS: u64 = 256u64
+pub const GLTF_MAX_ANIMATION_KEYS: u64 = 4_096u64
+pub const GLTF_MAX_ANIMATION_TOTAL_KEYS: u64 = 32_768u64
+pub const GLTF_MAX_ANIMATION_LENGTH: f64 = 3_600.0f64
 
 /// Normalized `.import` options that affect glTF static conversion.
 pub struct GltfImportOptions {
@@ -65,6 +75,8 @@ pub struct GltfSurfaceData {
     pub normals: Vec<bloodot.core.Vector3>,
     pub uvs: Vec<bloodot.core.Vector2>,
     pub indices: Vec<i64>,
+    pub joints: Vec<i64>,
+    pub weights: Vec<f64>,
 }
 
 /// One converted mesh with its primitive surfaces.
@@ -83,6 +95,50 @@ pub struct GltfNodeData {
     pub camera: Option<i64>,
     pub light: Option<i64>,
     pub current_camera: bool,
+    pub skin: Option<i64>,
+    pub skeleton: Option<i64>,
+}
+
+/// One Skeleton3D bone in deterministic joint order.
+pub struct GltfBoneData {
+    pub name: str,
+    pub parent: i64,
+    pub rest: bloodot.core.Transform3D,
+}
+
+/// Converted Skeleton3D bone hierarchy for one glTF skin.
+pub struct GltfSkeletonData {
+    pub bones: Vec<GltfBoneData>,
+}
+
+/// One Skin bind: bone index and bind pose (glTF inverse bind matrix).
+pub struct GltfSkinBind {
+    pub bone: i64,
+    pub pose: bloodot.core.Transform3D,
+}
+
+/// Converted Skin resource data for one glTF skin.
+pub struct GltfSkinData {
+    pub name: str,
+    pub skeleton: i64,
+    pub binds: Vec<GltfSkinBind>,
+}
+
+/// One converted animation channel track.
+pub struct GltfAnimationTrack {
+    pub path: str,
+    pub kind: i64,
+    pub interpolation: i64,
+    pub times: Vec<f64>,
+    pub vectors: Vec<bloodot.core.Vector3>,
+    pub rotations: Vec<bloodot.core.Quaternion>,
+}
+
+/// One converted glTF animation clip.
+pub struct GltfAnimationData {
+    pub name: str,
+    pub length: f64,
+    pub tracks: Vec<GltfAnimationTrack>,
 }
 
 /// Converted Camera3D configuration.
@@ -116,6 +172,9 @@ pub struct GltfSceneData {
     pub lights: Vec<GltfLightData>,
     pub surfaces: u64,
     pub triangles: u64,
+    pub skeletons: Vec<GltfSkeletonData>,
+    pub skins: Vec<GltfSkinData>,
+    pub animations: Vec<GltfAnimationData>,
 }
 
 /// Parsed glTF or GLB container with JSON text and optional BIN chunk.
@@ -1969,12 +2028,16 @@ priv fn gltf_parse_meshes(
             let ki: u64 = 0u64
             while ki < keys.len() {
                 let attr_name: str = keys.get(ki).clone()
-                if attr_name == "POSITION" || attr_name == "NORMAL" || attr_name == "TEXCOORD_0" {
+                if attr_name == "POSITION" || attr_name == "NORMAL" || attr_name == "TEXCOORD_0"
+                    || attr_name == "JOINTS_0" || attr_name == "WEIGHTS_0"
+                {
                     // supported
-                } else if attr_name == "JOINTS_0" || attr_name == "WEIGHTS_0" {
+                } else if attr_name == "JOINTS_1" || attr_name == "WEIGHTS_1"
+                    || attr_name == "JOINTS_2" || attr_name == "WEIGHTS_2"
+                {
                     fail gltf_unsupported(
                         "gltf.skin_unsupported",
-                        "glTF skinning attributes are not supported in this stage",
+                        "glTF attribute '${attr_name}' exceeds the single 4-influence skinning subset",
                     )
                 } else {
                     fail gltf_unsupported(
@@ -2092,6 +2155,129 @@ priv fn gltf_parse_meshes(
                 },
                 .None => (),
             }
+            let joints_opt: Option<u64> = gltf_read_primitive_attribute(
+                set,
+                attributes,
+                "JOINTS_0",
+                "glTF primitive",
+            )?
+            let weights_opt: Option<u64> = gltf_read_primitive_attribute(
+                set,
+                attributes,
+                "WEIGHTS_0",
+                "glTF primitive",
+            )?
+            if joints_opt.is_some() != weights_opt.is_some() {
+                fail gltf_fault(
+                    "gltf.skin_invalid",
+                    "glTF primitive must provide JOINTS_0 and WEIGHTS_0 together",
+                )
+            }
+            let mut_joints: Vec<i64> = Vec.new()
+            let mut_weights: Vec<f64> = Vec.new()
+            if joints_opt is .Some(_) {
+                let .Some(joints_index) = joints_opt else {
+                    fail gltf_fault("gltf.skin_invalid", "glTF JOINTS_0 accessor is missing")
+                }
+                let .Some(weights_index) = weights_opt else {
+                    fail gltf_fault("gltf.skin_invalid", "glTF WEIGHTS_0 accessor is missing")
+                }
+                let joints_acc: view GltfAccessor = set.accessors[joints_index]
+                if joints_acc.component_count != 4u64 || joints_acc.count != position_acc.count {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF JOINTS_0 accessor must be VEC4 matching POSITION count",
+                    )
+                }
+                if joints_acc.component_type != GLTF_COMPONENT_UBYTE
+                    && joints_acc.component_type != GLTF_COMPONENT_USHORT
+                {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF JOINTS_0 accessor must use UNSIGNED_BYTE or UNSIGNED_SHORT",
+                    )
+                }
+                let weights_acc: view GltfAccessor = set.accessors[weights_index]
+                if weights_acc.component_count != 4u64 || weights_acc.count != position_acc.count {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF WEIGHTS_0 accessor must be VEC4 matching POSITION count",
+                    )
+                }
+                if weights_acc.component_type != GLTF_COMPONENT_FLOAT
+                    && weights_acc.component_type != GLTF_COMPONENT_UBYTE
+                    && weights_acc.component_type != GLTF_COMPONENT_USHORT
+                {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF WEIGHTS_0 accessor must use FLOAT or normalized unsigned integers",
+                    )
+                }
+                if (weights_acc.component_type != GLTF_COMPONENT_FLOAT
+                    && !weights_acc.normalized)
+                {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF WEIGHTS_0 integer accessor must be normalized",
+                    )
+                }
+                let sv: u64 = 0u64
+                while sv < position_acc.count {
+                    let mut_sum: f64 = 0.0f64
+                    let k: u64 = 0u64
+                    while k < 4u64 {
+                        let joint_value: f64 = gltf_accessor_component(
+                            set,
+                            joints_index,
+                            sv,
+                            k,
+                            "glTF JOINTS_0",
+                        )?
+                        if !joint_value.is_finite() || joint_value < 0.0f64 {
+                            fail gltf_fault(
+                                "gltf.skin_invalid",
+                                "glTF JOINTS_0 contains an invalid joint index",
+                            )
+                        }
+                        if joint_value >= GLTF_MAX_JOINTS_PER_SKIN.to_f64() {
+                            fail gltf_fault(
+                                "gltf.limit_exceeded",
+                                "glTF JOINTS_0 index exceeds the deterministic limit ${GLTF_MAX_JOINTS_PER_SKIN}",
+                            )
+                        }
+                        mut_joints.push(joint_value.to_i64())
+                        let weight: f64 = gltf_accessor_component(
+                            set,
+                            weights_index,
+                            sv,
+                            k,
+                            "glTF WEIGHTS_0",
+                        )?
+                        if !weight.is_finite() || weight < 0.0f64 {
+                            fail gltf_fault(
+                                "gltf.skin_invalid",
+                                "glTF WEIGHTS_0 contains an invalid weight",
+                            )
+                        }
+                        mut_weights.push(weight)
+                        mut_sum += weight
+                        k += 1u64
+                    }
+                    if mut_sum <= 0.000000000001f64 {
+                        fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF WEIGHTS_0 vertex weights sum to zero",
+                        )
+                    }
+                    let wk: u64 = 0u64
+                    while wk < 4u64 {
+                        let at: u64 = sv * 4u64 + wk
+                        mut_weights[at] = mut_weights[at] / mut_sum
+                        wk += 1u64
+                    }
+                    sv += 1u64
+                }
+            }
             let index_opt: Option<u64> = gltf_optional_index(
                 prim,
                 "indices",
@@ -2194,6 +2380,8 @@ priv fn gltf_parse_meshes(
                 normals: mut_normals,
                 uvs: mut_uvs,
                 indices,
+                joints: mut_joints,
+                weights: mut_weights,
             })
             pi += 1u64
         }
@@ -2519,6 +2707,7 @@ priv struct GltfRawNode {
     camera: Option<i64>,
     light: Option<i64>,
     children: Vec<i64>,
+    skin: Option<i64>,
 }
 
 priv fn gltf_parse_transform(
@@ -2641,11 +2830,22 @@ priv fn gltf_parse_nodes(
     while n < nodes_json.len() {
         let node: std.json.Value = nodes_json[n]
         gltf_check_extensions_object(node, true, "glTF node ${n}")?
-        if gltf_field(node, "skin") is .Some(_) {
-            fail gltf_unsupported(
-                "gltf.skin_unsupported",
-                "glTF skins are not supported in this stage",
-            )
+        let mut_skin: Option<i64> = match gltf_field(node, "skin") {
+            .Some(value) => match value.as_i64() {
+                .Some(raw) => if raw < 0i64 {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF node ${n} skin index must not be negative",
+                    )
+                } else {
+                    .Some(raw)
+                },
+                .None => fail gltf_fault(
+                    "gltf.skin_invalid",
+                    "glTF node ${n} skin field must be an integer",
+                ),
+            },
+            .None => .None,
         }
         if gltf_field(node, "weights") is .Some(_) || gltf_field(node, "targetNames") is .Some(_) {
             fail gltf_unsupported(
@@ -2751,6 +2951,7 @@ priv fn gltf_parse_nodes(
             camera: camera_opt,
             light: mut_light,
             children,
+            skin: mut_skin,
         })
         n += 1u64
     }
@@ -2779,6 +2980,565 @@ priv fn gltf_unique_name(existing: [str], candidate: str) -> str {
     candidate.clone()
 }
 
+priv struct GltfSkinBuild {
+    skin: GltfSkinData,
+    skeleton: GltfSkeletonData,
+    joints: Vec<u64>,
+    skeleton_root: u64,
+    bone_names: Vec<str>,
+}
+
+priv struct GltfBuiltTree {
+    nodes: Vec<GltfNodeData>,
+    raw_paths: Vec<Option<str>>,
+}
+
+priv fn gltf_raw_is_ancestor_or_self(
+    parent_of: [i64],
+    ancestor: u64,
+    node: u64,
+) -> bool {
+    let cursor: i64 = node.to_i64()
+    let guard: u64 = 0u64
+    while cursor >= 0i64 && guard < GLTF_MAX_NODES {
+        if cursor.to_u64() == ancestor {
+            return true
+        }
+        let ci: u64 = cursor.to_u64()
+        if ci >= parent_of.len() {
+            return false
+        }
+        cursor = parent_of[ci]
+        guard += 1u64
+    }
+    false
+}
+
+priv fn gltf_raw_global(
+    raw_nodes: [GltfRawNode],
+    parent_of: [i64],
+    index: u64,
+) -> bloodot.core.Transform3D fails { bloodot.core.Fault } {
+    let chain: Vec<u64> = Vec.new()
+    let cursor: i64 = index.to_i64()
+    let guard: u64 = 0u64
+    while cursor >= 0i64 {
+        let ci: u64 = cursor.to_u64()
+        if ci >= raw_nodes.len() {
+            break
+        }
+        chain.push(ci)
+        if guard >= GLTF_MAX_NODES {
+            fail gltf_fault(
+                "gltf.limit_exceeded",
+                "glTF node hierarchy exceeds the deterministic node limit ${GLTF_MAX_NODES}",
+            )
+        }
+        cursor = parent_of[ci]
+        guard += 1u64
+    }
+    let result: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+        bloodot.core.Basis.identity(),
+        bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+    )
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        result = bloodot.core.Transform3D.multiply(
+            result,
+            gltf_quantize_transform(raw_nodes[chain[i]].transform),
+        )
+    }
+    result
+}
+
+priv fn gltf_raw_reachable(
+    raw_nodes: [GltfRawNode],
+    roots: [i64],
+) -> Vec<u8> {
+    let reachable: Vec<u8> = Vec.filled<u8>(raw_nodes.len(), 0u8)
+    let stack: Vec<u64> = Vec.new()
+    let ri: u64 = 0u64
+    while ri < roots.len() {
+        if roots[ri] >= 0i64 {
+            stack.push(roots[ri].to_u64())
+        }
+        ri += 1u64
+    }
+    let guard: u64 = 0u64
+    while stack.len() > 0u64 && guard < GLTF_MAX_NODES * 4u64 {
+        guard += 1u64
+        let node_index: u64 = stack.pop() ?? 0u64
+        if node_index < raw_nodes.len() && reachable[node_index] == 0u8 {
+            reachable[node_index] = 1u8
+            let children: Vec<i64> = raw_nodes[node_index].children.clone()
+            let ci: u64 = 0u64
+            while ci < children.len() {
+                if children[ci] >= 0i64 {
+                    stack.push(children[ci].to_u64())
+                }
+                ci += 1u64
+            }
+        }
+    }
+    reachable
+}
+
+priv fn gltf_parse_skins(
+    root: std.json.Value,
+    set: view GltfAccessorSet,
+    raw_nodes: [GltfRawNode],
+    parent_of: [i64],
+    roots: [i64],
+) -> Vec<GltfSkinBuild> fails { bloodot.core.Fault } {
+    let skins_json: Vec<std.json.Value> = gltf_object_list(root, "skins", "glTF skin")?
+    if skins_json.len() > GLTF_MAX_SKINS {
+        fail gltf_fault(
+            "gltf.limit_exceeded",
+            "glTF skin count exceeds the deterministic limit ${GLTF_MAX_SKINS}",
+        )
+    }
+    if skins_json.len() == 0u64 {
+        let any_node_skin: bool = false
+        let ri: u64 = 0u64
+        while ri < raw_nodes.len() {
+            if raw_nodes[ri].skin is .Some(_) {
+                any_node_skin = true
+            }
+            ri += 1u64
+        }
+        if any_node_skin {
+            fail gltf_unsupported(
+                "gltf.skin_unsupported",
+                "glTF node skin references are not supported without skins data",
+            )
+        }
+        return Vec.new()
+    }
+    let reachable: Vec<u8> = gltf_raw_reachable(raw_nodes, roots)
+    let global_joint_owner: Vec<i64> = Vec.filled<i64>(raw_nodes.len(), -1i64)
+    let skeleton_owner: Vec<i64> = Vec.filled<i64>(raw_nodes.len(), -1i64)
+    let out: Vec<GltfSkinBuild> = Vec.new()
+    let mut_total_joints: u64 = 0u64
+    let si: u64 = 0u64
+    while si < skins_json.len() {
+        let item: std.json.Value = skins_json[si]
+        gltf_check_extensions_object(item, false, "glTF skin ${si}")?
+        let name_field: str = gltf_str_field(item, "name", "", "glTF skin ${si}")?
+        let skin_name: str = if name_field.len() > 0u64 {
+            name_field.clone()
+        } else {
+            "Skin${si}"
+        }
+        let joints_value: std.json.Value = match gltf_field(item, "joints") {
+            .Some(value) => value,
+            .None => fail gltf_fault(
+                "gltf.skin_invalid",
+                "glTF skin ${si} is missing field 'joints'",
+            ),
+        }
+        let joints: Vec<u64> = Vec.new()
+        match joints_value {
+            .List { items } => {
+                if items.len() == 0u64 {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF skin ${si} must contain at least one joint",
+                    )
+                }
+                if items.len() > GLTF_MAX_JOINTS_PER_SKIN {
+                    fail gltf_fault(
+                        "gltf.limit_exceeded",
+                        "glTF skin ${si} joint count exceeds the deterministic limit ${GLTF_MAX_JOINTS_PER_SKIN}",
+                    )
+                }
+                mut_total_joints += items.len()
+                if mut_total_joints > GLTF_MAX_TOTAL_JOINTS {
+                    fail gltf_fault(
+                        "gltf.limit_exceeded",
+                        "glTF total joint count exceeds the deterministic limit ${GLTF_MAX_TOTAL_JOINTS}",
+                    )
+                }
+                let ji: u64 = 0u64
+                while ji < items.len() {
+                    let joint_item: std.json.Value = items.get(ji).clone()
+                    let joint_raw: i64 = match joint_item.as_i64() {
+                        .Some(number) => number,
+                        .None => fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF skin ${si} joints must be integers",
+                        ),
+                    }
+                    let .Some(joint_index) = gltf_index_range(joint_raw, raw_nodes.len()) else {
+                        fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF skin ${si} joint ${joint_raw} is out of range",
+                        )
+                    }
+                    if global_joint_owner[joint_index] != -1i64 {
+                        fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF skin ${si} joint ${joint_index} belongs to another skin",
+                        )
+                    }
+                    if skeleton_owner[joint_index] != -1i64
+                        && skeleton_owner[joint_index] != si.to_i64()
+                    {
+                        fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF skin ${si} joint ${joint_index} is another skin's skeleton root",
+                        )
+                    }
+                    let raw_joint: view GltfRawNode = raw_nodes[joint_index]
+                    if raw_joint.mesh is .Some(_) || raw_joint.camera is .Some(_)
+                        || raw_joint.light is .Some(_)
+                    {
+                        fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF skin ${si} joint node ${joint_index} must not carry render payloads",
+                        )
+                    }
+                    global_joint_owner[joint_index] = si.to_i64()
+                    joints.push(joint_index)
+                    ji += 1u64
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail gltf_fault(
+                "gltf.skin_invalid",
+                "glTF skin ${si} field 'joints' must be an array",
+            ),
+        }
+        let mut_skel_root: i64 = -1i64
+        match gltf_field(item, "skeleton") {
+            .Some(value) => match value.as_i64() {
+                .Some(raw) => match gltf_index_range(raw, raw_nodes.len()) {
+                    .Some(index) => mut_skel_root = index.to_i64(),
+                    .None => fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF skin ${si} skeleton node ${raw} is out of range",
+                    ),
+                },
+                .None => fail gltf_fault(
+                    "gltf.skin_invalid",
+                    "glTF skin ${si} field 'skeleton' must be an integer",
+                ),
+            },
+            .None => (),
+        }
+        if mut_skel_root < 0i64 {
+            let first: u64 = joints[0u64]
+            let mut_cursor: i64 = first.to_i64()
+            let guard: u64 = 0u64
+            while mut_cursor >= 0i64 && guard < GLTF_MAX_NODES {
+                let candidate: u64 = mut_cursor.to_u64()
+                let mut_all: bool = true
+                let k: u64 = 0u64
+                while k < joints.len() {
+                    if !gltf_raw_is_ancestor_or_self(parent_of, candidate, joints[k]) {
+                        mut_all = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if mut_all {
+                    mut_skel_root = mut_cursor
+                    break
+                }
+                mut_cursor = parent_of[candidate]
+                guard += 1u64
+            }
+            if mut_skel_root < 0i64 {
+                fail gltf_fault(
+                    "gltf.skin_invalid",
+                    "glTF skin ${si} joints do not share a common skeleton root",
+                )
+            }
+        }
+        let skeleton_root: u64 = mut_skel_root.to_u64()
+        let jcheck: u64 = 0u64
+        while jcheck < joints.len() {
+            if !gltf_raw_is_ancestor_or_self(parent_of, skeleton_root, joints[jcheck]) {
+                fail gltf_fault(
+                    "gltf.skin_invalid",
+                    "glTF skin ${si} skeleton node ${skeleton_root} is not an ancestor of joint ${joints[jcheck]}",
+                )
+            }
+            jcheck += 1u64
+        }
+        if skeleton_owner[skeleton_root] != -1i64 {
+            fail gltf_fault(
+                "gltf.skin_invalid",
+                "glTF skin ${si} skeleton root ${skeleton_root} overlaps another skin",
+            )
+        }
+        if global_joint_owner[skeleton_root] != -1i64
+            && global_joint_owner[skeleton_root] != si.to_i64()
+        {
+            fail gltf_fault(
+                "gltf.skin_invalid",
+                "glTF skin ${si} skeleton root ${skeleton_root} is a joint of another skin",
+            )
+        }
+        let root_raw: view GltfRawNode = raw_nodes[skeleton_root]
+        if root_raw.mesh is .Some(_) || root_raw.camera is .Some(_) || root_raw.light is .Some(_) {
+            fail gltf_fault(
+                "gltf.skin_invalid",
+                "glTF skin ${si} skeleton root node ${skeleton_root} must not carry render payloads",
+            )
+        }
+        if reachable[skeleton_root] == 0u8 {
+            fail gltf_fault(
+                "gltf.skin_invalid",
+                "glTF skin ${si} skeleton root node ${skeleton_root} is outside the selected scene",
+            )
+        }
+        let rj: u64 = 0u64
+        while rj < joints.len() {
+            if reachable[joints[rj]] == 0u8 {
+                fail gltf_fault(
+                    "gltf.skin_invalid",
+                    "glTF skin ${si} joint node ${joints[rj]} is outside the selected scene",
+                )
+            }
+            rj += 1u64
+        }
+        skeleton_owner[skeleton_root] = si.to_i64()
+        let vj: u64 = 0u64
+        while vj < joints.len() {
+            let joint_children: Vec<i64> = raw_nodes[joints[vj]].children.clone()
+            let ci: u64 = 0u64
+            while ci < joint_children.len() {
+                let child: u64 = joint_children[ci].to_u64()
+                if global_joint_owner[child] != si.to_i64() {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF skin ${si} joint node ${joints[vj]} has a non-joint child ${child}",
+                    )
+                }
+                ci += 1u64
+            }
+            vj += 1u64
+        }
+        let ibm_opt: Option<u64> = match gltf_field(item, "inverseBindMatrices") {
+            .Some(value) => match value.as_i64() {
+                .Some(raw) => match gltf_index_range(raw, set.accessors.len()) {
+                    .Some(index) => .Some(index),
+                    .None => fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF skin ${si} inverseBindMatrices accessor ${raw} is out of range",
+                    ),
+                },
+                .None => fail gltf_fault(
+                    "gltf.skin_invalid",
+                    "glTF skin ${si} inverseBindMatrices must be an integer",
+                ),
+            },
+            .None => .None,
+        }
+        let binds: Vec<GltfSkinBind> = Vec.new()
+        match ibm_opt {
+            .Some(accessor_index) => {
+                let acc: view GltfAccessor = set.accessors[accessor_index]
+                if acc.component_type != GLTF_COMPONENT_FLOAT
+                    || acc.component_count != 16u64
+                    || acc.count != joints.len()
+                {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF skin ${si} inverseBindMatrices accessor must be FLOAT MAT4 matching joints",
+                    )
+                }
+                let bi: u64 = 0u64
+                while bi < joints.len() {
+                    let m0: f64 = gltf_accessor_component(set, accessor_index, bi, 0u64, "glTF inverseBindMatrices")?
+                    let m1: f64 = gltf_accessor_component(set, accessor_index, bi, 1u64, "glTF inverseBindMatrices")?
+                    let m2: f64 = gltf_accessor_component(set, accessor_index, bi, 2u64, "glTF inverseBindMatrices")?
+                    let m3: f64 = gltf_accessor_component(set, accessor_index, bi, 3u64, "glTF inverseBindMatrices")?
+                    let m4: f64 = gltf_accessor_component(set, accessor_index, bi, 4u64, "glTF inverseBindMatrices")?
+                    let m5: f64 = gltf_accessor_component(set, accessor_index, bi, 5u64, "glTF inverseBindMatrices")?
+                    let m6: f64 = gltf_accessor_component(set, accessor_index, bi, 6u64, "glTF inverseBindMatrices")?
+                    let m7: f64 = gltf_accessor_component(set, accessor_index, bi, 7u64, "glTF inverseBindMatrices")?
+                    let m8: f64 = gltf_accessor_component(set, accessor_index, bi, 8u64, "glTF inverseBindMatrices")?
+                    let m9: f64 = gltf_accessor_component(set, accessor_index, bi, 9u64, "glTF inverseBindMatrices")?
+                    let m10: f64 = gltf_accessor_component(set, accessor_index, bi, 10u64, "glTF inverseBindMatrices")?
+                    let m11: f64 = gltf_accessor_component(set, accessor_index, bi, 11u64, "glTF inverseBindMatrices")?
+                    let m12: f64 = gltf_accessor_component(set, accessor_index, bi, 12u64, "glTF inverseBindMatrices")?
+                    let m13: f64 = gltf_accessor_component(set, accessor_index, bi, 13u64, "glTF inverseBindMatrices")?
+                    let m14: f64 = gltf_accessor_component(set, accessor_index, bi, 14u64, "glTF inverseBindMatrices")?
+                    let m15: f64 = gltf_accessor_component(set, accessor_index, bi, 15u64, "glTF inverseBindMatrices")?
+                    if m3 != 0.0f64 || m7 != 0.0f64 || m11 != 0.0f64 || m15 != 1.0f64 {
+                        fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF skin ${si} inverseBindMatrices entry must be affine",
+                        )
+                    }
+                    let basis: bloodot.core.Basis = bloodot.core.Basis.new(
+                        bloodot.core.Vector3.new(m0, m1, m2),
+                        bloodot.core.Vector3.new(m4, m5, m6),
+                        bloodot.core.Vector3.new(m8, m9, m10),
+                    )
+                    let matrix: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+                        basis,
+                        bloodot.core.Vector3.new(m12, m13, m14),
+                    )
+                    if !bloodot.core.Transform3D.is_finite(matrix) {
+                        fail gltf_fault(
+                            "gltf.skin_invalid",
+                            "glTF skin ${si} inverseBindMatrices entry is not finite",
+                        )
+                    }
+                    binds.push(GltfSkinBind {
+                        bone: bi.to_i64(),
+                        pose: gltf_quantize_transform(matrix),
+                    })
+                    bi += 1u64
+                }
+            },
+            .None => {
+                let bi: u64 = 0u64
+                while bi < joints.len() {
+                    binds.push(GltfSkinBind {
+                        bone: bi.to_i64(),
+                        pose: bloodot.core.Transform3D.new(
+                            bloodot.core.Basis.identity(),
+                            bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+                        ),
+                    })
+                    bi += 1u64
+                }
+            },
+        }
+        let skeleton_global: bloodot.core.Transform3D = gltf_raw_global(
+            raw_nodes,
+            parent_of,
+            skeleton_root,
+        )?
+        let inverse_skeleton: bloodot.core.Transform3D =
+            bloodot.core.Transform3D.affine_inverse(skeleton_global)
+        let bone_names: Vec<str> = Vec.new()
+        let bones: Vec<GltfBoneData> = Vec.new()
+        let jbi: u64 = 0u64
+        while jbi < joints.len() {
+            let raw_joint: u64 = joints[jbi]
+            let raw_name: str = if raw_nodes[raw_joint].name.len() > 0u64 {
+                raw_nodes[raw_joint].name.clone()
+            } else {
+                "Bone${jbi}"
+            }
+            let fallback: str = "Bone${jbi}"
+            let sanitized: str = gltf_sanitize_node_name(raw_name, fallback)
+            let unique_bone: str = gltf_unique_name(bone_names.view_of(), sanitized)
+            bone_names.push(unique_bone.clone())
+            let mut_parent_bone: i64 = -1i64
+            let raw_parent: i64 = parent_of[raw_joint]
+            if raw_parent >= 0i64 {
+                let pk: u64 = 0u64
+                while pk < joints.len() {
+                    if joints[pk] == raw_parent.to_u64() {
+                        mut_parent_bone = pk.to_i64()
+                        break
+                    }
+                    pk += 1u64
+                }
+            }
+            let joint_global: bloodot.core.Transform3D = gltf_raw_global(
+                raw_nodes,
+                parent_of,
+                raw_joint,
+            )?
+            let rest_local: bloodot.core.Transform3D = if mut_parent_bone >= 0i64 {
+                let parent_global: bloodot.core.Transform3D = gltf_raw_global(
+                    raw_nodes,
+                    parent_of,
+                    joints[mut_parent_bone.to_u64()],
+                )?
+                bloodot.core.Transform3D.multiply(
+                    bloodot.core.Transform3D.affine_inverse(parent_global),
+                    joint_global,
+                )
+            } else {
+                bloodot.core.Transform3D.multiply(inverse_skeleton, joint_global)
+            }
+            bones.push(GltfBoneData {
+                name: unique_bone,
+                parent: mut_parent_bone,
+                rest: gltf_quantize_transform(rest_local),
+            })
+            jbi += 1u64
+        }
+        out.push(GltfSkinBuild {
+            skin: GltfSkinData {
+                name: skin_name,
+                skeleton: si.to_i64(),
+                binds,
+            },
+            skeleton: GltfSkeletonData { bones },
+            joints,
+            skeleton_root,
+            bone_names,
+        })
+        si += 1u64
+    }
+    let ni: u64 = 0u64
+    while ni < raw_nodes.len() {
+        match raw_nodes[ni].skin {
+            .Some(skin_index) => {
+                if skin_index < 0i64 || skin_index.to_u64() >= out.len() {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF node ${ni} skin ${skin_index} is out of range",
+                    )
+                }
+                if raw_nodes[ni].mesh is .None {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF node ${ni} uses a skin without a mesh",
+                    )
+                }
+            },
+            .None => (),
+        }
+        ni += 1u64
+    }
+    out
+}
+
+priv fn gltf_validate_skin_surface_refs(
+    raw_nodes: [GltfRawNode],
+    meshes: [GltfMeshData],
+    skins: [GltfSkinBuild],
+) fails { bloodot.core.Fault } {
+    let ni: u64 = 0u64
+    while ni < raw_nodes.len() {
+        let .Some(skin_index) = raw_nodes[ni].skin else {
+            ni += 1u64
+            continue
+        }
+        let .Some(mesh_index) = raw_nodes[ni].mesh else {
+            ni += 1u64
+            continue
+        }
+        let joint_limit: u64 = skins[skin_index.to_u64()].joints.len()
+        let surfaces: view Vec<GltfSurfaceData> = meshes[mesh_index.to_u64()].surfaces
+        let si: u64 = 0u64
+        while si < surfaces.len() {
+            let joints: Vec<i64> = surfaces[si].joints.clone()
+            let ji: u64 = 0u64
+            while ji < joints.len() {
+                if joints[ji] < 0i64 || joints[ji].to_u64() >= joint_limit {
+                    fail gltf_fault(
+                        "gltf.skin_invalid",
+                        "glTF node ${ni} mesh joint index ${joints[ji]} exceeds skin joint count ${joint_limit}",
+                    )
+                }
+                ji += 1u64
+            }
+            si += 1u64
+        }
+        ni += 1u64
+    }
+}
+
 @derive(Copy)
 priv struct GltfPending {
     raw_index: u64,
@@ -2788,12 +3548,15 @@ priv struct GltfPending {
 
 priv fn gltf_build_node_tree(
     raw_nodes: [GltfRawNode],
+    parent_of: [i64],
     lights: [GltfLightData],
     roots: [i64],
     root_name: str,
-) -> Vec<GltfNodeData> fails { bloodot.core.Fault } {
+    skin_builds: [GltfSkinBuild],
+) -> GltfBuiltTree fails { bloodot.core.Fault } {
     let nodes: Vec<GltfNodeData> = Vec.new()
     let sibling_names: Vec<Vec<str>> = Vec.new()
+    let paths: Vec<str> = Vec.new()
     nodes.push(GltfNodeData {
         name: root_name.clone(),
         class: "Node3D",
@@ -2803,8 +3566,32 @@ priv fn gltf_build_node_tree(
         camera: .None,
         light: .None,
         current_camera: false,
+        skin: .None,
+        skeleton: .None,
     })
     sibling_names.push(Vec.new())
+    paths.push(".".clone())
+    let raw_paths: Vec<Option<str>> = Vec.new()
+    let rp_i: u64 = 0u64
+    while rp_i < raw_nodes.len() {
+        raw_paths.push(.None)
+        rp_i += 1u64
+    }
+    let root_skin_of: Vec<i64> = Vec.filled<i64>(raw_nodes.len(), -1i64)
+    let joint_owner_of: Vec<i64> = Vec.filled<i64>(raw_nodes.len(), -1i64)
+    let joint_bone_of: Vec<i64> = Vec.filled<i64>(raw_nodes.len(), -1i64)
+    let sb_i: u64 = 0u64
+    while sb_i < skin_builds.len() {
+        root_skin_of[skin_builds[sb_i].skeleton_root] = sb_i.to_i64()
+        let js: u64 = 0u64
+        while js < skin_builds[sb_i].joints.len() {
+            let joint_raw: u64 = skin_builds[sb_i].joints[js]
+            joint_owner_of[joint_raw] = sb_i.to_i64()
+            joint_bone_of[joint_raw] = js.to_i64()
+            js += 1u64
+        }
+        sb_i += 1u64
+    }
     let visited: Vec<u8> = Vec.filled<u8>(raw_nodes.len(), 0u8)
     let stack: Vec<GltfPending> = Vec.new()
     let ri: u64 = roots.len()
@@ -2846,10 +3633,64 @@ priv fn gltf_build_node_tree(
         } else {
             fallback.clone()
         }
+        if joint_owner_of[node_index] >= 0i64 && root_skin_of[node_index] < 0i64 {
+            continue
+        }
         let base_name: str = gltf_sanitize_node_name(raw_name, fallback)
         let parent_siblings: Vec<str> = sibling_names[parent_output.to_u64()].clone()
         let unique_name: str = gltf_unique_name(parent_siblings.view_of(), base_name)
         sibling_names[parent_output.to_u64()].push(unique_name.clone())
+        let node_path: str = if parent_output == 0i64 {
+            unique_name.clone()
+        } else {
+            "${paths[parent_output.to_u64()]}/${unique_name}"
+        }
+        if root_skin_of[node_index] >= 0i64 {
+            let skeleton_node_index: i64 = nodes.len().to_i64()
+            nodes.push(GltfNodeData {
+                name: unique_name,
+                class: "Skeleton3D",
+                parent: parent_output,
+                transform: node.transform,
+                mesh: .None,
+                camera: .None,
+                light: .None,
+                current_camera: false,
+                skin: .None,
+                skeleton: .Some(root_skin_of[node_index]),
+            })
+            sibling_names.push(Vec.new())
+            paths.push(node_path.clone())
+            raw_paths[node_index] = .Some(node_path.clone())
+            let skin_build: GltfSkinBuild = skin_builds[root_skin_of[node_index].to_u64()].clone()
+            let sj: u64 = 0u64
+            while sj < skin_build.joints.len() {
+                raw_paths[skin_build.joints[sj]] = .Some(node_path.clone())
+                sj += 1u64
+            }
+            let skeleton_children: Vec<i64> = node.children.clone()
+            let scc: u64 = skeleton_children.len()
+            let si2: u64 = scc
+            let order_i: u64 = 0u64
+            let ordered: Vec<u64> = Vec.new()
+            while order_i < scc {
+                ordered.push(skeleton_children[order_i].to_u64())
+                order_i += 1u64
+            }
+            while si2 > 0u64 {
+                let idx: u64 = si2 - 1u64
+                let child_raw: u64 = ordered[idx]
+                if joint_owner_of[child_raw] < 0i64 {
+                    stack.push(GltfPending {
+                        raw_index: child_raw,
+                        parent_output: skeleton_node_index,
+                        depth: depth + 1u64,
+                    })
+                }
+                si2 -= 1u64
+            }
+            continue
+        }
         let payload_count: u64 = (if node.mesh is .Some(_) { 1u64 } else { 0u64 })
             + (if node.camera is .Some(_) { 1u64 } else { 0u64 })
             + (if node.light is .Some(_) { 1u64 } else { 0u64 })
@@ -2859,9 +3700,18 @@ priv fn gltf_build_node_tree(
             let mut_mesh: Option<i64> = .None
             let mut_camera: Option<i64> = .None
             let mut_light: Option<i64> = .None
+            let mut_mesh_skin: Option<i64> = .None
+            let mut_mesh_skeleton: Option<i64> = .None
             if node.mesh is .Some(_) {
                 mut_class = "MeshInstance3D"
                 mut_mesh = node.mesh
+                match node.skin {
+                    .Some(skin_index) => {
+                        mut_mesh_skin = .Some(skin_index)
+                        mut_mesh_skeleton = .Some(skin_index)
+                    },
+                    .None => (),
+                }
             } else if node.camera is .Some(_) {
                 mut_class = "Camera3D"
                 mut_camera = node.camera
@@ -2890,8 +3740,12 @@ priv fn gltf_build_node_tree(
                 camera: mut_camera,
                 light: mut_light,
                 current_camera: false,
+                skin: mut_mesh_skin,
+                skeleton: mut_mesh_skeleton,
             })
             sibling_names.push(Vec.new())
+            paths.push(node_path.clone())
+            raw_paths[node_index] = .Some(node_path.clone())
         } else {
             let container_index: i64 = nodes.len().to_i64()
             nodes.push(GltfNodeData {
@@ -2903,8 +3757,12 @@ priv fn gltf_build_node_tree(
                 camera: .None,
                 light: .None,
                 current_camera: false,
+                skin: .None,
+                skeleton: .None,
             })
             sibling_names.push(Vec.new())
+            paths.push(node_path.clone())
+            raw_paths[node_index] = .Some(node_path.clone())
             mut_children_parent = container_index
             if node.mesh is .Some(_) {
                 let payload_name: str = gltf_unique_name(
@@ -2912,8 +3770,9 @@ priv fn gltf_build_node_tree(
                     "Mesh",
                 )
                 sibling_names[container_index.to_u64()].push(payload_name.clone())
+                let payload_skin: Option<i64> = node.skin
                 nodes.push(GltfNodeData {
-                    name: payload_name,
+                    name: payload_name.clone(),
                     class: "MeshInstance3D",
                     parent: container_index,
                     transform: bloodot.core.Transform3D.identity(),
@@ -2921,8 +3780,11 @@ priv fn gltf_build_node_tree(
                     camera: .None,
                     light: .None,
                     current_camera: false,
+                    skin: payload_skin,
+                    skeleton: payload_skin,
                 })
                 sibling_names.push(Vec.new())
+                paths.push("${node_path}/${payload_name}")
             }
             if node.camera is .Some(_) {
                 let payload_name: str = gltf_unique_name(
@@ -2931,7 +3793,7 @@ priv fn gltf_build_node_tree(
                 )
                 sibling_names[container_index.to_u64()].push(payload_name.clone())
                 nodes.push(GltfNodeData {
-                    name: payload_name,
+                    name: payload_name.clone(),
                     class: "Camera3D",
                     parent: container_index,
                     transform: bloodot.core.Transform3D.identity(),
@@ -2939,8 +3801,11 @@ priv fn gltf_build_node_tree(
                     camera: node.camera,
                     light: .None,
                     current_camera: false,
+                    skin: .None,
+                    skeleton: .None,
                 })
                 sibling_names.push(Vec.new())
+                paths.push("${node_path}/${payload_name}")
             }
             if node.light is .Some(_) {
                 let payload_name: str = gltf_unique_name(
@@ -2961,7 +3826,7 @@ priv fn gltf_build_node_tree(
                     "SpotLight3D"
                 }
                 nodes.push(GltfNodeData {
-                    name: payload_name,
+                    name: payload_name.clone(),
                     class: class_name,
                     parent: container_index,
                     transform: bloodot.core.Transform3D.identity(),
@@ -2969,19 +3834,25 @@ priv fn gltf_build_node_tree(
                     camera: .None,
                     light: node.light,
                     current_camera: false,
+                    skin: .None,
+                    skeleton: .None,
                 })
                 sibling_names.push(Vec.new())
+                paths.push("${node_path}/${payload_name}")
             }
         }
         let children: Vec<i64> = node.children.clone()
         let ci: u64 = children.len()
         while ci > 0u64 {
             let idx: u64 = ci - 1u64
-            stack.push(GltfPending {
-                raw_index: children[idx].to_u64(),
-                parent_output: mut_children_parent,
-                depth: depth + 1u64,
-            })
+            let child_raw: u64 = children[idx].to_u64()
+            if joint_owner_of[child_raw] < 0i64 {
+                stack.push(GltfPending {
+                    raw_index: child_raw,
+                    parent_output: mut_children_parent,
+                    depth: depth + 1u64,
+                })
+            }
             ci -= 1u64
         }
     }
@@ -2996,7 +3867,464 @@ priv fn gltf_build_node_tree(
         }
         ci += 1u64
     }
-    nodes
+    GltfBuiltTree { nodes, raw_paths }
+}
+
+priv struct GltfAnimSampler {
+    input: u64,
+    output: u64,
+    interpolation: i64,
+    times: Vec<f64>,
+}
+
+priv fn gltf_anim_objects(
+    item: std.json.Value,
+    key: str,
+    what: str,
+) -> Vec<std.json.Value> fails { bloodot.core.Fault } {
+    let out: Vec<std.json.Value> = Vec.new()
+    match gltf_field(item, key) {
+        .Some(value) => match value {
+            .List { items } => {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let entry: std.json.Value = items.get(i).clone()
+                    if !entry.is_object() {
+                        fail gltf_fault(
+                            "gltf.animation_invalid",
+                            "${what} entry ${i} must be an object",
+                        )
+                    }
+                    out.push(entry)
+                    i += 1u64
+                }
+            },
+            _ => fail gltf_fault(
+                "gltf.animation_invalid",
+                "${what} field '${key}' must be an array",
+            ),
+        },
+        .None => (),
+    }
+    out
+}
+
+priv fn gltf_anim_accessor_index(
+    item: std.json.Value,
+    key: str,
+    accessor_count: u64,
+    what: str,
+) -> u64 fails { bloodot.core.Fault } {
+    match gltf_field(item, key) {
+        .Some(value) => match value.as_i64() {
+            .Some(raw) => match gltf_index_range(raw, accessor_count) {
+                .Some(index) => index,
+                .None => fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} field '${key}' accessor ${raw} is out of range",
+                ),
+            },
+            .None => fail gltf_fault(
+                "gltf.animation_invalid",
+                "${what} field '${key}' must be an integer",
+            ),
+        },
+        .None => fail gltf_fault(
+            "gltf.animation_invalid",
+            "${what} is missing required field '${key}'",
+        ),
+    }
+}
+
+priv fn gltf_parse_animations(
+    root: std.json.Value,
+    set: view GltfAccessorSet,
+    raw_nodes: [GltfRawNode],
+    builds: [GltfSkinBuild],
+    tree: view GltfBuiltTree,
+) -> Vec<GltfAnimationData> fails { bloodot.core.Fault } {
+    let animations_json: Vec<std.json.Value> = match gltf_field(root, "animations") {
+        .Some(value) => match value {
+            .List { items } => {
+                let out: Vec<std.json.Value> = Vec.new()
+                let i: u64 = 0u64
+                while i < items.len() {
+                    let entry: std.json.Value = items.get(i).clone()
+                    if !entry.is_object() {
+                        fail gltf_fault(
+                            "gltf.animation_invalid",
+                            "glTF animation ${i} must be an object",
+                        )
+                    }
+                    out.push(entry)
+                    i += 1u64
+                }
+                out
+            },
+            _ => fail gltf_fault(
+                "gltf.animation_invalid",
+                "glTF root field 'animations' must be an array",
+            ),
+        },
+        .None => Vec.new(),
+    }
+    if animations_json.len() > GLTF_MAX_ANIMATIONS {
+        fail gltf_fault(
+            "gltf.limit_exceeded",
+            "glTF animation count exceeds the deterministic limit ${GLTF_MAX_ANIMATIONS}",
+        )
+    }
+    let out: Vec<GltfAnimationData> = Vec.new()
+    let animation_names: Vec<str> = Vec.new()
+    let ai: u64 = 0u64
+    while ai < animations_json.len() {
+        let item: std.json.Value = animations_json[ai]
+        gltf_check_extensions_object(item, false, "glTF animation ${ai}")?
+        let name_field: str = match gltf_field(item, "name") {
+            .Some(value) => match value.as_str() {
+                .Some(text) => text,
+                .None => fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "glTF animation ${ai} name must be a string",
+                ),
+            },
+            .None => "",
+        }
+        let raw_anim_name: str = if name_field.len() > 0u64 {
+            name_field.clone()
+        } else {
+            "Animation${ai}"
+        }
+        let anim_name: str = gltf_unique_name(animation_names.view_of(), raw_anim_name)
+        animation_names.push(anim_name.clone())
+        let channels: Vec<std.json.Value> = gltf_anim_objects(
+            item,
+            "channels",
+            "glTF animation ${ai} channels",
+        )?
+        let sampler_objs: Vec<std.json.Value> = gltf_anim_objects(
+            item,
+            "samplers",
+            "glTF animation ${ai} samplers",
+        )?
+        if channels.len() == 0u64 || sampler_objs.len() == 0u64 {
+            fail gltf_unsupported(
+                "gltf.animation_unsupported",
+                "glTF animation ${ai} has no channels or samplers to import",
+            )
+        }
+        if channels.len() > GLTF_MAX_ANIMATION_CHANNELS {
+            fail gltf_fault(
+                "gltf.limit_exceeded",
+                "glTF animation ${ai} channel count exceeds the deterministic limit ${GLTF_MAX_ANIMATION_CHANNELS}",
+            )
+        }
+        if sampler_objs.len() > GLTF_MAX_ANIMATION_SAMPLERS {
+            fail gltf_fault(
+                "gltf.limit_exceeded",
+                "glTF animation ${ai} sampler count exceeds the deterministic limit ${GLTF_MAX_ANIMATION_SAMPLERS}",
+            )
+        }
+        let samplers: Vec<GltfAnimSampler> = Vec.new()
+        let mut_anim_length: f64 = 0.0f64
+        let si: u64 = 0u64
+        while si < sampler_objs.len() {
+            let sampler_obj: std.json.Value = sampler_objs[si]
+            let what: str = "glTF animation ${ai} sampler ${si}"
+            let input_index: u64 = gltf_anim_accessor_index(
+                sampler_obj,
+                "input",
+                set.accessors.len(),
+                what,
+            )?
+            let output_index: u64 = gltf_anim_accessor_index(
+                sampler_obj,
+                "output",
+                set.accessors.len(),
+                what,
+            )?
+            let interp_text: str = match gltf_field(sampler_obj, "interpolation") {
+                .Some(value) => match value.as_str() {
+                    .Some(text) => text,
+                    .None => fail gltf_fault(
+                        "gltf.animation_invalid",
+                        "${what} interpolation must be a string",
+                    ),
+                },
+                .None => "LINEAR",
+            }
+            let interpolation: i64 = if interp_text == "LINEAR" {
+                1i64
+            } else if interp_text == "STEP" {
+                0i64
+            } else if interp_text == "CUBICSPLINE" {
+                fail gltf_unsupported(
+                    "gltf.animation_unsupported",
+                    "${what} CUBICSPLINE interpolation is not supported in this stage",
+                )
+            } else {
+                fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} has unknown interpolation '${interp_text}'",
+                )
+            }
+            let input_acc: view GltfAccessor = set.accessors[input_index]
+            if input_acc.component_type != GLTF_COMPONENT_FLOAT
+                || input_acc.component_count != 1u64
+            {
+                fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} input accessor must be FLOAT SCALAR",
+                )
+            }
+            if input_acc.count > GLTF_MAX_ANIMATION_KEYS {
+                fail gltf_fault(
+                    "gltf.limit_exceeded",
+                    "${what} key count exceeds the deterministic limit ${GLTF_MAX_ANIMATION_KEYS}",
+                )
+            }
+            let times: Vec<f64> = Vec.with_capacity<f64>(input_acc.count)
+            let ti: u64 = 0u64
+            let mut_prev: f64 = -1.0f64
+            while ti < input_acc.count {
+                let time_value: f64 = gltf_read_scalar(
+                    set,
+                    input_index,
+                    ti,
+                    "${what} input",
+                )?
+                if !time_value.is_finite() || time_value < 0.0f64 {
+                    fail gltf_fault(
+                        "gltf.animation_invalid",
+                        "${what} input time is invalid",
+                    )
+                }
+                if ti > 0u64 && time_value <= mut_prev {
+                    fail gltf_fault(
+                        "gltf.animation_invalid",
+                        "${what} input times must be strictly increasing",
+                    )
+                }
+                if time_value > GLTF_MAX_ANIMATION_LENGTH {
+                    fail gltf_fault(
+                        "gltf.limit_exceeded",
+                        "${what} input time exceeds the deterministic animation length limit ${GLTF_MAX_ANIMATION_LENGTH}",
+                    )
+                }
+                mut_prev = time_value
+                times.push(time_value)
+                ti += 1u64
+            }
+            if times.len() > 0u64 && times[times.len() - 1u64] > mut_anim_length {
+                mut_anim_length = times[times.len() - 1u64]
+            }
+            samplers.push(GltfAnimSampler {
+                input: input_index,
+                output: output_index,
+                interpolation,
+                times,
+            })
+            si += 1u64
+        }
+        let tracks: Vec<GltfAnimationTrack> = Vec.new()
+        let mut_total_keys: u64 = 0u64
+        let ci: u64 = 0u64
+        while ci < channels.len() {
+            let channel: std.json.Value = channels[ci]
+            let what: str = "glTF animation ${ai} channel ${ci}"
+            let sampler_raw_index: u64 = match gltf_field(channel, "sampler") {
+                .Some(value) => match value.as_i64() {
+                    .Some(raw) => match gltf_index_range(raw, samplers.len()) {
+                        .Some(index) => index,
+                        .None => fail gltf_fault(
+                            "gltf.animation_invalid",
+                            "${what} sampler ${raw} is out of range",
+                        ),
+                    },
+                    .None => fail gltf_fault(
+                        "gltf.animation_invalid",
+                        "${what} sampler must be an integer",
+                    ),
+                },
+                .None => fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} is missing required field 'sampler'",
+                ),
+            }
+            let sampler: GltfAnimSampler = samplers[sampler_raw_index].clone()
+            let target: std.json.Value = match gltf_field(channel, "target") {
+                .Some(value) => if value.is_object() {
+                    value
+                } else {
+                    fail gltf_fault(
+                        "gltf.animation_invalid",
+                        "${what} target must be an object",
+                    )
+                },
+                .None => fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} is missing required field 'target'",
+                ),
+            }
+            let path_text: str = match gltf_field(target, "path") {
+                .Some(value) => match value.as_str() {
+                    .Some(text) => text,
+                    .None => fail gltf_fault(
+                        "gltf.animation_invalid",
+                        "${what} target path must be a string",
+                    ),
+                },
+                .None => fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} target is missing field 'path'",
+                ),
+            }
+            if path_text == "weights" {
+                fail gltf_unsupported(
+                    "gltf.morph_unsupported",
+                    "glTF animation weights channels are not supported in this stage",
+                )
+            }
+            let kind: i64 = if path_text == "translation" {
+                bloodot.scene.ANIMATION_TRACK_POSITION_3D
+            } else if path_text == "rotation" {
+                bloodot.scene.ANIMATION_TRACK_ROTATION_3D
+            } else if path_text == "scale" {
+                bloodot.scene.ANIMATION_TRACK_SCALE_3D
+            } else {
+                fail gltf_unsupported(
+                    "gltf.animation_unsupported",
+                    "${what} target path '${path_text}' is not supported in this stage",
+                )
+            }
+            let expected_components: u64 = if kind == bloodot.scene.ANIMATION_TRACK_ROTATION_3D {
+                4u64
+            } else {
+                3u64
+            }
+            let output_acc: view GltfAccessor = set.accessors[sampler.output]
+            if output_acc.component_type != GLTF_COMPONENT_FLOAT
+                || output_acc.component_count != expected_components
+                || output_acc.count != sampler.times.len()
+            {
+                fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} output accessor must be FLOAT ${expected_components}D matching input key count",
+                )
+            }
+            if sampler.times.len() > GLTF_MAX_ANIMATION_KEYS {
+                fail gltf_fault(
+                    "gltf.limit_exceeded",
+                    "${what} key count exceeds the deterministic limit ${GLTF_MAX_ANIMATION_KEYS}",
+                )
+            }
+            mut_total_keys += sampler.times.len()
+            if mut_total_keys > GLTF_MAX_ANIMATION_TOTAL_KEYS {
+                fail gltf_fault(
+                    "gltf.limit_exceeded",
+                    "glTF animation total key count exceeds the deterministic limit ${GLTF_MAX_ANIMATION_TOTAL_KEYS}",
+                )
+            }
+            let raw_node_raw: i64 = match gltf_field(target, "node") {
+                .Some(value) => match value.as_i64() {
+                    .Some(raw) => raw,
+                    .None => fail gltf_fault(
+                        "gltf.animation_invalid",
+                        "${what} target node must be an integer",
+                    ),
+                },
+                .None => fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} target is missing field 'node'",
+                ),
+            }
+            let .Some(target_raw) = gltf_index_range(raw_node_raw, raw_nodes.len()) else {
+                fail gltf_fault(
+                    "gltf.animation_invalid",
+                    "${what} target node ${raw_node_raw} is out of range",
+                )
+            }
+            let base_path_opt: Option<str> = tree.raw_paths[target_raw].clone()
+            let .Some(base_path) = base_path_opt else {
+                ci += 1u64
+                continue
+            }
+            let mut_track_path: str = base_path.clone()
+            let mut_found_joint: bool = false
+            let sbi: u64 = 0u64
+            while sbi < builds.len() && !mut_found_joint {
+                let sj: u64 = 0u64
+                while sj < builds[sbi].joints.len() {
+                    if builds[sbi].joints[sj] == target_raw {
+                        mut_track_path = "${base_path}:${builds[sbi].bone_names[sj]}"
+                        mut_found_joint = true
+                        break
+                    }
+                    sj += 1u64
+                }
+                sbi += 1u64
+            }
+            if tracks.len() >= GLTF_MAX_ANIMATION_TRACKS {
+                fail gltf_fault(
+                    "gltf.limit_exceeded",
+                    "glTF animation ${ai} track count exceeds the deterministic limit ${GLTF_MAX_ANIMATION_TRACKS}",
+                )
+            }
+            let vectors: Vec<bloodot.core.Vector3> = Vec.new()
+            let rotations: Vec<bloodot.core.Quaternion> = Vec.new()
+            let ki: u64 = 0u64
+            while ki < sampler.times.len() {
+                if kind == bloodot.scene.ANIMATION_TRACK_ROTATION_3D {
+                    let q: bloodot.core.Quaternion = bloodot.core.Quaternion.new(
+                        gltf_accessor_component(set, sampler.output, ki, 0u64, "${what} output")?,
+                        gltf_accessor_component(set, sampler.output, ki, 1u64, "${what} output")?,
+                        gltf_accessor_component(set, sampler.output, ki, 2u64, "${what} output")?,
+                        gltf_accessor_component(set, sampler.output, ki, 3u64, "${what} output")?,
+                    )
+                    if !bloodot.core.Quaternion.is_finite(q)
+                        || bloodot.core.Quaternion.length(q) <= 0.000000000001f64
+                    {
+                        fail gltf_fault(
+                            "gltf.animation_invalid",
+                            "${what} rotation key is invalid",
+                        )
+                    }
+                    rotations.push(bloodot.core.Quaternion.normalized(q))
+                } else {
+                    let v: bloodot.core.Vector3 = gltf_read_vec3(
+                        set,
+                        sampler.output,
+                        ki,
+                        "${what} output",
+                    )?
+                    if !bloodot.core.vec3_is_finite(v) {
+                        fail gltf_fault(
+                            "gltf.animation_invalid",
+                            "${what} output key is not finite",
+                        )
+                    }
+                    vectors.push(gltf_quantize_vector3(v))
+                }
+                ki += 1u64
+            }
+            tracks.push(GltfAnimationTrack {
+                path: mut_track_path,
+                kind,
+                interpolation: sampler.interpolation,
+                times: sampler.times.clone(),
+                vectors,
+                rotations,
+            })
+            ci += 1u64
+        }
+        out.push(GltfAnimationData {
+            name: anim_name,
+            length: mut_anim_length,
+            tracks,
+        })
+        ai += 1u64
+    }
+    out
 }
 
 /// Parses one glTF 2.0 JSON/GLB source into deterministic engine-ready conversion data.
@@ -3039,18 +4367,6 @@ pub fn parse_gltf_scene(
         .None => (),
     }
     gltf_check_extensions_object(root, true, "glTF root")?
-    if gltf_field_nonempty_list(root, "skins", "glTF root")? {
-        fail gltf_unsupported(
-            "gltf.skin_unsupported",
-            "glTF skins are not supported in this stage",
-        )
-    }
-    if gltf_field_nonempty_list(root, "animations", "glTF root")? {
-        fail gltf_unsupported(
-            "gltf.animation_unsupported",
-            "glTF animations are not supported in this stage",
-        )
-    }
     let set: GltfAccessorSet = gltf_parse_accessor_set(
         root,
         container,
@@ -3166,12 +4482,42 @@ pub fn parse_gltf_scene(
         "GltfScene"
     }
     let root_name: str = gltf_sanitize_node_name(root_candidate, "GltfScene")
-    let nodes: Vec<GltfNodeData> = gltf_build_node_tree(
+    let skin_builds: Vec<GltfSkinBuild> = gltf_parse_skins(
+        root,
+        set,
         raw_nodes.view_of(),
+        parent_of.view_of(),
+        roots.view_of(),
+    )?
+    gltf_validate_skin_surface_refs(
+        raw_nodes.view_of(),
+        meshes.view_of(),
+        skin_builds.view_of(),
+    )?
+    let built: GltfBuiltTree = gltf_build_node_tree(
+        raw_nodes.view_of(),
+        parent_of.view_of(),
         lights.view_of(),
         roots.view_of(),
-        root_name,
+        root_name.clone(),
+        skin_builds.view_of(),
     )?
+    let nodes: Vec<GltfNodeData> = built.nodes.clone()
+    let animations: Vec<GltfAnimationData> = gltf_parse_animations(
+        root,
+        set,
+        raw_nodes.view_of(),
+        skin_builds.view_of(),
+        built,
+    )?
+    let skeletons: Vec<GltfSkeletonData> = Vec.new()
+    let skins: Vec<GltfSkinData> = Vec.new()
+    let sbi: u64 = 0u64
+    while sbi < skin_builds.len() {
+        skeletons.push(skin_builds[sbi].skeleton.clone())
+        skins.push(skin_builds[sbi].skin.clone())
+        sbi += 1u64
+    }
     GltfSceneData {
         root_name,
         nodes,
@@ -3182,6 +4528,9 @@ pub fn parse_gltf_scene(
         lights,
         surfaces,
         triangles,
+        skeletons,
+        skins,
+        animations,
     }
 }
 
@@ -3368,7 +4717,7 @@ pub fn parse_gltf_import_sidecar(
     if import_read_bool(cf, store, "animation/import", false)? {
         fail import_option_unsupported(
             "animation/import",
-            "glTF animation import is not supported in this stage",
+            "explicit animation/import=true is unsupported; glTF animations are imported automatically",
         )
     }
     let fps: bloodot.core.Variant = cf.get_value(

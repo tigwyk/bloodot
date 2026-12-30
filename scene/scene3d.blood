@@ -13,6 +13,8 @@ pub const SCENE3D_MAX_LIGHTS: u64 = 8u64
 pub const SCENE3D_MAX_SHADOW_LIGHTS: u64 = 4u64
 pub const SCENE3D_MAX_SHADOW_TRIANGLES: u64 = 4_096u64
 pub const NODE3D_DEFAULT_ROTATION_ORDER: i64 = 2i64
+pub const SKELETON_MAX_BONES: u64 = 1_024u64
+pub const SKIN_MAX_BINDS: u64 = 1_024u64
 
 /// One resolved mesh surface: indexed triangle list with optional material reference.
 pub struct Mesh3DSurface {
@@ -22,6 +24,288 @@ pub struct Mesh3DSurface {
     pub indices: Vec<i64>,
     pub primitive: i64,
     pub material: Option<u64>,
+    pub joints: Vec<i64>,
+    pub weights: Vec<f64>,
+}
+
+/// One Skeleton3D bone: name, parent index, rest and current local pose.
+pub struct SkeletonBone {
+    pub name: str,
+    pub parent: i64,
+    pub rest: bloodot.core.Transform3D,
+    pub pose_position: bloodot.core.Vector3,
+    pub pose_rotation: bloodot.core.Quaternion,
+    pub pose_scale: bloodot.core.Vector3,
+    pub enabled: bool,
+}
+
+/// One Skin bind: bone index (or named bind when `bone` is -1) and bind pose.
+pub struct SkinBind {
+    pub bone: i64,
+    pub name: str,
+    pub pose: bloodot.core.Transform3D,
+}
+
+pub fn skeleton_pose_basis(
+    rotation: bloodot.core.Quaternion,
+    scale: bloodot.core.Vector3,
+) -> bloodot.core.Basis {
+    bloodot.core.Basis.scaled_local(
+        bloodot.core.Basis.from_quaternion(rotation),
+        scale,
+    )
+}
+
+pub fn skeleton_pose_transform(
+    position: bloodot.core.Vector3,
+    rotation: bloodot.core.Quaternion,
+    scale: bloodot.core.Vector3,
+) -> bloodot.core.Transform3D {
+    bloodot.core.Transform3D.new(
+        skeleton_pose_basis(rotation, scale),
+        position,
+    )
+}
+
+pub fn skeleton_bone_from_rest(
+    name: str,
+    parent: i64,
+    rest: bloodot.core.Transform3D,
+) -> SkeletonBone {
+    let scale: bloodot.core.Vector3 = scene3d_quantize_vector3(
+        bloodot.core.Basis.get_scale(rest.basis),
+    )
+    let rotation: bloodot.core.Quaternion = bloodot.core.Basis.get_rotation_quaternion(
+        bloodot.core.Basis.orthonormalized(rest.basis),
+    )
+    SkeletonBone {
+        name: name.clone(),
+        parent,
+        rest: scene3d_quantize_transform3d(rest),
+        pose_position: scene3d_quantize_vector3(rest.origin),
+        pose_rotation: rotation,
+        pose_scale: scale,
+        enabled: true,
+    }
+}
+
+pub fn skeleton_bone_local_pose(bone: bloodot.scene.SkeletonBone) -> bloodot.core.Transform3D {
+    if !bone.enabled {
+        return bone.rest
+    }
+    skeleton_pose_transform(bone.pose_position, bone.pose_rotation, bone.pose_scale)
+}
+
+priv fn skeleton_global_chain(
+    bones: view Vec<bloodot.scene.SkeletonBone>,
+    index: u64,
+    use_rest: bool,
+) -> bloodot.core.Transform3D {
+    if index >= bones.len() {
+        return bloodot.core.Transform3D.new(
+            bloodot.core.Basis.identity(),
+            bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        )
+    }
+    let chain: Vec<u64> = Vec.new()
+    let guard: u64 = 0u64
+    let cursor: i64 = index.to_i64()
+    while cursor >= 0i64 && guard < SKELETON_MAX_BONES {
+        let ci: u64 = cursor.to_u64()
+        if ci >= bones.len() {
+            break
+        }
+        chain.push(ci)
+        cursor = bones[ci].parent
+        guard += 1u64
+    }
+    let cursor_t: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+        bloodot.core.Basis.identity(),
+        bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+    )
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let bone: view bloodot.scene.SkeletonBone = bones[chain[i]]
+        let local: bloodot.core.Transform3D = if use_rest || !bone.enabled {
+            bone.rest
+        } else {
+            skeleton_bone_local_pose(bone)
+        }
+        cursor_t = bloodot.core.Transform3D.multiply(cursor_t, local)
+    }
+    cursor_t
+}
+
+pub fn skeleton_bone_global_rest(
+    bones: view Vec<bloodot.scene.SkeletonBone>,
+    index: u64,
+) -> bloodot.core.Transform3D {
+    skeleton_global_chain(bones, index, true)
+}
+
+pub fn skeleton_bone_global_pose(
+    bones: view Vec<bloodot.scene.SkeletonBone>,
+    index: u64,
+    rest_only: bool,
+) -> bloodot.core.Transform3D {
+    skeleton_global_chain(bones, index, rest_only)
+}
+
+pub fn skeleton_find_bone(bones: view Vec<bloodot.scene.SkeletonBone>, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < bones.len() {
+        if bones[i].name == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+pub fn skin_init_empty(mut store: bloodot.core.ValueStore, id: u64) {
+    let entries: Vec<bloodot.core.ObjectProperty> = store.object_property_entries(id)
+    for entry in entries {
+        if entry.name.starts_with("bind/") {
+            let _ = store.object_remove_property(id, entry.name)
+        }
+    }
+    let _ = store.object_set_property(
+        id,
+        "_bind_count",
+        bloodot.core.Variant.from_int(0i64),
+    )
+}
+
+pub fn skin_bind_count(store: view bloodot.core.ValueStore, id: u64) -> u64 {
+    match store.object_get_property(id, "_bind_count") {
+        .Some(.Int { value }) => if value > 0i64 { value.to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+pub fn skin_bind_at(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    index: u64,
+) -> Option<bloodot.scene.SkinBind> {
+    if index >= skin_bind_count(store, id) {
+        return .None
+    }
+    let bone: i64 = match store.object_get_property(id, "bind/${index}/bone") {
+        .Some(.Int { value }) => value,
+        _ => -1i64,
+    }
+    let name: str = match store.object_get_property(id, "bind/${index}/name") {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        _ => "",
+    }
+    let pose: bloodot.core.Transform3D = match store.object_get_property(id, "bind/${index}/pose") {
+        .Some(.Transform3D { value }) => value,
+        _ => bloodot.core.Transform3D.new(
+            bloodot.core.Basis.identity(),
+            bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        ),
+    }
+    .Some(bloodot.scene.SkinBind { bone, name, pose })
+}
+
+pub fn skin_clear_binds(mut store: bloodot.core.ValueStore, id: u64) {
+    bloodot.scene.skin_init_empty(mut store, id)
+}
+
+pub fn skin_set_bind_count(mut store: bloodot.core.ValueStore, id: u64, count: u64) -> bool {
+    if count > SKIN_MAX_BINDS {
+        return false
+    }
+    bloodot.scene.skin_init_empty(mut store, id)
+    let _ = store.object_set_property(
+        id,
+        "_bind_count",
+        bloodot.core.Variant.from_int(count.to_i64()),
+    )
+    true
+}
+
+pub fn skin_set_bind_bone(mut store: bloodot.core.ValueStore, id: u64, index: u64, bone: i64) {
+    if index >= skin_bind_count(store, id) {
+        return
+    }
+    let _ = store.object_set_property(
+        id,
+        "bind/${index}/bone",
+        bloodot.core.Variant.from_int(bone),
+    )
+}
+
+pub fn skin_set_bind_name(mut store: bloodot.core.ValueStore, id: u64, index: u64, name: str) {
+    if index >= skin_bind_count(store, id) {
+        return
+    }
+    let _ = store.object_set_property(
+        id,
+        "bind/${index}/name",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(name)),
+    )
+}
+
+pub fn skin_set_bind_pose(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    index: u64,
+    pose: bloodot.core.Transform3D,
+) {
+    if index >= skin_bind_count(store, id) {
+        return
+    }
+    let _ = store.object_set_property(
+        id,
+        "bind/${index}/pose",
+        bloodot.core.Variant.from_transform3d(pose),
+    )
+}
+
+pub fn skin_add_bind(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    bone: i64,
+    pose: bloodot.core.Transform3D,
+) -> Option<u64> {
+    let count: u64 = skin_bind_count(store, id)
+    if count >= SKIN_MAX_BINDS {
+        return .None
+    }
+    if !skin_set_bind_count(mut store, id, count + 1u64) {
+        return .None
+    }
+    skin_set_bind_bone(mut store, id, count, bone)
+    skin_set_bind_name(mut store, id, count, "")
+    skin_set_bind_pose(mut store, id, count, pose)
+    .Some(count)
+}
+
+pub fn skin_add_named_bind(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    name: str,
+    pose: bloodot.core.Transform3D,
+) -> Option<u64> {
+    let count: u64 = skin_bind_count(store, id)
+    if count >= SKIN_MAX_BINDS {
+        return .None
+    }
+    if !skin_set_bind_count(mut store, id, count + 1u64) {
+        return .None
+    }
+    skin_set_bind_bone(mut store, id, count, -1i64)
+    skin_set_bind_name(mut store, id, count, name)
+    skin_set_bind_pose(mut store, id, count, pose)
+    .Some(count)
+}
+
+/// Initializes an empty Skin resource matching Godot's default bind state.
+pub fn skin_init_resource(mut store: bloodot.core.ValueStore, id: u64) {
+    bloodot.scene.skin_clear_binds(mut store, id)
 }
 
 /// Material properties consumed by the Stage 4 deterministic reference renderer.
@@ -816,6 +1100,100 @@ pub fn scene3d_node_apply_local(
             n.mesh_instance_mesh = next
             return true
         }
+        if name == "skin" {
+            let next: Option<u64> = match value {
+                .Object { id } => .Some(id),
+                _ => .None,
+            }
+            n.mesh_instance_skin = next
+            return true
+        }
+        if name == "skeleton" {
+            match value {
+                .NodePath { value: path } => n.mesh_instance_skeleton =
+                    bloodot.core.GodotString.to_str_lossy(bloodot.core.NodePath.to_string(path)),
+                _ => (),
+            }
+            return true
+        }
+    }
+    if bloodot.core.surface_class_inherits(n.class, "Skeleton3D") {
+        if name == "show_rest_only" {
+            let .Bool { value: flag } = value else {
+                return true
+            }
+            n.skeleton_show_rest_only = flag
+            return true
+        }
+        if name == "_skeleton_bone_count" {
+            let .Int { value: count } = value else {
+                return true
+            }
+            n.skeleton_bones.clear()
+            let target: u64 = if count > 0i64 { count.to_u64() } else { 0u64 }
+            let identity: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+                bloodot.core.Basis.identity(),
+                bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+            )
+            let i: u64 = 0u64
+            while i < target {
+                n.skeleton_bones.push(bloodot.scene.skeleton_bone_from_rest(
+                    "",
+                    -1i64,
+                    identity,
+                ))
+                i += 1u64
+            }
+            return true
+        }
+        if name.starts_with("_skeleton_bone/") {
+            let parts: Vec<str> = name.split("/")
+            if parts.len() == 3u64 {
+                let index: u64 = match bone_index_from_text(parts[1u64]) {
+                    .Some(value) => value,
+                    .None => return true,
+                }
+                while n.skeleton_bones.len() <= index {
+                    n.skeleton_bones.push(bloodot.scene.skeleton_bone_from_rest(
+                        "",
+                        -1i64,
+                        bloodot.core.Transform3D.new(
+                            bloodot.core.Basis.identity(),
+                            bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+                        ),
+                    ))
+                }
+                let field: str = parts[2u64]
+                if field == "name" {
+                    match value {
+                        .String { value: text } => n.skeleton_bones[index].name =
+                            bloodot.core.GodotString.to_str_lossy(text),
+                        _ => (),
+                    }
+                } else if field == "parent" {
+                    match value {
+                        .Int { value: parent } => {
+                            n.skeleton_bones[index].parent = parent
+                        },
+                        _ => (),
+                    }
+                } else if field == "rest" {
+                    match value {
+                        .Transform3D { value: rest } => {
+                            let rebuilt: bloodot.scene.SkeletonBone =
+                                bloodot.scene.skeleton_bone_from_rest(
+                                    n.skeleton_bones[index].name.clone(),
+                                    n.skeleton_bones[index].parent,
+                                    rest,
+                                )
+                            n.skeleton_bones[index] = rebuilt
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            return true
+        }
     }
     if bloodot.core.surface_class_inherits(n.class, "Light3D") {
         if name == "light_color" {
@@ -909,6 +1287,26 @@ pub fn scene3d_node_apply_local(
         return true
     }
     false
+}
+
+priv fn bone_index_from_text(text: str) -> Option<u64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        if value > 1_000_000u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(value)
 }
 
 // --- Validation for scenario/debug property assignment (stable render3d.* diagnostics) ---
@@ -1411,6 +1809,42 @@ pub fn scene3d_validate_node_property(
     if bloodot.core.surface_class_inherits(class_name, "MeshInstance3D") && name == "mesh" {
         let checked: bloodot.core.Variant = scene3d_mesh_variant_valid(store, value, name)?
         return .Some(checked)
+    }
+    if bloodot.core.surface_class_inherits(class_name, "MeshInstance3D") && name == "skin" {
+        match value {
+            .Null => return .Some(bloodot.core.Variant.nil()),
+            .Object { id } => {
+                if !store.object_is_valid(id) || !scene3d_object_class_is(store, id, "Skin") {
+                    fail scene3d_fault(
+                        "render3d.resource_invalid",
+                        "property 'skin' requires a valid Skin resource or null",
+                    )
+                }
+                return .Some(value.clone())
+            },
+            _ => fail scene3d_property_fault(
+                "property 'skin' requires a Skin resource or null",
+            ),
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "MeshInstance3D") && name == "skeleton" {
+        match value {
+            .NodePath { .. } => return .Some(value.clone()),
+            .String { value: text } => return .Some(bloodot.core.Variant.from_node_path(
+                bloodot.core.NodePath.from_string(text),
+            )),
+            .Null => return .Some(bloodot.core.Variant.from_node_path(
+                bloodot.core.NodePath.from_string(
+                    bloodot.core.GodotString.from_str(""),
+                ),
+            )),
+            _ => fail scene3d_property_fault(
+                "property 'skeleton' requires a NodePath",
+            ),
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "Skeleton3D") && name == "show_rest_only" {
+        return .Some(scene3d_bool_value(value, name)?)
     }
     if bloodot.core.surface_class_inherits(class_name, "Light3D") {
         if name == "light_color" {
