@@ -1,0 +1,428 @@
+namespace bloodot.runtime
+
+priv const ETT_PROJECT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Export Template Test\"\nrun/main_scene=\"res://main.tscn\"\nconfig/features=PackedStringArray(\"4.9\", \"GL Compatibility\")\n"
+priv const ETT_SCENE: str = "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://main.gd\" id=\"1_s\"]\n\n[node name=\"Main\" type=\"Node\"]\nscript = ExtResource(\"1_s\")\n"
+priv const ETT_SCRIPT: str = "extends Node\n\nfunc _ready():\n\tpass\n"
+priv const ETT_PRESETS: str = "[runnable]\n\nLinux=\"Linux\"\n\n[preset.0]\n\nname=\"Linux\"\nplatform=\"Linux\"\ndedicated_server=false\ncustom_features=\"pc\"\nexport_filter=\"all_resources\"\ninclude_filter=\"*.txt\"\nexclude_filter=\"skip*\"\nexport_path=\"build/game.pck\"\nscript_export_mode=0\n\n[preset.0.options]\n\napplication/product_name=\"Stage 5 Export\"\nbinary_format/architecture=\"x86_64\"\nbinary_format/embed_pck=false\n"
+
+priv fn ett_run(args: Vec<str>) -> (u8, str, str) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+} fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = execute(args.view_of())
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (code, out, err)
+}
+
+priv fn ett_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn ett_write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+priv fn ett_setup_project(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    ett_write("${root}/project.godot", ETT_PROJECT)?
+    ett_write("${root}/main.tscn", ETT_SCENE)?
+    ett_write("${root}/main.gd", ETT_SCRIPT)?
+    ett_write("${root}/data.txt", "include me\n")?
+    ett_write("${root}/skip.txt", "excluded\n")?
+    ett_write("${root}/export_presets.cfg", ETT_PRESETS)?
+}
+
+priv fn ett_md5_text(text: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    bloodot.export.md5_hex(bloodot.export.md5(bytes.view_of()))
+}
+
+priv fn ett_template_bytes() -> Vec<u8> fails { bloodot.core.Fault } {
+    let payload_text: str = "runtime-binary"
+    let descriptor: str = "{\"schema\":1,\"kind\":\"bloodot.export.template\",\"name\":\"Test Template\",\"target\":\"linux-x86_64\",\"platform\":\"Linux\",\"arch\":\"x86_64\",\"build\":\"release\",\"features\":[\"pc\",\"linux\",\"linuxbsd\",\"x86_64\",\"x86\",\"64\",\"template\",\"release\",\"template_release\",\"single\"],\"engine_version\":\"4.9.0\",\"runtime_version\":\"0.1.0\",\"compatibility_minimum\":\"4.9\",\"compatibility_maximum\":\"4.9\",\"entry\":\"template.bin\",\"entry_size\":14,\"digests\":{\"template.bin\":\"${ett_md5_text(payload_text)}\"}}"
+    let entries: Vec<bloodot.export.ArchiveEntry> = Vec.new()
+    entries.push(bloodot.export.ArchiveEntry {
+        path: "template.json",
+        data: std.bytes.of_str(descriptor),
+    })
+    entries.push(bloodot.export.ArchiveEntry {
+        path: "template.bin",
+        data: std.bytes.of_str(payload_text),
+    })
+    bloodot.export.archive_write(mut entries, "template")?
+}
+
+priv fn ett_no_project_pack() -> Vec<u8> fails { bloodot.core.Fault } {
+    let files: Vec<bloodot.export.PckSourceFile> = Vec.new()
+    files.push(bloodot.export.PckSourceFile {
+        path: "res://data.txt",
+        data: std.bytes.of_str("include me\n"),
+        removal: false,
+    })
+    bloodot.export.write_pck(files, 32u32)?
+}
+
+test "export template bundle CLI assembles deterministic validated bundles and rejects tampered inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("bloodot-template-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let project: str = std.path.join(base, "project")
+        ett_setup_project(project)?
+        let template_path: str = std.path.join(base, "template.bltpl")
+        let template_bytes: Vec<u8> = ett_template_bytes()?
+        ett_write_bytes(template_path, template_bytes.view_of())?
+        let bundle_path: str = std.path.join(base, "out.bundle")
+        let first = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--template",
+            template_path.clone(),
+            "--bundle",
+            bundle_path.clone(),
+            "--build",
+            "release",
+        ])?
+        assert first.0 == 0u8
+        assert first.1 == ""
+        assert first.2 == ""
+        let bundle_bytes: Vec<u8> = std.sys.Fs.read(bundle_path)?
+        let parsed: bloodot.export.ExportBundle = bloodot.export.parse_export_bundle(bundle_bytes.view_of())?
+        assert parsed.target == "linux-x86_64"
+        assert parsed.platform == "Linux"
+        assert parsed.arch == "x86_64"
+        assert parsed.build == "release"
+        assert parsed.verification == "unverified"
+        assert parsed.preset == "Linux"
+        assert parsed.file_paths.len() == 3u64
+        assert parsed.file_paths[0u64] == "game.pck"
+        assert parsed.file_paths[1u64] == "manifest.json"
+        assert parsed.file_paths[2u64] == "template.bin"
+
+        let bundle_two: str = std.path.join(base, "out-two.bundle")
+        let second = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--template",
+            template_path.clone(),
+            "--bundle",
+            bundle_two.clone(),
+            "--build=release",
+        ])?
+        assert second.0 == 0u8
+        assert std.sys.Fs.read(bundle_two)? == bundle_bytes
+        assert std.sys.Fs.list(project)?.len() == 6u64
+        assert std.sys.Fs.read_text(std.path.join(project, "main.tscn"))? == ETT_SCENE
+
+        let sentinel: str = std.path.join(base, "sentinel.bundle")
+        ett_write(sentinel, "sentinel")?
+        let missing = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--template",
+            std.path.join(base, "missing.tpl"),
+            "--bundle",
+            sentinel.clone(),
+        ])?
+        assert missing.0 == 1u8
+        assert missing.2.contains("bloodot: template.file_missing:")
+        assert std.sys.Fs.read_text(sentinel)? == "sentinel"
+
+        let debug_mismatch = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--template",
+            template_path.clone(),
+            "--bundle",
+            sentinel.clone(),
+            "--build",
+            "debug",
+        ])?
+        assert debug_mismatch.0 == 3u8
+        assert debug_mismatch.2.contains("bloodot: platform.template_build_mismatch:")
+        assert std.sys.Fs.read_text(sentinel)? == "sentinel"
+
+        let tampered_bytes: Vec<u8> = template_bytes.clone()
+        let idx: u64 = tampered_bytes.len() - 40u64
+        tampered_bytes[idx] = (tampered_bytes[idx] + 1u8) % 255u8
+        let tampered_path: str = std.path.join(base, "tampered.tpl")
+        ett_write_bytes(tampered_path, tampered_bytes.view_of())?
+        let tampered = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--template",
+            tampered_path.clone(),
+            "--bundle",
+            sentinel.clone(),
+        ])?
+        assert tampered.0 == 1u8
+        assert tampered.2.contains("bloodot: template.")
+        assert std.sys.Fs.read_text(sentinel)? == "sentinel"
+
+        let inside_bundle: str = std.path.join(project, "out.bundle")
+        let inside = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--template",
+            template_path.clone(),
+            "--bundle",
+            inside_bundle.clone(),
+        ])?
+        assert inside.0 == 2u8
+        assert inside.2.contains("bloodot: cli.bundle_invalid:")
+        assert !std.sys.Fs.exists(inside_bundle)?
+
+        let conflict = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--pack",
+            std.path.join(base, "both.pck"),
+            "--template",
+            template_path.clone(),
+            "--bundle",
+            std.path.join(base, "both.bundle"),
+        ])?
+        assert conflict.0 == 2u8
+        assert conflict.2.contains("bloodot: cli.export_mode_conflict:")
+
+        let missing_bundle = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--template",
+            template_path.clone(),
+        ])?
+        assert missing_bundle.0 == 2u8
+        assert missing_bundle.2.contains("bloodot: cli.missing_bundle:")
+        let missing_template = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--bundle",
+            std.path.join(base, "only.bundle"),
+        ])?
+        assert missing_template.0 == 2u8
+        assert missing_template.2.contains("bloodot: cli.missing_template:")
+    }
+}
+
+test "runtime main-pack scenario matches directory trace and rejects corrupt or unsafe packs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("bloodot-pack-mount")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let project: str = std.path.join(base, "project")
+        ett_setup_project(project)?
+        let pack_path: str = std.path.join(base, "game.pck")
+        let exported = ett_run([
+            "export",
+            "--path",
+            project.clone(),
+            "--pack",
+            pack_path.clone(),
+        ])?
+        assert exported.0 == 0u8
+        assert exported.2 == ""
+        let pack_bytes: Vec<u8> = std.sys.Fs.read(pack_path)?
+        let scenario_path: str = std.path.join(base, "pack-scenario.json")
+        ett_write(
+            scenario_path,
+            "{\"schema\":1,\"name\":\"pack-mount\",\"steps\":[{\"action\":\"project_setting\",\"key\":\"application/config/name\",\"into\":\"pn\"},{\"action\":\"snapshot\",\"name\":\"project-name\",\"from_var\":\"pn\"},{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"advance_frames\",\"count\":1},{\"action\":\"get_property\",\"target\":\"/root/Main\",\"property\":\"name\",\"into\":\"rn\"},{\"action\":\"snapshot\",\"name\":\"root-name\",\"from_var\":\"rn\"}]}",
+        )?
+        let pack_trace: str = std.path.join(base, "pack-trace.jsonl")
+        let dir_trace: str = std.path.join(base, "dir-trace.jsonl")
+        let pack_cache: str = std.path.join(base, "pack-cache")
+        let dir_cache: str = std.path.join(base, "dir-cache")
+        let pack_auth: str = std.path.join(base, "pack-auth")
+        let dir_auth: str = std.path.join(base, "dir-auth")
+        let pack_run = ett_run([
+            "scenario",
+            "--headless",
+            "--main-pack",
+            pack_path.clone(),
+            "--scenario",
+            scenario_path.clone(),
+            "--cache-dir",
+            pack_cache.clone(),
+            "--authoring-dir",
+            pack_auth.clone(),
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+            "--trace",
+            pack_trace.clone(),
+        ])?
+        assert pack_run.0 == 0u8
+        assert pack_run.1 == ""
+        assert pack_run.2 == ""
+        let dir_run = ett_run([
+            "scenario",
+            "--headless",
+            "--path",
+            project.clone(),
+            "--scenario",
+            scenario_path.clone(),
+            "--cache-dir",
+            dir_cache.clone(),
+            "--authoring-dir",
+            dir_auth.clone(),
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+            "--trace",
+            dir_trace.clone(),
+        ])?
+        assert dir_run.0 == 0u8
+        assert dir_run.2 == ""
+        let pack_text: str = std.sys.Fs.read_text(pack_trace)?
+        let dir_text: str = std.sys.Fs.read_text(dir_trace)?
+        assert pack_text == dir_text
+        assert pack_text.contains("\"event\":\"project_loaded\",\"project\":\"Export Template Test\",\"main_scene\":\"res://main.tscn\"")
+        assert pack_text.contains("\"event\":\"script_loaded\",\"path\":\"res://main.gd\"")
+        assert pack_text.contains("\"event\":\"node_added\",\"path\":\"/root/Main\",\"class\":\"Node\"")
+        assert pack_text.contains("\"name\":\"root-name\",\"value\":{\"string_name\":\"Main\"}")
+        assert std.sys.Fs.read(pack_path)? == pack_bytes
+        assert std.sys.Fs.list(project)?.len() == 6u64
+        assert std.sys.Fs.read_text(std.path.join(project, "main.tscn"))? == ETT_SCENE
+
+        let pack_trace_two: str = std.path.join(base, "pack-trace-two.jsonl")
+        let pack_cache_two: str = std.path.join(base, "pack-cache-two")
+        let repeat = ett_run([
+            "scenario",
+            "--headless",
+            "--main-pack",
+            pack_path.clone(),
+            "--scenario",
+            scenario_path.clone(),
+            "--cache-dir",
+            pack_cache_two.clone(),
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+            "--trace",
+            pack_trace_two.clone(),
+        ])?
+        assert repeat.0 == 0u8
+        assert repeat.2 == ""
+        assert std.sys.Fs.read_text(pack_trace_two)? == pack_text
+        assert std.sys.Fs.read(pack_path)? == pack_bytes
+
+        let run_pack_trace: str = std.path.join(base, "run-pack-trace.jsonl")
+        let run_dir_trace: str = std.path.join(base, "run-dir-trace.jsonl")
+        let run_pack = ett_run([
+            "run",
+            "--headless",
+            "--main-pack",
+            pack_path.clone(),
+            "--quit-after",
+            "1",
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+            "--trace",
+            run_pack_trace.clone(),
+        ])?
+        assert run_pack.0 == 0u8
+        assert run_pack.2 == ""
+        let run_dir = ett_run([
+            "run",
+            "--headless",
+            "--path",
+            project.clone(),
+            "--quit-after",
+            "1",
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+            "--trace",
+            run_dir_trace.clone(),
+        ])?
+        assert run_dir.0 == 0u8
+        assert run_dir.2 == ""
+        assert std.sys.Fs.read_text(run_pack_trace)? == std.sys.Fs.read_text(run_dir_trace)?
+        assert std.sys.Fs.read(pack_path)? == pack_bytes
+
+        let missing = ett_run([
+            "scenario",
+            "--headless",
+            "--main-pack",
+            std.path.join(base, "missing.pck"),
+            "--scenario",
+            scenario_path.clone(),
+        ])?
+        assert missing.0 == 1u8
+        assert missing.2.contains("bloodot: pck.file_missing:")
+
+        let corrupt_path: str = std.path.join(base, "corrupt.pck")
+        let corrupt_bytes: Vec<u8> = pack_bytes[0u64..16u64].to_vec()
+        ett_write_bytes(corrupt_path, corrupt_bytes.view_of())?
+        let corrupt = ett_run([
+            "scenario",
+            "--headless",
+            "--main-pack",
+            corrupt_path,
+            "--scenario",
+            scenario_path.clone(),
+        ])?
+        assert corrupt.0 == 1u8
+        assert corrupt.2.contains("bloodot: pck.")
+
+        let no_project_path: str = std.path.join(base, "no-project.pck")
+        let no_project_bytes: Vec<u8> = ett_no_project_pack()?
+        ett_write_bytes(no_project_path, no_project_bytes.view_of())?
+        let no_project = ett_run([
+            "scenario",
+            "--headless",
+            "--main-pack",
+            no_project_path,
+            "--scenario",
+            scenario_path.clone(),
+        ])?
+        assert no_project.0 == 1u8
+        assert no_project.2.contains("bloodot: pck.project_missing:")
+
+        let conflict = ett_run([
+            "scenario",
+            "--headless",
+            "--path",
+            project.clone(),
+            "--main-pack",
+            pack_path.clone(),
+            "--scenario",
+            scenario_path.clone(),
+        ])?
+        assert conflict.0 == 2u8
+        assert conflict.2.contains("bloodot: cli.main_pack_conflict:")
+
+        let overwrite = ett_run([
+            "scenario",
+            "--headless",
+            "--main-pack",
+            pack_path.clone(),
+            "--scenario",
+            scenario_path.clone(),
+            "--trace",
+            pack_path.clone(),
+        ])?
+        assert overwrite.0 == 2u8
+        assert overwrite.2.contains("bloodot: cli.trace_invalid:")
+        assert std.sys.Fs.read(pack_path)? == pack_bytes
+    }
+}
