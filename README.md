@@ -7,7 +7,7 @@ free lifecycles, process modes, pause state, priorities, and idle/physics frame 
 deterministic frames from an injected fixed clock, runs Godot-compatible `Timer` nodes,
 `Node2D`/`CanvasItem` composition and draw order, `Camera2D` framing and selection,
 `CanvasLayer` layer ordering/transforms/viewport following, `Viewport`/`SubViewport` offscreen
-render targets with independent child scenes/cameras, update modes, transparent backgrounds,
+render targets with independent 2D/3D child scenes/cameras, update modes, transparent backgrounds,
 nested composition, and `ViewportTexture` display, `Sprite2D` textured quad rendering
 with inherited texture filter/repeat, clipping, and pixel snapping, root stretch
 framing/letterboxing for disabled/`canvas_items`/`viewport` modes and aspect policies,
@@ -110,7 +110,9 @@ blood build bloodot.runtime.main -o ./bloodot
 ./bloodot scenario --headless --path fixtures/root-viewport \
   --scenario conformance/scenarios/root-viewport-capture.json --capture-dir /tmp/captures
 ./bloodot scenario --headless --path fixtures/subviewport \
-  --scenario conformance/scenarios/subviewport-render.json --capture-dir /tmp/subviewport-captures
+   --scenario conformance/scenarios/subviewport-render.json --capture-dir /tmp/subviewport-captures
+./bloodot scenario --headless --path fixtures/stage4-viewport3d \
+   --scenario conformance/scenarios/stage4-viewport3d-runtime.json --capture-dir /tmp/viewport3d-captures
 ./bloodot scenario --headless --path fixtures/audio \
   --scenario conformance/scenarios/audio-capture.json --capture-dir /tmp/audio-captures
 ./bloodot run --headless --path fixtures/movie \
@@ -139,6 +141,12 @@ supply embedded `ImageTexture` resources and `Sprite2D` scene nodes for textured
 reflection conformance. `fixtures/subviewport` supplies nested and sibling `SubViewport`
 targets, `ViewportTexture` subresources, transparent and update-mode targets, and root/camera
 displays for offscreen rendering, composition, capture, and invalidation conformance.
+`fixtures/stage4-viewport3d` adds root 3D cameras/meshes, a 3D `SubViewport` with its own
+`Camera3D`, mesh, and `Panel` UI overlay, nested `ViewportTexture` composition, and a scene
+script that resizes/updates the target and binds `get_texture()`.
+`fixtures/stage4-viewport3d-diagnostics` supplies malformed SubViewport sizes, update modes,
+missing `ViewportTexture` paths, unsupported viewport properties, count/pixel budget violations,
+and a 3D composition cycle.
 `fixtures/audio` supplies stereo 44.1 kHz WAV sources and an
 `AudioStreamPlayer` scene for oracle-compared streaming, loop, volume/pitch, pause, and capture
 conformance; `fixtures/audio-buses` adds a project `audio/buses/default_bus_layout` layout and
@@ -463,6 +471,8 @@ runtime, CLI, capture, and resource codes:
   `capture.target_invalid`, `capture.path_invalid`, `capture.render_failed`,
   `capture.encode_failed`, `capture.write_failed` (shared by scenario capture sidecars and CLI movie output)
 - `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
+- `viewport.limit_exceeded` (more than 32 SubViewports or more than 64,000,000 total
+  SubViewport render-target pixels)
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
   `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
   `import.sidecar_malformed`, `import.cache_failed` (no import cache directory or an atomic
@@ -1255,8 +1265,14 @@ Value conventions:
   `SubViewport` owns a canonical RGBA8 render target sized by `size` (default `512x512`,
   positive dimensions within the frame pixel cap), cleared each rendered frame with the
   project's `default_clear_color` (or transparent black when `transparent_bg` is true), and
-  composed from its own descendant `CanvasItem`/`CanvasLayer` tree with its own active
-  `Camera2D` selection and viewport dimensions. Root rendering skips `SubViewport` subtrees.
+  composed from its own descendant `CanvasItem`/`CanvasLayer` tree and 3D subtree with its own
+  active `Camera2D`/`Camera3D` selection and viewport dimensions (3D projection uses the target
+  width/height aspect); 2D/UI children render over the target's 3D content. Root rendering also
+  renders its own root 3D subtree with the root active `Camera3D` and skips `SubViewport`
+  subtrees. Deterministic viewport limits require each `SubViewport` size to be positive,
+  at most `16384` per axis, and at most `32,000,000` pixels, with at most `32` SubViewports and
+  `64,000,000` total SubViewport pixels; malformed loaded sizes/update modes report
+  `scene.property_invalid` and count/pixel budget violations report `viewport.limit_exceeded`.
   `render_target_update_mode` supports `0` disabled (retain last frame), `1` once (render the
   next frame then stay unchanged until `set_update_mode(1)`/property write re-arms it), `2`
   when-visible (no automatic render without a supported container), `3` when-parent-visible
@@ -1967,7 +1983,18 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   parity claim. `fixtures/stage4-lighting3d` and its oracle-derived structural scenario
   `stage4-lighting3d` match the pinned oracle trace; `stage4-lighting3d-runtime`,
   `stage4-lighting3d-diagnostics`, and `stage4-lighting3d-limits` are explicitly Bloodot-only
-  (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel parity claim. The
+  (`generator: "bloodot-runtime"`) goldens/captures with no Godot pixel parity claim.
+  `fixtures/stage4-viewport3d` covers root 3D frames, independent 3D `SubViewport`
+  cameras/aspect/resize/update modes, transparent backgrounds, nested `ViewportTexture`
+  composition, UI overlays, scripted viewport/camera/texture access, and windowed live
+  presentation with resize; its oracle-derived structural scenario `stage4-viewport3d` matches
+  the pinned oracle trace, while `stage4-viewport3d-runtime` is an explicitly Bloodot-only
+  (`generator: "bloodot-runtime"`) capture golden with no Godot pixel parity claim.
+  `fixtures/stage4-viewport3d-diagnostics` and `stage4-viewport3d-diagnostics` cover malformed
+  SubViewport size/update-mode/texture/unsupported-property diagnostics, the deterministic
+  count/pixel limits, and 3D composition cycles (Bloodot-only). Windowed `run` presents the
+  same canonical root 3D and composed `ViewportTexture` frames as headless movie output, and a
+  window resize re-renders the root 3D projection at the new viewport dimensions. The
   reference renderer preserves the exact unlit path for legacy materials, and adds a
   deterministic approximation for lit materials: `shading_mode = 1` Lambert diffuse plus
   Blinn-Phong specular from metallic/roughness, ambient from Environment sources, additive
