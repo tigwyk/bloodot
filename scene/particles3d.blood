@@ -1,0 +1,1556 @@
+namespace bloodot.scene
+
+/// Resolved 3D particle emitter parameters shared by CPU and GPU 3D particle nodes.
+pub struct ParticleEmitter3DParams {
+    pub amount: u64,
+    pub lifetime: f64,
+    pub one_shot: bool,
+    pub preprocess: f64,
+    pub speed_scale: f64,
+    pub explosiveness: f64,
+    pub randomness: f64,
+    pub lifetime_randomness: f64,
+    pub fixed_fps: f64,
+    pub fract_delta: bool,
+    pub local_coords: bool,
+    pub draw_order: i64,
+    pub emitting: bool,
+    pub seed: u64,
+    pub is_gpu: bool,
+    pub emission_shape: i64,
+    pub shape_radius: f64,
+    pub shape_box: bloodot.core.Vector3,
+    pub shape_inner_radius: f64,
+    pub shape_outer_radius: f64,
+    pub shape_ring_axis: bloodot.core.Vector3,
+    pub shape_ring_height: f64,
+    pub shape_ring_cone_angle: f64,
+    pub shape_offset: bloodot.core.Vector3,
+    pub shape_scale: bloodot.core.Vector3,
+    pub emission_points: Vec<bloodot.core.Vector3>,
+    pub emission_normals: Vec<bloodot.core.Vector3>,
+    pub emission_colors: Vec<bloodot.core.Color>,
+    pub align_y: bool,
+    pub rotate_y: bool,
+    pub disable_z: bool,
+    pub damping_as_friction: bool,
+    pub preserve_color: bool,
+    pub direction: bloodot.core.Vector3,
+    pub spread: f64,
+    pub flatness: f64,
+    pub gravity: bloodot.core.Vector3,
+    pub initial_velocity: ParticleParam,
+    pub angular_velocity: ParticleParam,
+    pub orbit_velocity: ParticleParam,
+    pub linear_accel: ParticleParam,
+    pub radial_accel: ParticleParam,
+    pub tangential_accel: ParticleParam,
+    pub damping: ParticleParam,
+    pub angle: ParticleParam,
+    pub scale: ParticleParam,
+    pub hue_variation: ParticleParam,
+    pub split_scale: bool,
+    pub scale_curve_x: ParticleCurve,
+    pub scale_curve_y: ParticleCurve,
+    pub scale_curve_z: ParticleCurve,
+    pub color: bloodot.core.Color,
+    pub color_ramp: ParticleRamp,
+    pub color_initial_ramp: ParticleRamp,
+    pub alpha_curve: ParticleCurve,
+    pub emission_curve: ParticleCurve,
+    pub emitter_transform: bloodot.core.Transform3D,
+}
+
+pub struct ParticleVisual3D {
+    pub t: f64,
+    pub pos: bloodot.core.Vector3,
+    pub angle: f64,
+    pub scale: bloodot.core.Vector3,
+    pub color: bloodot.core.Color,
+}
+
+pub struct ParticleSampleEntry3D {
+    pub slot: u64,
+    pub age: f64,
+    pub lifetime: f64,
+    pub pos: bloodot.core.Vector3,
+    pub vel: bloodot.core.Vector3,
+    pub angle: f64,
+    pub scale: bloodot.core.Vector3,
+    pub color: bloodot.core.Color,
+}
+
+@derive(Copy)
+priv struct Particle3DKey {
+    key: i64,
+    index: u64,
+}
+
+priv fn particle3d_vec3_items(
+    store: view bloodot.core.ValueStore,
+    id_opt: Option<u64>,
+) -> Vec<bloodot.core.Vector3> {
+    match id_opt {
+        .Some(id) => store.packed_vector3_items(id),
+        .None => Vec.new(),
+    }
+}
+
+priv fn particle3d_material_curve(
+    store: view bloodot.core.ValueStore,
+    material_id: u64,
+    property: str,
+    allow_xyz: bool,
+) -> ParticleCurve {
+    particle_curve_from_material(store, particle_store_object(store, material_id, property), allow_xyz)
+}
+
+/// Resolves a 3D particle node's properties and optional process material into pure simulation
+/// parameters. CPU3D nodes store their parameters on the node; GPU3D nodes read the shared
+/// `ParticleProcessMaterial` surface.
+pub fn particle_emitter3d_params(
+    store: view bloodot.core.ValueStore,
+    node: view bloodot.scene.Node,
+    global_seed: u64,
+) -> ParticleEmitter3DParams {
+    let cfg: view bloodot.scene.ParticleConfig = node.particle
+    let gpu: bool = bloodot.core.surface_class_inherits(node.class, "GPUParticles3D")
+    let base_seed: u64 = if cfg.use_fixed_seed {
+        cfg.seed.to_u64()
+    } else {
+        particle_mix64(global_seed, node.id)
+    }
+    let emitter_transform: bloodot.core.Transform3D = bloodot.scene.node3d_local_transform(node)
+    if gpu {
+        let material_id: u64 = particle_store_handle_to_u64(cfg.process_material)
+        let has_mat: bool = material_id != 0u64 && store.object_is_valid(material_id)
+            && store.object_class_name(material_id) == .Some("ParticleProcessMaterial")
+        let mat_amount_ratio: f64 = if cfg.amount_ratio.is_finite() {
+            particle_clamp01(cfg.amount_ratio)
+        } else {
+            1.0
+        }
+        let base_amount: f64 = cfg.amount.to_f64() * mat_amount_ratio
+        let scaled_amount: u64 = if base_amount <= 0.0 {
+            1u64
+        } else if base_amount >= PARTICLE_MAX_AMOUNT.to_f64() {
+            PARTICLE_MAX_AMOUNT.to_u64()
+        } else {
+            std.f64.floor(base_amount + 0.5).to_u64()
+        }
+        let shape: i64 = if has_mat {
+            match store.object_get_property(material_id, "emission_shape") {
+                .Some(.Int { value }) => value,
+                _ => 0i64,
+            }
+        } else {
+            0i64
+        }
+        let scale_curve_id: Option<u64> = if has_mat {
+            particle_store_object(store, material_id, "scale_curve")
+        } else {
+            .None
+        }
+        let scale_xyz: bool = match scale_curve_id {
+            .Some(id) => store.object_is_valid(id)
+                && store.object_class_name(id) == .Some("CurveXYZTexture"),
+            .None => false,
+        }
+        let scale_min: f64 = if has_mat {
+            particle_store_f64(store, material_id, "scale_min", 1.0)
+        } else {
+            1.0
+        }
+        let scale_max: f64 = if has_mat {
+            particle_store_f64(store, material_id, "scale_max", 1.0)
+        } else {
+            1.0
+        }
+        let cpu_curve_none: ParticleCurve = particle_curve_none()
+        let cpu_ramp_none: ParticleRamp = particle_ramp_none()
+        return ParticleEmitter3DParams {
+            amount: scaled_amount,
+            lifetime: cfg.lifetime,
+            one_shot: cfg.one_shot,
+            preprocess: cfg.preprocess,
+            speed_scale: cfg.speed_scale,
+            explosiveness: cfg.explosiveness,
+            randomness: cfg.randomness,
+            lifetime_randomness: if has_mat {
+                particle_store_f64(store, material_id, "lifetime_randomness", 0.0)
+            } else {
+                0.0
+            },
+            fixed_fps: if cfg.fixed_fps > 0i64 { cfg.fixed_fps.to_f64() } else { 0.0 },
+            fract_delta: cfg.fract_delta,
+            local_coords: cfg.local_coords,
+            draw_order: cfg.draw_order,
+            emitting: cfg.emitting,
+            seed: base_seed,
+            is_gpu: true,
+            emission_shape: shape,
+            shape_radius: if has_mat {
+                particle_store_f64(store, material_id, "emission_sphere_radius", 1.0)
+            } else {
+                1.0
+            },
+            shape_box: if has_mat {
+                particle_store_vec3(store, material_id, "emission_box_extents", 1.0, 1.0, 1.0)
+            } else {
+                bloodot.core.Vector3.new(1.0, 1.0, 1.0)
+            },
+            shape_inner_radius: if has_mat {
+                particle_store_f64(store, material_id, "emission_ring_inner_radius", 0.0)
+            } else {
+                0.0
+            },
+            shape_outer_radius: if has_mat {
+                particle_store_f64(store, material_id, "emission_ring_radius", 1.0)
+            } else {
+                1.0
+            },
+            shape_ring_axis: if has_mat {
+                particle_store_vec3(store, material_id, "emission_ring_axis", 0.0, 0.0, 1.0)
+            } else {
+                bloodot.core.Vector3.new(0.0, 0.0, 1.0)
+            },
+            shape_ring_height: if has_mat {
+                particle_store_f64(store, material_id, "emission_ring_height", 1.0)
+            } else {
+                1.0
+            },
+            shape_ring_cone_angle: if has_mat {
+                particle_store_f64(store, material_id, "emission_ring_cone_angle", 90.0)
+            } else {
+                90.0
+            },
+            shape_offset: if has_mat {
+                particle_store_vec3(store, material_id, "emission_shape_offset", 0.0, 0.0, 0.0)
+            } else {
+                bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+            },
+            shape_scale: if has_mat {
+                particle_store_vec3(store, material_id, "emission_shape_scale", 1.0, 1.0, 1.0)
+            } else {
+                bloodot.core.Vector3.new(1.0, 1.0, 1.0)
+            },
+            emission_points: Vec.new(),
+            emission_normals: Vec.new(),
+            emission_colors: Vec.new(),
+            align_y: has_mat && match store.object_get_property(material_id, "particle_flag_align_y") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            },
+            rotate_y: has_mat && match store.object_get_property(material_id, "particle_flag_rotate_y") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            },
+            disable_z: has_mat && match store.object_get_property(material_id, "particle_flag_disable_z") {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            },
+            damping_as_friction: has_mat && match store.object_get_property(
+                material_id,
+                "particle_flag_damping_as_friction",
+            ) {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            },
+            preserve_color: has_mat && match store.object_get_property(
+                material_id,
+                "particle_flag_preserve_color",
+            ) {
+                .Some(.Bool { value }) => value,
+                _ => false,
+            },
+            direction: if has_mat {
+                particle_store_vec3(store, material_id, "direction", 1.0, 0.0, 0.0)
+            } else {
+                bloodot.core.Vector3.new(1.0, 0.0, 0.0)
+            },
+            spread: if has_mat {
+                particle_store_f64(store, material_id, "spread", 45.0)
+            } else {
+                45.0
+            },
+            flatness: if has_mat {
+                particle_store_f64(store, material_id, "flatness", 0.0)
+            } else {
+                0.0
+            },
+            gravity: if has_mat {
+                particle_store_vec3(store, material_id, "gravity", 0.0, -9.8, 0.0)
+            } else {
+                bloodot.core.Vector3.new(0.0, -9.8, 0.0)
+            },
+            initial_velocity: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "initial_velocity_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "initial_velocity_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "initial_velocity_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            angular_velocity: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "angular_velocity_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "angular_velocity_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "angular_velocity_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            orbit_velocity: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "orbit_velocity_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "orbit_velocity_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "orbit_velocity_curve", true)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            linear_accel: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "linear_accel_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "linear_accel_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "linear_accel_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            radial_accel: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "radial_accel_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "radial_accel_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "radial_accel_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            tangential_accel: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "tangential_accel_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "tangential_accel_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "tangential_accel_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            damping: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "damping_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "damping_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "damping_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            angle: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "angle_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "angle_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "angle_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            scale: ParticleParam {
+                min: if has_mat { scale_min } else { 1.0 },
+                max: if has_mat { scale_max } else { 1.0 },
+                curve: if has_mat && !scale_xyz {
+                    particle_curve_from_material(store, scale_curve_id, false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            hue_variation: ParticleParam {
+                min: if has_mat { particle_store_f64(store, material_id, "hue_variation_min", 0.0) } else { 0.0 },
+                max: if has_mat { particle_store_f64(store, material_id, "hue_variation_max", 0.0) } else { 0.0 },
+                curve: if has_mat {
+                    particle3d_material_curve(store, material_id, "hue_variation_curve", false)
+                } else {
+                    cpu_curve_none
+                },
+            },
+            split_scale: scale_xyz,
+            scale_curve_x: if has_mat && scale_xyz {
+                particle_curve_from_material(store, scale_curve_id, true)
+            } else {
+                cpu_curve_none
+            },
+            scale_curve_y: if has_mat && scale_xyz {
+                particle_curve_from_material_y(store, scale_curve_id)
+            } else {
+                cpu_curve_none
+            },
+            scale_curve_z: if has_mat && scale_xyz {
+                particle_curve_from_material_z(store, scale_curve_id)
+            } else {
+                cpu_curve_none
+            },
+            color: if has_mat {
+                particle_store_color(store, material_id, "color")
+            } else {
+                bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0)
+            },
+            color_ramp: if has_mat {
+                particle_ramp_from_material(store, particle_store_object(store, material_id, "color_ramp"))
+            } else {
+                cpu_ramp_none
+            },
+            color_initial_ramp: if has_mat {
+                particle_ramp_from_material(
+                    store,
+                    particle_store_object(store, material_id, "color_initial_ramp"),
+                )
+            } else {
+                cpu_ramp_none
+            },
+            alpha_curve: if has_mat {
+                particle3d_material_curve(store, material_id, "alpha_curve", false)
+            } else {
+                cpu_curve_none
+            },
+            emission_curve: if has_mat {
+                particle3d_material_curve(store, material_id, "emission_curve", false)
+            } else {
+                cpu_curve_none
+            },
+            emitter_transform,
+        }
+    }
+    ParticleEmitter3DParams {
+        amount: if cfg.amount < 1i64 { 1u64 } else { cfg.amount.to_u64() },
+        lifetime: cfg.lifetime,
+        one_shot: cfg.one_shot,
+        preprocess: cfg.preprocess,
+        speed_scale: cfg.speed_scale,
+        explosiveness: cfg.explosiveness,
+        randomness: cfg.randomness,
+        lifetime_randomness: cfg.lifetime_randomness,
+        fixed_fps: if cfg.fixed_fps > 0i64 { cfg.fixed_fps.to_f64() } else { 0.0 },
+        fract_delta: cfg.fract_delta,
+        local_coords: cfg.local_coords,
+        draw_order: cfg.draw_order,
+        emitting: cfg.emitting,
+        seed: base_seed,
+        is_gpu: false,
+        emission_shape: cfg.emission_shape,
+        shape_radius: cfg.emission_sphere_radius,
+        shape_box: cfg.emission_box_extents,
+        shape_inner_radius: cfg.emission_ring_inner_radius,
+        shape_outer_radius: cfg.emission_ring_radius,
+        shape_ring_axis: cfg.emission_ring_axis,
+        shape_ring_height: cfg.emission_ring_height,
+        shape_ring_cone_angle: cfg.emission_ring_cone_angle,
+        shape_offset: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        shape_scale: bloodot.core.Vector3.new(1.0, 1.0, 1.0),
+        emission_points: particle3d_vec3_items(store, cfg.emission_points3),
+        emission_normals: particle3d_vec3_items(store, cfg.emission_normals3),
+        emission_colors: particle_packed_color_items(store, cfg.emission_colors),
+        align_y: cfg.particle_flag_align_y,
+        rotate_y: cfg.particle_flag_rotate_y,
+        disable_z: cfg.particle_flag_disable_z,
+        damping_as_friction: false,
+        preserve_color: false,
+        direction: cfg.direction3,
+        spread: cfg.spread,
+        flatness: cfg.flatness,
+        gravity: cfg.gravity3,
+        initial_velocity: ParticleParam {
+            min: cfg.initial_velocity_min,
+            max: cfg.initial_velocity_max,
+            curve: particle_curve_from_handle(store, cfg.initial_velocity_curve),
+        },
+        angular_velocity: ParticleParam {
+            min: cfg.angular_velocity_min,
+            max: cfg.angular_velocity_max,
+            curve: particle_curve_from_handle(store, cfg.angular_velocity_curve),
+        },
+        orbit_velocity: ParticleParam {
+            min: cfg.orbit_velocity_min,
+            max: cfg.orbit_velocity_max,
+            curve: particle_curve_from_handle(store, cfg.orbit_velocity_curve),
+        },
+        linear_accel: ParticleParam {
+            min: cfg.linear_accel_min,
+            max: cfg.linear_accel_max,
+            curve: particle_curve_from_handle(store, cfg.linear_accel_curve),
+        },
+        radial_accel: ParticleParam {
+            min: cfg.radial_accel_min,
+            max: cfg.radial_accel_max,
+            curve: particle_curve_from_handle(store, cfg.radial_accel_curve),
+        },
+        tangential_accel: ParticleParam {
+            min: cfg.tangential_accel_min,
+            max: cfg.tangential_accel_max,
+            curve: particle_curve_from_handle(store, cfg.tangential_accel_curve),
+        },
+        damping: ParticleParam {
+            min: cfg.damping_min,
+            max: cfg.damping_max,
+            curve: particle_curve_from_handle(store, cfg.damping_curve),
+        },
+        angle: ParticleParam {
+            min: cfg.angle_min,
+            max: cfg.angle_max,
+            curve: particle_curve_from_handle(store, cfg.angle_curve),
+        },
+        scale: ParticleParam {
+            min: cfg.scale_amount_min,
+            max: cfg.scale_amount_max,
+            curve: particle_curve_from_handle(store, cfg.scale_amount_curve),
+        },
+        hue_variation: ParticleParam {
+            min: cfg.hue_variation_min,
+            max: cfg.hue_variation_max,
+            curve: particle_curve_from_handle(store, cfg.hue_variation_curve),
+        },
+        split_scale: cfg.split_scale,
+        scale_curve_x: particle_curve_from_handle(store, cfg.scale_curve_x),
+        scale_curve_y: particle_curve_from_handle(store, cfg.scale_curve_y),
+        scale_curve_z: particle_curve_from_handle(store, cfg.scale_curve_z),
+        color: cfg.color,
+        color_ramp: particle_ramp_from_handle(store, cfg.color_ramp),
+        color_initial_ramp: particle_ramp_from_handle(store, cfg.color_initial_ramp),
+        alpha_curve: particle_curve_none(),
+        emission_curve: particle_curve_none(),
+        emitter_transform,
+    }
+}
+
+/// Validates resolved 3D simulation parameters before any simulation state is mutated.
+pub fn particle_validate_params3d(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+) -> Option<bloodot.core.Fault> {
+    if params.amount == 0u64 || params.amount > PARTICLE_MAX_AMOUNT.to_u64() {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle amount exceeds the deterministic limit of ${PARTICLE_MAX_AMOUNT}",
+            .Project,
+        ))
+    }
+    if !params.lifetime.is_finite() || params.lifetime <= 0.0
+        || params.lifetime > PARTICLE_MAX_LIFETIME
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle lifetime must be finite and within (0, ${PARTICLE_MAX_LIFETIME}] seconds",
+            .Project,
+        ))
+    }
+    if !params.preprocess.is_finite() || params.preprocess < 0.0
+        || params.preprocess > PARTICLE_MAX_PREPROCESS
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle preprocess must be within [0, ${PARTICLE_MAX_PREPROCESS}] seconds",
+            .Project,
+        ))
+    }
+    if !params.speed_scale.is_finite() || params.speed_scale < 0.0
+        || params.speed_scale > PARTICLE_MAX_SPEED_SCALE
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle speed_scale must be within [0, ${PARTICLE_MAX_SPEED_SCALE}]",
+            .Project,
+        ))
+    }
+    if !params.explosiveness.is_finite() || params.explosiveness < 0.0
+        || params.explosiveness > 1.0 || !params.randomness.is_finite()
+        || params.randomness < 0.0 || params.randomness > 1.0
+        || !params.lifetime_randomness.is_finite() || params.lifetime_randomness < 0.0
+        || params.lifetime_randomness > 1.0 || !params.flatness.is_finite()
+        || params.flatness < 0.0 || params.flatness > 1.0
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle explosiveness, randomness, lifetime_randomness, and flatness must be within [0, 1]",
+            .Project,
+        ))
+    }
+    if !params.fixed_fps.is_finite() || params.fixed_fps < 0.0
+        || params.fixed_fps > PARTICLE_MAX_FIXED_FPS.to_f64()
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle fixed_fps must be within [0, ${PARTICLE_MAX_FIXED_FPS}]",
+            .Project,
+        ))
+    }
+    let max_order: i64 = if params.is_gpu { 3i64 } else { 2i64 }
+    if params.draw_order < 0i64 || params.draw_order > max_order {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle draw_order is out of range",
+            .Project,
+        ))
+    }
+    if params.emission_shape < 0i64 || params.emission_shape > 6i64 {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle emission_shape is out of range",
+            .Project,
+        ))
+    }
+    if !bloodot.core.vec3_is_finite(params.direction) || !bloodot.core.vec3_is_finite(params.gravity)
+        || !bloodot.core.vec3_is_finite(params.shape_box)
+        || !bloodot.core.vec3_is_finite(params.shape_ring_axis)
+        || !bloodot.core.vec3_is_finite(params.shape_offset)
+        || !bloodot.core.vec3_is_finite(params.shape_scale)
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle vectors and emission shape vectors must be finite",
+            .Project,
+        ))
+    }
+    if !params.shape_radius.is_finite() || params.shape_radius < 0.0
+        || !params.shape_inner_radius.is_finite() || params.shape_inner_radius < 0.0
+        || !params.shape_outer_radius.is_finite() || params.shape_outer_radius < 0.0
+        || !params.shape_ring_height.is_finite() || params.shape_ring_height < 0.0
+        || !params.shape_ring_cone_angle.is_finite() || params.shape_ring_cone_angle < 0.0
+        || params.shape_ring_cone_angle > 180.0
+        || !bloodot.core.Transform3D.is_finite(params.emitter_transform)
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "particle emission shape parameters must be finite and within declared bounds",
+            .Project,
+        ))
+    }
+    if params.is_gpu && (params.emission_shape == 4i64 || params.emission_shape == 5i64) {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_UNSUPPORTED,
+            "GPU point emission shapes are not supported without point textures",
+            .Unsupported,
+        ))
+    }
+    if params.emission_points.len() > PARTICLE_MAX_EMISSION_POINTS
+        || params.emission_normals.len() > PARTICLE_MAX_EMISSION_POINTS
+        || params.emission_colors.len() > PARTICLE_MAX_EMISSION_POINTS
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_LIMIT,
+            "emission arrays exceed the deterministic limit of ${PARTICLE_MAX_EMISSION_POINTS}",
+            .Project,
+        ))
+    }
+    if params.emission_shape == 4i64 || params.emission_shape == 5i64 {
+        if params.emission_points.len() == 0u64 {
+            return .Some(bloodot.core.Fault.new(
+                PARTICLE_ERR_EMISSION,
+                "emission shape points requires non-empty emission_points",
+                .Project,
+            ))
+        }
+        if params.emission_shape == 5i64
+            && params.emission_normals.len() != params.emission_points.len()
+        {
+            return .Some(bloodot.core.Fault.new(
+                PARTICLE_ERR_EMISSION,
+                "directed point emission requires one normal per emission point",
+                .Project,
+            ))
+        }
+        if params.emission_normals.len() > 0u64
+            && params.emission_normals.len() != params.emission_points.len()
+        {
+            return .Some(bloodot.core.Fault.new(
+                PARTICLE_ERR_EMISSION,
+                "emission_normals must match emission_points length",
+                .Project,
+            ))
+        }
+        if params.emission_colors.len() > 0u64
+            && params.emission_colors.len() != params.emission_points.len()
+        {
+            return .Some(bloodot.core.Fault.new(
+                PARTICLE_ERR_EMISSION,
+                "emission_colors must match emission_points length",
+                .Project,
+            ))
+        }
+    } else if params.emission_normals.len() > 0u64 || params.emission_colors.len() > 0u64 {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_EMISSION,
+            "emission_normals and emission_colors require a point emission shape",
+            .Project,
+        ))
+    }
+    let curves: [ParticleCurve; 13] = [
+        params.initial_velocity.curve,
+        params.angular_velocity.curve,
+        params.orbit_velocity.curve,
+        params.linear_accel.curve,
+        params.radial_accel.curve,
+        params.tangential_accel.curve,
+        params.damping.curve,
+        params.angle.curve,
+        params.scale.curve,
+        params.hue_variation.curve,
+        params.scale_curve_x,
+        params.scale_curve_y,
+        params.scale_curve_z,
+    ]
+    for curve in curves {
+        if particle_curve_invalid(store, curve) {
+            return .Some(bloodot.core.Fault.new(
+                PARTICLE_ERR_RESOURCE,
+                "particle curve reference is missing or malformed",
+                .Project,
+            ))
+        }
+    }
+    if particle_curve_invalid(store, params.alpha_curve)
+        || particle_curve_invalid(store, params.emission_curve)
+    {
+        return .Some(bloodot.core.Fault.new(
+            PARTICLE_ERR_RESOURCE,
+            "particle curve reference is missing or malformed",
+            .Project,
+        ))
+    }
+    let ramps: [ParticleRamp; 2] = [params.color_ramp, params.color_initial_ramp]
+    for ramp in ramps {
+        if particle_ramp_invalid(store, ramp) {
+            return .Some(bloodot.core.Fault.new(
+                PARTICLE_ERR_RESOURCE,
+                "particle color ramp is missing or malformed",
+                .Project,
+            ))
+        }
+    }
+    .None
+}
+
+priv fn particle3d_normalize_or_fallback(
+    value: bloodot.core.Vector3,
+    fallback: bloodot.core.Vector3,
+) -> bloodot.core.Vector3 {
+    let len: f64 = bloodot.core.vec3_length(value)
+    if len > 0.0000000001 {
+        bloodot.core.vec3_scale(value, 1.0 / len)
+    } else if bloodot.core.vec3_length(fallback) > 0.0000000001 {
+        bloodot.core.vec3_normalized(fallback)
+    } else {
+        bloodot.core.Vector3.new(1.0, 0.0, 0.0)
+    }
+}
+
+/// Deterministic orthonormal tangent basis around a unit axis.
+priv fn particle3d_basis_around(
+    axis: bloodot.core.Vector3,
+) -> (bloodot.core.Vector3, bloodot.core.Vector3) {
+    let helper: bloodot.core.Vector3 = if std.f64.abs(axis.y) > 0.9 {
+        bloodot.core.Vector3.new(1.0, 0.0, 0.0)
+    } else {
+        bloodot.core.Vector3.new(0.0, 1.0, 0.0)
+    }
+    let u_raw: bloodot.core.Vector3 = bloodot.core.vec3_cross(helper, axis)
+    let u_len: f64 = bloodot.core.vec3_length(u_raw)
+    let u: bloodot.core.Vector3 = if u_len > 0.0000000001 {
+        bloodot.core.vec3_scale(u_raw, 1.0 / u_len)
+    } else {
+        bloodot.core.Vector3.new(1.0, 0.0, 0.0)
+    }
+    let v: bloodot.core.Vector3 = bloodot.core.vec3_normalized(bloodot.core.vec3_cross(axis, u))
+    (u, v)
+}
+
+/// Uniform deterministic direction on the unit sphere.
+priv fn particle3d_sphere_direction(
+    mut rng: bloodot.scene.ParticleRng,
+) -> bloodot.core.Vector3 {
+    let z: f64 = ParticleRng.range(mut rng, -1.0, 1.0)
+    let phi: f64 = ParticleRng.next_f64(mut rng) * std.f64.PI * 2.0
+    let rxy: f64 = std.f64.sqrt(1.0 - z * z)
+    bloodot.core.Vector3.new(
+        rxy * std.f64.cos(phi),
+        z,
+        rxy * std.f64.sin(phi),
+    )
+}
+
+priv fn particle3d_shape_position(
+    params: view ParticleEmitter3DParams,
+    mut rng: bloodot.scene.ParticleRng,
+) -> (bloodot.core.Vector3, bloodot.core.Vector3, bloodot.core.Color) {
+    let shape: i64 = params.emission_shape
+    let pos: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let mut_pos: bloodot.core.Vector3 = pos
+    let mut_dir: bloodot.core.Vector3 = params.direction
+    let mut_color: bloodot.core.Color = bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0)
+    if shape == 1i64 {
+        let dir: bloodot.core.Vector3 = particle3d_sphere_direction(mut rng)
+        let radial: f64 = params.shape_radius * particles_pow(ParticleRng.next_f64(mut rng), 1.0 / 3.0)
+        mut_pos = bloodot.core.vec3_scale(dir, radial)
+    } else if shape == 2i64 {
+        let dir: bloodot.core.Vector3 = particle3d_sphere_direction(mut rng)
+        mut_pos = bloodot.core.vec3_scale(dir, params.shape_radius)
+    } else if shape == 3i64 {
+        mut_pos = bloodot.core.Vector3.new(
+            ParticleRng.range(mut rng, -params.shape_box.x, params.shape_box.x),
+            ParticleRng.range(mut rng, -params.shape_box.y, params.shape_box.y),
+            ParticleRng.range(mut rng, -params.shape_box.z, params.shape_box.z),
+        )
+    } else if shape == 4i64 || shape == 5i64 {
+        let count: u64 = params.emission_points.len()
+        let index: u64 = if count == 0u64 {
+            0u64
+        } else {
+            (ParticleRng.next_f64(mut rng) * count.to_f64()).to_i64().to_u64() % count
+        }
+        if count > 0u64 {
+            mut_pos = params.emission_points[index]
+            if params.emission_colors.len() > index {
+                mut_color = params.emission_colors[index]
+            }
+        }
+        if shape == 5i64 && params.emission_normals.len() > index {
+            let normal: bloodot.core.Vector3 = params.emission_normals[index]
+            if bloodot.core.vec3_length(normal) > 0.0000000001 {
+                mut_dir = bloodot.core.vec3_normalized(normal)
+            }
+        }
+    } else if shape == 6i64 {
+        let axis: bloodot.core.Vector3 = particle3d_normalize_or_fallback(
+            params.shape_ring_axis,
+            bloodot.core.Vector3.new(0.0, 0.0, 1.0),
+        )
+        let (u, v): (bloodot.core.Vector3, bloodot.core.Vector3) = particle3d_basis_around(axis)
+        let angle: f64 = ParticleRng.next_f64(mut rng) * std.f64.PI * 2.0
+        let radius: f64 = ParticleRng.range(
+            mut rng,
+            params.shape_inner_radius,
+            params.shape_outer_radius,
+        )
+        let height: f64 = ParticleRng.range(
+            mut rng,
+            -params.shape_ring_height * 0.5,
+            params.shape_ring_height * 0.5,
+        )
+        let radial: bloodot.core.Vector3 = bloodot.core.vec3_add(
+            bloodot.core.vec3_scale(u, std.f64.cos(angle) * radius),
+            bloodot.core.vec3_scale(v, std.f64.sin(angle) * radius),
+        )
+        mut_pos = bloodot.core.vec3_add(
+            bloodot.core.vec3_add(radial, bloodot.core.vec3_scale(axis, height)),
+            params.shape_offset,
+        )
+        let cone_half: f64 = particle_clamp01(params.shape_ring_cone_angle / 180.0)
+            * std.f64.PI
+        let theta: f64 = ParticleRng.next_f64(mut rng) * cone_half
+        let phi: f64 = ParticleRng.next_f64(mut rng) * std.f64.PI * 2.0
+        let perp: bloodot.core.Vector3 = bloodot.core.vec3_add(
+            bloodot.core.vec3_scale(u, std.f64.cos(phi) * std.f64.sin(theta)),
+            bloodot.core.vec3_scale(v, std.f64.sin(phi) * std.f64.sin(theta)),
+        )
+        let ring_dir: bloodot.core.Vector3 = bloodot.core.vec3_add(
+            bloodot.core.vec3_scale(axis, std.f64.cos(theta)),
+            perp,
+        )
+        mut_dir = particle3d_normalize_or_fallback(ring_dir, axis)
+    }
+    if shape != 6i64 {
+        mut_pos = bloodot.core.vec3_add(
+            bloodot.core.vec3_component_mul(mut_pos, params.shape_scale),
+            params.shape_offset,
+        )
+    }
+    (mut_pos, mut_dir, mut_color)
+}
+
+pub fn particle3d_visual(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    p: view Particle3D,
+) -> ParticleVisual3D {
+    let t: f64 = particle_clamp01(p.age / p.lifetime)
+    let uniform_curve: f64 = particle_curve_sample(store, params.scale.curve, t)
+    let mut_scale: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        p.base_scale * uniform_curve,
+        p.base_scale * uniform_curve,
+        p.base_scale * uniform_curve,
+    )
+    if params.split_scale {
+        mut_scale = bloodot.core.Vector3.new(
+            p.base_scale * particle_curve_sample(store, params.scale_curve_x, t),
+            p.base_scale * particle_curve_sample(store, params.scale_curve_y, t),
+            p.base_scale * particle_curve_sample(store, params.scale_curve_z, t),
+        )
+    }
+    let angle_curve: f64 = particle_curve_sample(store, params.angle.curve, t)
+    let mut_angle: f64 = p.base_angle * angle_curve + p.spin_angle
+    let mut_color: bloodot.core.Color = p.base_color
+    if !params.preserve_color {
+        let ramp_color: bloodot.core.Color = particle_ramp_sample(store, params.color_ramp, t)
+        mut_color = bloodot.core.Color.new(
+            mut_color.r * ramp_color.r,
+            mut_color.g * ramp_color.g,
+            mut_color.b * ramp_color.b,
+            mut_color.a * ramp_color.a,
+        )
+    }
+    let alpha: f64 = particle_curve_sample(store, params.alpha_curve, t)
+    let emission: f64 = particle_curve_sample(store, params.emission_curve, t)
+    mut_color = bloodot.core.Color.new(
+        mut_color.r * emission,
+        mut_color.g * emission,
+        mut_color.b * emission,
+        mut_color.a * alpha,
+    )
+    let hue_curve: f64 = particle_curve_sample(store, params.hue_variation.curve, t)
+    let hue_shift: f64 = p.hue_shift * hue_curve
+    if hue_shift != 0.0 {
+        mut_color = particle_color_shift_hue(mut_color, hue_shift)
+    }
+    ParticleVisual3D {
+        t,
+        pos: p.pos,
+        angle: mut_angle,
+        scale: mut_scale,
+        color: particle_color_clamp(mut_color),
+    }
+}
+
+/// Per-particle local transform from visual state, honoring 3D particle flags.
+pub fn particle3d_local_transform(
+    params: view ParticleEmitter3DParams,
+    p: view Particle3D,
+    visual: view ParticleVisual3D,
+) -> bloodot.core.Transform3D {
+    let basis: bloodot.core.Basis = if params.align_y {
+        let speed_sq: f64 = bloodot.core.vec3_length_squared(p.vel)
+        if speed_sq > 0.0000000001 {
+            let y_axis: bloodot.core.Vector3 = bloodot.core.vec3_scale(
+                p.vel,
+                1.0 / std.f64.sqrt(speed_sq),
+            )
+            let helper: bloodot.core.Vector3 = if std.f64.abs(y_axis.y) > 0.9 {
+                bloodot.core.Vector3.new(1.0, 0.0, 0.0)
+            } else {
+                bloodot.core.Vector3.new(0.0, 1.0, 0.0)
+            }
+            let x_axis: bloodot.core.Vector3 = particle3d_normalize_or_fallback(
+                bloodot.core.vec3_cross(y_axis, helper),
+                bloodot.core.Vector3.new(1.0, 0.0, 0.0),
+            )
+            let z_axis: bloodot.core.Vector3 = bloodot.core.vec3_normalized(
+                bloodot.core.vec3_cross(x_axis, y_axis),
+            )
+            let aligned: bloodot.core.Basis = bloodot.core.Basis.new(x_axis, y_axis, z_axis)
+            bloodot.core.Basis.multiply(
+                aligned,
+                bloodot.core.Basis.from_axis_angle(
+                    bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+                    visual.angle,
+                ),
+            )
+        } else {
+            bloodot.core.Basis.from_axis_angle(
+                bloodot.core.Vector3.new(0.0, 0.0, 1.0),
+                visual.angle,
+            )
+        }
+    } else if params.rotate_y {
+        bloodot.core.Basis.from_axis_angle(
+            bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+            visual.angle,
+        )
+    } else {
+        bloodot.core.Basis.from_axis_angle(
+            bloodot.core.Vector3.new(0.0, 0.0, 1.0),
+            visual.angle,
+        )
+    }
+    let scaled: bloodot.core.Basis = bloodot.core.Basis.scaled_local(basis, visual.scale)
+    bloodot.core.Transform3D.new(scaled, visual.pos)
+}
+
+pub fn particle3d_spawn_at(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    mut sys: ParticleSystemState,
+    slot: u64,
+    cycle: u64,
+    age: f64,
+    order: u64,
+) {
+    let slot_seed: u64 = particle_mix64(particle_mix64(params.seed, cycle), slot + 1u64)
+    let rng: bloodot.scene.ParticleRng = ParticleRng.new(slot_seed)
+    let (spawn_pos, spawn_dir, point_color): (
+        bloodot.core.Vector3,
+        bloodot.core.Vector3,
+        bloodot.core.Color,
+    ) = particle3d_shape_position(params, mut rng)
+    let mut_life: f64 = params.lifetime
+        * (1.0 - params.lifetime_randomness * ParticleRng.next_f64(mut rng))
+    if mut_life < 0.001 {
+        mut_life = 0.001
+    }
+    let base_dir: bloodot.core.Vector3 = particle3d_normalize_or_fallback(
+        spawn_dir,
+        bloodot.core.Vector3.new(1.0, 0.0, 0.0),
+    )
+    let (u, v): (bloodot.core.Vector3, bloodot.core.Vector3) = particle3d_basis_around(base_dir)
+    let half_spread: f64 = params.spread * 0.5 * (std.f64.PI / 180.0)
+    let theta: f64 = if params.spread > 0.0 {
+        ParticleRng.range(mut rng, -half_spread, half_spread)
+    } else {
+        0.0
+    }
+    let phi: f64 = if params.spread > 0.0 {
+        ParticleRng.next_f64(mut rng) * std.f64.PI * 2.0
+    } else {
+        0.0
+    }
+    let spread_dir: bloodot.core.Vector3 = bloodot.core.vec3_add(
+        bloodot.core.vec3_scale(base_dir, std.f64.cos(theta)),
+        bloodot.core.vec3_add(
+            bloodot.core.vec3_scale(u, std.f64.cos(phi) * std.f64.sin(theta)),
+            bloodot.core.vec3_scale(v, std.f64.sin(phi) * std.f64.sin(theta)),
+        ),
+    )
+    let mut_dir: bloodot.core.Vector3 = particle3d_normalize_or_fallback(spread_dir, base_dir)
+    if params.flatness > 0.0 {
+        let factor: f64 = 1.0 - particle_clamp01(params.flatness) * 0.999
+        mut_dir = bloodot.core.Vector3.new(mut_dir.x, mut_dir.y * factor, mut_dir.z)
+        mut_dir = particle3d_normalize_or_fallback(mut_dir, base_dir)
+    }
+    let speed: f64 = ParticleRng.range(
+        mut rng,
+        params.initial_velocity.min,
+        params.initial_velocity.max,
+    )
+    let mut_pos: bloodot.core.Vector3 = spawn_pos
+    let mut_vel: bloodot.core.Vector3 = bloodot.core.vec3_scale(mut_dir, speed)
+    if !params.local_coords {
+        mut_pos = bloodot.core.Transform3D.xform(params.emitter_transform, mut_pos)
+        mut_vel = bloodot.core.Transform3D.basis_xform(params.emitter_transform, mut_vel)
+    }
+    if params.disable_z {
+        mut_pos = bloodot.core.Vector3.new(mut_pos.x, mut_pos.y, 0.0)
+        mut_vel = bloodot.core.Vector3.new(mut_vel.x, mut_vel.y, 0.0)
+    }
+    let angle_deg: f64 = ParticleRng.range(mut rng, params.angle.min, params.angle.max)
+    let scale_amount: f64 = ParticleRng.range(mut rng, params.scale.min, params.scale.max)
+    let hue_shift: f64 = ParticleRng.range(
+        mut rng,
+        params.hue_variation.min,
+        params.hue_variation.max,
+    )
+    let angular_v: f64 = ParticleRng.range(
+        mut rng,
+        params.angular_velocity.min,
+        params.angular_velocity.max,
+    )
+    let orbit_v: f64 = ParticleRng.range(
+        mut rng,
+        params.orbit_velocity.min,
+        params.orbit_velocity.max,
+    )
+    let linear_a: f64 = ParticleRng.range(
+        mut rng,
+        params.linear_accel.min,
+        params.linear_accel.max,
+    )
+    let radial_a: f64 = ParticleRng.range(
+        mut rng,
+        params.radial_accel.min,
+        params.radial_accel.max,
+    )
+    let tangential_a: f64 = ParticleRng.range(
+        mut rng,
+        params.tangential_accel.min,
+        params.tangential_accel.max,
+    )
+    let damping_v: f64 = ParticleRng.range(mut rng, params.damping.min, params.damping.max)
+    let mut_color: bloodot.core.Color = params.color
+    let initial_t: f64 = ParticleRng.next_f64(mut rng)
+    let initial_ramp: bloodot.core.Color = particle_ramp_sample(
+        store,
+        params.color_initial_ramp,
+        initial_t,
+    )
+    mut_color = bloodot.core.Color.new(
+        mut_color.r * initial_ramp.r * point_color.r,
+        mut_color.g * initial_ramp.g * point_color.g,
+        mut_color.b * initial_ramp.b * point_color.b,
+        mut_color.a * initial_ramp.a * point_color.a,
+    )
+    let mut_p: bloodot.scene.Particle3D = Particle3D {
+        active: true,
+        slot,
+        cycle,
+        age: 0.0,
+        lifetime: mut_life,
+        pos: mut_pos,
+        vel: mut_vel,
+        base_angle: angle_deg * (std.f64.PI / 180.0),
+        spin_angle: 0.0,
+        base_scale: scale_amount,
+        base_color: mut_color,
+        hue_shift,
+        forward: mut_dir,
+        angular_velocity: angular_v,
+        orbit_velocity: orbit_v,
+        linear_accel: linear_a,
+        radial_accel: radial_a,
+        tangential_accel: tangential_a,
+        damping: damping_v,
+        order,
+    }
+    if age > 0.0 {
+        mut_p = particle3d_evolve(store, params, mut_p, age)
+    }
+    if mut_p.active {
+        sys.particles3d.push(mut_p)
+    }
+}
+
+pub fn particle3d_evolve(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    p_in: view bloodot.scene.Particle3D,
+    dt: f64,
+) -> bloodot.scene.Particle3D {
+    let mut_p: bloodot.scene.Particle3D = p_in.to_owned()
+    let t: f64 = particle_clamp01(mut_p.age / mut_p.lifetime)
+    let av_curve: f64 = particle_curve_sample(store, params.angular_velocity.curve, t)
+    mut_p.spin_angle += mut_p.angular_velocity * (std.f64.PI / 180.0) * av_curve * dt
+    let orbit_curve: f64 = particle_curve_sample(store, params.orbit_velocity.curve, t)
+    let orbit_rad: f64 = mut_p.orbit_velocity * (std.f64.PI / 180.0) * orbit_curve * dt
+    if orbit_rad != 0.0 {
+        let cs: f64 = std.f64.cos(orbit_rad)
+        let sn: f64 = std.f64.sin(orbit_rad)
+        let px: f64 = mut_p.pos.x * cs + mut_p.pos.z * sn
+        let pz: f64 = -mut_p.pos.x * sn + mut_p.pos.z * cs
+        mut_p.pos = bloodot.core.Vector3.new(px, mut_p.pos.y, pz)
+    }
+    let lin_curve: f64 = particle_curve_sample(store, params.linear_accel.curve, t)
+    let lin: f64 = mut_p.linear_accel * lin_curve
+    mut_p.vel = bloodot.core.vec3_add(
+        mut_p.vel,
+        bloodot.core.vec3_scale(mut_p.forward, lin * dt),
+    )
+    let pos_len: f64 = bloodot.core.vec3_length(mut_p.pos)
+    let radial: bloodot.core.Vector3 = if pos_len > 0.0000000001 {
+        bloodot.core.vec3_scale(mut_p.pos, 1.0 / pos_len)
+    } else {
+        bloodot.core.Vector3.new(1.0, 0.0, 0.0)
+    }
+    let rad_curve: f64 = particle_curve_sample(store, params.radial_accel.curve, t)
+    let rad_a: f64 = mut_p.radial_accel * rad_curve
+    mut_p.vel = bloodot.core.vec3_add(
+        mut_p.vel,
+        bloodot.core.vec3_scale(radial, rad_a * dt),
+    )
+    let tangent_raw: bloodot.core.Vector3 = bloodot.core.vec3_cross(
+        bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        radial,
+    )
+    let tangent: bloodot.core.Vector3 = particle3d_normalize_or_fallback(
+        tangent_raw,
+        bloodot.core.Vector3.new(0.0, 0.0, 1.0),
+    )
+    let tan_curve: f64 = particle_curve_sample(store, params.tangential_accel.curve, t)
+    let tan_a: f64 = mut_p.tangential_accel * tan_curve
+    mut_p.vel = bloodot.core.vec3_add(
+        mut_p.vel,
+        bloodot.core.vec3_scale(tangent, tan_a * dt),
+    )
+    mut_p.vel = bloodot.core.vec3_add(
+        mut_p.vel,
+        bloodot.core.vec3_scale(params.gravity, dt),
+    )
+    let damp_curve: f64 = particle_curve_sample(store, params.damping.curve, t)
+    let damp: f64 = mut_p.damping * damp_curve * dt
+    if damp != 0.0 {
+        if params.damping_as_friction {
+            let speed: f64 = bloodot.core.vec3_length(mut_p.vel)
+            if speed > 0.0000000001 {
+                let next_speed: f64 = speed - damp
+                let factor: f64 = if next_speed <= 0.0 { 0.0 } else { next_speed / speed }
+                mut_p.vel = bloodot.core.vec3_scale(mut_p.vel, factor)
+            }
+        } else {
+            let factor: f64 = 1.0 - damp
+            let clamped_factor: f64 = if factor < 0.0 { 0.0 } else { factor }
+            mut_p.vel = bloodot.core.vec3_scale(mut_p.vel, clamped_factor)
+        }
+    }
+    mut_p.pos = bloodot.core.vec3_add(
+        mut_p.pos,
+        bloodot.core.vec3_scale(mut_p.vel, dt),
+    )
+    if params.disable_z {
+        mut_p.pos = bloodot.core.Vector3.new(mut_p.pos.x, mut_p.pos.y, 0.0)
+        mut_p.vel = bloodot.core.Vector3.new(mut_p.vel.x, mut_p.vel.y, 0.0)
+    }
+    mut_p.age += dt
+    if mut_p.age >= mut_p.lifetime {
+        mut_p.active = false
+    }
+    mut_p
+}
+
+priv fn particle3d_evolve_all(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    mut sys: ParticleSystemState,
+    dt: f64,
+) {
+    let i: u64 = 0u64
+    while i < sys.particles3d.len() {
+        if sys.particles3d[i].active {
+            let updated: bloodot.scene.Particle3D = particle3d_evolve(
+                store,
+                params,
+                sys.particles3d[i],
+                dt,
+            )
+            sys.particles3d[i] = updated
+        }
+        i += 1u64
+    }
+}
+
+priv fn particle3d_compact(mut sys: ParticleSystemState) {
+    let kept: Vec<bloodot.scene.Particle3D> = Vec.new()
+    let i: u64 = 0u64
+    while i < sys.particles3d.len() {
+        if sys.particles3d[i].active {
+            kept.push(sys.particles3d[i].clone())
+        }
+        i += 1u64
+    }
+    sys.particles3d = kept
+}
+
+priv fn particle3d_spawn_due(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    mut sys: ParticleSystemState,
+    cycle_start: f64,
+    cycle_end: f64,
+    cycle: u64,
+) {
+    let amount: u64 = params.amount
+    particle_ensure_slots(mut sys, amount)
+    let slot: u64 = 0u64
+    while slot < amount {
+        if sys.slot_last_cycle[slot] != cycle.to_i64() {
+            let phase_rng: bloodot.scene.ParticleRng = ParticleRng.new(
+                particle_mix64(particle_mix64(params.seed, cycle + 1u64), slot + 1000003u64),
+            )
+            let emit_time: f64 = particle_emit_phase_values(
+                params.explosiveness,
+                params.randomness,
+                slot,
+                amount,
+                phase_rng,
+            ) * params.lifetime
+            if emit_time >= cycle_start - 0.000000001
+                && emit_time < cycle_end - 0.000000001
+            {
+                let age: f64 = cycle_end - emit_time
+                let order: u64 = sys.next_order
+                sys.next_order += 1u64
+                sys.slot_last_cycle[slot] = cycle.to_i64()
+                sys.emitted_total += 1u64
+                particle3d_spawn_at(
+                    store,
+                    params,
+                    mut sys,
+                    slot,
+                    cycle,
+                    age,
+                    order,
+                )
+            }
+        }
+        slot += 1u64
+    }
+}
+
+priv fn particle3d_sim_advance(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    mut sys: ParticleSystemState,
+    dt: f64,
+) fails { bloodot.core.Fault } {
+    let mut_remaining: f64 = dt
+    let mut_guard: u64 = 0u64
+    while mut_remaining > 0.0000000001 {
+        mut_guard += 1u64
+        if mut_guard > PARTICLE_MAX_CYCLE_WRAPS + 4u64 {
+            fail bloodot.core.Fault.new(
+                PARTICLE_ERR_LIMIT,
+                "particle simulation exceeded the per-step cycle limit",
+                .Project,
+            )
+        }
+        let emitting_now: bool = params.emitting && !(params.one_shot && sys.emission_done)
+        if !emitting_now {
+            particle3d_evolve_all(store, params, mut sys, mut_remaining)
+            sys.total_time += mut_remaining
+            mut_remaining = 0.0
+            break
+        }
+        if !sys.emission_started {
+            sys.emission_started = true
+        }
+        if params.one_shot {
+            let room: f64 = params.lifetime - sys.cycle_time
+            if room <= 0.0000000001 {
+                sys.emission_done = true
+                continue
+            }
+            let span: f64 = if mut_remaining < room { mut_remaining } else { room }
+            let start: f64 = sys.cycle_time
+            particle3d_evolve_all(store, params, mut sys, span)
+            particle3d_spawn_due(store, params, mut sys, start, start + span, 0u64)
+            sys.cycle_time = start + span
+            sys.total_time += span
+            mut_remaining -= span
+            if sys.cycle_time >= params.lifetime - 0.0000000001 {
+                sys.cycle_time = params.lifetime
+                sys.emission_done = true
+            }
+        } else {
+            let wraps: u64 = 0u64
+            let room: f64 = params.lifetime - sys.cycle_time
+            let room_eff: f64 = if room < 0.0 { 0.0 } else { room }
+            let span: f64 = if mut_remaining < room_eff { mut_remaining } else { room_eff }
+            if span > 0.0000000001 {
+                let start: f64 = sys.cycle_time
+                particle3d_evolve_all(store, params, mut sys, span)
+                particle3d_spawn_due(
+                    store,
+                    params,
+                    mut sys,
+                    start,
+                    start + span,
+                    sys.cycle_index,
+                )
+                sys.cycle_time = start + span
+                sys.total_time += span
+                mut_remaining -= span
+            }
+            if sys.cycle_time >= params.lifetime - 0.0000000001 {
+                sys.cycle_time = 0.0
+                sys.cycle_index += 1u64
+                wraps += 1u64
+                if wraps > PARTICLE_MAX_CYCLE_WRAPS {
+                    fail bloodot.core.Fault.new(
+                        PARTICLE_ERR_LIMIT,
+                        "particle emission exceeded the per-step cycle limit",
+                        .Project,
+                    )
+                }
+                if mut_remaining <= 0.0000000001 {
+                    break
+                }
+            } else if span <= 0.0000000001 {
+                if room_eff <= 0.0000000001 {
+                    sys.cycle_time = 0.0
+                    sys.cycle_index += 1u64
+                    continue
+                }
+                break
+            }
+        }
+    }
+    particle3d_compact(mut sys)
+}
+
+/// Advances one 3D particle system by `delta` seconds using its fixed-step settings. Returns true
+/// when a one-shot emitter finished during this step.
+pub fn particle_system3d_step(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    mut sys: ParticleSystemState,
+    delta: f64,
+) -> bool fails { bloodot.core.Fault } {
+    if !sys.initialized {
+        particle_system_reset(mut sys, params.seed)
+    }
+    if !params.emitting && particle3d_count_active(sys) == 0u64 {
+        return false
+    }
+    if !sys.emission_started && !params.emitting && params.preprocess > 0.0 {
+        return false
+    }
+    if sys.total_time == 0.0 && !sys.emission_started && params.emitting
+        && params.preprocess > 0.0
+    {
+        let mut_pre: f64 = params.preprocess
+        let steps: u64 = 0u64
+        while mut_pre > 0.0000000001 && steps < PARTICLE_MAX_PREPROCESS_STEPS {
+            let step: f64 = if mut_pre < PARTICLE_PREPROCESS_DT {
+                mut_pre
+            } else {
+                PARTICLE_PREPROCESS_DT
+            }
+            particle3d_sim_advance(store, params, mut sys, step)?
+            mut_pre -= step
+            steps += 1u64
+        }
+    }
+    let dt_scaled: f64 = if delta > 0.0 && params.speed_scale > 0.0 {
+        delta * params.speed_scale
+    } else {
+        0.0
+    }
+    if dt_scaled > 0.0 && (params.emitting || particle3d_count_active(sys) > 0u64) {
+        if params.fixed_fps > 0.0 {
+            let step: f64 = 1.0 / params.fixed_fps
+            sys.fixed_accum += dt_scaled
+            let mut_steps: u64 = 0u64
+            while sys.fixed_accum + 0.0000000001 >= step {
+                if mut_steps >= PARTICLE_MAX_SUBSTEPS {
+                    fail bloodot.core.Fault.new(
+                        PARTICLE_ERR_LIMIT,
+                        "particle fixed-step simulation exceeded ${PARTICLE_MAX_SUBSTEPS} substeps in one frame",
+                        .Project,
+                    )
+                }
+                sys.fixed_accum -= step
+                if sys.fixed_accum < 0.0 {
+                    sys.fixed_accum = 0.0
+                }
+                particle3d_sim_advance(store, params, mut sys, step)?
+                mut_steps += 1u64
+            }
+            if params.fract_delta && sys.fixed_accum > 0.0000000001
+                && sys.fixed_accum.is_finite()
+            {
+                let residual: f64 = sys.fixed_accum
+                sys.fixed_accum = 0.0
+                particle3d_sim_advance(store, params, mut sys, residual)?
+            }
+        } else {
+            particle3d_sim_advance(store, params, mut sys, dt_scaled)?
+        }
+    }
+    if params.one_shot && sys.emission_started && sys.emission_done
+        && !sys.finished_sent && particle3d_count_active(sys) == 0u64
+    {
+        sys.finished_sent = true
+        return true
+    }
+    false
+}
+
+pub fn particle3d_count_active(sys: view ParticleSystemState) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sys.particles3d.len() {
+        if sys.particles3d[i].active {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Returns active 3D particle indices in canonical draw order.
+pub fn particle3d_draw_order(
+    params: view ParticleEmitter3DParams,
+    sys: view ParticleSystemState,
+    camera_pos: Option<bloodot.core.Vector3>,
+) -> Vec<u64> {
+    let keys: Vec<Particle3DKey> = Vec.new()
+    let i: u64 = 0u64
+    while i < sys.particles3d.len() {
+        let p: bloodot.scene.Particle3D = sys.particles3d[i].clone()
+        if p.active {
+            let view_depth: bool = if params.is_gpu {
+                params.draw_order == 3i64
+            } else {
+                params.draw_order == 2i64
+            }
+            let mut_key: i64 = p.order.to_i64()
+            if view_depth {
+                match camera_pos {
+                    .Some(cam) => {
+                        let dist: f64 = bloodot.core.vec3_length(
+                            bloodot.core.vec3_sub(p.pos, cam),
+                        )
+                        mut_key = -(dist * 1000000.0).to_i64()
+                    },
+                    .None => (),
+                }
+            } else if params.draw_order != 0i64 {
+                let t: f64 = particle_clamp01(p.age / p.lifetime)
+                let quantized: i64 = (t * 1000000.0).to_i64()
+                if params.is_gpu && params.draw_order == 2i64 {
+                    mut_key = -quantized
+                } else {
+                    mut_key = quantized
+                }
+            }
+            keys.push(Particle3DKey { key: mut_key, index: i })
+        }
+        i += 1u64
+    }
+    keys.sort_by(|a: Particle3DKey, b: Particle3DKey| -> std.Ordering {
+        let k: std.Ordering = a.key.cmp(b.key)
+        k.then(a.index.cmp(b.index))
+    })
+    let out: Vec<u64> = Vec.new()
+    let j: u64 = 0u64
+    while j < keys.len() {
+        out.push(keys[j].index)
+        j += 1u64
+    }
+    out
+}
+
+/// Canonical bounded sample of active 3D particles sorted by emission order.
+pub fn particle_system3d_sample(
+    store: view bloodot.core.ValueStore,
+    params: view ParticleEmitter3DParams,
+    sys: view ParticleSystemState,
+    limit: u64,
+) -> Vec<bloodot.scene.ParticleSampleEntry3D> {
+    let cap: u64 = if limit > PARTICLE_MAX_SAMPLE_ENTRIES {
+        PARTICLE_MAX_SAMPLE_ENTRIES
+    } else {
+        limit
+    }
+    let indices: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < sys.particles3d.len() {
+        if sys.particles3d[i].active {
+            indices.push(i)
+        }
+        i += 1u64
+    }
+    indices.sort_by(|a: u64, b: u64| -> std.Ordering {
+        sys.particles3d[a].order.cmp(sys.particles3d[b].order)
+    })
+    let out: Vec<bloodot.scene.ParticleSampleEntry3D> = Vec.new()
+    let j: u64 = 0u64
+    while j < indices.len() && j < cap {
+        let p: bloodot.scene.Particle3D = sys.particles3d[indices[j]].clone()
+        let visual: bloodot.scene.ParticleVisual3D = particle3d_visual(store, params, p)
+        out.push(bloodot.scene.ParticleSampleEntry3D {
+            slot: p.slot,
+            age: p.age,
+            lifetime: p.lifetime,
+            pos: visual.pos,
+            vel: p.vel,
+            angle: visual.angle,
+            scale: visual.scale,
+            color: visual.color,
+        })
+        j += 1u64
+    }
+    out
+}
