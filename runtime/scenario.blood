@@ -19,6 +19,20 @@ priv enum SnapshotSource {
     Target { target: Target },
 }
 
+priv struct TextStepFields {
+    font_var: str,
+    text: str,
+    font_size: i64,
+    width: f64,
+    alignment: i64,
+    autowrap: i64,
+    overrun: i64,
+    clip: bool,
+    line_spacing: f64,
+    max_lines: i64,
+    ellipsis: str,
+}
+
 priv enum Step {
     LoadScene { scene: str },
     AdvanceFrames { count: u64 },
@@ -63,6 +77,9 @@ priv enum Step {
     WatchSignal { target: Target, signal: str, name: str },
     CaptureFrame { name: str, target: str, target_var: Option<str> },
     CaptureAudio { name: str },
+    LayoutText { fields: TextStepFields, into: Option<str> },
+    CaptureText { fields: TextStepFields, name: str, x: f64, y: f64 },
+    CaptureFontAtlas { name: str, font_var: str, texture_index: i64 },
     InjectInput { payload: std.json.Value },
 }
 
@@ -162,6 +179,44 @@ priv fn optional_i64(obj: std.json.Value, key: str, what: str) -> Option<i64> fa
             ),
         },
         .None => .None,
+    }
+}
+
+priv fn optional_f64(obj: std.json.Value, key: str, what: str) -> Option<f64> fails { bloodot.core.Fault } {
+    match json_field(obj, key) {
+        .Some(value) => match value.as_f64() {
+            .Some(number) => .Some(number),
+            .None => fail bloodot.core.Fault.new(
+                "scenario.malformed",
+                "$what field '$key' must be a number",
+                .Cli,
+            ),
+        },
+        .None => .None,
+    }
+}
+
+priv fn parse_text_fields(step: std.json.Value, action: str) -> TextStepFields fails { bloodot.core.Fault } {
+    let text: str = match optional_str(step, "text", action)? {
+        .Some(value) => value,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.malformed",
+            "$action requires field 'text'",
+            .Cli,
+        ),
+    }
+    TextStepFields {
+        font_var: required_str(step, "font_var", action)?,
+        text,
+        font_size: match optional_i64(step, "font_size", action)? { .Some(v) => v, .None => 16i64 },
+        width: match optional_f64(step, "width", action)? { .Some(v) => v, .None => -1.0f64 },
+        alignment: match optional_i64(step, "alignment", action)? { .Some(v) => v, .None => 0i64 },
+        autowrap: match optional_i64(step, "autowrap", action)? { .Some(v) => v, .None => 0i64 },
+        overrun: match optional_i64(step, "overrun", action)? { .Some(v) => v, .None => 0i64 },
+        clip: match optional_bool(step, "clip", action)? { .Some(v) => v, .None => false },
+        line_spacing: match optional_f64(step, "line_spacing", action)? { .Some(v) => v, .None => 0.0f64 },
+        max_lines: match optional_i64(step, "max_lines", action)? { .Some(v) => v, .None => -1i64 },
+        ellipsis: match optional_str(step, "ellipsis", action)? { .Some(v) => v, .None => "…" },
     }
 }
 
@@ -545,6 +600,28 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
         let name: str = required_str(step, "name", action)?
         validate_capture_name(name)?
         .CaptureAudio { name }
+    } else if action == "layout_text" {
+        .LayoutText {
+            fields: parse_text_fields(step, action)?,
+            into: optional_str(step, "into", action)?,
+        }
+    } else if action == "capture_text" {
+        let name: str = required_str(step, "name", action)?
+        validate_capture_name(name)?
+        .CaptureText {
+            fields: parse_text_fields(step, action)?,
+            name,
+            x: match optional_f64(step, "x", action)? { .Some(v) => v, .None => 0.0f64 },
+            y: match optional_f64(step, "y", action)? { .Some(v) => v, .None => 0.0f64 },
+        }
+    } else if action == "capture_font_atlas" {
+        let name: str = required_str(step, "name", action)?
+        validate_capture_name(name)?
+        .CaptureFontAtlas {
+            name,
+            font_var: required_str(step, "font_var", action)?,
+            texture_index: match optional_i64(step, "texture_index", action)? { .Some(v) => v, .None => 0i64 },
+        }
     } else {
         fail bloodot.core.Fault.new(
             "scenario.action_unknown",
@@ -1340,9 +1417,342 @@ priv fn exec_capture_frame(
     }
 }
 
+priv const TEXT_CAPTURE_MAX_DIMENSION: u32 = 8192u32
+priv const TEXT_CAPTURE_MAX_PIXELS: u64 = 16_000_000u64
 
+priv fn font_object_id_from_var(state: view Execution, font_var: str) -> u64 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = lookup_var(state, font_var)?
+    match value {
+        .Object { id } => match state.native.store.object_class_name(id) {
+            .Some(cls) => if bloodot.core.surface_class_inherits(cls, "Font") {
+                id
+            } else {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "variable '$font_var' is not a Font resource",
+                    .Cli,
+                )
+            },
+            .None => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "variable '$font_var' is not a Font resource",
+                .Cli,
+            ),
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+            | .Vector4 { .. } | .Vector4i { .. } | .Color { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. } | .PackedColorArray { .. }
+            | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+            | .Transform3D { .. } | .Projection { .. } => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "variable '$font_var' is not a Font resource",
+                .Cli,
+            ),
+    }
+}
 
+priv fn compute_text_layout(
+    state: view Execution,
+    fields: view TextStepFields,
+) -> bloodot.scene.TextLayoutResult fails { bloodot.core.Fault } {
+    let font_id: u64 = font_object_id_from_var(state, fields.font_var.clone())?
+    let stack: bloodot.scene.FontStack = bloodot.scene.font_stack_from_store(
+        state.native.store,
+        font_id,
+    )?
+    let text: bloodot.core.GodotString = bloodot.core.GodotString.from_str(fields.text.clone())
+    let config: bloodot.scene.TextLayoutConfig = bloodot.scene.TextLayoutConfig {
+        font_size: fields.font_size,
+        width: fields.width,
+        alignment: fields.alignment,
+        autowrap: fields.autowrap,
+        overrun: fields.overrun,
+        line_spacing: fields.line_spacing,
+        max_lines: fields.max_lines,
+        ellipsis: fields.ellipsis.clone(),
+        single_line: false,
+        clip: fields.clip,
+    }
+    bloodot.scene.layout_text(stack, text, config)?
+}
 
+priv fn dict_entry_kv(key: str, value: bloodot.core.Variant) -> bloodot.core.DictEntry {
+    bloodot.core.DictEntry {
+        key: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(key)),
+        value: value.clone(),
+    }
+}
+
+priv fn text_layout_summary_variant(
+    mut state: Execution,
+    layout: view bloodot.scene.TextLayoutResult,
+) -> bloodot.core.Variant {
+    let line_values: Vec<bloodot.core.Variant> = Vec.new()
+    for line in layout.lines {
+        let line_entries: Vec<bloodot.core.DictEntry> = Vec.new()
+        line_entries.push(dict_entry_kv("start", bloodot.core.Variant.from_int(line.start_unit.to_i64())))
+        line_entries.push(dict_entry_kv("end", bloodot.core.Variant.from_int(line.end_unit.to_i64())))
+        line_entries.push(dict_entry_kv("width", bloodot.core.Variant.from_float(line.width)))
+        line_entries.push(dict_entry_kv("ascent", bloodot.core.Variant.from_float(line.ascent)))
+        line_entries.push(dict_entry_kv("descent", bloodot.core.Variant.from_float(line.descent)))
+        line_entries.push(dict_entry_kv("baseline", bloodot.core.Variant.from_float(line.baseline_y)))
+        line_entries.push(dict_entry_kv("x", bloodot.core.Variant.from_float(line.align_x)))
+        line_entries.push(dict_entry_kv("trimmed", bloodot.core.Variant.from_bool(line.trimmed)))
+        line_entries.push(dict_entry_kv("ellipsis", bloodot.core.Variant.from_bool(line.ellipsis)))
+        line_values.push(state.native.store.dict_new(move line_entries))
+    }
+    let lines_array: bloodot.core.Variant = state.native.store.array_new(move line_values)
+    let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+    entries.push(dict_entry_kv("width", bloodot.core.Variant.from_float(layout.width)))
+    entries.push(dict_entry_kv("height", bloodot.core.Variant.from_float(layout.height)))
+    entries.push(dict_entry_kv("line_count", bloodot.core.Variant.from_int(layout.line_count.to_i64())))
+    entries.push(dict_entry_kv("visible_lines", bloodot.core.Variant.from_int(layout.visible_line_count.to_i64())))
+    entries.push(dict_entry_kv("glyph_count", bloodot.core.Variant.from_int(layout.glyph_count.to_i64())))
+    entries.push(dict_entry_kv("truncated", bloodot.core.Variant.from_bool(layout.truncated)))
+    entries.push(dict_entry_kv("lines", lines_array))
+    state.native.store.dict_new(move entries)
+}
+
+priv fn exec_layout_text(
+    fields: TextStepFields,
+    into: Option<str>,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let layout: bloodot.scene.TextLayoutResult = compute_text_layout(state, fields)?
+    state.native.trace.push(bloodot.runtime.text_laid_out_event(
+        fields.font_var,
+        fields.text,
+        fields.font_size,
+        layout,
+    ))
+    state.native.trace.push("\n")
+    if into is .Some(_) {
+        let summary: bloodot.core.Variant = text_layout_summary_variant(mut state, layout)
+        store_into(mut state, into, summary)
+    }
+}
+
+priv fn emit_runtime_png_capture(
+    name: str,
+    target: str,
+    frame: view bloodot.presentation.Frame,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    let _ = state.capture_names.insert(name.clone(), 1u64)
+    state.native.trace.push(frame_captured_event(
+        name,
+        state.native.frames,
+        target,
+        frame.width,
+        frame.height,
+    ))
+    state.native.trace.push("\n")
+    match state.capture_dir {
+        .Some(_) => {
+            let png: Vec<u8> = try {
+                bloodot.presentation.encode_png(frame)?
+            } catch {
+                _ => fail bloodot.core.Fault.new(
+                    "capture.encode_failed",
+                    "could not encode the capture frame as PNG",
+                    .Project,
+                ),
+            }
+            state.captures.push(PendingCapture {
+                name: name.clone(),
+                bytes: png,
+                extension: "png",
+            })
+        },
+        .None => (),
+    }
+}
+
+priv fn exec_capture_text(
+    fields: TextStepFields,
+    name: str,
+    origin_x: f64,
+    origin_y: f64,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    if state.capture_names.contains(name) {
+        fail bloodot.core.Fault.new(
+            "capture.name_duplicate",
+            "capture name '$name' is already used in this scenario",
+            .Cli,
+        )
+    }
+    let layout: bloodot.scene.TextLayoutResult = compute_text_layout(state, fields)?
+    let width_box: f64 = if fields.width > 0.0f64 { fields.width } else { layout.width }
+    let width_raw: f64 = if origin_x > 0.0f64 { origin_x + width_box } else { width_box }
+    let height_raw: f64 = if origin_y > 0.0f64 { origin_y + layout.height } else { layout.height }
+    let frame_w_f: f64 = if width_raw > 1.0f64 { width_raw } else { 1.0f64 }
+    let frame_h_f: f64 = if height_raw > 1.0f64 { height_raw } else { 1.0f64 }
+    if !frame_w_f.is_finite() || !frame_h_f.is_finite() {
+        fail bloodot.core.Fault.new("capture.limit_exceeded", "text capture size is not finite", .Project)
+    }
+    let frame_w_ceil: f64 = -std.f64.floor(-frame_w_f)
+    let frame_h_ceil: f64 = -std.f64.floor(-frame_h_f)
+    if frame_w_ceil > TEXT_CAPTURE_MAX_DIMENSION.to_f64()
+        || frame_h_ceil > TEXT_CAPTURE_MAX_DIMENSION.to_f64()
+        || frame_w_ceil * frame_h_ceil > TEXT_CAPTURE_MAX_PIXELS.to_f64()
+    {
+        fail bloodot.core.Fault.new(
+            "capture.limit_exceeded",
+            "text capture size ${frame_w_ceil}x${frame_h_ceil} exceeds deterministic limits",
+            .Project,
+        )
+    }
+    let frame_w: u32 = frame_w_ceil.to_u32()
+    let frame_h: u32 = frame_h_ceil.to_u32()
+    let draws: Vec<bloodot.presentation.SceneQuadDraw> = Vec.new()
+    for line in layout.lines {
+        for glyph in line.glyphs {
+            if glyph.width <= 0.0f64 || glyph.height <= 0.0f64
+                || glyph.uv_w <= 0.0f64 || glyph.uv_h <= 0.0f64
+                || glyph.texture_idx < 0i64
+            {
+                continue
+            }
+            let .Some(page) = bloodot.scene.font_page_data(
+                state.native.store,
+                glyph.object_id,
+                glyph.texture_idx.to_u64(),
+            ) else {
+                continue
+            }
+            let pen_x: f64 = origin_x + line.align_x + glyph.pen_x
+            let pen_y: f64 = origin_y + line.baseline_y
+            let base_x: f64 = if glyph.scale == 1.0f64 { std.f64.floor(pen_x) } else { pen_x }
+            let base_y: f64 = if glyph.scale == 1.0f64 { std.f64.floor(pen_y) } else { pen_y }
+            draws.push(bloodot.presentation.SceneQuadDraw {
+                quad: .Some(bloodot.presentation.SpriteQuad {
+                    transform: bloodot.presentation.CanvasTransform.identity(),
+                    dst_x: (base_x + glyph.offset_x).to_f32(),
+                    dst_y: (base_y + glyph.offset_y).to_f32(),
+                    dst_w: glyph.width.to_f32(),
+                    dst_h: glyph.height.to_f32(),
+                    src_x: glyph.uv_x.to_f32(),
+                    src_y: glyph.uv_y.to_f32(),
+                    src_w: glyph.uv_w.to_f32(),
+                    src_h: glyph.uv_h.to_f32(),
+                    flip_h: false,
+                    flip_v: false,
+                    texture_width: page.width,
+                    texture_height: page.height,
+                    pixels: page.pixels,
+                    linear_filter: false,
+                    region_clip: false,
+                    texture_repeat: 1i64,
+                    modulate: bloodot.core.Color { r: 1.0f64, g: 1.0f64, b: 1.0f64, a: 1.0f64 },
+                    snap_vertices: false,
+                    shader_program: .None,
+                    shader_uniforms: Vec.new(),
+                    shader_textures: Vec.new(),
+                    shader_time: 0.0f64,
+                }),
+                group: .None,
+            })
+        }
+    }
+    let viewport_config: bloodot.presentation.ViewportConfig = bloodot.presentation.ViewportConfig.new(
+        frame_w,
+        frame_h,
+        bloodot.core.Color { r: 0.0f64, g: 0.0f64, b: 0.0f64, a: 0.0f64 },
+        true,
+    )
+    let rendered: bloodot.presentation.Frame = try {
+        bloodot.presentation.render_root_viewport_scene_draws(viewport_config, draws)?
+    } catch {
+        _ => fail bloodot.core.Fault.new(
+            "capture.render_failed",
+            "text capture frame could not be rendered",
+            .Project,
+        ),
+    }
+    let frame: bloodot.presentation.Frame = if fields.clip && fields.width > 0.0f64 {
+        let clip_x0: i64 = std.f64.floor(origin_x).to_i64()
+        let clip_x1: i64 = (-std.f64.floor(-(origin_x + fields.width))).to_i64()
+        let clip_y0: i64 = std.f64.floor(origin_y).to_i64()
+        let clip_y1: i64 = (-std.f64.floor(-(origin_y + layout.height))).to_i64()
+        let pixels: Vec<u8> = rendered.pixels.clone()
+        let y: u64 = 0u64
+        while y < frame_h.to_u64() {
+            let x: u64 = 0u64
+            while x < frame_w.to_u64() {
+                if x.to_i64() < clip_x0 || x.to_i64() >= clip_x1
+                    || y.to_i64() < clip_y0 || y.to_i64() >= clip_y1
+                {
+                    let at: u64 = (y * frame_w.to_u64() + x) * 4u64
+                    pixels[at] = 0u8
+                    pixels[at + 1u64] = 0u8
+                    pixels[at + 2u64] = 0u8
+                    pixels[at + 3u64] = 0u8
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        bloodot.presentation.Frame { width: frame_w, height: frame_h, pixels }
+    } else {
+        rendered
+    }
+    emit_runtime_png_capture(name, "text", frame, mut state)?
+}
+
+priv fn exec_capture_font_atlas(
+    name: str,
+    font_var: str,
+    texture_index: i64,
+    mut state: Execution,
+) fails { bloodot.core.Fault } {
+    if state.capture_names.contains(name) {
+        fail bloodot.core.Fault.new(
+            "capture.name_duplicate",
+            "capture name '$name' is already used in this scenario",
+            .Cli,
+        )
+    }
+    let font_id: u64 = font_object_id_from_var(state, font_var)?
+    if texture_index < 0i64 {
+        fail bloodot.core.Fault.new(
+            "font.page_invalid",
+            "font atlas page index ${texture_index} is outside the available pages",
+            .Project,
+        )
+    }
+    let .Some(page) = bloodot.scene.font_page_data(
+        state.native.store,
+        font_id,
+        texture_index.to_u64(),
+    ) else {
+        fail bloodot.core.Fault.new(
+            "font.page_invalid",
+            "font atlas page index ${texture_index} is outside the available pages",
+            .Project,
+        )
+    }
+    if page.width == 0u32 || page.height == 0u32
+        || page.pixels.len() != page.width.to_u64() * page.height.to_u64() * 4u64
+    {
+        fail bloodot.core.Fault.new(
+            "font.page_invalid",
+            "font atlas page ${texture_index} has invalid dimensions",
+            .Project,
+        )
+    }
+    let frame: bloodot.presentation.Frame = bloodot.presentation.Frame {
+        width: page.width,
+        height: page.height,
+        pixels: page.pixels,
+    }
+    emit_runtime_png_capture(name, "font_atlas", frame, mut state)?
+}
 
 priv fn exec_capture_audio(name: str, mut state: Execution) fails { bloodot.core.Fault } {
     if state.capture_names.contains(name) {
@@ -2209,10 +2619,15 @@ priv fn advance_one_frame(
     flush_deferred(mut state, load_miss)
     flush_pending_free(mut state, load_miss)?
     let _ = state.native.tree.advance_frame()
+    state.native.scene_time = frame.to_f64() * delta
     render_all_viewports(mut state)?
-    let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(state)
+    let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(mut state)
     let next_frame: bloodot.presentation.Frame = try {
-        bloodot.presentation.render_root_viewport_scene_draws(state.native.viewport, draws)?
+        bloodot.presentation.render_root_viewport_scene_draws_with_shaders(
+            state.native.viewport,
+            draws,
+            state.native.shader_programs,
+        )?
     } catch {
         _ => fail bloodot.core.Fault.new(
             "capture.render_failed",
@@ -3950,6 +4365,20 @@ priv fn emit_import_reports(mut state: Execution) {
         ))
         state.native.trace.push("\n")
     }
+    let font_reports: Vec<FontImportReport> = state.loader.take_font_import_reports()
+    for report in font_reports {
+        state.native.trace.push(bloodot.runtime.font_imported_event(
+            report.path,
+            report.cache,
+            report.key,
+            report.base_size,
+            report.glyphs,
+            report.pages,
+            report.width,
+            report.height,
+        ))
+        state.native.trace.push("\n")
+    }
 }
 
 priv fn exec_load_resource(
@@ -4709,6 +5138,14 @@ priv fn execute_step(
             mut state,
         )?,
         .CaptureAudio { name } => exec_capture_audio(name, mut state)?,
+        .LayoutText { fields, into } => exec_layout_text(fields, into, mut state)?,
+        .CaptureText { fields, name, x, y } => exec_capture_text(fields, name, x, y, mut state)?,
+        .CaptureFontAtlas { name, font_var, texture_index } => exec_capture_font_atlas(
+            name,
+            font_var,
+            texture_index,
+            mut state,
+        )?,
         .InjectInput { payload } => exec_inject_input(payload, mut state)?,
     }
 }
@@ -4745,6 +5182,8 @@ priv fn execute_steps(
                                 | .ClassParent { .. } | .ClassPropertyDefault { .. }
                                 | .Callable { .. } | .Probe { .. } | .WatchSignal { .. }
                                 | .CaptureFrame { .. } | .CaptureAudio { .. }
+                                | .LayoutText { .. } | .CaptureText { .. }
+                                | .CaptureFontAtlas { .. }
                                 | .InjectInput { .. } => .None,
                         },
                         .None => .None,
@@ -4980,6 +5419,8 @@ priv fn start_scenario_execution(
             input_state: initial_input_state,
             input_handled: false,
             frame_delta,
+            scene_time: 0.0,
+            shader_programs: Vec.new(),
         },
         spare_native: .Some(bloodot.binding.NativeState.empty()),
         vars: Map.new(),
@@ -5167,6 +5608,8 @@ pub fn run_project_scene_trace(
             input_state: initial_input_state,
             input_handled: false,
             frame_delta,
+            scene_time: 0.0,
+            shader_programs: Vec.new(),
         },
         spare_native: .Some(bloodot.binding.NativeState.empty()),
         vars: Map.new(),

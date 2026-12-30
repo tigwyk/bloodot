@@ -1,0 +1,482 @@
+namespace bloodot.runtime
+
+/// Result of importing one text BMFont source into canonical FontFile data.
+pub struct ImportedFont {
+    pub base_size: i64,
+    pub ascent: i64,
+    pub descent: i64,
+    pub font_style: i64,
+    pub font_weight: i64,
+    pub font_stretch: i64,
+    pub scaling_mode: i64,
+    pub font_name: str,
+    pub style_name: str,
+    pub glyphs: Vec<bloodot.scene.FontGlyphData>,
+    pub kernings: Vec<bloodot.scene.FontKerningData>,
+    pub pages: Vec<bloodot.scene.FontPageData>,
+    pub key: str,
+    pub cache: str,
+}
+
+/// One imported font reported to the runtime trace and loader diagnostics.
+pub struct FontImportReport {
+    pub path: str,
+    pub cache: str,
+    pub key: str,
+    pub base_size: i64,
+    pub glyphs: u64,
+    pub pages: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+priv const FONT_ENVELOPE_MAGIC: [u8; 4] = [66u8, 68u8, 70u8, 84u8]
+priv const FONT_ENVELOPE_HEADER_BYTES: u64 = 100u64
+priv const FONT_MAX_TOTAL_PAGE_SOURCE_BYTES: u64 = 67_108_864u64
+
+/// Filesystem path of a font import cache artifact.
+pub fn font_import_cache_path(cache_dir: str, key: str) -> str {
+    import_cache_entry_path(cache_dir, "font", key)
+}
+
+priv fn font_import_key_hex(
+    source_bytes: [u8],
+    extension: str,
+    options_text: str,
+    page_paths: view Vec<str>,
+    page_bytes: view Vec<Vec<u8>>,
+) -> str {
+    let material: str = ""
+    let fields: Vec<str> = Vec.new()
+    fields.push("bloodot.font-import")
+    fields.push("1")
+    fields.push(BLOODOT_VERSION.clone())
+    fields.push(extension.clone())
+    fields.push(options_text.clone())
+    fields.push(blake3_hex_bytes(source_bytes))
+    let i: u64 = 0u64
+    while i < page_paths.len() {
+        fields.push(page_paths[i].clone())
+        fields.push(blake3_hex_bytes(page_bytes[i].view_of()))
+        i += 1u64
+    }
+    for field in fields {
+        material.push("${field.len()}:")
+        material.push(field)
+        material.push("\n")
+    }
+    blake3_hex_bytes(std.bytes.of_str(material))
+}
+
+priv fn font_envelope_push_string(mut out: Vec<u8>, text: str) {
+    import_push_u32_le(mut out, text.len().to_u32())
+    let i: u64 = 0u64
+    while i < text.len() {
+        out.push(text.byte(i))
+        i += 1u64
+    }
+}
+
+priv fn font_envelope_bytes(
+    key: str,
+    font: view ImportedFont,
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0..4u64 {
+        out.push(FONT_ENVELOPE_MAGIC[i])
+    }
+    import_push_u32_le(mut out, IMPORT_ENVELOPE_VERSION)
+    import_envelope_key_field(mut out, key)
+    import_push_i32_le(mut out, font.base_size)
+    import_push_i32_le(mut out, font.ascent)
+    import_push_i32_le(mut out, font.descent)
+    import_push_i32_le(mut out, font.font_style)
+    import_push_i32_le(mut out, font.font_weight)
+    import_push_i32_le(mut out, font.font_stretch)
+    import_push_i32_le(mut out, font.scaling_mode)
+    font_envelope_push_string(mut out, font.font_name.clone())
+    font_envelope_push_string(mut out, font.style_name.clone())
+    import_push_u32_le(mut out, font.glyphs.len().to_u32())
+    import_push_u32_le(mut out, font.kernings.len().to_u32())
+    import_push_u32_le(mut out, font.pages.len().to_u32())
+    for glyph in font.glyphs {
+        import_push_u32_le(mut out, glyph.id)
+        import_push_i32_le(mut out, glyph.advance_x)
+        import_push_i32_le(mut out, glyph.offset_x)
+        import_push_i32_le(mut out, glyph.offset_y)
+        import_push_i32_le(mut out, glyph.size_w)
+        import_push_i32_le(mut out, glyph.size_h)
+        import_push_i32_le(mut out, glyph.uv_x)
+        import_push_i32_le(mut out, glyph.uv_y)
+        import_push_i32_le(mut out, glyph.uv_w)
+        import_push_i32_le(mut out, glyph.uv_h)
+        import_push_i32_le(mut out, glyph.texture_idx)
+    }
+    for kerning in font.kernings {
+        import_push_u32_le(mut out, kerning.first)
+        import_push_u32_le(mut out, kerning.second)
+        import_push_i32_le(mut out, kerning.amount)
+    }
+    for page in font.pages {
+        import_push_u32_le(mut out, page.width)
+        import_push_u32_le(mut out, page.height)
+        import_push_u32_le(mut out, page.pixels.len().to_u32())
+        import_envelope_payload(mut out, page.pixels.view_of())
+    }
+    import_envelope_append_digest(mut out)
+    out
+}
+
+priv fn font_envelope_read_string(bytes: [u8], at: u64) -> Option<(str, u64)> {
+    if at + 4u64 > bytes.len() {
+        return .None
+    }
+    let len: u64 = import_read_u32_le(bytes, at).to_u64()
+    let start: u64 = at + 4u64
+    if start + len > bytes.len() {
+        return .None
+    }
+    let text: str = try {
+        std.text.from_utf8(bytes[start..start + len].to_vec())?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some((text, start + len))
+}
+
+priv fn font_envelope_parse(bytes: [u8], key: str) -> Option<ImportedFont> {
+    if bytes.len() < FONT_ENVELOPE_HEADER_BYTES + IMPORT_DIGEST_BYTES {
+        return .None
+    }
+    for i in 0..4u64 {
+        if bytes[i] != FONT_ENVELOPE_MAGIC[i] {
+            return .None
+        }
+    }
+    if import_read_u32_le(bytes, 4u64) != IMPORT_ENVELOPE_VERSION {
+        return .None
+    }
+    if !import_envelope_key_matches(bytes, 8u64, key) {
+        return .None
+    }
+    let base_size: i64 = import_read_i32_le(bytes, 72u64)
+    let ascent: i64 = import_read_i32_le(bytes, 76u64)
+    let descent: i64 = import_read_i32_le(bytes, 80u64)
+    let font_style: i64 = import_read_i32_le(bytes, 84u64)
+    let font_weight: i64 = import_read_i32_le(bytes, 88u64)
+    let font_stretch: i64 = import_read_i32_le(bytes, 92u64)
+    let scaling_mode: i64 = import_read_i32_le(bytes, 96u64)
+    if base_size <= 0i64 || base_size > bloodot.formats.FONT_MAX_BASE_SIZE
+        || scaling_mode < 0i64 || scaling_mode > 2i64
+    {
+        return .None
+    }
+    let at: u64 = 100u64
+    let .Some((font_name, next_name)) = font_envelope_read_string(bytes, at) else {
+        return .None
+    }
+    at = next_name
+    let .Some((style_name, next_style)) = font_envelope_read_string(bytes, at) else {
+        return .None
+    }
+    at = next_style
+    if at + 12u64 > bytes.len() {
+        return .None
+    }
+    let glyph_count: u64 = import_read_u32_le(bytes, at).to_u64()
+    let kerning_count: u64 = import_read_u32_le(bytes, at + 4u64).to_u64()
+    let page_count: u64 = import_read_u32_le(bytes, at + 8u64).to_u64()
+    at += 12u64
+    if glyph_count == 0u64 || glyph_count > bloodot.formats.FONT_MAX_GLYPHS
+        || kerning_count > bloodot.formats.FONT_MAX_KERNING_PAIRS
+        || page_count == 0u64 || page_count > bloodot.formats.FONT_MAX_PAGES
+    {
+        return .None
+    }
+    if at + glyph_count * 44u64 + kerning_count * 12u64 > bytes.len() {
+        return .None
+    }
+    let glyphs: Vec<bloodot.scene.FontGlyphData> = Vec.new()
+    let g: u64 = 0u64
+    while g < glyph_count {
+        glyphs.push(bloodot.scene.FontGlyphData {
+            id: import_read_u32_le(bytes, at),
+            advance_x: import_read_i32_le(bytes, at + 4u64),
+            offset_x: import_read_i32_le(bytes, at + 8u64),
+            offset_y: import_read_i32_le(bytes, at + 12u64),
+            size_w: import_read_i32_le(bytes, at + 16u64),
+            size_h: import_read_i32_le(bytes, at + 20u64),
+            uv_x: import_read_i32_le(bytes, at + 24u64),
+            uv_y: import_read_i32_le(bytes, at + 28u64),
+            uv_w: import_read_i32_le(bytes, at + 32u64),
+            uv_h: import_read_i32_le(bytes, at + 36u64),
+            texture_idx: import_read_i32_le(bytes, at + 40u64),
+        })
+        at += 44u64
+        g += 1u64
+    }
+    let kernings: Vec<bloodot.scene.FontKerningData> = Vec.new()
+    let k: u64 = 0u64
+    while k < kerning_count {
+        kernings.push(bloodot.scene.FontKerningData {
+            first: import_read_u32_le(bytes, at),
+            second: import_read_u32_le(bytes, at + 4u64),
+            amount: import_read_i32_le(bytes, at + 8u64),
+        })
+        at += 12u64
+        k += 1u64
+    }
+    let pages: Vec<bloodot.scene.FontPageData> = Vec.new()
+    let p: u64 = 0u64
+    let total_pixels: u64 = 0u64
+    while p < page_count {
+        if at + 12u64 > bytes.len() {
+            return .None
+        }
+        let width: u32 = import_read_u32_le(bytes, at)
+        let height: u32 = import_read_u32_le(bytes, at + 4u64)
+        let data_len: u64 = import_read_u32_le(bytes, at + 8u64).to_u64()
+        at += 12u64
+        if width == 0u32 || height == 0u32
+            || width > bloodot.formats.FONT_MAX_ATLAS_DIMENSION
+            || height > bloodot.formats.FONT_MAX_ATLAS_DIMENSION
+        {
+            return .None
+        }
+        let pixel_count: u64 = width.to_u64() * height.to_u64()
+        if pixel_count > bloodot.formats.FONT_MAX_ATLAS_PIXELS {
+            return .None
+        }
+        total_pixels += pixel_count
+        if total_pixels > bloodot.formats.FONT_MAX_TOTAL_ATLAS_PIXELS {
+            return .None
+        }
+        if data_len != pixel_count * 4u64 || at + data_len > bytes.len() {
+            return .None
+        }
+        pages.push(bloodot.scene.FontPageData {
+            width,
+            height,
+            pixels: bytes[at..at + data_len].to_vec(),
+        })
+        at += data_len
+        p += 1u64
+    }
+    let total: u64 = at + IMPORT_DIGEST_BYTES
+    if bytes.len() != total || !import_envelope_digest_ok(bytes, total) {
+        return .None
+    }
+    .Some(ImportedFont {
+        base_size,
+        ascent,
+        descent,
+        font_style,
+        font_weight,
+        font_stretch,
+        scaling_mode,
+        font_name,
+        style_name,
+        glyphs,
+        kernings,
+        pages,
+        key: key.clone(),
+        cache: "hit",
+    })
+}
+
+priv fn font_import_read_cache(
+    cache_dir: str,
+    key: str,
+) -> Option<ImportedFont> needs { std.sys.Fs } {
+    match import_read_cache_bytes(font_import_cache_path(cache_dir, key)) {
+        .Some(bytes) => font_envelope_parse(bytes.view_of(), key),
+        .None => .None,
+    }
+}
+
+/// Imports a text BMFont source and its atlas page images into Bloodot's isolated
+/// content-addressed cache.
+pub fn import_font_source(
+    cache_dir: str,
+    project_path: str,
+    res_path: str,
+    source_bytes: [u8],
+    extension: str,
+    options: view bloodot.formats.FontImportOptions,
+) -> ImportedFont needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if cache_dir.len() == 0u64 {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "no import cache directory is available for '$res_path'",
+            .Project,
+        )
+    }
+    let source: bloodot.formats.BmFontSource = bloodot.formats.parse_bmfont_text(
+        res_path,
+        source_bytes,
+    )?
+    let page_files: Vec<str> = Vec.new()
+    let pcount: u64 = source.pages.len()
+    let pi: u64 = 0u64
+    while pi < pcount {
+        page_files.push("")
+        pi += 1u64
+    }
+    for page in source.pages {
+        page_files[page.id.to_u64()] = page.file.clone()
+    }
+    let page_paths: Vec<str> = Vec.new()
+    let page_bytes: Vec<Vec<u8>> = Vec.new()
+    let total_page_bytes: u64 = 0u64
+    let page_index: u64 = 0u64
+    while page_index < pcount {
+        let page_res: str = match bloodot.formats.resolve_relative_res_path(
+            res_path,
+            page_files[page_index].clone(),
+        ) {
+            .Some(path) => path,
+            .None => fail bloodot.core.Fault.new(
+                "font.path_invalid",
+                "atlas page '${page_files[page_index]}' for '$res_path' resolves outside the project",
+                .Project,
+            ),
+        }
+        let relative: str = match bloodot.formats.res_file_path(page_res) {
+            .Some(path) => path,
+            .None => fail bloodot.core.Fault.new(
+                "font.path_invalid",
+                "atlas page '$page_res' for '$res_path' is not a valid res:// path",
+                .Project,
+            ),
+        }
+        let .Some(full_path) = contained_project_path(project_path, relative) else {
+            fail bloodot.core.Fault.new(
+                "font.path_invalid",
+                "atlas page '$page_res' for '$res_path' resolves outside the project",
+                .Project,
+            )
+        }
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(full_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "font.page_missing",
+                "atlas page '$page_res' for font '$res_path' was not found or could not be read",
+                .Project,
+            ),
+        }
+        if bytes.len() > bloodot.formats.IMAGE_MAX_SOURCE_BYTES {
+            fail bloodot.core.Fault.new(
+                "font.limit_exceeded",
+                "atlas page '$page_res' size ${bytes.len()} exceeds ${bloodot.formats.IMAGE_MAX_SOURCE_BYTES} bytes",
+                .Project,
+            )
+        }
+        total_page_bytes += bytes.len()
+        if total_page_bytes > FONT_MAX_TOTAL_PAGE_SOURCE_BYTES {
+            fail bloodot.core.Fault.new(
+                "font.limit_exceeded",
+                "atlas page sources for '$res_path' exceed ${FONT_MAX_TOTAL_PAGE_SOURCE_BYTES} bytes",
+                .Project,
+            )
+        }
+        page_paths.push(page_res)
+        page_bytes.push(bytes)
+        page_index += 1u64
+    }
+    let options_text: str = bloodot.formats.FontImportOptions.key_text(options)
+    let key: str = font_import_key_hex(
+        source_bytes,
+        extension,
+        options_text,
+        page_paths,
+        page_bytes,
+    )
+    match font_import_read_cache(cache_dir, key) {
+        .Some(hit) => return hit,
+        .None => (),
+    }
+    import_remove_cache_entry(font_import_cache_path(cache_dir, key))
+    let widths: Vec<i64> = Vec.new()
+    let heights: Vec<i64> = Vec.new()
+    let pages: Vec<bloodot.scene.FontPageData> = Vec.new()
+    let decode_index: u64 = 0u64
+    while decode_index < page_bytes.len() {
+        let page_res: str = page_paths[decode_index].clone()
+        let page_data: [u8] = page_bytes[decode_index].view_of()
+        let ext: str = match bloodot.formats.image_source_extension(page_res) {
+            .Some(value) => value,
+            .None => fail bloodot.core.Fault.new(
+                "font.page_malformed",
+                "atlas page '$page_res' for '$res_path' is not a supported image source",
+                .Project,
+            ),
+        }
+        let decoded: bloodot.formats.DecodedImage = try {
+            bloodot.formats.decode_image_bytes(page_data, .Some(ext), page_res)?
+        } catch {
+            bloodot.core.Fault { code, .. } => fail bloodot.core.Fault.new(
+                "font.page_malformed",
+                "atlas page '$page_res' for '$res_path' is malformed ($code)",
+                .Project,
+            ),
+        }
+        widths.push(decoded.width.to_i64())
+        heights.push(decoded.height.to_i64())
+        pages.push(bloodot.scene.FontPageData {
+            width: decoded.width,
+            height: decoded.height,
+            pixels: decoded.pixels,
+        })
+        decode_index += 1u64
+    }
+    bloodot.formats.validate_bmfont_pages(res_path, source, widths, heights)?
+    let glyphs: Vec<bloodot.scene.FontGlyphData> = Vec.new()
+    for glyph in source.glyphs {
+        glyphs.push(bloodot.scene.FontGlyphData {
+            id: glyph.id.to_u32(),
+            advance_x: glyph.advance_x,
+            offset_x: glyph.offset_x,
+            offset_y: glyph.offset_y,
+            size_w: glyph.size_w,
+            size_h: glyph.size_h,
+            uv_x: glyph.uv_x,
+            uv_y: glyph.uv_y,
+            uv_w: glyph.uv_w,
+            uv_h: glyph.uv_h,
+            texture_idx: glyph.texture_idx,
+        })
+    }
+    let kernings: Vec<bloodot.scene.FontKerningData> = Vec.new()
+    for kerning in source.kernings {
+        kernings.push(bloodot.scene.FontKerningData {
+            first: kerning.first.to_u32(),
+            second: kerning.second.to_u32(),
+            amount: kerning.amount,
+        })
+    }
+    let imported: ImportedFont = ImportedFont {
+        base_size: source.base_size,
+        ascent: source.ascent,
+        descent: source.descent,
+        font_style: source.font_style,
+        font_weight: source.font_weight,
+        font_stretch: source.font_stretch,
+        scaling_mode: options.scaling_mode,
+        font_name: source.font_name,
+        style_name: "",
+        glyphs,
+        kernings,
+        pages,
+        key: key.clone(),
+        cache: "rebuilt",
+    }
+    let payload: Vec<u8> = font_envelope_bytes(key, imported)
+    import_write_cache_entry(
+        cache_dir,
+        font_import_cache_path(cache_dir, key),
+        move payload,
+        res_path,
+    )?
+    imported
+}

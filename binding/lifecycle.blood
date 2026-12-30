@@ -139,7 +139,7 @@ impl LifecycleHooks for NativeLifecycleHost {
 
 /// Collects scene draw commands for the root viewport or one SubViewport render target.
 pub fn scene_render_draws_for(
-    state: view NativeState,
+    mut state: NativeState,
     viewport_id: u64,
     width: u32,
     height: u32,
@@ -199,7 +199,7 @@ pub fn scene_render_draws_for(
         let bucket_entries: Vec<DrawEntry> = Vec.new()
         for root in bucket.roots {
             cull_canvas_node(
-                state,
+                mut state,
                 root,
                 base,
                 bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
@@ -807,6 +807,10 @@ pub fn release_node_values(
         .Some(texture_id) => store.release_value_objects(bloodot.core.Variant.from_object(texture_id)),
         .None => (),
     }
+    match node.material {
+        .Some(material_id) => store.release_value_objects(bloodot.core.Variant.from_object(material_id)),
+        .None => (),
+    }
     let metas: Vec<bloodot.scene.NodeMetadata> = node.meta_entries()
     for entry in metas {
         store.release_value_objects(entry.value)
@@ -825,8 +829,239 @@ pub fn release_node_values(
     }
 }
 
-priv fn canvas_sprite_quad(
+priv struct SpriteShaderData {
+    program_index: Option<u64>,
+    uniforms: Vec<bloodot.shader.ShaderBoundUniform>,
+    textures: Vec<bloodot.shader.ShaderTexture>,
+}
+
+priv fn shader_program_index_for(mut state: NativeState, shader_id: u64) -> Option<u64> {
+    let code: str = bloodot.scene.shader_code_text(state.store, shader_id)
+    if code.len() == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < state.shader_programs.len() {
+        if state.shader_programs[i].shader_id == shader_id && state.shader_programs[i].code == code {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    let compiled: bloodot.shader.ShaderProgram = try {
+        bloodot.shader.shader_compile(code)?
+    } catch {
+        bloodot.core.Fault { .. } => return .None,
+    }
+    let index: u64 = state.shader_programs.len()
+    state.shader_programs.push(bloodot.shader.ShaderProgramEntry {
+        shader_id,
+        code,
+        program: compiled,
+    })
+    .Some(index)
+}
+
+priv fn node_effective_material_id(
     state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> Option<u64> {
+    let cursor: bloodot.scene.Node = node.to_owned()
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        if !cursor.use_parent_material {
+            return cursor.material
+        }
+        let .Some(parent_id) = node_parent_id_anywhere(state, cursor.id) else {
+            return .None
+        }
+        let .Some(parent) = find_node_anywhere(state, parent_id) else {
+            return .None
+        }
+        if !bloodot.core.surface_class_inherits(parent.class, "CanvasItem") {
+            return .None
+        }
+        cursor = parent
+    }
+    .None
+}
+
+priv fn shader_uniform_value_from_variant(
+    u: view bloodot.shader.ShaderUniform,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.shader.ShaderValue> {
+    match u.type_name {
+        .Bool => match value {
+            .Bool { value: flag } => .Some(bloodot.shader.ShaderValue.Bool { value: flag }),
+            _ => .None,
+        },
+        .Int => match value {
+            .Int { value: number } => .Some(bloodot.shader.ShaderValue.Int { v: number }),
+            _ => .None,
+        },
+        .Float => match value {
+            .Float { value: number } => .Some(bloodot.shader.ShaderValue.Float { v: number }),
+            .Int { value: number } => .Some(bloodot.shader.ShaderValue.Float { v: number.to_f64() }),
+            _ => .None,
+        },
+        .Vec2 => match value {
+            .Vector2 { value: vec } => .Some(bloodot.shader.ShaderValue.Vec2 {
+                x: vec.x,
+                y: vec.y,
+            }),
+            _ => .None,
+        },
+        .Vec3 => match value {
+            .Vector3 { value: vec } => .Some(bloodot.shader.ShaderValue.Vec3 {
+                x: vec.x,
+                y: vec.y,
+                z: vec.z,
+            }),
+            _ => .None,
+        },
+        .Vec4 => match value {
+            .Color { value: color } => .Some(bloodot.shader.ShaderValue.Vec4 {
+                x: color.r,
+                y: color.g,
+                z: color.b,
+                w: color.a,
+            }),
+            .Vector4 { value: vec } => .Some(bloodot.shader.ShaderValue.Vec4 {
+                x: vec.x,
+                y: vec.y,
+                z: vec.z,
+                w: vec.w,
+            }),
+            _ => .None,
+        },
+        .Sampler2D | .Void => .None,
+    }
+}
+
+priv fn shader_texture_from_resource(
+    state: view NativeState,
+    texture_id: u64,
+    u: view bloodot.shader.ShaderUniform,
+) -> Option<bloodot.shader.ShaderTexture> {
+    if !state.store.object_is_valid(texture_id) {
+        return .None
+    }
+    let .Some(class_name) = state.store.object_class_name(texture_id) else {
+        return .None
+    }
+    if !bloodot.scene.resource_class_inherits(class_name, "Texture2D") {
+        return .None
+    }
+    let tex_w: i64 = bloodot.scene.texture_width(state.store, texture_id)
+    let tex_h: i64 = bloodot.scene.texture_height(state.store, texture_id)
+    if tex_w <= 0i64 || tex_h <= 0i64 {
+        return .None
+    }
+    let pixels: Vec<u8> = bloodot.scene.texture_rgba_bytes(state.store, texture_id)
+    if pixels.len() < tex_w.to_u64() * tex_h.to_u64() * 4u64 {
+        return .None
+    }
+    .Some(bloodot.shader.ShaderTexture {
+        width: tex_w.to_u32(),
+        height: tex_h.to_u32(),
+        pixels,
+        linear_filter: u.linear_filter,
+        repeat: u.repeat,
+    })
+}
+
+priv fn sprite_shader_data(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+) -> SpriteShaderData {
+    let empty: SpriteShaderData = SpriteShaderData {
+        program_index: .None,
+        uniforms: Vec.new(),
+        textures: Vec.new(),
+    }
+    let .Some(material_id) = node_effective_material_id(state, node) else {
+        return empty
+    }
+    if !state.store.object_is_valid(material_id) {
+        return empty
+    }
+    let .Some(material_class) = state.store.object_class_name(material_id) else {
+        return empty
+    }
+    if !bloodot.scene.resource_class_inherits(material_class, "ShaderMaterial") {
+        return empty
+    }
+    let shader_id: u64 = match state.store.object_get_property(material_id, "shader") {
+        .Some(.Object { id }) => id,
+        _ => return empty,
+    }
+    if !state.store.object_is_valid(shader_id) {
+        return empty
+    }
+    let .Some(shader_class) = state.store.object_class_name(shader_id) else {
+        return empty
+    }
+    if !bloodot.scene.resource_class_inherits(shader_class, "Shader") {
+        return empty
+    }
+    let .Some(program_index) = shader_program_index_for(mut state, shader_id) else {
+        return empty
+    }
+    let uniforms: Vec<bloodot.shader.ShaderBoundUniform> = Vec.new()
+    let textures: Vec<bloodot.shader.ShaderTexture> = Vec.new()
+    let uniform_count: u64 = state.shader_programs[program_index].program.uniforms.len()
+    let i: u64 = 0u64
+    while i < uniform_count {
+        let u: view bloodot.shader.ShaderUniform =
+            state.shader_programs[program_index].program.uniforms[i]
+        if u.type_name is .Sampler2D {
+            let param: Option<bloodot.core.Variant> =
+                bloodot.scene.material_shader_parameter(state.store, material_id, u.name)
+            let texture_id: Option<u64> = match param {
+                .Some(.Object { id }) => .Some(id),
+                .Some(.Null) => .None,
+                .Some(_) => .None,
+                .None => match bloodot.scene.shader_default_texture_parameter(
+                    state.store,
+                    shader_id,
+                    u.name,
+                ) {
+                    .Some(.Object { id }) => .Some(id),
+                    _ => .None,
+                },
+            }
+            match texture_id {
+                .Some(id) => match shader_texture_from_resource(state, id, u) {
+                    .Some(texture) => {
+                        let slot: u64 = 2u64 + textures.len()
+                        textures.push(texture)
+                        uniforms.push(bloodot.shader.ShaderBoundUniform {
+                            name: u.name.clone(),
+                            value: bloodot.shader.ShaderValue.Sampler { slot },
+                        })
+                    },
+                    .None => (),
+                },
+                .None => (),
+            }
+        } else {
+            match bloodot.scene.material_shader_parameter(state.store, material_id, u.name) {
+                .Some(value) => match shader_uniform_value_from_variant(u, value) {
+                    .Some(converted) => uniforms.push(bloodot.shader.ShaderBoundUniform {
+                        name: u.name.clone(),
+                        value: converted,
+                    }),
+                    .None => (),
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    SpriteShaderData { program_index: .Some(program_index), uniforms, textures }
+}
+
+priv fn canvas_sprite_quad(
+    mut state: NativeState,
     canvas_node: view CanvasNode,
     xform: bloodot.scene.Transform2DMat,
     modulate_this: bloodot.core.Color,
@@ -875,6 +1110,7 @@ priv fn canvas_sprite_quad(
     let (xx, xy, yx, yy, ox, oy) = bloodot.scene.transform2d_components(xform)
     let filter: i64 = canvas_node.filter
     let linear_filter: bool = filter != 1i64 && filter != 3i64 && filter != 5i64
+    let shader_data: SpriteShaderData = sprite_shader_data(mut state, node)
     .Some(bloodot.presentation.SpriteQuad {
         transform: bloodot.presentation.CanvasTransform {
             xx,
@@ -902,6 +1138,10 @@ priv fn canvas_sprite_quad(
         texture_repeat: canvas_node.repeat,
         modulate: canvas_color_mul(modulate_this, node.self_modulate),
         snap_vertices: cfg.snap_vertices,
+        shader_program: shader_data.program_index,
+        shader_uniforms: shader_data.uniforms,
+        shader_textures: shader_data.textures,
+        shader_time: state.scene_time,
     })
 }
 
@@ -2208,7 +2448,7 @@ pub fn viewport_dimensions(node: view bloodot.scene.Node) -> (u32, u32) {
 }
 
 priv fn cull_resolved_item(
-    state: view NativeState,
+    mut state: NativeState,
     canvas_node: view CanvasNode,
     final_xform: bloodot.scene.Transform2DMat,
     modulate_this: bloodot.core.Color,
@@ -2253,7 +2493,7 @@ priv fn cull_resolved_item(
                 }
                 let entry_z: i64 = canvas_effective_z(entry.canvas.node, entry.parent_abs_z)
                 cull_resolved_item(
-                    state,
+                    mut state,
                     entry.canvas,
                     entry_xform,
                     entry_modulate,
@@ -2267,7 +2507,7 @@ priv fn cull_resolved_item(
             return
         }
         let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-            state,
+            mut state,
             canvas_node,
             final_xform,
             modulate_this,
@@ -2280,7 +2520,7 @@ priv fn cull_resolved_item(
     let clip_mode: i64 = node.clip_children
     if clip_mode == 1i64 || clip_mode == 2i64 {
         let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-            state,
+            mut state,
             canvas_node,
             final_xform,
             modulate_this,
@@ -2292,7 +2532,7 @@ priv fn cull_resolved_item(
                 let child_entries: Vec<DrawEntry> = Vec.new()
                 for child in canvas_node.children {
                     cull_canvas_node(
-                        state,
+                        mut state,
                         child,
                         final_xform,
                         modulate_this,
@@ -2325,7 +2565,7 @@ priv fn cull_resolved_item(
     for child in canvas_node.children {
         if child.node.show_behind_parent {
             cull_canvas_node(
-                state,
+                mut state,
                 child,
                 final_xform,
                 modulate_this,
@@ -2336,7 +2576,7 @@ priv fn cull_resolved_item(
         }
     }
     let own_quad: Option<bloodot.presentation.SpriteQuad> = canvas_sprite_quad(
-        state,
+        mut state,
         canvas_node,
         final_xform,
         modulate_this,
@@ -2346,7 +2586,7 @@ priv fn cull_resolved_item(
     for child in canvas_node.children {
         if !child.node.show_behind_parent {
             cull_canvas_node(
-                state,
+                mut state,
                 child,
                 final_xform,
                 modulate_this,
@@ -2972,7 +3212,7 @@ priv fn current_camera_for(state: view NativeState, key: u64) -> Option<u64> {
 }
 
 priv fn cull_canvas_node(
-    state: view NativeState,
+    mut state: NativeState,
     canvas_node: view CanvasNode,
     parent_xform: bloodot.scene.Transform2DMat,
     parent_modulate: bloodot.core.Color,
@@ -3005,7 +3245,7 @@ priv fn cull_canvas_node(
     }
     let effective_z: i64 = canvas_effective_z(node, parent_z)
     cull_resolved_item(
-        state,
+        mut state,
         canvas_node,
         final_xform,
         modulate_this,
@@ -3145,7 +3385,7 @@ priv fn canvas_collector_new(default_filter: i64, default_repeat: i64) -> Canvas
 }
 
 /// Collects CanvasItem scene draw commands for the root viewport in Godot composition order.
-pub fn scene_render_draws(state: view NativeState) -> Vec<bloodot.presentation.SceneQuadDraw> {
+pub fn scene_render_draws(mut state: NativeState) -> Vec<bloodot.presentation.SceneQuadDraw> {
     let stretch: bloodot.scene.Transform2DMat = bloodot.scene.transform2d_new(
         state.viewport.stretch.xx,
         state.viewport.stretch.xy,
@@ -3155,7 +3395,7 @@ pub fn scene_render_draws(state: view NativeState) -> Vec<bloodot.presentation.S
         state.viewport.stretch.oy,
     )
     scene_render_draws_for(
-        state,
+        mut state,
         0u64,
         state.viewport.width,
         state.viewport.height,

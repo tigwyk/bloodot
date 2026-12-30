@@ -1645,6 +1645,8 @@ func _node2d_property_kind(prop: String) -> String:
 		return "bool"
 	if prop in ["modulate", "self_modulate"]:
 		return "color"
+	if prop == "material":
+		return "object"
 	if prop in ["position", "scale", "global_position", "global_scale"]:
 		return "vector2"
 	if prop in ["rotation", "rotation_degrees", "skew", "global_rotation", "global_rotation_degrees", "global_skew"]:
@@ -1879,9 +1881,11 @@ func _node_property_write(node, prop: String, raw):
 			node.set(prop, raw)
 		elif kind == "object":
 			var object_ok := raw == null
-			if raw is Texture2D and cls_name == "Sprite2D":
+			if raw is Texture2D and cls_name == "Sprite2D" and prop == "texture":
 				object_ok = true
-			if raw is AudioStream and cls_name == "AudioStreamPlayer":
+			if raw is AudioStream and cls_name == "AudioStreamPlayer" and prop == "stream":
+				object_ok = true
+			if raw is Material and prop == "material":
 				object_ok = true
 			if not object_ok:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
@@ -2052,6 +2056,12 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "width" or prop == "texture_mode" or prop == "curve"
 	if cls_name == "CurveXYZTexture":
 		return prop == "width" or prop == "curve_x" or prop == "curve_y" or prop == "curve_z"
+	if cls_name == "Material":
+		return prop == "render_priority"
+	if cls_name == "Shader":
+		return prop == "code"
+	if cls_name == "ShaderMaterial":
+		return prop == "shader" or prop == "render_priority" or prop.begins_with("shader_parameter/")
 	if cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC":
 		return prop == "data" or prop == "format" or prop == "loop_begin" \
 			or prop == "loop_end" or prop == "loop_mode" \
@@ -2084,7 +2094,8 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D" \
 		or cls_name == "GDScript" or cls_name == "Script" \
 		or cls_name == "Curve" or cls_name == "Curve2D" or cls_name == "Curve3D" \
-		or cls_name == "CurveTexture" or cls_name == "CurveXYZTexture"
+		or cls_name == "CurveTexture" or cls_name == "CurveXYZTexture" \
+		or cls_name == "Material" or cls_name == "Shader" or cls_name == "ShaderMaterial"
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -2301,7 +2312,7 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		"is_set_as_top_level", "get_clip_children_mode", "get_oversampling_with_scale",
 		"get_light_mask", "get_visibility_layer", "get_z_index", "is_z_relative",
 		"is_y_sort_enabled", "get_texture_filter", "get_texture_repeat",
-		"get_use_parent_material", "get_position", "get_rotation",
+		"get_use_parent_material", "get_material", "get_position", "get_rotation",
 		"get_rotation_degrees", "get_scale", "get_skew", "get_global_position",
 		"get_global_rotation", "get_global_rotation_degrees", "get_global_scale",
 		"get_global_skew", "stop", "get_wait_time", "is_one_shot", "has_autostart",
@@ -2388,6 +2399,12 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be an integer")
 		if typeof(args[1]) != TYPE_BOOL:
 			return _err("scenario.argument_invalid", "method '" + method + "' argument 1 must be a bool")
+		return null
+	if method == "set_material":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if args[0] != null and not (args[0] is Material):
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a Material or null")
 		return null
 	if method == "set_region_rect":
 		if args.size() != 1:
@@ -2559,6 +2576,7 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 			"set_z_as_relative", "is_y_sort_enabled", "set_y_sort_enabled",
 			"get_texture_filter", "set_texture_filter", "get_texture_repeat",
 			"set_texture_repeat", "get_use_parent_material", "set_use_parent_material",
+			"get_material", "set_material",
 			"set_position", "get_position", "set_rotation", "get_rotation",
 			"set_rotation_degrees", "get_rotation_degrees", "set_scale", "get_scale",
 			"set_skew", "get_skew", "set_global_position", "get_global_position",
@@ -3398,6 +3416,44 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif (target is CurveTexture or target is CurveXYZTexture) \
 			and _curve_method_supported(str(target.get_class()), method):
 		pass
+	elif target is Shader and method in ["get_mode", "get_code", "get_shader_uniform_list"]:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Shader." + method + " takes no arguments")}
+	elif target is Shader and method == "set_code":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Shader.set_code requires one string argument")}
+	elif target is Shader and method == "set_default_texture_parameter":
+		if args.size() < 2 or args.size() > 3:
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter requires 2 or 3 arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter name must be a string")}
+		if args[1] != null and not (args[1] is Texture2D):
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter requires a Texture2D or null")}
+		if args.size() == 3 and typeof(args[2]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter index must be an integer")}
+	elif target is Shader and method == "get_default_texture_parameter":
+		if args.size() < 1 or args.size() > 2:
+			return {"error": _err("scenario.argument_invalid", "Shader.get_default_texture_parameter requires 1 or 2 arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Shader.get_default_texture_parameter name must be a string")}
+	elif target is ShaderMaterial and method == "get_shader":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.get_shader takes no arguments")}
+	elif target is ShaderMaterial and method == "set_shader":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Shader)):
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.set_shader requires a Shader or null")}
+	elif target is ShaderMaterial and method == "set_shader_parameter":
+		if args.size() != 2 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.set_shader_parameter requires a name and a value")}
+	elif target is ShaderMaterial and method == "get_shader_parameter":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.get_shader_parameter requires one name argument")}
+	elif target is Material and method == "get_render_priority":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Material.get_render_priority takes no arguments")}
+	elif target is Material and method == "set_render_priority":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "Material.set_render_priority requires one integer argument")}
 	elif target is AudioStream and _audio_stream_method_supported(method):
 		pass
 	elif target is Image and method in [

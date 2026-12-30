@@ -71,6 +71,11 @@ pub struct SpriteQuad {
     pub texture_repeat: i64,
     pub modulate: bloodot.core.Color,
     pub snap_vertices: bool,
+    /// Index into the bound shader-program cache when this quad uses a ShaderMaterial.
+    pub shader_program: Option<u64>,
+    pub shader_uniforms: Vec<bloodot.shader.ShaderBoundUniform>,
+    pub shader_textures: Vec<bloodot.shader.ShaderTexture>,
+    pub shader_time: f64,
 }
 
 /// A clipped CanvasItem subtree. Draws composite onto the destination together, then the owner
@@ -464,7 +469,270 @@ priv fn clip_mask_alpha(mask: view ClipMask, px: f64, py: f64) -> f64 {
     }
 }
 
-priv fn rasterize_quad(frame: view Frame, mut pixels: Vec<u8>, quad: view SpriteQuad) {
+priv fn rasterize_quad(
+    frame: view Frame,
+    mut pixels: Vec<u8>,
+    quad: view SpriteQuad,
+    programs: Vec<bloodot.shader.ShaderProgramEntry>,
+) {
+    match quad.shader_program {
+        .Some(index) => if index < programs.len() {
+            let entry: view bloodot.shader.ShaderProgramEntry = programs[index]
+            rasterize_quad_shader(frame, mut pixels, quad, entry.program)
+            return
+        },
+        .None => (),
+    }
+    rasterize_quad_unshaded(frame, mut pixels, quad)
+}
+
+priv fn shader_clamp01(value: f64) -> f64 {
+    if value < 0.0 {
+        0.0
+    } else if value > 1.0 {
+        1.0
+    } else {
+        value
+    }
+}
+
+priv fn rasterize_quad_shader(
+    frame: view Frame,
+    mut pixels: Vec<u8>,
+    quad: view SpriteQuad,
+    program: view bloodot.shader.ShaderProgram,
+) {
+    let dst_w: f64 = quad.dst_w.to_f64()
+    let dst_h: f64 = quad.dst_h.to_f64()
+    if dst_w <= 0.0 || dst_h <= 0.0 {
+        return
+    }
+    if quad.texture_width == 0u32 || quad.texture_height == 0u32 {
+        return
+    }
+    if quad.pixels.len() < quad.texture_width.to_u64() * quad.texture_height.to_u64() * 4u64 {
+        return
+    }
+    let t: CanvasTransform = quad.transform
+    let xx: f64 = t.xx.to_f64()
+    let xy: f64 = t.xy.to_f64()
+    let yx: f64 = t.yx.to_f64()
+    let yy: f64 = t.yy.to_f64()
+    let ox: f64 = t.ox.to_f64()
+    let oy: f64 = t.oy.to_f64()
+    let det: f64 = xx * yy - xy * yx
+    if !quad.snap_vertices && std.f64.abs(det) < 0.000000000001f64 {
+        return
+    }
+    let dx0: f64 = quad.dst_x.to_f64()
+    let dy0: f64 = quad.dst_y.to_f64()
+    let dx1: f64 = dx0 + dst_w
+    let dy1: f64 = dy0 + dst_h
+    let raw_c0x: f64 = xx * dx0 + yx * dy0 + ox
+    let raw_c1x: f64 = xx * dx1 + yx * dy0 + ox
+    let raw_c2x: f64 = xx * dx0 + yx * dy1 + ox
+    let raw_c3x: f64 = xx * dx1 + yx * dy1 + ox
+    let raw_c0y: f64 = xy * dx0 + yy * dy0 + oy
+    let raw_c1y: f64 = xy * dx1 + yy * dy0 + oy
+    let raw_c2y: f64 = xy * dx0 + yy * dy1 + oy
+    let raw_c3y: f64 = xy * dx1 + yy * dy1 + oy
+    let c0x: f64 = if quad.snap_vertices { std.f64.floor(raw_c0x + 0.5f64) } else { raw_c0x }
+    let c1x: f64 = if quad.snap_vertices { std.f64.floor(raw_c1x + 0.5f64) } else { raw_c1x }
+    let c2x: f64 = if quad.snap_vertices { std.f64.floor(raw_c2x + 0.5f64) } else { raw_c2x }
+    let c3x: f64 = if quad.snap_vertices { std.f64.floor(raw_c3x + 0.5f64) } else { raw_c3x }
+    let c0y: f64 = if quad.snap_vertices { std.f64.floor(raw_c0y + 0.5f64) } else { raw_c0y }
+    let c1y: f64 = if quad.snap_vertices { std.f64.floor(raw_c1y + 0.5f64) } else { raw_c1y }
+    let c2y: f64 = if quad.snap_vertices { std.f64.floor(raw_c2y + 0.5f64) } else { raw_c2y }
+    let c3y: f64 = if quad.snap_vertices { std.f64.floor(raw_c3y + 0.5f64) } else { raw_c3y }
+    let min_xf: f64 = f64_min(f64_min(c0x, c1x), f64_min(c2x, c3x))
+    let max_xf: f64 = f64_max(f64_max(c0x, c1x), f64_max(c2x, c3x))
+    let min_yf: f64 = f64_min(f64_min(c0y, c1y), f64_min(c2y, c3y))
+    let max_yf: f64 = f64_max(f64_max(c0y, c1y), f64_max(c2y, c3y))
+    let start_x: i64 = std.f64.floor(min_xf).to_i64()
+    let end_x: i64 = ceil_f64(max_xf).to_i64()
+    let start_y: i64 = std.f64.floor(min_yf).to_i64()
+    let end_y: i64 = ceil_f64(max_yf).to_i64()
+    let fw: i64 = frame.width.to_i64()
+    let fh: i64 = frame.height.to_i64()
+    let sx0: i64 = if start_x < 0i64 { 0i64 } else { start_x }
+    let sy0: i64 = if start_y < 0i64 { 0i64 } else { start_y }
+    let sx1: i64 = if end_x > fw { fw } else { end_x }
+    let sy1: i64 = if end_y > fh { fh } else { end_y }
+    let textures: Vec<bloodot.shader.ShaderTexture> = Vec.new()
+    textures.push(bloodot.shader.ShaderTexture {
+        width: quad.texture_width,
+        height: quad.texture_height,
+        pixels: quad.pixels.clone(),
+        linear_filter: quad.linear_filter,
+        repeat: quad.texture_repeat,
+    })
+    let white: Vec<u8> = [255u8, 255u8, 255u8, 255u8].to_vec()
+    textures.push(bloodot.shader.ShaderTexture {
+        width: 1u32,
+        height: 1u32,
+        pixels: white,
+        linear_filter: false,
+        repeat: 1i64,
+    })
+    for tex in quad.shader_textures {
+        textures.push(bloodot.shader.ShaderTexture {
+            width: tex.width,
+            height: tex.height,
+            pixels: tex.pixels.clone(),
+            linear_filter: tex.linear_filter,
+            repeat: tex.repeat,
+        })
+    }
+    let corners: Vec<bloodot.shader.ShaderVertexInput> = Vec.new()
+    let u0: f64 = if quad.flip_h { 1.0 } else { 0.0 }
+    let u1: f64 = if quad.flip_h { 0.0 } else { 1.0 }
+    let v0: f64 = if quad.flip_v { 1.0 } else { 0.0 }
+    let v1: f64 = if quad.flip_v { 0.0 } else { 1.0 }
+    corners.push(bloodot.shader.ShaderVertexInput { local_x: dx0, local_y: dy0, u: u0, v: v0 })
+    corners.push(bloodot.shader.ShaderVertexInput { local_x: dx1, local_y: dy0, u: u1, v: v0 })
+    corners.push(bloodot.shader.ShaderVertexInput { local_x: dx0, local_y: dy1, u: u0, v: v1 })
+    corners.push(bloodot.shader.ShaderVertexInput { local_x: dx1, local_y: dy1, u: u1, v: v1 })
+    let prepared: bloodot.shader.ShaderPrepared = bloodot.shader.shader_prepare_quad(
+        program,
+        quad.shader_uniforms,
+        corners,
+        [
+            quad.modulate.r,
+            quad.modulate.g,
+            quad.modulate.b,
+            quad.modulate.a,
+        ],
+        quad.texture_width,
+        quad.texture_height,
+        quad.shader_time,
+        frame.width.to_f64(),
+        frame.height.to_f64(),
+        textures,
+    )
+    let py: i64 = sy0
+    while py < sy1 {
+        let px: i64 = sx0
+        while px < sx1 {
+            let pcx: f64 = px.to_f64() + 0.5f64
+            let pcy: f64 = py.to_f64() + 0.5f64
+            let found: Option<QuadLocal> = if quad.snap_vertices {
+                snapped_quad_local(
+                    c0x, c0y, c1x, c1y, c2x, c2y, c3x, c3y,
+                    dx0, dy0, dx1, dy1, pcx, pcy,
+                )
+            } else {
+                let vx: f64 = pcx - ox
+                let vy: f64 = pcy - oy
+                let lx: f64 = (yy * vx - yx * vy) / det
+                let ly: f64 = (-xy * vx + xx * vy) / det
+                if lx >= dx0 && lx < dx1 && ly >= dy0 && ly < dy1 {
+                    .Some(QuadLocal { x: lx, y: ly })
+                } else {
+                    .None
+                }
+            }
+            match found {
+                .None => (),
+                .Some(local) => {
+                    let raw_u: f64 = (local.x - dx0) / dst_w
+                    let raw_v: f64 = (local.y - dy0) / dst_h
+                    let color: bloodot.shader.ShaderValue = bloodot.shader.shader_eval_fragment(
+                        program,
+                        prepared,
+                        textures,
+                        bloodot.shader.ShaderFragmentInput {
+                            px: px.to_f64(),
+                            py: py.to_f64(),
+                            local_x: local.x,
+                            local_y: local.y,
+                            raw_u,
+                            raw_v,
+                            screen_width: frame.width.to_f64(),
+                            screen_height: frame.height.to_f64(),
+                            texture_width: quad.texture_width,
+                            texture_height: quad.texture_height,
+                            time: quad.shader_time,
+                        },
+                    )
+                    let rgba: [f64; 4] = match color {
+                        .Vec4 { x, y, z, w } => [
+                            shader_clamp01(x),
+                            shader_clamp01(y),
+                            shader_clamp01(z),
+                            shader_clamp01(w),
+                        ],
+                        _ => [0.0, 0.0, 0.0, 1.0],
+                    }
+                    let at: u64 = (py.to_u64() * frame.width.to_u64() + px.to_u64()) * 4u64
+                    let dr: f64 = pixels[at].to_f64()
+                    let dg: f64 = pixels[at + 1u64].to_f64()
+                    let db: f64 = pixels[at + 2u64].to_f64()
+                    let da: f64 = pixels[at + 3u64].to_f64()
+                    let sr: f64 = rgba[0u64] * 255.0
+                    let sg: f64 = rgba[1u64] * 255.0
+                    let sb: f64 = rgba[2u64] * 255.0
+                    let sa: f64 = rgba[3u64] * 255.0
+                    let alpha: f64 = rgba[3u64]
+                    let inv: f64 = 1.0 - alpha
+                    let out_r: f64 = if program.blend_mode == "disabled" {
+                        sr
+                    } else if program.blend_mode == "add" {
+                        dr + sr * alpha
+                    } else if program.blend_mode == "sub" {
+                        dr - sr * alpha
+                    } else if program.blend_mode == "mul" {
+                        dr * (sr / 255.0)
+                    } else if program.blend_mode == "premul_alpha" {
+                        sr + dr * inv
+                    } else {
+                        sr * alpha + dr * inv
+                    }
+                    let out_g: f64 = if program.blend_mode == "disabled" {
+                        sg
+                    } else if program.blend_mode == "add" {
+                        dg + sg * alpha
+                    } else if program.blend_mode == "sub" {
+                        dg - sg * alpha
+                    } else if program.blend_mode == "mul" {
+                        dg * (sg / 255.0)
+                    } else if program.blend_mode == "premul_alpha" {
+                        sg + dg * inv
+                    } else {
+                        sg * alpha + dg * inv
+                    }
+                    let out_b: f64 = if program.blend_mode == "disabled" {
+                        sb
+                    } else if program.blend_mode == "add" {
+                        db + sb * alpha
+                    } else if program.blend_mode == "sub" {
+                        db - sb * alpha
+                    } else if program.blend_mode == "mul" {
+                        db * (sb / 255.0)
+                    } else if program.blend_mode == "premul_alpha" {
+                        sb + db * inv
+                    } else {
+                        sb * alpha + db * inv
+                    }
+                    let out_a: f64 = if program.blend_mode == "disabled" {
+                        sa
+                    } else if program.blend_mode == "mul" {
+                        da * alpha
+                    } else {
+                        sa + da * inv
+                    }
+                    pixels[at] = blend_channel_u8(out_r)
+                    pixels[at + 1u64] = blend_channel_u8(out_g)
+                    pixels[at + 2u64] = blend_channel_u8(out_b)
+                    pixels[at + 3u64] = blend_channel_u8(out_a)
+                },
+            }
+            px += 1i64
+        }
+        py += 1i64
+    }
+}
+
+priv fn rasterize_quad_unshaded(frame: view Frame, mut pixels: Vec<u8>, quad: view SpriteQuad) {
     let dst_w: f64 = quad.dst_w.to_f64()
     let dst_h: f64 = quad.dst_h.to_f64()
     if dst_w <= 0.0 || dst_h <= 0.0 {
@@ -613,16 +881,17 @@ priv fn render_draws_into(
     frame: view Frame,
     mut pixels: Vec<u8>,
     draws: view Vec<SceneQuadDraw>,
+    programs: Vec<bloodot.shader.ShaderProgramEntry>,
 ) {
     let i: u64 = 0u64
     while i < draws.len() {
         let draw: view SceneQuadDraw = draws[i]
         match draw.quad {
-            .Some(quad) => rasterize_quad(frame, mut pixels, quad),
+            .Some(quad) => rasterize_quad(frame, mut pixels, quad, programs),
             .None => (),
         }
         match draw.group {
-            .Some(group) => composite_clip_group(frame, mut pixels, group),
+            .Some(group) => composite_clip_group(frame, mut pixels, group, programs),
             .None => (),
         }
         i += 1u64
@@ -633,9 +902,10 @@ priv fn composite_clip_group(
     frame: view Frame,
     mut pixels: Vec<u8>,
     group: view ClipGroup,
+    programs: Vec<bloodot.shader.ShaderProgramEntry>,
 ) {
     let layer: Vec<u8> = pixels.clone()
-    render_draws_into(frame, mut layer, group.draws)
+    render_draws_into(frame, mut layer, group.draws, programs)
     let w: u32 = frame.width
     let h: u32 = frame.height
     let py: u32 = 0u32
@@ -675,9 +945,10 @@ priv fn composite_clip_group(
 }
 
 /// Renders the root viewport clear color and then composites ordered scene commands.
-pub fn render_root_viewport_scene_draws(
+pub fn render_root_viewport_scene_draws_with_shaders(
     config: view ViewportConfig,
     draws: view Vec<SceneQuadDraw>,
+    programs: Vec<bloodot.shader.ShaderProgramEntry>,
 ) -> Frame fails { FrameError } {
     let rgba: [u8; 4] = clear_rgba8(config.clear_color, config.transparent_background)
     let frame: Frame = Frame.filled(config.width, config.height, rgba)?
@@ -685,12 +956,20 @@ pub fn render_root_viewport_scene_draws(
         return frame
     }
     let pixels: Vec<u8> = frame.pixels.clone()
-    render_draws_into(frame, mut pixels, draws)
+    render_draws_into(frame, mut pixels, draws, programs)
     Frame {
         width: frame.width,
         height: frame.height,
         pixels,
     }
+}
+
+pub fn render_root_viewport_scene_draws(
+    config: view ViewportConfig,
+    draws: view Vec<SceneQuadDraw>,
+) -> Frame fails { FrameError } {
+    let programs: Vec<bloodot.shader.ShaderProgramEntry> = Vec.new()
+    render_root_viewport_scene_draws_with_shaders(config, draws, programs)?
 }
 
 /// Renders the root viewport clear color and then composites textured quads in submission order.
