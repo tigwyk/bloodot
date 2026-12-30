@@ -3214,6 +3214,51 @@ number/date/currency formatting, project/editor localization tools, and `Transla
 method overrides (`_get_message`, `_get_plural_message`, `_translate`) remain unsupported or
 partial.
 
+## Stage 5 import pipeline
+
+`formats/import_metadata.blood` owns the pure `.import` metadata model used by the import
+pipeline. It resolves the supported importer presets (`texture`, `wav`, `flac`,
+`font_data_bmfont`, `gltf`/`glb`) from source paths, validates canonical sidecars through the
+existing importer sidecar parsers, derives deterministic `uid://` and `res://.godot/imported/`
+remap defaults when a sidecar is absent, and round-trips metadata with
+`write_config_file`. Unsupported formats/importers, malformed sidecars, unsupported options,
+invalid UIDs, unsafe paths, dependency counts, and metadata size/entry limits fail with
+`import.sidecar_malformed`, `import.option_unsupported`, `import.unsupported_importer`,
+`import.unsupported_format`, `import.invalid_uid`, `import.path_unsafe`, or
+`import.limit_exceeded`. Limits are `import.max_project_files` (16384),
+`import.max_sidecar_bytes` (1048576), `import.max_dependencies` (4096), and
+`import.max_metadata_entries` (4096).
+
+`runtime/import_pipeline.blood` inventories supported project assets deterministically (sorted
+`res://` paths, skipping `.godot`, `.git`, and symlinks), pairs sources with `.import` sidecars,
+resolves font page and glTF external dependencies (including missing dependency and cycle
+diagnostics), and computes each importer's content-addressed cache key without duplicating the
+existing image, audio, font, or glTF importers. Cache entries live only in an explicit isolated
+cache directory outside the project; metadata writes are never implicit. `bloodot import
+--path <project> [--check|--dry-run|--rebuild-cache] [--write-metadata] [--cache-dir <dir>]`
+prints a deterministic JSON report to stdout:
+
+- `--check` (default) reports sidecar diagnostics, dependencies, UID duplicates, cache keys,
+  and intact-cache hits/misses without writing the project or cache.
+- `--dry-run` reports which entries would be rebuilt without writing.
+- `--rebuild-cache` rebuilds missing, corrupt, or key-mismatched entries through the existing
+  importers and leaves the project untouched.
+- `--write-metadata` is the only mode that writes `.import` files; it creates implicit sidecars
+  or canonicalizes existing ones atomically and rolls back the whole batch on failure
+  (`import.write_failed`/`import.path_unsafe`).
+
+Exit status is 0 for a clean report, 2 for CLI/cache argument errors, 3 when all reported
+asset errors are unsupported-only, and 1 otherwise (`import.validation_failed` after the
+report is printed). Scenario actions `import_check`, `import_dry_run`, and `import_rebuild`
+emit `import_asset` and `import_completed` trace events without mutating the project.
+
+`formats/import_metadata_tests.blood` and `runtime/import_pipeline_tests.blood` cover preset
+metadata round-trips, diagnostics, dependency cycles, cache hit/miss/rebuild/corruption and
+isolation, transactional canonical writes, CLI modes/exit statuses, and scenario determinism.
+The registered `stage5-import-pipeline` and `stage5-import-diagnostics` cases use the
+`bloodot-runtime` generator (Bloodot-only golden labels, not oracle outputs) over
+`fixtures/stage5-import/` and `fixtures/stage5-import-bad/`.
+
 ## Out of scope
 
 - Full interactive GUI editor shell (docks, 2D/3D viewport editing and gizmos, script

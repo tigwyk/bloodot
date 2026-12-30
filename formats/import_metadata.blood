@@ -1,0 +1,899 @@
+namespace bloodot.formats
+
+// --- Deterministic `.import` metadata, preset, and report models ---
+
+/// Maximum number of files visited while inventorying one project.
+pub const IMPORT_MAX_PROJECT_FILES: u64 = 16_384u64
+/// Maximum byte length accepted for one `.import` sidecar text.
+pub const IMPORT_MAX_SIDECAR_BYTES: u64 = 1_048_576u64
+/// Maximum number of dependency or destination entries accepted per asset.
+pub const IMPORT_MAX_DEPENDENCIES: u64 = 4_096u64
+/// Maximum number of `.import` section entries accepted per sidecar.
+pub const IMPORT_MAX_METADATA_ENTRIES: u64 = 4_096u64
+
+/// Built-in importers supported by the Stage 5 deterministic import pipeline.
+@derive(Copy, Eq)
+pub enum ImportImporter {
+    Texture,
+    Wav,
+    Flac,
+    Gltf,
+    FontBmFont,
+}
+
+/// Pipeline operation mode recorded in the deterministic report.
+@derive(Copy, Eq)
+pub enum ImportMode {
+    Check,
+    DryRun,
+    Rebuild,
+}
+
+/// Stable importer identifier as written to `.import` `remap/importer`.
+pub fn ImportImporter.id(importer: ImportImporter) -> str {
+    match importer {
+        ImportImporter.Texture => "texture",
+        ImportImporter.Wav => "wav",
+        ImportImporter.Flac => "flac",
+        ImportImporter.Gltf => "gltf",
+        ImportImporter.FontBmFont => "font_data_bmfont",
+    }
+}
+
+/// Godot resource type produced by one importer preset.
+pub fn ImportImporter.output_type(importer: ImportImporter) -> str {
+    match importer {
+        ImportImporter.Texture => "CompressedTexture2D",
+        ImportImporter.Wav => "AudioStreamWAV",
+        ImportImporter.Flac => "AudioStreamFLAC",
+        ImportImporter.Gltf => "PackedScene",
+        ImportImporter.FontBmFont => "FontFile",
+    }
+}
+
+/// Normalized importer options resolved from a sidecar or preset defaults.
+pub enum ImportOptions {
+    Texture { options: ImageImportOptions },
+    Audio { options: AudioImportOptions },
+    Font { options: FontImportOptions },
+    Gltf { options: GltfImportOptions },
+}
+
+/// Parsed `.import` metadata plus normalized importer options and canonical config document.
+pub struct ImportMetadata {
+    pub source_path: str,
+    pub sidecar_path: str,
+    pub importer: ImportImporter,
+    pub output_type: str,
+    pub uid: Option<str>,
+    pub remap_path: Option<str>,
+    pub source_file: Option<str>,
+    pub dest_files: Vec<str>,
+    pub options: ImportOptions,
+    pub config: ConfigFile,
+}
+
+/// Stable report mode identifier.
+pub fn ImportMode.id(mode: ImportMode) -> str {
+    match mode {
+        ImportMode.Check => "check",
+        ImportMode.DryRun => "dry-run",
+        ImportMode.Rebuild => "rebuild",
+    }
+}
+
+/// One deterministic import diagnostic attached to an asset or project.
+pub struct ImportDiagnostic {
+    pub code: str,
+    pub path: str,
+    pub message: str,
+    pub class: bloodot.core.ExitClass,
+}
+
+/// One asset entry in the deterministic import report.
+pub struct ImportAssetReport {
+    pub source_path: str,
+    pub importer: Option<ImportImporter>,
+    pub output_type: str,
+    pub uid: Option<str>,
+    pub remap_path: Option<str>,
+    pub dependencies: Vec<str>,
+    pub dest_files: Vec<str>,
+    pub cache_key: Option<str>,
+    pub cache_status: str,
+    pub metadata_present: bool,
+    pub diagnostics: Vec<ImportDiagnostic>,
+}
+
+/// Complete deterministic import report shared by the CLI and scenario actions.
+pub struct ImportReport {
+    pub mode: str,
+    pub assets: Vec<ImportAssetReport>,
+    pub diagnostics: Vec<ImportDiagnostic>,
+    pub write_plan: Vec<str>,
+    pub written: Vec<str>,
+}
+
+priv fn import_gs(text: str) -> bloodot.core.GodotString {
+    bloodot.core.GodotString.from_str(text)
+}
+
+priv fn import_limit_exceeded(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("import.limit_exceeded", message, .Project)
+}
+
+priv fn import_path_unsafe(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("import.path_unsafe", message, .Project)
+}
+
+priv fn import_invalid_uid(message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("import.invalid_uid", message, .Project)
+}
+
+priv fn import_unsupported_importer(what: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "import.unsupported_importer",
+        "unsupported import importer '$what'",
+        .Unsupported,
+    )
+}
+
+priv fn import_unsupported_format(source_path: str, why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "import.unsupported_format",
+        "unsupported import source format for '$source_path': $why",
+        .Unsupported,
+    )
+}
+
+priv fn import_dependency_missing(dependency: str, source: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "import.dependency_missing",
+        "dependency '$dependency' for '$source' was not found",
+        .Project,
+    )
+}
+
+/// True when `path` ends with any ASCII extension in `extensions` (case-insensitive).
+priv fn import_path_ends_any(path: str, extensions: [str]) -> bool {
+    for extension in extensions {
+        if sidecar_ends_with_ascii_ci(path, extension) {
+            return true
+        }
+    }
+    false
+}
+
+/// Lowercase source extension without leading dot, or none when the file has no extension.
+pub fn import_source_extension(path: str) -> Option<str> {
+    let slash: i64 = -1i64
+    let dot: i64 = -1i64
+    let i: u64 = 0u64
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 {
+            slash = i.to_i64()
+            dot = -1i64
+        } else if b == 46u8 {
+            dot = i.to_i64()
+        }
+        i += 1u64
+    }
+    if dot <= slash || dot + 1i64 >= path.len().to_i64() {
+        return .None
+    }
+    let start: u64 = (dot + 1i64).to_u64()
+    let out: str = ""
+    let j: u64 = start
+    while j < path.len() {
+        let b: u8 = path.byte(j)
+        if b >= 128u8 {
+            return .None
+        }
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        j += 1u64
+    }
+    .Some(out)
+}
+
+/// Resolves the built-in importer for a supported source path.
+pub fn import_importer_for_path(path: str) -> Option<ImportImporter> {
+    if is_image_source_path(path) {
+        return .Some(ImportImporter.Texture)
+    }
+    if is_audio_source_path(path) {
+        match audio_source_extension(path) {
+            .Some("wav") => return .Some(ImportImporter.Wav),
+            .Some("flac") => return .Some(ImportImporter.Flac),
+            _ => (),
+        }
+    }
+    if is_bmfont_source_path(path) {
+        return .Some(ImportImporter.FontBmFont)
+    }
+    if is_gltf_source_path(path) {
+        return .Some(ImportImporter.Gltf)
+    }
+    .None
+}
+
+/// Resolves a `.import` `remap/importer` identifier to a supported importer.
+pub fn import_importer_from_id(id: str) -> Option<ImportImporter> {
+    if id == "texture" {
+        .Some(ImportImporter.Texture)
+    } else if id == "wav" {
+        .Some(ImportImporter.Wav)
+    } else if id == "flac" {
+        .Some(ImportImporter.Flac)
+    } else if id == "gltf" || id == "gltf_scene" {
+        .Some(ImportImporter.Gltf)
+    } else if id == "font_data_bmfont" {
+        .Some(ImportImporter.FontBmFont)
+    } else {
+        .None
+    }
+}
+
+/// True when `path` names a source asset in Bloodot's supported importer surface.
+pub fn is_supported_import_source(path: str) -> bool {
+    import_importer_for_path(path) is .Some(_)
+}
+
+/// Describes a recognized Godot source format outside Bloodot's supported importer surface.
+pub fn import_unsupported_format_reason(path: str) -> Option<str> {
+    if import_path_ends_any(path, [".gif", ".svg", ".tga", ".exr", ".hdr", ".psd", ".ktx", ".ktx2", ".dds", ".pvr", ".astc"]) {
+        .Some("image format is not supported by the Bloodot texture importer")
+    } else if import_path_ends_any(path, [".ogg", ".mp3", ".m4a", ".aac", ".opus"]) {
+        .Some("audio container is not supported by the Bloodot audio importer")
+    } else if import_path_ends_any(path, [".ttf", ".otf", ".woff", ".woff2", ".pfb", ".pfm", ".ttc"]) {
+        .Some("dynamic fonts are not supported by the Bloodot BMFont importer")
+    } else if import_path_ends_any(path, [".obj", ".fbx", ".dae", ".blend", ".3ds", ".mdl"]) {
+        .Some("model format is not supported by the Bloodot glTF importer")
+    } else {
+        .None
+    }
+}
+
+/// Importer-extension check used to reject mismatched presets explicitly.
+priv fn import_importer_matches_path(importer: ImportImporter, path: str) -> bool {
+    match import_importer_for_path(path) {
+        .Some(expected) => match (expected, importer) {
+            (ImportImporter.Gltf, ImportImporter.Gltf) => true,
+            (ImportImporter.FontBmFont, ImportImporter.FontBmFont) => true,
+            (ImportImporter.Texture, ImportImporter.Texture) => true,
+            (ImportImporter.Wav, ImportImporter.Wav) => true,
+            (ImportImporter.Flac, ImportImporter.Flac) => true,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+/// Default preset options for one supported importer.
+pub fn default_import_options(importer: ImportImporter) -> ImportOptions {
+    match importer {
+        ImportImporter.Texture => ImportOptions.Texture {
+            options: ImageImportOptions.default(),
+        },
+        ImportImporter.Wav | ImportImporter.Flac => ImportOptions.Audio {
+            options: AudioImportOptions.default(),
+        },
+        ImportImporter.Gltf => ImportOptions.Gltf {
+            options: GltfImportOptions.default(),
+        },
+        ImportImporter.FontBmFont => ImportOptions.Font {
+            options: FontImportOptions.default(),
+        },
+    }
+}
+
+priv fn import_read_string(value: bloodot.core.Variant, what: str) -> str fails { bloodot.core.Fault } {
+    match value {
+        .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+        _ => fail import_sidecar_malformed("$what must be a string"),
+    }
+}
+
+priv fn import_read_res_path(value: bloodot.core.Variant, what: str) -> str fails { bloodot.core.Fault } {
+    let text: str = import_read_string(value, what)?
+    match res_file_path(text) {
+        .Some(_) => text,
+        .None => fail import_path_unsafe("$what '$text' must be a valid res:// file path"),
+    }
+}
+
+priv fn import_read_string_list(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    what: str,
+) -> Vec<str> fails { bloodot.core.Fault } {
+    let items: Vec<bloodot.core.Variant> = match value {
+        .Array { id } => store.array_items(id),
+        .PackedStringArray { id } => {
+            let out: Vec<bloodot.core.Variant> = Vec.new()
+            for item in store.packed_string_items(id) {
+                out.push(bloodot.core.Variant.from_string(item))
+            }
+            out
+        },
+        _ => fail import_sidecar_malformed("$what must be an array of strings"),
+    }
+    if items.len() > IMPORT_MAX_DEPENDENCIES {
+        fail import_limit_exceeded("$what exceeds ${IMPORT_MAX_DEPENDENCIES} entries")
+    }
+    let out: Vec<str> = Vec.new()
+    for item in items {
+        out.push(import_read_res_path(item, "$what item")?)
+    }
+    out
+}
+
+priv fn import_config_sections(
+    mut store: bloodot.core.ValueStore,
+    cf: view ConfigFile,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match cf.get_sections(mut store) {
+        .PackedStringArray { id } => {
+            for name in store.packed_string_items(id) {
+                out.push(bloodot.core.GodotString.to_str_lossy(name))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn import_config_keys(
+    mut store: bloodot.core.ValueStore,
+    cf: view ConfigFile,
+    section: str,
+) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match cf.get_section_keys(mut store, import_gs(section)) {
+        .PackedStringArray { id } => {
+            for name in store.packed_string_items(id) {
+                out.push(bloodot.core.GodotString.to_str_lossy(name))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn import_remap_key_allowed(key: str) -> bool {
+    key == "importer" || key == "type" || key == "uid" || key == "path"
+        || key == "metadata" || key == "valid"
+}
+
+priv fn import_deps_key_allowed(key: str) -> bool {
+    key == "source_file" || key == "dest_files"
+}
+
+priv fn import_parse_options(
+    importer: ImportImporter,
+    source_path: str,
+    text: str,
+) -> ImportOptions fails { bloodot.core.Fault } {
+    let extension: str = match import_source_extension(source_path) {
+        .Some(ext) => ext,
+        .None => "",
+    }
+    match importer {
+        ImportImporter.Texture => ImportOptions.Texture {
+            options: parse_image_import_sidecar(text)?,
+        },
+        ImportImporter.Wav | ImportImporter.Flac => ImportOptions.Audio {
+            options: parse_audio_import_sidecar(text, extension)?,
+        },
+        ImportImporter.Gltf => ImportOptions.Gltf {
+            options: parse_gltf_import_sidecar(text, extension)?,
+        },
+        ImportImporter.FontBmFont => ImportOptions.Font {
+            options: parse_font_import_sidecar(text, extension)?,
+        },
+    }
+}
+
+/// Parses, validates, and resolves one Godot `.import` sidecar for `source_path`.
+pub fn parse_import_metadata(
+    mut store: bloodot.core.ValueStore,
+    source_path: str,
+    text: str,
+) -> ImportMetadata fails { bloodot.core.Fault } {
+    match res_file_path(source_path) {
+        .Some(_) => (),
+        .None => fail import_path_unsafe("import source '$source_path' must be a valid res:// file path"),
+    }
+    if text.len() > IMPORT_MAX_SIDECAR_BYTES {
+        fail import_limit_exceeded(
+            "import sidecar for '$source_path' exceeds ${IMPORT_MAX_SIDECAR_BYTES} bytes",
+        )
+    }
+    let cf: ConfigFile = ConfigFile.new()
+    try {
+        cf.parse(mut store, import_gs(text))?
+    } catch {
+        bloodot.core.Fault { code, .. } => {
+            if code == "config.malformed" {
+                fail import_sidecar_malformed("import sidecar is not valid Godot config text")
+            }
+            fail import_sidecar_malformed("import sidecar could not be parsed")
+        },
+    }
+    let sections: Vec<str> = import_config_sections(mut store, cf)
+    let mut_entry_count: u64 = 0u64
+    for section in sections {
+        if section != "remap" && section != "deps" && section != "params" {
+            fail import_option_unsupported(section, "unknown sidecar section")
+        }
+        mut_entry_count += import_config_keys(mut store, cf, section).len()
+        if mut_entry_count > IMPORT_MAX_METADATA_ENTRIES {
+            fail import_limit_exceeded(
+                "import sidecar for '$source_path' exceeds ${IMPORT_MAX_METADATA_ENTRIES} entries",
+            )
+        }
+    }
+
+    let inferred: Option<ImportImporter> = import_importer_for_path(source_path)
+    let importer_declared: Option<str> = .None
+    let type_declared: Option<str> = .None
+    let uid: Option<str> = .None
+    let remap_path: Option<str> = .None
+    if cf.has_section(import_gs("remap")) {
+        for key in import_config_keys(mut store, cf, "remap") {
+            if !import_remap_key_allowed(key) {
+                fail import_option_unsupported("remap/$key", "unknown remap key")
+            }
+        }
+        if cf.has_section_key(import_gs("remap"), import_gs("importer")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("remap"),
+                import_gs("importer"),
+                bloodot.core.Variant.nil(),
+            )
+            importer_declared = .Some(import_read_string(raw, "import remap importer")?)
+        }
+        if cf.has_section_key(import_gs("remap"), import_gs("type")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("remap"),
+                import_gs("type"),
+                bloodot.core.Variant.nil(),
+            )
+            type_declared = .Some(import_read_string(raw, "import remap type")?)
+        }
+        if cf.has_section_key(import_gs("remap"), import_gs("uid")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("remap"),
+                import_gs("uid"),
+                bloodot.core.Variant.nil(),
+            )
+            let raw_uid: str = import_read_string(raw, "import remap uid")?
+            match canonical_uid(raw_uid) {
+                .Some(canonical) => uid = .Some(canonical),
+                .None => fail import_invalid_uid("import remap uid '$raw_uid' is not a valid uid:// value"),
+            }
+        }
+        if cf.has_section_key(import_gs("remap"), import_gs("path")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("remap"),
+                import_gs("path"),
+                bloodot.core.Variant.nil(),
+            )
+            remap_path = .Some(import_read_res_path(raw, "import remap path")?)
+        }
+        if cf.has_section_key(import_gs("remap"), import_gs("metadata")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("remap"),
+                import_gs("metadata"),
+                bloodot.core.Variant.nil(),
+            )
+            match raw {
+                .Dictionary { .. } => (),
+                _ => fail import_sidecar_malformed("import remap metadata must be a dictionary"),
+            }
+        }
+        if cf.has_section_key(import_gs("remap"), import_gs("valid")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("remap"),
+                import_gs("valid"),
+                bloodot.core.Variant.nil(),
+            )
+            match raw {
+                .Bool { .. } => (),
+                _ => fail import_sidecar_malformed("import remap valid must be a bool"),
+            }
+        }
+    }
+
+    let importer: ImportImporter = match inferred {
+        .Some(path_importer) => {
+            match importer_declared {
+                .Some(declared) => match import_importer_from_id(declared) {
+                    .Some(resolved) => if !import_importer_matches_path(resolved, source_path) {
+                        fail import_unsupported_importer(
+                            "${declared} for source '$source_path'",
+                        )
+                    } else {
+                        resolved
+                    },
+                    .None => fail import_unsupported_importer(declared),
+                },
+                .None => path_importer,
+            }
+        },
+        .None => {
+            let source_ext: str = match import_source_extension(source_path) {
+                .Some(ext) => ext,
+                .None => "",
+            }
+            match import_unsupported_format_reason(source_path) {
+                .Some(reason) => fail import_unsupported_format(source_path, reason),
+                .None => match importer_declared {
+                    .Some(declared) => match import_importer_from_id(declared) {
+                        .Some(_) => fail import_unsupported_format(
+                            source_path,
+                            "extension '${source_ext}' has no supported Bloodot importer",
+                        ),
+                        .None => fail import_unsupported_importer(declared),
+                    },
+                    .None => fail import_unsupported_format(
+                        source_path,
+                        "extension '${source_ext}' has no supported Bloodot importer",
+                    ),
+                },
+            }
+        },
+    }
+    let output_type: str = match type_declared {
+        .Some(declared) => declared,
+        .None => ImportImporter.output_type(importer),
+    };
+
+    let source_file: Option<str> = .None
+    let dest_files: Vec<str> = Vec.new()
+    if cf.has_section(import_gs("deps")) {
+        for key in import_config_keys(mut store, cf, "deps") {
+            if !import_deps_key_allowed(key) {
+                fail import_option_unsupported("deps/$key", "unknown deps key")
+            }
+        }
+        if cf.has_section_key(import_gs("deps"), import_gs("source_file")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("deps"),
+                import_gs("source_file"),
+                bloodot.core.Variant.nil(),
+            )
+            let value: str = import_read_res_path(raw, "import deps source_file")?
+            if value != source_path {
+                fail import_sidecar_malformed(
+                    "import deps source_file '$value' does not match source '$source_path'",
+                )
+            }
+            source_file = .Some(value)
+        }
+        if cf.has_section_key(import_gs("deps"), import_gs("dest_files")) {
+            let raw: bloodot.core.Variant = cf.get_value(
+                import_gs("deps"),
+                import_gs("dest_files"),
+                bloodot.core.Variant.nil(),
+            )
+            dest_files = import_read_string_list(store, raw, "import deps dest_files")?
+        }
+    }
+
+    let options: ImportOptions = import_parse_options(importer, source_path, text)?
+    ImportMetadata {
+        source_path: source_path.clone(),
+        sidecar_path: "${source_path}.import",
+        importer,
+        output_type,
+        uid,
+        remap_path,
+        source_file,
+        dest_files,
+        options,
+        config: cf,
+    }
+}
+
+/// Deterministic Godot `uid://` derived from the source path and content digest.
+pub fn deterministic_import_uid(source_path: str, content_digest: str) -> str {
+    let material: str = "bloodot.import-uid\n${source_path.len()}:${source_path}\n${content_digest.len()}:${content_digest}\n"
+    let raw: Vec<u8> = std.bytes.of_str(material)
+    let digest: [u8; 32] = std.hash.blake3(raw.view_of())
+    let mut_value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        mut_value = mut_value | (digest[i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    let masked: u64 = mut_value & 9_223_372_036_854_775_807u64
+    let safe: u64 = if masked == 0u64 { 1u64 } else { masked }
+    match binary_uid_text(safe) {
+        .Some(text) => text,
+        .None => "uid://a",
+    }
+}
+
+/// Deterministic `res://.godot/imported/...` remap destination for one imported asset.
+pub fn default_import_remap_path(
+    source_path: str,
+    importer: ImportImporter,
+    content_digest: str,
+) -> str {
+    let relative: str = match res_file_path(source_path) {
+        .Some(path) => path,
+        .None => source_path.clone(),
+    }
+    let last_slash: i64 = -1i64
+    let i: u64 = 0u64
+    while i < relative.len() {
+        if relative.byte(i) == 47u8 {
+            last_slash = i.to_i64()
+        }
+        i += 1u64
+    }
+    let basename: str = if last_slash < 0i64 {
+        relative.clone()
+    } else {
+        relative[(last_slash + 1i64).to_u64()..].clone()
+    }
+    let extension: str = match importer {
+        ImportImporter.Texture => "ctex",
+        ImportImporter.Wav | ImportImporter.Flac => "sample",
+        ImportImporter.Gltf => "scn",
+        ImportImporter.FontBmFont => "fontdata",
+    }
+    let short_digest: str = if content_digest.len() >= 16u64 {
+        content_digest[..16u64].clone()
+    } else {
+        content_digest.clone()
+    }
+    "res://.godot/imported/${basename}-${short_digest}.${extension}"
+}
+
+/// Builds canonical default `.import` metadata using importer preset defaults.
+pub fn default_import_metadata(
+    mut store: bloodot.core.ValueStore,
+    source_path: str,
+    importer: ImportImporter,
+    uid: str,
+    content_digest: str,
+) -> ImportMetadata fails { bloodot.core.Fault } {
+    match res_file_path(source_path) {
+        .Some(_) => (),
+        .None => fail import_path_unsafe("import source '$source_path' must be a valid res:// file path"),
+    }
+    match canonical_uid(uid) {
+        .Some(canonical) => {
+            if canonical != uid {
+                fail import_invalid_uid("import uid '$uid' is not canonical")
+            }
+        },
+        .None => fail import_invalid_uid("import uid '$uid' is not a valid uid:// value"),
+    }
+    let remap_path: str = default_import_remap_path(
+        source_path,
+        importer,
+        content_digest,
+    )
+    let cf: ConfigFile = ConfigFile.new()
+    cf.set_value(import_gs("remap"), import_gs("importer"), bloodot.core.Variant.from_string(import_gs(ImportImporter.id(importer))))
+    cf.set_value(import_gs("remap"), import_gs("type"), bloodot.core.Variant.from_string(import_gs(ImportImporter.output_type(importer))))
+    cf.set_value(import_gs("remap"), import_gs("uid"), bloodot.core.Variant.from_string(import_gs(uid)))
+    cf.set_value(import_gs("remap"), import_gs("path"), bloodot.core.Variant.from_string(import_gs(remap_path)))
+    if importer is ImportImporter.Texture {
+        let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+        entries.push(bloodot.core.DictEntry {
+            key: bloodot.core.Variant.from_string(import_gs("vram_texture")),
+            value: bloodot.core.Variant.from_bool(false),
+        })
+        let meta: bloodot.core.Variant = store.dict_new(move entries)
+        cf.set_value(import_gs("remap"), import_gs("metadata"), meta)
+    }
+    cf.set_value(import_gs("deps"), import_gs("source_file"), bloodot.core.Variant.from_string(import_gs(source_path)))
+    let dest_files: Vec<str> = Vec.new()
+    dest_files.push(remap_path.clone())
+    let dest_items: Vec<bloodot.core.Variant> = Vec.new()
+    dest_items.push(bloodot.core.Variant.from_string(import_gs(remap_path)))
+    let dest_array: bloodot.core.Variant = store.array_new(move dest_items)
+    cf.set_value(import_gs("deps"), import_gs("dest_files"), dest_array)
+    match importer {
+        ImportImporter.Texture => {
+            cf.set_value(import_gs("params"), import_gs("compress/mode"), bloodot.core.Variant.from_int(0i64))
+            cf.set_value(import_gs("params"), import_gs("mipmaps/generate"), bloodot.core.Variant.from_bool(false))
+            cf.set_value(import_gs("params"), import_gs("process/fix_alpha_border"), bloodot.core.Variant.from_bool(true))
+            cf.set_value(import_gs("params"), import_gs("process/premult_alpha"), bloodot.core.Variant.from_bool(false))
+            cf.set_value(import_gs("params"), import_gs("process/size_limit"), bloodot.core.Variant.from_int(0i64))
+        },
+        ImportImporter.Wav | ImportImporter.Flac => {
+            cf.set_value(import_gs("params"), import_gs("force/8_bit"), bloodot.core.Variant.from_bool(false))
+            cf.set_value(import_gs("params"), import_gs("force/mono"), bloodot.core.Variant.from_bool(false))
+            cf.set_value(import_gs("params"), import_gs("edit/loop_mode"), bloodot.core.Variant.from_int(0i64))
+            cf.set_value(import_gs("params"), import_gs("edit/loop_begin"), bloodot.core.Variant.from_int(0i64))
+            cf.set_value(import_gs("params"), import_gs("edit/loop_end"), bloodot.core.Variant.from_int(0i64))
+            cf.set_value(import_gs("params"), import_gs("compress/mode"), bloodot.core.Variant.from_int(0i64))
+        },
+        ImportImporter.FontBmFont => {
+            cf.set_value(import_gs("params"), import_gs("compress"), bloodot.core.Variant.from_bool(true))
+            cf.set_value(import_gs("params"), import_gs("scaling_mode"), bloodot.core.Variant.from_int(2i64))
+            let fallbacks: Vec<bloodot.core.Variant> = Vec.new()
+            let fallback_array: bloodot.core.Variant = store.array_new(move fallbacks)
+            cf.set_value(import_gs("params"), import_gs("fallbacks"), fallback_array)
+        },
+        ImportImporter.Gltf => {
+            cf.set_value(import_gs("params"), import_gs("nodes/root_type"), bloodot.core.Variant.from_string(import_gs("Node3D")))
+            cf.set_value(import_gs("params"), import_gs("nodes/root_name"), bloodot.core.Variant.from_string(import_gs("")))
+        },
+    }
+    let options: ImportOptions = import_parse_options(
+        importer,
+        source_path.clone(),
+        write_config_file(store, cf)?,
+    )?
+    ImportMetadata {
+        source_path: source_path.clone(),
+        sidecar_path: "${source_path}.import",
+        importer,
+        output_type: ImportImporter.output_type(importer),
+        uid: .Some(uid.clone()),
+        remap_path: .Some(remap_path),
+        source_file: .Some(source_path.clone()),
+        dest_files,
+        options,
+        config: cf,
+    }
+}
+
+/// Serializes parsed `.import` metadata using the canonical ConfigFile writer.
+pub fn write_import_metadata(
+    store: view bloodot.core.ValueStore,
+    metadata: view ImportMetadata,
+) -> str fails { bloodot.core.Fault } {
+    write_config_file(store, metadata.config)?
+}
+
+priv fn import_json_hex_digit(mut out: str, digit: u32) {
+    if digit < 10u32 {
+        out.push(std.text.from_scalar(48u32 + digit))
+    } else {
+        out.push(std.text.from_scalar(87u32 + digit))
+    }
+}
+
+priv fn import_json_escape(text: str) -> str {
+    let out: str = ""
+    for code: u32 in text.chars() {
+        if code == 34u32 {
+            out.push("\\\"")
+        } else if code == 92u32 {
+            out.push("\\\\")
+        } else if code == 8u32 {
+            out.push("\\b")
+        } else if code == 12u32 {
+            out.push("\\f")
+        } else if code == 10u32 {
+            out.push("\\n")
+        } else if code == 13u32 {
+            out.push("\\r")
+        } else if code == 9u32 {
+            out.push("\\t")
+        } else if code < 32u32 {
+            out.push("\\u00")
+            import_json_hex_digit(mut out, (code >> 4u32) & 15u32)
+            import_json_hex_digit(mut out, code & 15u32)
+        } else {
+            out.push(std.text.from_scalar(code))
+        }
+    }
+    out
+}
+
+priv fn import_json_string(text: str) -> str {
+    "\"${import_json_escape(text)}\""
+}
+
+priv fn import_json_opt_string(value: Option<str>) -> str {
+    match value {
+        .Some(text) => import_json_string(text),
+        .None => "null",
+    }
+}
+
+priv fn import_json_string_array(values: view Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < values.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(import_json_string(values[i].clone()))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn import_json_diagnostics(diagnostics: view Vec<ImportDiagnostic>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < diagnostics.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("{\"code\":${import_json_string(diagnostics[i].code.clone())},\"message\":${import_json_string(diagnostics[i].message.clone())}}")
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+priv fn import_report_count_status(assets: view Vec<ImportAssetReport>, status: str) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < assets.len() {
+        if assets[i].cache_status == status {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Renders the deterministic machine-readable import report JSON.
+pub fn render_import_report(report: view ImportReport) -> str {
+    let out: str = "{\"schema\":1,\"mode\":${import_json_string(report.mode.clone())},\"summary\":{"
+    out.push("\"assets\":${report.assets.len()},")
+    out.push("\"hit\":${import_report_count_status(report.assets, "hit")},")
+    out.push("\"rebuilt\":${import_report_count_status(report.assets, "rebuilt")},")
+    out.push("\"miss\":${import_report_count_status(report.assets, "miss")},")
+    out.push("\"would_rebuild\":${import_report_count_status(report.assets, "would_rebuild")},")
+    out.push("\"skipped\":${import_report_count_status(report.assets, "skipped")},")
+    out.push("\"asset_errors\":${import_report_count_status(report.assets, "error")},")
+    out.push("\"errors\":${report.diagnostics.len()},")
+    out.push("\"write_plan\":${report.write_plan.len()},")
+    out.push("\"written\":${report.written.len()}},\"assets\":[")
+    let i: u64 = 0u64
+    while i < report.assets.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        let asset: view ImportAssetReport = report.assets[i]
+        out.push("{\"source\":${import_json_string(asset.source_path.clone())},")
+        out.push("\"importer\":${import_json_opt_string(match asset.importer {
+            .Some(importer) => .Some(ImportImporter.id(importer)),
+            .None => .None,
+        })},\"type\":${import_json_string(asset.output_type.clone())},")
+        out.push("\"uid\":${import_json_opt_string(asset.uid.clone())},")
+        out.push("\"remap\":${import_json_opt_string(asset.remap_path.clone())},")
+        out.push("\"metadata_present\":${if asset.metadata_present { "true" } else { "false" }},")
+        out.push("\"cache_key\":${import_json_opt_string(asset.cache_key.clone())},")
+        out.push("\"cache_status\":${import_json_string(asset.cache_status.clone())},")
+        out.push("\"dependencies\":${import_json_string_array(asset.dependencies)},")
+        out.push("\"dest_files\":${import_json_string_array(asset.dest_files)},")
+        out.push("\"diagnostics\":${import_json_diagnostics(asset.diagnostics)}}")
+        i += 1u64
+    }
+    out.push("],\"diagnostics\":[")
+    let d: u64 = 0u64
+    while d < report.diagnostics.len() {
+        if d > 0u64 {
+            out.push(",")
+        }
+        let diag: view ImportDiagnostic = report.diagnostics[d]
+        out.push("{\"code\":${import_json_string(diag.code.clone())},\"path\":${import_json_string(diag.path.clone())},\"message\":${import_json_string(diag.message.clone())}}")
+        d += 1u64
+    }
+    out.push("],\"write_plan\":${import_json_string_array(report.write_plan)},\"written\":${import_json_string_array(report.written)}}")
+    out
+}
+
+/// True when a source path is safe to resolve under `res://`.
+pub fn import_res_relative(path: str) -> Option<str> {
+    res_file_path(path)
+}

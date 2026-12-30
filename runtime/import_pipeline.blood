@@ -1,0 +1,1206 @@
+namespace bloodot.runtime
+
+// --- Deterministic project import pipeline ---
+
+/// Result of one import pipeline run: deterministic report plus CLI exit classification.
+pub struct ImportRunResult {
+    pub report: bloodot.formats.ImportReport,
+    pub exit_class: Option<bloodot.core.ExitClass>,
+}
+
+/// One explicit metadata write supplied to the transactional writer.
+pub struct MetadataWriteRequest {
+    pub relative_path: str,
+    pub text: str,
+}
+
+priv struct ImportScanItem {
+    source_rel: str,
+    source_res: str,
+    sidecar_rel: Option<str>,
+    unsupported_reason: Option<str>,
+}
+
+priv struct ProcessedAsset {
+    report: bloodot.formats.ImportAssetReport,
+    write: Option<MetadataWriteRequest>,
+}
+
+priv struct CommitRecord {
+    path: str,
+    had_previous: bool,
+    previous: Vec<u8>,
+}
+
+priv fn import_fault(
+    code: str,
+    message: str,
+    class: bloodot.core.ExitClass,
+) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+priv fn import_collect_files(
+    project_path: str,
+    rel_dir: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let dir: str = if rel_dir.len() == 0u64 {
+        project_path.clone()
+    } else {
+        join_path(project_path, rel_dir)
+    }
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries {
+        if entry.name == ".godot" || entry.name == ".git" {
+            continue
+        }
+        let rel: str = if rel_dir.len() == 0u64 {
+            entry.name.clone()
+        } else {
+            "${rel_dir}/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => import_collect_files(project_path, rel, mut out)?,
+            .File => {
+                out.push(rel)
+                if out.len() > bloodot.formats.IMPORT_MAX_PROJECT_FILES {
+                    fail import_fault(
+                        "import.limit_exceeded",
+                        "project file inventory exceeds ${bloodot.formats.IMPORT_MAX_PROJECT_FILES} files",
+                        .Project,
+                    )
+                }
+            },
+            .Symlink | .Other => (),
+        }
+    }
+}
+
+priv fn import_find_sidecar(sidecars: view Vec<(str, str)>, source_rel: str) -> Option<str> {
+    let lo: u64 = 0u64
+    let hi: u64 = sidecars.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if sidecars[mid].0 == source_rel {
+            return .Some(sidecars[mid].1.clone())
+        }
+        if sidecars[mid].0 < source_rel {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+priv fn import_diagnostic(
+    code: str,
+    path: str,
+    message: str,
+    class: bloodot.core.ExitClass,
+) -> bloodot.formats.ImportDiagnostic {
+    bloodot.formats.ImportDiagnostic {
+        code: code.clone(),
+        path: path.clone(),
+        message: message.clone(),
+        class,
+    }
+}
+
+priv fn import_asset_has_code(
+    asset: view bloodot.formats.ImportAssetReport,
+    code: str,
+) -> bool {
+    for diag in asset.diagnostics {
+        if diag.code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn import_read_source(
+    project_path: str,
+    relative: str,
+) -> Result<Vec<u8>, bloodot.core.Fault> needs { std.sys.Fs } {
+    let full_opt: Option<str> = contained_project_path(project_path, relative)
+    let .Some(full) = full_opt else {
+        return .Err(import_fault(
+            "import.path_unsafe",
+            "source '${relative}' resolves outside the project directory",
+            .Project,
+        ))
+    }
+    try {
+        .Ok(std.sys.Fs.read(full)?)
+    } catch {
+        std.sys.IoError { .. } => .Err(import_fault(
+            "import.missing_source",
+            "source 'res://${relative}' was not found or could not be read",
+            .Project,
+        )),
+    }
+}
+
+priv fn import_read_sidecar(
+    project_path: str,
+    relative: str,
+) -> Result<str, bloodot.core.Fault> needs { std.sys.Fs } {
+    let full_opt: Option<str> = contained_project_path(project_path, relative)
+    let .Some(full) = full_opt else {
+        return .Err(import_fault(
+            "import.path_unsafe",
+            "import sidecar '${relative}' resolves outside the project directory",
+            .Project,
+        ))
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(full)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else {
+        return .Err(import_fault(
+            "import.sidecar_malformed",
+            "import sidecar for 'res://${relative}' could not be read",
+            .Project,
+        ))
+    }
+    if bytes.len() > bloodot.formats.IMPORT_MAX_SIDECAR_BYTES {
+        return .Err(import_fault(
+            "import.limit_exceeded",
+            "import sidecar for 'res://${relative}' exceeds ${bloodot.formats.IMPORT_MAX_SIDECAR_BYTES} bytes",
+            .Project,
+        ))
+    }
+    try {
+        .Ok(std.text.from_utf8(bytes)?)
+    } catch {
+        std.Malformed { .. } => .Err(import_fault(
+            "import.sidecar_malformed",
+            "import sidecar for 'res://${relative}' is not valid UTF-8",
+            .Project,
+        )),
+    }
+}
+
+priv fn import_res_from_rel(rel: str) -> str {
+    "res://${rel}"
+}
+
+priv fn import_rel_from_res(res: str) -> Option<str> {
+    match bloodot.formats.res_file_path(res) {
+        .Some(rel) => .Some(rel),
+        .None => .None,
+    }
+}
+
+priv fn import_safe_relative(rel: str) -> bool {
+    if rel.len() == 0u64 || rel.byte(0u64) == 47u8 || rel.contains("\\") {
+        return false
+    }
+    for part in rel.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn import_relpath_exists(
+    project_path: str,
+    res_path: str,
+) -> bool needs { std.sys.Fs } {
+    let rel: str = match import_rel_from_res(res_path) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let full_opt: Option<str> = contained_project_path(project_path, rel)
+    let .Some(full) = full_opt else {
+        return false
+    }
+    try {
+        std.sys.Fs.exists(full)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn import_dedupe_sorted(values: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for value in values {
+        if out.len() == 0u64 || out[out.len() - 1u64] != value {
+            out.push(value.clone())
+        }
+    }
+    out
+}
+
+priv fn import_push_unique(mut values: Vec<str>, value: str) -> bool {
+    for existing in values {
+        if existing == value {
+            return false
+        }
+    }
+    values.push(value.clone())
+    true
+}
+
+priv fn import_discover_dependencies(
+    project_path: str,
+    source_res: str,
+    bytes: [u8],
+    importer: bloodot.formats.ImportImporter,
+) -> (Vec<str>, Vec<bloodot.formats.ImportDiagnostic>) needs { std.sys.Fs } {
+    let dependencies: Vec<str> = Vec.new()
+    let diagnostics: Vec<bloodot.formats.ImportDiagnostic> = Vec.new()
+    if importer is bloodot.formats.ImportImporter.FontBmFont {
+        let source: Result<bloodot.formats.BmFontSource, bloodot.core.Fault> = try {
+            .Ok(bloodot.formats.parse_bmfont_text(source_res, bytes)?)
+        } catch {
+            bloodot.core.Fault { code, message, line, class } => .Err(
+                bloodot.core.Fault { code, message, line, class },
+            ),
+        }
+        match source {
+            .Ok(font) => {
+                for page in font.pages {
+                    match bloodot.formats.resolve_relative_res_path(source_res, page.file.clone()) {
+                        .Some(page_res) => {
+                            let _ = import_push_unique(mut dependencies, page_res)
+                            if !import_relpath_exists(project_path, page_res) {
+                                diagnostics.push(import_diagnostic(
+                                    "import.dependency_missing",
+                                    source_res,
+                                    "dependency '${page_res}' for '${source_res}' was not found",
+                                    .Project,
+                                ))
+                            }
+                        },
+                        .None => diagnostics.push(import_diagnostic(
+                            "import.path_unsafe",
+                            source_res,
+                            "font atlas page '${page.file}' for '${source_res}' resolves outside the project",
+                            .Project,
+                        )),
+                    }
+                }
+            },
+            .Err(fault) => diagnostics.push(import_diagnostic(
+                fault.code,
+                source_res,
+                fault.message,
+                fault.class,
+            )),
+        }
+    } else if importer is bloodot.formats.ImportImporter.Gltf {
+        let extension: str = match bloodot.formats.gltf_source_extension(source_res) {
+            .Some(ext) => ext,
+            .None => "",
+        }
+        let parsed: Result<Vec<bloodot.formats.GltfExternalRef>, bloodot.core.Fault> = try {
+            let container: bloodot.formats.GltfContainer = bloodot.formats.parse_gltf_container(
+                bytes,
+                extension,
+                source_res,
+            )?
+            let refs: Vec<bloodot.formats.GltfExternalRef> = bloodot.formats.gltf_external_refs(
+                container.json_text,
+            )?
+            .Ok(refs)
+        } catch {
+            bloodot.core.Fault { code, message, line, class } => .Err(
+                bloodot.core.Fault { code, message, line, class },
+            ),
+        }
+        match parsed {
+            .Ok(refs) => {
+                for ref in refs {
+                    match bloodot.formats.resolve_relative_res_path(
+                        source_res,
+                        ref.relative_path.clone(),
+                    ) {
+                        .Some(dep_res) => {
+                            let _ = import_push_unique(mut dependencies, dep_res)
+                            if !import_relpath_exists(project_path, dep_res) {
+                                diagnostics.push(import_diagnostic(
+                                    "import.dependency_missing",
+                                    source_res,
+                                    "dependency '${dep_res}' for '${source_res}' was not found",
+                                    .Project,
+                                ))
+                            }
+                        },
+                        .None => diagnostics.push(import_diagnostic(
+                            "import.path_unsafe",
+                            source_res,
+                            "glTF dependency '${ref.uri}' for '${source_res}' resolves outside the project",
+                            .Project,
+                        )),
+                    }
+                }
+            },
+            .Err(fault) => diagnostics.push(import_diagnostic(
+                fault.code,
+                source_res,
+                fault.message,
+                fault.class,
+            )),
+        }
+    }
+    dependencies.sort()
+    (import_dedupe_sorted(dependencies), diagnostics)
+}
+
+priv fn import_cache_key_for(
+    project_path: str,
+    source_res: str,
+    bytes: [u8],
+    extension: str,
+    metadata: view bloodot.formats.ImportMetadata,
+) -> Result<str, bloodot.core.Fault> needs { std.sys.Fs } {
+    let options: bloodot.formats.ImportOptions = metadata.options.clone()
+    try {
+        let key: str = match options {
+            bloodot.formats.ImportOptions.Texture { options: image_options } => {
+                image_import_cache_key(bytes, extension, image_options)
+            },
+            bloodot.formats.ImportOptions.Audio { options: audio_options } => {
+                audio_import_cache_key(bytes, extension, audio_options)
+            },
+            bloodot.formats.ImportOptions.Font { options: font_options } => {
+                font_import_cache_key(project_path, source_res, bytes, extension, font_options)?
+            },
+            bloodot.formats.ImportOptions.Gltf { options: gltf_options } => {
+                gltf_import_cache_key(project_path, source_res, bytes, extension, gltf_options)?
+            },
+        }
+        .Ok(key)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+}
+
+priv fn import_cache_artifact_path(
+    cache_dir: str,
+    importer: bloodot.formats.ImportImporter,
+    key: str,
+) -> str {
+    match importer {
+        bloodot.formats.ImportImporter.Texture => import_cache_path(cache_dir, key),
+        bloodot.formats.ImportImporter.Wav | bloodot.formats.ImportImporter.Flac => {
+            audio_import_cache_path(cache_dir, key)
+        },
+        bloodot.formats.ImportImporter.FontBmFont => font_import_cache_path(cache_dir, key),
+        bloodot.formats.ImportImporter.Gltf => gltf_import_cache_path(cache_dir, key),
+    }
+}
+
+priv fn import_rebuild_asset(
+    project_path: str,
+    cache_dir: str,
+    source_res: str,
+    bytes: [u8],
+    extension: str,
+    metadata: view bloodot.formats.ImportMetadata,
+) -> Result<(str, str), bloodot.core.Fault> needs { std.sys.Fs } {
+    let options: bloodot.formats.ImportOptions = metadata.options.clone()
+    try {
+        let result: (str, str) = match options {
+            bloodot.formats.ImportOptions.Texture { options: image_options } => {
+                let imported: ImportedTexture = import_texture_source(
+                    cache_dir,
+                    source_res,
+                    bytes,
+                    extension,
+                    image_options,
+                )?
+                (imported.key, imported.cache)
+            },
+            bloodot.formats.ImportOptions.Audio { options: audio_options } => {
+                let imported: ImportedAudio = import_audio_source(
+                    cache_dir,
+                    source_res,
+                    bytes,
+                    extension,
+                    audio_options,
+                )?
+                (imported.key, imported.cache)
+            },
+            bloodot.formats.ImportOptions.Font { options: font_options } => {
+                let imported: ImportedFont = import_font_source(
+                    cache_dir,
+                    project_path,
+                    source_res,
+                    bytes,
+                    extension,
+                    font_options,
+                )?
+                (imported.key, imported.cache)
+            },
+            bloodot.formats.ImportOptions.Gltf { options: gltf_options } => {
+                let imported: ImportedGltf = import_gltf_source(
+                    cache_dir,
+                    project_path,
+                    source_res,
+                    bytes,
+                    extension,
+                    gltf_options,
+                )?
+                (imported.key, imported.cache)
+            },
+        }
+        .Ok(result)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+}
+
+priv fn import_empty_asset(source_res: str, metadata_present: bool) -> bloodot.formats.ImportAssetReport {
+    bloodot.formats.ImportAssetReport {
+        source_path: source_res.clone(),
+        importer: .None,
+        output_type: "",
+        uid: .None,
+        remap_path: .None,
+        dependencies: Vec.new(),
+        dest_files: Vec.new(),
+        cache_key: .None,
+        cache_status: "error",
+        metadata_present,
+        diagnostics: Vec.new(),
+    }
+}
+
+priv fn import_fill_asset(
+    source_res: str,
+    metadata_present: bool,
+    metadata: view bloodot.formats.ImportMetadata,
+) -> bloodot.formats.ImportAssetReport {
+    bloodot.formats.ImportAssetReport {
+        source_path: source_res.clone(),
+        importer: .Some(metadata.importer),
+        output_type: metadata.output_type.clone(),
+        uid: metadata.uid.clone(),
+        remap_path: metadata.remap_path.clone(),
+        dependencies: Vec.new(),
+        dest_files: metadata.dest_files.clone(),
+        cache_key: .None,
+        cache_status: "error",
+        metadata_present,
+        diagnostics: Vec.new(),
+    }
+}
+
+priv fn import_process_asset(
+    project_path: str,
+    cache_dir: str,
+    mode: bloodot.formats.ImportMode,
+    write_metadata: bool,
+    item: ImportScanItem,
+) -> ProcessedAsset needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let source_res: str = item.source_res.clone()
+    let source_rel: str = item.source_rel.clone()
+    let mut_canonical: Option<str> = .None
+    let mut_metadata: Option<bloodot.formats.ImportMetadata> = .None
+    let mut_bytes: Option<Vec<u8>> = .None
+    let mut_existing_text: Option<str> = .None
+    let mut_metadata_present: bool = item.sidecar_rel is .Some(_)
+    let mut_early_asset: Option<bloodot.formats.ImportAssetReport> = .None
+
+    match item.sidecar_rel {
+        .Some(sidecar_rel) => {
+            let text_res: Result<str, bloodot.core.Fault> = import_read_sidecar(
+                project_path,
+                sidecar_rel,
+            )
+            match text_res {
+                .Ok(text) => {
+                    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+                    let parsed: Result<bloodot.formats.ImportMetadata, bloodot.core.Fault> = try {
+                        .Ok(bloodot.formats.parse_import_metadata(
+                            mut store,
+                            source_res,
+                            text,
+                        )?)
+                    } catch {
+                        bloodot.core.Fault { code, message, line, class } => .Err(
+                            bloodot.core.Fault { code, message, line, class },
+                        ),
+                    }
+                    match parsed {
+                        .Ok(metadata) => {
+                            if write_metadata {
+                                mut_canonical = .Some(
+                                    bloodot.formats.write_import_metadata(store, metadata)?,
+                                )
+                            }
+                            mut_existing_text = .Some(text)
+                            mut_metadata = .Some(metadata)
+                        },
+                        .Err(fault) => {
+                            let mut_asset: bloodot.formats.ImportAssetReport =
+                                import_empty_asset(source_res, true)
+                            match bloodot.formats.import_importer_for_path(source_res) {
+                                .Some(importer) => {
+                                    mut_asset.importer = .Some(importer)
+                                    mut_asset.output_type =
+                                        bloodot.formats.ImportImporter.output_type(importer)
+                                },
+                                .None => (),
+                            }
+                            mut_asset.diagnostics.push(import_diagnostic(
+                                fault.code,
+                                source_res,
+                                fault.message,
+                                fault.class,
+                            ))
+                            mut_early_asset = .Some(mut_asset)
+                        },
+                    }
+                },
+                .Err(fault) => {
+                    let mut_asset: bloodot.formats.ImportAssetReport =
+                        import_empty_asset(source_res, true)
+                    mut_asset.diagnostics.push(import_diagnostic(
+                        fault.code,
+                        source_res,
+                        fault.message,
+                        fault.class,
+                    ))
+                    mut_early_asset = .Some(mut_asset)
+                },
+            }
+        },
+        .None => {
+            let mut_importer_opt: Option<bloodot.formats.ImportImporter> =
+                bloodot.formats.import_importer_for_path(source_res)
+            if mut_importer_opt is .None {
+                let reason: str = match item.unsupported_reason {
+                    .Some(value) => value,
+                    .None => "source extension has no supported Bloodot importer",
+                }
+                let mut_asset: bloodot.formats.ImportAssetReport =
+                    import_empty_asset(source_res, false)
+                mut_asset.diagnostics.push(import_diagnostic(
+                    "import.unsupported_format",
+                    source_res,
+                    "unsupported import source format for '${source_res}': ${reason}",
+                    .Unsupported,
+                ))
+                return ProcessedAsset {
+                    report: mut_asset,
+                    write: .None,
+                }
+            }
+            let importer: bloodot.formats.ImportImporter = match mut_importer_opt {
+                .Some(value) => value,
+                .None => bloodot.formats.ImportImporter.Texture,
+            }
+            match import_read_source(project_path, source_rel) {
+                .Ok(bytes) => {
+                    let digest: str = blake3_hex_bytes(bytes.view_of())
+                    let uid: str = bloodot.formats.deterministic_import_uid(
+                        source_res,
+                        digest,
+                    )
+                    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+                    let built: Result<bloodot.formats.ImportMetadata, bloodot.core.Fault> = try {
+                        .Ok(bloodot.formats.default_import_metadata(
+                            mut store,
+                            source_res,
+                            importer,
+                            uid,
+                            digest,
+                        )?)
+                    } catch {
+                        bloodot.core.Fault { code, message, line, class } => .Err(
+                            bloodot.core.Fault { code, message, line, class },
+                        ),
+                    }
+                    match built {
+                        .Ok(metadata) => {
+                            if write_metadata {
+                                mut_canonical = .Some(
+                                    bloodot.formats.write_import_metadata(store, metadata)?,
+                                )
+                            }
+                            mut_metadata = .Some(metadata)
+                            mut_bytes = .Some(bytes)
+                        },
+                        .Err(fault) => {
+                            let mut_asset: bloodot.formats.ImportAssetReport =
+                                import_empty_asset(source_res, false)
+                            mut_asset.importer = .Some(importer)
+                            mut_asset.output_type =
+                                bloodot.formats.ImportImporter.output_type(importer)
+                            mut_asset.diagnostics.push(import_diagnostic(
+                                fault.code,
+                                source_res,
+                                fault.message,
+                                fault.class,
+                            ))
+                            mut_early_asset = .Some(mut_asset)
+                        },
+                    }
+                },
+                .Err(fault) => {
+                    let mut_asset: bloodot.formats.ImportAssetReport =
+                        import_empty_asset(source_res, false)
+                    mut_asset.importer = .Some(importer)
+                    mut_asset.output_type = bloodot.formats.ImportImporter.output_type(importer)
+                    mut_asset.diagnostics.push(import_diagnostic(
+                        fault.code,
+                        source_res,
+                        fault.message,
+                        fault.class,
+                    ))
+                    mut_early_asset = .Some(mut_asset)
+                },
+            }
+        },
+    }
+
+    match mut_early_asset {
+        .Some(asset) => return ProcessedAsset { report: asset, write: .None },
+        .None => (),
+    }
+    let metadata: bloodot.formats.ImportMetadata = match mut_metadata {
+        .Some(value) => value,
+        .None => return ProcessedAsset {
+            report: import_empty_asset(source_res, mut_metadata_present),
+            write: .None,
+        },
+    }
+    let mut_asset: bloodot.formats.ImportAssetReport =
+        import_fill_asset(source_res, mut_metadata_present, metadata)
+    let bytes: Vec<u8> = match mut_bytes {
+        .Some(value) => value,
+        .None => match import_read_source(project_path, source_rel) {
+            .Ok(value) => value,
+            .Err(fault) => {
+                mut_asset.diagnostics.push(import_diagnostic(
+                    fault.code,
+                    source_res,
+                    fault.message,
+                    fault.class,
+                ))
+                return ProcessedAsset { report: mut_asset, write: .None }
+            },
+        },
+    }
+    let extension: str = match bloodot.formats.import_source_extension(source_res) {
+        .Some(ext) => ext,
+        .None => "",
+    }
+    let dependency_result: (Vec<str>, Vec<bloodot.formats.ImportDiagnostic>) =
+        import_discover_dependencies(
+            project_path,
+            source_res,
+            bytes.view_of(),
+            metadata.importer,
+        )
+    mut_asset.dependencies = dependency_result.0
+    for diag in dependency_result.1 {
+        mut_asset.diagnostics.push(diag.clone())
+    }
+    if mut_asset.diagnostics.len() == 0u64 {
+        let key_res: Result<str, bloodot.core.Fault> = import_cache_key_for(
+            project_path,
+            source_res,
+            bytes.view_of(),
+            extension,
+            metadata,
+        )
+        match key_res {
+            .Ok(key) => {
+                let artifact_path: str = import_cache_artifact_path(
+                    cache_dir,
+                    metadata.importer,
+                    key,
+                )
+                let intact: bool = import_cache_artifact_intact(artifact_path, key)
+                let mut_cache_key: Option<str> = .Some(key.clone())
+                let mut_status: str = "miss"
+                if mode is bloodot.formats.ImportMode.Check {
+                    mut_status = if intact { "hit" } else { "miss" }
+                } else if mode is bloodot.formats.ImportMode.DryRun {
+                    mut_status = if intact { "hit" } else { "would_rebuild" }
+                } else if intact {
+                    mut_status = "hit"
+                } else {
+                    let rebuilt: Result<(str, str), bloodot.core.Fault> = import_rebuild_asset(
+                        project_path,
+                        cache_dir,
+                        source_res,
+                        bytes.view_of(),
+                        extension,
+                        metadata,
+                    )
+                    match rebuilt {
+                        .Ok(result) => {
+                            mut_status = result.1
+                            if result.0.len() > 0u64 {
+                                mut_cache_key = .Some(result.0)
+                            }
+                        },
+                        .Err(fault) => {
+                            mut_status = "error"
+                            mut_asset.diagnostics.push(import_diagnostic(
+                                fault.code,
+                                source_res,
+                                fault.message,
+                                fault.class,
+                            ))
+                        },
+                    }
+                }
+                mut_asset.cache_key = mut_cache_key
+                mut_asset.cache_status = mut_status
+            },
+            .Err(fault) => {
+                mut_asset.cache_status = "error"
+                mut_asset.diagnostics.push(import_diagnostic(
+                    fault.code,
+                    source_res,
+                    fault.message,
+                    fault.class,
+                ))
+            },
+        }
+    } else {
+        mut_asset.cache_status = "error"
+    }
+    let mut_write: Option<MetadataWriteRequest> = .None
+    if write_metadata && mut_asset.diagnostics.len() == 0u64 {
+        match mut_canonical {
+            .Some(canonical) => {
+                let changed: bool = match mut_existing_text {
+                    .Some(existing) => existing != canonical,
+                    .None => true,
+                }
+                if changed {
+                    let rel: str = match import_rel_from_res(mut_asset.source_path.clone()) {
+                        .Some(value) => "${value}.import",
+                        .None => "",
+                    }
+                    if rel.len() > 0u64 {
+                        mut_write = .Some(MetadataWriteRequest {
+                            relative_path: rel,
+                            text: canonical,
+                        })
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    ProcessedAsset { report: mut_asset, write: mut_write }
+}
+
+priv fn import_asset_has_uid(
+    assets: view Vec<bloodot.formats.ImportAssetReport>,
+    index: u64,
+    uid: str,
+) -> bool {
+    let i: u64 = 0u64
+    while i < assets.len() {
+        if i != index {
+            match assets[i].uid {
+                .Some(other) => if other == uid {
+                    return true
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn import_cycle_detect(
+    assets: view Vec<bloodot.formats.ImportAssetReport>,
+    start: u64,
+) -> bool {
+    let frontier: Vec<u64> = Vec.new()
+    frontier.push(start)
+    let visited: Vec<u64> = Vec.new()
+    let mut_depth: u64 = 0u64
+    while frontier.len() > 0u64 && mut_depth < 65_536u64 {
+        let current: u64 = frontier[frontier.len() - 1u64]
+        let _ = frontier.try_pop()
+        mut_depth += 1u64
+        for dep in assets[current].dependencies {
+            let next_i: u64 = 0u64
+            let found_next: bool = false
+            let mut_di: u64 = 0u64
+            while mut_di < assets.len() {
+                if assets[mut_di].source_path == dep {
+                    found_next = true
+                    if mut_di == start {
+                        return true
+                    }
+                    let seen: bool = for v in visited {
+                        if v == mut_di {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !seen {
+                        visited.push(mut_di)
+                        frontier.push(mut_di)
+                    }
+                    break
+                }
+                mut_di += 1u64
+            }
+            let _ = next_i
+            let _ = found_next
+        }
+    }
+    false
+}
+
+/// Runs the deterministic import pipeline. The default `Check` mode never writes project files or
+/// cache entries; `DryRun` reports planned rebuilds; `Rebuild` populates the isolated cache;
+/// `write_metadata` explicitly stages and commits canonical `.import` sidecars transactionally.
+pub fn run_import_pipeline(
+    project_path: str,
+    cache_dir: str,
+    mode: bloodot.formats.ImportMode,
+    write_metadata: bool,
+) -> ImportRunResult needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let settings_opt: Option<str> = contained_project_path(project_path, "project.godot")
+    let .Some(settings_path) = settings_opt else {
+        fail import_fault(
+            "project.settings_missing",
+            "project.godot resolves outside the project directory",
+            .Project,
+        )
+    }
+    let settings_exists: bool = try {
+        std.sys.Fs.exists(settings_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !settings_exists {
+        fail import_fault(
+            "project.settings_missing",
+            "project.godot not found in '${project_path}'",
+            .Project,
+        )
+    }
+    if cache_dir.len() == 0u64 || project_path_write_forbidden(project_path, cache_dir) {
+        fail import_fault(
+            "import.cache_failed",
+            "import cache directory must be a non-empty path outside the project",
+            .Project,
+        )
+    }
+    let files: Vec<str> = Vec.new()
+    import_collect_files(project_path, "", mut files)?
+    files.sort()
+    let sidecars: Vec<(str, str)> = Vec.new()
+    for rel in files {
+        if rel.ends_with(".import") {
+            let source_rel: str = rel[..rel.len() - 7u64].clone()
+            sidecars.push((source_rel, rel.clone()))
+        }
+    }
+    let seen: Map<str, bool> = Map.new()
+    let items: Vec<ImportScanItem> = Vec.new()
+    for rel in files {
+        if rel.ends_with(".import") {
+            continue
+        }
+        let res: str = import_res_from_rel(rel)
+        let sidecar: Option<str> = import_find_sidecar(sidecars, rel)
+        if bloodot.formats.import_importer_for_path(res) is .Some(_) {
+            let _ = seen.insert(rel.clone(), true)
+            items.push(ImportScanItem {
+                source_rel: rel.clone(),
+                source_res: res.clone(),
+                sidecar_rel: sidecar.clone(),
+                unsupported_reason: .None,
+            })
+        } else if bloodot.formats.import_unsupported_format_reason(res) is .Some(_) {
+            if sidecar is .None {
+                let reason: str = match bloodot.formats.import_unsupported_format_reason(res) {
+                    .Some(value) => value,
+                    .None => "",
+                }
+                let _ = seen.insert(rel.clone(), true)
+                items.push(ImportScanItem {
+                    source_rel: rel.clone(),
+                    source_res: res.clone(),
+                    sidecar_rel: .None,
+                    unsupported_reason: .Some(reason.clone()),
+                })
+            } else {
+                let _ = seen.insert(rel.clone(), true)
+                items.push(ImportScanItem {
+                    source_rel: rel.clone(),
+                    source_res: res.clone(),
+                    sidecar_rel: sidecar.clone(),
+                    unsupported_reason: .None,
+                })
+            }
+        } else if sidecar is .Some(_) {
+            let _ = seen.insert(rel.clone(), true)
+            items.push(ImportScanItem {
+                source_rel: rel.clone(),
+                source_res: res.clone(),
+                sidecar_rel: sidecar.clone(),
+                unsupported_reason: .None,
+            })
+        }
+    }
+    for entry in sidecars {
+        if seen.get_view(entry.0.clone()).is_none() {
+            let _ = seen.insert(entry.0.clone(), true)
+            items.push(ImportScanItem {
+                source_rel: entry.0.clone(),
+                source_res: import_res_from_rel(entry.0),
+                sidecar_rel: .Some(entry.1.clone()),
+                unsupported_reason: .None,
+            })
+        }
+    }
+    items.sort_by(|a: ImportScanItem, b: ImportScanItem| -> std.Ordering {
+        a.source_res.cmp(b.source_res)
+    })
+
+    let assets: Vec<bloodot.formats.ImportAssetReport> = Vec.new()
+    let writes: Vec<MetadataWriteRequest> = Vec.new()
+    let item_index: u64 = 0u64
+    while item_index < items.len() {
+        let processed: ProcessedAsset = import_process_asset(
+            project_path,
+            cache_dir,
+            mode,
+            write_metadata,
+            items[item_index].clone(),
+        )?
+        assets.push(processed.report)
+        match processed.write {
+            .Some(request) => writes.push(request),
+            .None => (),
+        }
+        item_index += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < assets.len() {
+        let uid_opt: Option<str> = assets[ai].uid.clone()
+        match uid_opt {
+            .Some(uid) => {
+                if import_asset_has_uid(assets, ai, uid)
+                    && !import_asset_has_code(assets[ai], "import.uid_duplicate")
+                {
+                    assets[ai].diagnostics.push(import_diagnostic(
+                        "import.uid_duplicate",
+                        assets[ai].source_path.clone(),
+                        "import uid '${uid}' is used by multiple assets",
+                        .Project,
+                    ))
+                }
+            },
+            .None => (),
+        }
+        if import_cycle_detect(assets, ai)
+            && !import_asset_has_code(assets[ai], "import.dependency_cycle")
+        {
+            assets[ai].diagnostics.push(import_diagnostic(
+                "import.dependency_cycle",
+                assets[ai].source_path.clone(),
+                "import dependency cycle detected for '${assets[ai].source_path}'",
+                .Project,
+            ))
+        }
+        ai += 1u64
+    }
+    let diagnostics: Vec<bloodot.formats.ImportDiagnostic> = Vec.new()
+    for asset in assets {
+        for diag in asset.diagnostics {
+            diagnostics.push(diag.clone())
+        }
+    }
+    let write_plan: Vec<str> = Vec.new()
+    for request in writes {
+        write_plan.push(import_res_from_rel(request.relative_path))
+    }
+    let written: Vec<str> = Vec.new()
+    if write_metadata && !(mode is bloodot.formats.ImportMode.DryRun) && diagnostics.len() == 0u64 {
+        import_write_metadata_requests(project_path, writes)?
+        for path in write_plan {
+            written.push(path.clone())
+        }
+    }
+    let mode_text: str = if write_metadata && mode is bloodot.formats.ImportMode.Check {
+        "write-metadata"
+    } else {
+        bloodot.formats.ImportMode.id(mode)
+    }
+    let report: bloodot.formats.ImportReport = bloodot.formats.ImportReport {
+        mode: mode_text,
+        assets,
+        diagnostics,
+        write_plan,
+        written,
+    }
+    let mut_exit_class: Option<bloodot.core.ExitClass> = .None
+    if report.diagnostics.len() > 0u64 {
+        let all_unsupported: bool = true
+        for diag in report.diagnostics {
+            if !(diag.class is bloodot.core.ExitClass.Unsupported) {
+                all_unsupported = false
+            }
+        }
+        mut_exit_class = if all_unsupported {
+            .Some(bloodot.core.ExitClass.Unsupported)
+        } else {
+            .Some(bloodot.core.ExitClass.Project)
+        }
+    }
+    ImportRunResult { report, exit_class: mut_exit_class }
+}
+
+/// Writes `.import` metadata requests atomically in order, restoring previous contents when a
+/// later write fails and rejecting paths that resolve outside the project directory.
+pub fn import_write_metadata_requests(
+    project_path: str,
+    requests: Vec<MetadataWriteRequest>,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let resolved: Vec<(str, str, str)> = Vec.new()
+    for request in requests {
+        if !import_safe_relative(request.relative_path) {
+            fail import_fault(
+                "import.path_unsafe",
+                "import metadata path '${request.relative_path}' must be a safe project-relative path",
+                .Project,
+            )
+        }
+        let full_opt: Option<str> = contained_project_path(project_path, request.relative_path)
+        let .Some(full) = full_opt else {
+            fail import_fault(
+                "import.path_unsafe",
+                "import metadata path '${request.relative_path}' resolves outside the project directory",
+                .Project,
+            )
+        }
+        resolved.push((request.relative_path.clone(), full, request.text.clone()))
+    }
+    let committed: Vec<CommitRecord> = Vec.new()
+    for item in resolved {
+        let relative: str = item.0.clone()
+        let full: str = item.1.clone()
+        let text: str = item.2.clone()
+        let existed: bool = try {
+            std.sys.Fs.exists(full)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let previous: Vec<u8> = Vec.new()
+        let had_previous: bool = false
+        if existed {
+            let prev_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(full)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match prev_opt {
+                .Some(bytes) => {
+                    had_previous = true
+                    previous = bytes
+                },
+                .None => (),
+            }
+        }
+        let wrote: bool = try {
+            std.sys.Fs.write_atomic(full, std.bytes.of_str(text))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            let rollback_index: u64 = committed.len()
+            while rollback_index > 0u64 {
+                rollback_index -= 1u64
+                let record: CommitRecord = committed[rollback_index]
+                if record.had_previous {
+                    let _ = try {
+                        std.sys.Fs.write_atomic(
+                            record.path,
+                            record.previous.view_of(),
+                        )?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                } else {
+                    let _ = try {
+                        std.sys.Fs.remove(record.path)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+            fail import_fault(
+                "import.write_failed",
+                "could not write import metadata '${relative}'",
+                .Project,
+            )
+        }
+        committed.push(CommitRecord {
+            path: full,
+            had_previous,
+            previous,
+        })
+    }
+}
+
+/// Runs `bloodot import`: resolves the isolated cache, prints the deterministic report JSON, and
+/// converts report diagnostics into the Stage 1 exit-status contract.
+pub fn run_import_command(
+    project_path: str,
+    cache_dir_opt: Option<str>,
+    mode: bloodot.formats.ImportMode,
+    write_metadata: bool,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
+    let cache_dir: str = resolve_cache_dir(cache_dir_opt, project_path)?
+    let result: ImportRunResult = run_import_pipeline(
+        project_path,
+        cache_dir,
+        mode,
+        write_metadata,
+    )?
+    let error_count: u64 = result.report.diagnostics.len()
+    let report_text: str = bloodot.formats.render_import_report(result.report)
+    try {
+        std.sys.Stdio.write_out("${report_text}\n")?
+    } catch {
+        std.sys.IoError { .. } => fail import_fault(
+            "io.write_failed",
+            "could not write to standard output",
+            .Project,
+        ),
+    }
+    match result.exit_class {
+        .Some(class) => fail import_fault(
+            "import.validation_failed",
+            "import report contains ${error_count} error(s)",
+            class,
+        ),
+        .None => (),
+    }
+}
