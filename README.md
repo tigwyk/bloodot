@@ -2059,6 +2059,18 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `render3d.unsupported`. Frustum projection, `ShaderMaterial`, ArrayMesh text `.tres`
   authoring, sky shaders, and advanced renderer features remain explicit unsupported
   diagnostics or later-stage work.
+- glTF 2.0 static import: supports JSON `.gltf`, binary `.glb`, embedded data-URI buffers and
+  images, external buffer/image dependencies, node hierarchy with TRS/matrix transforms,
+  `TRIANGLES` primitives with `POSITION`/`NORMAL`/`TEXCOORD_0` (area-weighted normal generation
+  and winding conversion), metallic-roughness PBR materials/textures, perspective/orthographic
+  cameras, and `KHR_lights_punctual` directional/omni/spot lights. `.import` sidecars support
+  deterministic root options (`nodes/root_name`, `nodes/root_type`); imports use an isolated,
+  content-addressed cache with corruption recovery and dependency/option invalidation. Skins,
+  animations, Draco/KTX2/BasisU/meshopt compression, sparse accessors, and other extensions are
+  rejected with stable `gltf.*`, `import.option_unsupported`, and `import.sidecar_malformed`
+  diagnostics. `fixtures/stage4-gltf` and `fixtures/stage4-gltf-bad` back the explicitly
+  Bloodot-only (`generator: "bloodot-runtime"`) scenarios/goldens/captures `stage4-gltf`,
+  `stage4-gltf-glb`, and `stage4-gltf-diagnostics` with no Godot parity claim.
 - Stage 4 gameplay helper nodes: supports `Path2D`, `Path3D`, `PathFollow2D`, `PathFollow3D`,
   `RayCast2D`, `RayCast3D`, `ShapeCast2D`, `ShapeCast3D`, `SpringArm3D`, `RemoteTransform2D`,
   `RemoteTransform3D`, `CanvasModulate`, `Light2D`, `PointLight2D`, `DirectionalLight2D`,
@@ -2204,7 +2216,7 @@ rejected with explicit diagnostics rather than silently succeeding.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
 - Native classes/members outside the supported surface and gameplay/3D/UI/animation/
-  particle/glTF subsystems belonging to later stages; script access to these fails explicitly.
+  particle subsystems belonging to later stages; script access to these fails explicitly.
 - TileMapLayer/tile-set subsets not listed under "TileMapLayer and tile sets" (multi-cell atlas
   tiles, animations, terrain, custom data, occluders, tile proxies/patterns, kinematic tile
   bodies, one-way/rotating tile colliders, per-cell y-sort clipping).
