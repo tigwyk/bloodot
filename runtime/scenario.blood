@@ -235,6 +235,16 @@ priv enum Step {
     NetStep { ticks: u64 },
     NetReceive { peer: i64, into: Option<str> },
     NetState { peer: i64 },
+    MultiplayerSetPeer { peer: Option<i64>, offline: bool },
+    MultiplayerPoll { peer: Option<i64> },
+    MultiplayerStep { ticks: u64 },
+    MultiplayerRpc { target: Target, method: str, args: Vec<Expr>, target_peer: i64 },
+    MultiplayerState { peer: Option<i64> },
+    MultiplayerReplicaState { peer: i64 },
+    MultiplayerSpawn { spawner: str, data: Option<Expr>, into: Option<str> },
+    MultiplayerDespawn { spawner: str, node: str },
+    MultiplayerSync { synchronizer: str },
+    MultiplayerVisibility { synchronizer: str, peer: i64, visible: bool },
 }
 
 priv struct Scenario {
@@ -1124,6 +1134,60 @@ priv fn parse_step(step: std.json.Value) -> Step fails { bloodot.core.Fault } {
         }
     } else if action == "net_state" {
         .NetState { peer: required_i64_field(step, "peer", action)? }
+    } else if action == "multiplayer_set_peer" {
+        .MultiplayerSetPeer {
+            peer: optional_i64(step, "peer", action)?,
+            offline: optional_bool_or(step, "offline", action, false)?,
+        }
+    } else if action == "multiplayer_poll" {
+        .MultiplayerPoll { peer: optional_i64(step, "peer", action)? }
+    } else if action == "multiplayer_step" {
+        let ticks_value: i64 = optional_i64_or(step, "ticks", action, 1i64)?
+        if ticks_value < 0i64 {
+            fail bloodot.core.Fault.new("scenario.argument_invalid", "multiplayer_step field 'ticks' must be non-negative", .Cli)
+        }
+        .MultiplayerStep { ticks: ticks_value.to_u64() }
+    } else if action == "multiplayer_rpc" {
+        .MultiplayerRpc {
+            target: parse_target(step, action)?,
+            method: required_str(step, "method", action)?,
+            args: parse_args(step, action)?,
+            target_peer: optional_i64_or(step, "peer", action, 0i64)?,
+        }
+    } else if action == "multiplayer_state" {
+        .MultiplayerState { peer: optional_i64(step, "peer", action)? }
+    } else if action == "multiplayer_replica_state" {
+        .MultiplayerReplicaState { peer: required_i64_field(step, "peer", action)? }
+    } else if action == "multiplayer_spawn" {
+        let data_expr: Option<Expr> = if json_field(step, "data").is_some()
+            || json_field(step, "data_var").is_some()
+        {
+            .Some(parse_named_expr(step, "data", action)?)
+        } else {
+            .None
+        }
+        .MultiplayerSpawn {
+            spawner: required_str(step, "spawner", action)?,
+            data: data_expr,
+            into: optional_str(step, "into", action)?,
+        }
+    } else if action == "multiplayer_despawn" {
+        .MultiplayerDespawn {
+            spawner: required_str(step, "spawner", action)?,
+            node: required_str(step, "node", action)?,
+        }
+    } else if action == "multiplayer_sync" {
+        .MultiplayerSync { synchronizer: required_str(step, "synchronizer", action)? }
+    } else if action == "multiplayer_visibility" {
+        let visible: bool = match optional_bool(step, "visible", action)? {
+            .Some(flag) => flag,
+            .None => fail bloodot.core.Fault.new("scenario.malformed", "multiplayer_visibility requires field 'visible'", .Cli),
+        }
+        .MultiplayerVisibility {
+            synchronizer: required_str(step, "synchronizer", action)?,
+            peer: required_i64_field(step, "peer", action)?,
+            visible,
+        }
     } else {
         fail bloodot.core.Fault.new(
             "scenario.action_unknown",
@@ -3438,6 +3502,11 @@ priv fn advance_one_frame(
     }
     let _ = state.native.tree.advance_frame()
     state.native.scene_time = frame.to_f64() * delta
+    runtime_multiplayer_frame_poll(
+        mut state,
+        delta,
+        { (mut st: Execution, p: str, f: str) -> u64 => scenario_noop_load_miss(mut st, p, f) },
+    )?
     render_all_viewports(mut state)?
     let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(mut state)
     let scene3d: Option<bloodot.presentation.Scene3D> =
@@ -5219,6 +5288,31 @@ priv fn exec_instantiate(
             "native class 'GDExtensionManager' cannot be instantiated",
             .Project,
         )
+    } else if bloodot.binding.multiplayer_is_object_class(class_name) {
+        match bloodot.binding.multiplayer_construct_object(mut state.native, class_name)? {
+            .Some(.Object { id }) => id,
+            .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+                | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. }
+                | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+                | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. }
+                | .Projection { .. } | .Color { .. } | .Callable { .. } | .Signal { .. }
+                | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                | .PackedColorArray { .. }) => fail bloodot.core.Fault.new(
+                    "scenario.class_unsupported",
+                    "class '$class_name' is not supported",
+                    .Unsupported,
+                ),
+            .None => fail bloodot.core.Fault.new(
+                "scenario.class_unsupported",
+                "class '$class_name' is not supported",
+                .Unsupported,
+            ),
+        }
     } else if class_name == "ConfigFile" {
         let id: u64 = state.native.store.object_new("ConfigFile", true)
         state.native.objects.push(bloodot.binding.ConfigObject { id, config: bloodot.formats.ConfigFile.new() })
@@ -6541,6 +6635,17 @@ priv fn exec_inject_input(
     state.pending_input.push(event)
 }
 
+priv fn scenario_noop_load_miss(
+    mut state: Execution,
+    path: str,
+    function: str,
+) -> u64 {
+    let _ = state
+    let _ = path
+    let _ = function
+    0u64
+}
+
 priv fn flush_net_events(mut state: Execution) {
     let events: Vec<bloodot.net.NetEvent> = std.mem.take(mut state.native.net.events)
     let i: u64 = 0u64
@@ -6548,6 +6653,13 @@ priv fn flush_net_events(mut state: Execution) {
         state.native.trace.push(bloodot.binding.net_event_line(events[i]))
         state.native.trace.push("\n")
         i += 1u64
+    }
+    let mp_events: Vec<bloodot.net.MultiplayerEvent> = std.mem.take(mut state.native.multiplayer.events)
+    let m: u64 = 0u64
+    while m < mp_events.len() {
+        state.native.trace.push(bloodot.binding.multiplayer_event_line(mp_events[m]))
+        state.native.trace.push("\n")
+        m += 1u64
     }
 }
 
@@ -6594,6 +6706,69 @@ priv fn exec_net_send(
         )?
         i += 1u64
     }
+}
+
+priv fn exec_multiplayer_rpc(
+    target: Target,
+    method: str,
+    args: Vec<Expr>,
+    target_peer: i64,
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let rpc_args: Vec<bloodot.core.Variant> = eval_args(args, mut state)?
+    let display: str = target_display(target)
+    let node: bloodot.scene.Node = match target {
+        .Node { path } => match lookup_node(state, path) {
+            .Some(found) => found,
+            .None => fail bloodot.core.Fault.new(
+                "scenario.target_not_found",
+                "node target '${display}' was not found",
+                .Project,
+            ),
+        },
+        .Variable { name } => {
+            let value: bloodot.core.Variant = lookup_var(state, name)?
+            match value {
+                .Object { id } => match state.native.store.object_node_id(id) {
+                    .Some(node_id) => match bloodot.binding.find_node_anywhere(state.native, node_id) {
+                        .Some(found) => found,
+                        .None => fail bloodot.core.Fault.new(
+                            "scenario.target_not_found",
+                            "node target '${display}' was not found",
+                            .Project,
+                        ),
+                    },
+                    .None => fail bloodot.core.Fault.new(
+                        "scenario.target_invalid",
+                        "multiplayer_rpc target '${display}' is not a node",
+                        .Project,
+                    ),
+                },
+                _ => fail bloodot.core.Fault.new(
+                    "scenario.target_invalid",
+                    "multiplayer_rpc target '${display}' is not a node",
+                    .Project,
+                ),
+            }
+        },
+    }
+    let .Some(path_text) = state.native.tree.node_path_by_id(node.id) else {
+        fail bloodot.core.Fault.new(
+            "multiplayer.node_not_in_tree",
+            "multiplayer_rpc target '${display}' is not inside the scene tree",
+            .Project,
+        )
+    }
+    runtime_multiplayer_rpc_invoke(
+        mut state,
+        path_text,
+        node,
+        method,
+        rpc_args,
+        target_peer,
+        load_miss,
+    )?
 }
 
 priv fn execute_step(
@@ -7017,6 +7192,62 @@ priv fn execute_step(
             }
         },
         .NetState { peer } => bloodot.binding.net_push_state(mut state.native, peer)?,
+        .MultiplayerSetPeer { peer, offline } => runtime_multiplayer_set_peer_action(
+            mut state,
+            peer,
+            offline,
+        )?,
+        .MultiplayerPoll { peer } => runtime_multiplayer_poll_action(
+            mut state,
+            peer,
+            { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
+        )?,
+        .MultiplayerStep { ticks } => runtime_multiplayer_step_action(
+            mut state,
+            ticks,
+            { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
+        )?,
+        .MultiplayerRpc { target, method, args, target_peer } => exec_multiplayer_rpc(
+            target,
+            method,
+            args,
+            target_peer,
+            mut state,
+            { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
+        )?,
+        .MultiplayerState { peer } => runtime_multiplayer_state_action(mut state, peer)?,
+        .MultiplayerReplicaState { peer } => runtime_multiplayer_replica_action(mut state, peer)?,
+        .MultiplayerSpawn { spawner, data, into } => {
+            let data_value: bloodot.core.Variant = match data {
+                .Some(expr) => eval_expr(expr, mut state)?,
+                .None => bloodot.core.Variant.nil(),
+            }
+            let spawned: bloodot.core.Variant = runtime_multiplayer_spawn_action(
+                mut state,
+                spawner,
+                data_value,
+                { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
+            )?
+            store_into(mut state, into, spawned)
+        },
+        .MultiplayerDespawn { spawner, node } => runtime_multiplayer_despawn_action(
+            mut state,
+            spawner,
+            node,
+            { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
+        )?,
+        .MultiplayerSync { synchronizer } => runtime_multiplayer_sync_action(
+            mut state,
+            synchronizer,
+            { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
+        )?,
+        .MultiplayerVisibility { synchronizer, peer, visible } => runtime_multiplayer_visibility_action(
+            mut state,
+            synchronizer,
+            peer,
+            visible,
+            { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) },
+        )?,
     }
 }
 
@@ -7085,7 +7316,12 @@ priv fn execute_steps(
                                 | .NetCreatePeer { .. } | .NetConnect { .. }
                                 | .NetDisconnect { .. } | .NetConfigureLink { .. }
                                 | .NetSend { .. } | .NetInject { .. } | .NetStep { .. }
-                                | .NetReceive { .. } | .NetState { .. } => .None,
+                                | .NetReceive { .. } | .NetState { .. }
+                                | .MultiplayerSetPeer { .. } | .MultiplayerPoll { .. }
+                                | .MultiplayerStep { .. } | .MultiplayerRpc { .. }
+                                | .MultiplayerState { .. } | .MultiplayerReplicaState { .. }
+                                | .MultiplayerSpawn { .. } | .MultiplayerDespawn { .. }
+                                | .MultiplayerSync { .. } | .MultiplayerVisibility { .. } => .None,
                         },
                         .None => .None,
                     }
@@ -7323,6 +7559,10 @@ priv fn start_scenario_execution(
         net: bloodot.net.NetWorld.new(),
         net_peer_objects: Vec.new(),
         net_streams: Vec.new(),
+        multiplayer: bloodot.net.MultiplayerWorld.new(),
+        multiplayer_objects: Vec.new(),
+        node_multiplayer: Vec.new(),
+        default_multiplayer_api: 0u64,
             viewport,
             viewport_frame,
             audio_buses: bloodot.presentation.AudioBusGraph.new_default(),
@@ -7581,6 +7821,10 @@ pub fn run_project_scene_trace(
         net: bloodot.net.NetWorld.new(),
         net_peer_objects: Vec.new(),
         net_streams: Vec.new(),
+        multiplayer: bloodot.net.MultiplayerWorld.new(),
+        multiplayer_objects: Vec.new(),
+        node_multiplayer: Vec.new(),
+        default_multiplayer_api: 0u64,
             viewport,
             viewport_frame,
             audio_buses: bloodot.presentation.AudioBusGraph.new_default(),
