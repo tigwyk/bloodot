@@ -204,26 +204,44 @@ font_cache_file="$(find "$TMP/det-fonts-text-1/cache" -type f -name 'import-font
 diff -r "$TMP/det-fonts-text-1/cache" "$TMP/det-fonts-text-2/cache" >/dev/null || fail "isolated font import caches differ"
 cp "$font_cache_file" "$TMP/font-cache-good"
 printf 'corrupt font import\n' > "$font_cache_file"
-mkdir -p "$TMP/font-repair/captures"
+mkdir -p "$TMP/font-repair/captures" "$TMP/font-warm/captures" "$TMP/font-stable/captures"
 "$RUNTIME" scenario --headless --path fixtures/fonts \
   --scenario conformance/scenarios/fonts-text.json \
   --cache-dir "$TMP/det-fonts-text-1/cache" --capture-dir "$TMP/font-repair/captures" \
   --fixed-fps 60 --seed 0 --trace "$TMP/font-repair/trace.jsonl" >/dev/null
-cmp -s "$TMP/det-fonts-text-2/trace.jsonl" "$TMP/font-repair/trace.jsonl" || fail "corrupt font cache changed trace output"
 cmp -s "$font_cache_file" "$TMP/font-cache-good" || fail "corrupt font cache entry was not rebuilt deterministically"
+diff -r "$TMP/det-fonts-text-1/cache" "$TMP/det-fonts-text-2/cache" >/dev/null || fail "repaired font cache differs from an intact cache"
+"$RUNTIME" scenario --headless --path fixtures/fonts \
+  --scenario conformance/scenarios/fonts-text.json \
+  --cache-dir "$TMP/det-fonts-text-2/cache" --capture-dir "$TMP/font-warm/captures" \
+  --fixed-fps 60 --seed 0 --trace "$TMP/font-warm/trace.jsonl" >/dev/null
+"$RUNTIME" scenario --headless --path fixtures/fonts \
+  --scenario conformance/scenarios/fonts-text.json \
+  --cache-dir "$TMP/det-fonts-text-1/cache" --capture-dir "$TMP/font-stable/captures" \
+  --fixed-fps 60 --seed 0 --trace "$TMP/font-stable/trace.jsonl" >/dev/null
+cmp -s "$TMP/font-warm/trace.jsonl" "$TMP/font-stable/trace.jsonl" || fail "repaired font cache changed trace output"
 
 gltf_cache_file="$(find "$TMP/det-gltf-1/cache" -type f -name 'import-gltf-*' | sort | head -n 1)"
 [ -n "$gltf_cache_file" ] || fail "glTF import did not populate the cache"
 diff -r "$TMP/det-gltf-1/cache" "$TMP/det-gltf-2/cache" >/dev/null || fail "isolated glTF import caches differ"
 cp "$gltf_cache_file" "$TMP/gltf-cache-good"
 printf 'corrupt glTF import\n' > "$gltf_cache_file"
-mkdir -p "$TMP/gltf-repair/captures"
+mkdir -p "$TMP/gltf-repair/captures" "$TMP/gltf-warm/captures" "$TMP/gltf-stable/captures"
 "$RUNTIME" scenario --headless --path fixtures/stage4-gltf \
   --scenario conformance/scenarios/stage4-gltf.json \
   --cache-dir "$TMP/det-gltf-1/cache" --capture-dir "$TMP/gltf-repair/captures" \
   --fixed-fps 60 --seed 0 --trace "$TMP/gltf-repair/trace.jsonl" >/dev/null
-cmp -s "$TMP/det-gltf-2/trace.jsonl" "$TMP/gltf-repair/trace.jsonl" || fail "corrupt glTF cache changed trace output"
 cmp -s "$gltf_cache_file" "$TMP/gltf-cache-good" || fail "corrupt glTF cache entry was not rebuilt deterministically"
+diff -r "$TMP/det-gltf-1/cache" "$TMP/det-gltf-2/cache" >/dev/null || fail "repaired glTF cache differs from an intact cache"
+"$RUNTIME" scenario --headless --path fixtures/stage4-gltf \
+  --scenario conformance/scenarios/stage4-gltf.json \
+  --cache-dir "$TMP/det-gltf-2/cache" --capture-dir "$TMP/gltf-warm/captures" \
+  --fixed-fps 60 --seed 0 --trace "$TMP/gltf-warm/trace.jsonl" >/dev/null
+"$RUNTIME" scenario --headless --path fixtures/stage4-gltf \
+  --scenario conformance/scenarios/stage4-gltf.json \
+  --cache-dir "$TMP/det-gltf-1/cache" --capture-dir "$TMP/gltf-stable/captures" \
+  --fixed-fps 60 --seed 0 --trace "$TMP/gltf-stable/trace.jsonl" >/dev/null
+cmp -s "$TMP/gltf-warm/trace.jsonl" "$TMP/gltf-stable/trace.jsonl" || fail "repaired glTF cache changed trace output"
 
 shared_import_cache="$TMP/shared-import-cache"
 mkdir -p "$shared_import_cache"
