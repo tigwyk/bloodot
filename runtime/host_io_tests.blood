@@ -1,0 +1,222 @@
+namespace bloodot.runtime
+
+priv const HOST_IO_PROJECT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Bloodot Host IO\"\nrun/main_scene=\"res://main.tscn\"\n"
+priv const HOST_IO_SCENE: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n"
+priv const HOST_IO_DATA: str = "res-data\nline2\n"
+
+priv fn host_io_scenario(script_path: str, method: str) -> str {
+    "{\n  \"schema\": 1,\n  \"name\": \"host-io-test\",\n  \"steps\": [\n    {\"action\": \"run_script\", \"path\": \"${script_path}\", \"method\": \"${method}\"}\n  ]\n}\n"
+}
+
+priv fn host_io_run(
+    script: str,
+    scenario: str,
+) -> (u8, str, str) fails {
+    std.sys.IoError,
+    std.Malformed,
+} {
+    let env_map = std.sys.EnvMap.from([("HOME", "/home/bloodot-host-io")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env_map), std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/project")?
+        std.sys.Fs.write("/project/project.godot", std.bytes.of_str(HOST_IO_PROJECT))?
+        std.sys.Fs.write("/project/main.tscn", std.bytes.of_str(HOST_IO_SCENE))?
+        std.sys.Fs.write("/project/data.txt", std.bytes.of_str(HOST_IO_DATA))?
+        std.sys.Fs.write("/project/main.gd", std.bytes.of_str(script))?
+        std.sys.Fs.write("/scenario.json", std.bytes.of_str(scenario))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "/project",
+            "--scenario",
+            "/scenario.json",
+        ])
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        let data_after: str = std.sys.Fs.read_text("/project/data.txt")?
+        assert data_after == HOST_IO_DATA
+        (code, out, err)
+    }
+}
+
+priv fn host_io_run_main(script: str) -> (u8, str, str) fails {
+    std.sys.IoError,
+    std.Malformed,
+} {
+    host_io_run(script, host_io_scenario("res://main.gd", "run"))?
+}
+
+test "FileAccess reads res:// and round-trips bounded user:// writes" {
+    let script: str = """
+extends Node
+
+func run():
+	var exists_res = FileAccess.file_exists("res://data.txt")
+	var exists_missing = FileAccess.file_exists("res://missing.txt")
+	var first = FileAccess.open("res://data.txt", FileAccess.READ)
+	var line_a = first.get_line()
+	var line_b = first.get_line()
+	first.close()
+	print("res=", exists_res, ",", exists_missing, ",", line_a, ",", line_b)
+	var missing = FileAccess.open("user://missing.dat", FileAccess.READ)
+	print("missing=", missing == null, ",", FileAccess.get_open_error())
+	var writer = FileAccess.open("user://save.txt", FileAccess.WRITE)
+	writer.store_string("hello")
+	writer.store_line("world")
+	writer.close()
+	print("write_ok=", writer.store_string("after_close") == false)
+	print("closed_line=", writer.get_line() == "")
+	var reader = FileAccess.open("user://save.txt", FileAccess.READ)
+	print("text=", reader.get_line())
+	reader.close()
+	var keys = {"left": InputEventKey.new()}
+	keys.left.keycode = 65
+	keys.left.physical_keycode = 66
+	keys.left.pressed = true
+	var var_writer = FileAccess.open("user://keys.dat", FileAccess.WRITE)
+	print("store_var=", var_writer.store_var(keys, true))
+	var_writer.close()
+	var var_reader = FileAccess.open("user://keys.dat", FileAccess.READ)
+	var loaded = var_reader.get_var(true)
+	var_reader.close()
+	print("key=", loaded.left.keycode, ",", loaded.left.physical_keycode, ",", loaded.left.pressed)
+"""
+    let result = host_io_run_main(script)?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("\"text\":\"res=true,false,res-data,line2\"")
+    assert result.1.contains("\"text\":\"missing=true,7\"")
+    assert result.1.contains("\"text\":\"write_ok=true\"")
+    assert result.1.contains("\"text\":\"closed_line=true\"")
+    assert result.1.contains("\"text\":\"text=helloworld\"")
+    assert result.1.contains("\"text\":\"store_var=true\"")
+    assert result.1.contains("\"text\":\"key=65,66,true\"")
+}
+
+test "FileAccess sandbox diagnostics reject traversal, schemes, and res writes" {
+    let traversal: str = """
+extends Node
+
+func run():
+	var f = FileAccess.open("user://../escape.dat", FileAccess.WRITE)
+	print(f == null)
+"""
+    let traversal_result = host_io_run_main(traversal)?
+    assert traversal_result.0 == 0u8
+    assert traversal_result.1.contains("\"event\":\"script_diagnostic\"")
+    assert traversal_result.1.contains("\"code\":\"script.runtime_error\"")
+    assert traversal_result.1.contains("\"message\":\"path.invalid: user path must not contain empty, '.' or '..' segments\"")
+
+    let scheme: str = """
+extends Node
+
+func run():
+	var f = FileAccess.open("ftp://escape.dat", FileAccess.READ)
+	print(f == null)
+"""
+    let scheme_result = host_io_run_main(scheme)?
+    assert scheme_result.0 == 3u8
+    assert scheme_result.2.contains("path.unsupported")
+
+    let readonly: str = """
+extends Node
+
+func run():
+	var f = FileAccess.open("res://main.gd", FileAccess.WRITE)
+	print(f == null)
+"""
+    let readonly_result = host_io_run_main(readonly)?
+    assert readonly_result.0 == 3u8
+    assert readonly_result.2.contains("io.read_only")
+}
+
+test "FileAccess rejects writes past the file size limit and too many open handles" {
+    let size_result = host_io_run_main("extends Node\n\nfunc run():\n\tvar writer = FileAccess.open(\"user://big.bin\", FileAccess.WRITE)\n\tvar chunk = \"x\"\n\tvar i = 0\n\twhile i < 23:\n\t\tchunk += chunk\n\t\ti += 1\n\tvar ok = writer.store_string(chunk)\n\tprint(\"ok=\", ok)\n")?
+    assert size_result.0 == 0u8
+    assert size_result.1.contains("\"event\":\"script_diagnostic\"")
+    assert size_result.1.contains("\"message\":\"io.limit_exceeded:")
+
+    let handles: str = """
+extends Node
+
+func run():
+	var files = []
+	var i = 0
+	while i < 65:
+		files.append(FileAccess.open("user://f.dat", FileAccess.WRITE))
+		i += 1
+	print("done")
+"""
+    let handles_result = host_io_run_main(handles)?
+    assert handles_result.0 == 0u8
+    assert handles_result.1.contains("\"event\":\"script_diagnostic\"")
+    assert handles_result.1.contains("\"message\":\"io.limit_exceeded:")
+}
+
+test "JSON and ConfigFile script surfaces round-trip and report malformed input" {
+    let script: str = """
+extends Node
+
+func run():
+	var json = JSON.new()
+	var status = json.parse("{\\\"b\\\":1,\\\"a\\\":[true,false,null,\\\"x\\\"]}")
+	print("json=", status, ",", JSON.stringify(json.get_data()), ",", JSON.parse_string("[1,2,]"))
+	var bad = JSON.new()
+	print("bad=", bad.parse("{bad"), ",", bad.get_error_message(), ",", bad.get_error_line())
+	var cfg = ConfigFile.new()
+	print("missing=", cfg.load("user://missing.cfg"))
+	cfg.set_value("s", "vec", Vector2(1, 2))
+	cfg.set_value("s", "arr", [1, "x"])
+	print("save=", cfg.save("user://save.cfg"))
+	var loaded = ConfigFile.new()
+	print("load=", loaded.load("user://save.cfg"), ",", loaded.get_value("s", "vec", null), ",", loaded.get_value("s", "missing", 7))
+	var raw = FileAccess.open("user://bad.cfg", FileAccess.WRITE)
+	raw.store_string("[broken")
+	raw.close()
+	var bad_cfg = ConfigFile.new()
+	print("malformed=", bad_cfg.load("user://bad.cfg"))
+"""
+    let result = host_io_run_main(script)?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("\"text\":\"json=0,{\\\"a\\\":[true,false,null,\\\"x\\\"],\\\"b\\\":1.0},[1.0, 2.0]\"")
+    assert result.1.contains("\"text\":\"bad=43,Expected key,0\"")
+    assert result.1.contains("\"text\":\"missing=7\"")
+    assert result.1.contains("\"text\":\"save=0\"")
+    assert result.1.contains("\"text\":\"load=0,(1.0, 2.0),7\"")
+    assert result.1.contains("\"text\":\"malformed=43\"")
+}
+
+test "ConfigFile rejects object-bearing values with a stable diagnostic" {
+    let script: str = """
+extends Node
+
+func run():
+	var cfg = ConfigFile.new()
+	cfg.set_value("s", "obj", InputEventKey.new())
+	print("unreachable")
+"""
+    let result = host_io_run_main(script)?
+    assert result.0 == 3u8
+    assert result.2.contains("format.unsupported_value")
+}
+
+test "host I/O scenario runs repeat deterministically without mutating res://" {
+    let script: str = """
+extends Node
+
+func run():
+	var f = FileAccess.open("user://repeat.txt", FileAccess.WRITE)
+	f.store_line("repeat")
+	f.close()
+	print("ok")
+"""
+    let first = host_io_run_main(script)?
+    let second = host_io_run_main(script)?
+    assert first.0 == 0u8
+    assert first.0 == second.0
+    assert first.1 == second.1
+    assert first.2 == second.2
+}

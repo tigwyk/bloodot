@@ -46,6 +46,14 @@ compiles and reaches `ColorRect` scene support. Remaining blockers: `FileAccess`
 `ResourceLoader` (ticket 05), scene/resource classes (ticket 07), and `class_name` globals
 requiring `.godot/global_script_class_cache.cfg` (`serialization`, documented cache-only policy).
 
+Post-ticket-04 strict rerun (2026-12-30): `FileAccess`, `JSON`, and script-facing `ConfigFile` load/save/value
+methods are implemented with sandboxed host I/O, canonical ConfigFile/JSON codecs, and bounded
+InputEvent object variant encoding; `stage6-host-io` matches the pinned oracle trace. Corpus
+`input-mapping` and `serialization` no longer hit `FileAccess`/`JSON`/`ConfigFile` unsupported
+class/member failures; next blockers are scene/settings (`layout_mode`, `ProgressBar`) and
+GDScript/global-class issues (typed inference, `Player` global class cache) tracked by tickets
+01–03 and 06–07.
+
 ## Strict and probe results
 
 | Project | Tier | Strict failure (validate/run) | Settings probe (removed → next blocker) |
@@ -125,7 +133,7 @@ Full results (including `DisplayServer`/`Time`/`OS` host APIs, `ENet`/multiplaye
 | 1 | [01 Standard project settings and InputMap](issues/01-project-settings-and-inputmap-compatibility.md) | P0 | resolved | Project settings/InputMap no longer block startup of any corpus project |
 | 2 | [02 `.tscn` `unique_id` attribute](issues/02-scene-unique-id-attribute-compatibility.md) | P0 | resolved | `.tscn` `unique_id` accepted, preserved, and oracle-verified; corpus advances to next layers |
 | 3 | [03 GDScript typed loop variables and corpus syntax](issues/03-gdscript-typed-loop-and-corpus-syntax.md) | P0 | resolved | Typed loop variables and built-in static constant inference parse/analyze/compile/execute; oracle-verified; no remaining P0 parser/compiler failures |
-| 4 | [04 FileAccess, JSON, and ConfigFile host I/O](issues/04-script-host-io-fileaccess-json-configfile.md) | P0 | ready-for-agent | Blocks `serialization`, `input-mapping` |
+| 4 | [04 FileAccess, JSON, and ConfigFile host I/O](issues/04-script-host-io-fileaccess-json-configfile.md) | P0 | resolved | `FileAccess`/`JSON`/script `ConfigFile` surface implemented and oracle-verified; corpus advances past host I/O blockers |
 | 5 | [05 ResourceLoader, ProjectSettings, and safe OS subset](issues/05-script-core-globals-resourceloader-projectsettings-os.md) | P0 | ready-for-agent | Blocks `autoload`, `serialization` |
 | 6 | [06 InputMap and InputEvent runtime APIs](issues/06-inputmap-and-input-event-runtime-apis.md) | P0 | ready-for-agent | Blocks `input-mapping`, input remapping |
 | 7 | [07 P0 2D/3D node, UI, and SceneTree primitives](issues/07-p0-2d-ui-and-scenetree-runtime-primitives.md) | P0 | ready-for-agent | Blocks `pong`, `dodge-the-creeps`, `autoload`, `serialization`, `kinematic-character-3d` |

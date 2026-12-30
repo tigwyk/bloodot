@@ -103,7 +103,9 @@ reflection resolves preloaded project (`res://`) sources; other source paths ret
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
-and a public `ConfigFile` text parsing and value access API. Project settings come from Godot
+a public `ConfigFile` text parsing/value API, and a bounded Godot-compatible JSON text codec.
+Script-facing `FileAccess`, `JSON`, and `ConfigFile` load/save/value methods run through the
+sandboxed runtime host adapter. Project settings come from Godot
 `project.godot` ConfigFile semantics; `res://` and `user://` paths resolve with Godot's rules, and
 startup metadata is cached in an isolated content-addressed cache directory. Text `.tscn` and
 `.tres` documents load through a transactional resource loader with header and sidecar UIDs,
@@ -425,7 +427,8 @@ explicit oracle jobs below.
   `project.godot`, text `.tscn`/`.tres` documents, Godot text Variant syntax with
   `ExtResource`/`SubResource` references, UID canonicalization, `ConfigFile` (`parse`,
   `set_value`, `get_value`, `get_sections`, `has_section`, `has_section_key`,
-  `get_section_keys`), `ProjectSettings` parsing/lookup and validation (including physics and
+  `get_section_keys`), a pure bounded JSON parser/stringifier, `ProjectSettings`
+  parsing/lookup and validation (including physics and
   UI settings), project scaffold/info/validation models, WAV/FLAC/BMFont/glTF 2.0 source
   readers, and PNG/atlas helpers. No capabilities, no FFI; depends on `bloodot.core`, `image`,
   and `flac`.
@@ -1883,7 +1886,7 @@ the fixture tree is byte-for-byte unchanged.
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AnimationNode*"`/`"AnimationNodeStateMachineTransition"`/`"AnimationNodeStateMachinePlayback"` animation-tree resources, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"CPUParticles3D"`, `"GPUParticles3D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), `"StreamPeerBuffer"`, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"JSON"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AnimationNode*"`/`"AnimationNodeStateMachineTransition"`/`"AnimationNodeStateMachinePlayback"` animation-tree resources, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"CPUParticles3D"`, `"GPUParticles3D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), `"StreamPeerBuffer"`, and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -2286,8 +2289,37 @@ Value conventions:
 - `ConfigFile` object methods: `parse(text)` (atomic; malformed input fails with
   `config.malformed`), `get_value(section, key[, default])`, `get_sections()`,
   `has_section(section)`, `has_section_key(section, key)`, and `get_section_keys(section)`.
-  Sections and keys preserve insertion order, top-level values live in section `""`, and a
-  `null` assignment erases the key and removes the section if it becomes empty.
+  Script-facing `load(path)`/`save(path)` use the sandboxed host filesystem and canonical
+  ConfigFile text; `load` returns Godot `Error` codes (`0` success, `7` missing, `43` malformed,
+  `12`/`13` read/write failures), `save` writes atomically through a temporary file and rename
+  outside `res://`, and `set_value` rejects object-bearing values with
+  `format.unsupported_value`. Sections and keys preserve insertion order, top-level values live
+  in section `""`, and a `null` assignment erases the key and removes the section if it becomes
+  empty.
+- Script-facing `FileAccess` methods: static `file_exists(path)`, `open(path, mode)` with
+  `READ`/`WRITE`/`READ_WRITE`, and `get_open_error()`; instance `get_line()`, `store_string()`,
+  `store_line()`, `store_var(value, full_objects)`, `get_var(allow_objects)`, and `close()`.
+  `res://` is read-only in runtime/scenario runs (`io.read_only`), `user://` resolves through
+  the project user directory and rejects traversal/invalid schemes with `path.invalid`/
+  `path.unsupported` and symlink escapes with `io.path_outside_sandbox`. Failed read opens
+  return `null` and expose Godot error codes through `get_open_error()` (`7` missing, `12` not
+  a file, `13` write failure, `31` invalid mode). Files are bounded to
+  `io.max_file_bytes` (4194304) and `io.max_open_files` (64) with `io.limit_exceeded`. Writes
+  use atomic temporary-file commits and never mutate the project tree. `store_var`/`get_var`
+  frame the binary Variant payload with a little-endian u32 length; `full_objects`/`allow_objects`
+  encode supported `InputEventKey`, `InputEventMouseButton`, and `InputEventMouseMotion` objects
+  with the pinned Godot 4.9 property layout and defaults, while unsupported classes, properties,
+  object IDs, or object-disabled calls fail with `net.object_class_unsupported`/
+  `net.object_property_unsupported`/`net.object_encoding_unsupported`.
+- Script-facing `JSON` methods: `JSON.new()`, `parse(text[, keep_text])`,
+  `parse_string(text)` (static), `get_data()`, `get_error_message()`, `get_error_line()`, and
+  `stringify(value[, indent, sort_keys = true, full_precision = false])` (static). Parsing follows
+  Godot JSON behavior (all numbers become floats, trailing commas in arrays/objects accepted,
+  malformed input returns `Error` 43 with message/line metadata), and stringify sorts string keys
+  by default and emits Godot-compatible finite-number formatting. Non-JSON Variant values
+  (objects, vectors, packed arrays, callables/signals) fail, and resource-style limits enforce
+  `json.max_depth` (32), `json.max_items` (65536), `json.max_string_units` (1048576), and
+  `json.max_input_units` (4194304) with `json.limit_exceeded`/`json.unsupported_type`.
 - `String` methods: `length`, `unicode_at`, `char_at`, `substr`, `to_int`, `to_float`,
   `to_utf8_buffer`, `is_empty`, `begins_with`, `ends_with`, `contains`.
 - `StringName` methods: `length`, `is_empty`.
@@ -2638,7 +2670,7 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   internals. Goldens with oracle parity carry the Godot oracle provenance block; Bloodot-only
   diagnostic/warning/backtrace/limit goldens are explicitly marked `"generator":
   "bloodot-runtime"` and `runtime_only: true` with per-case reasons in provenance. Normal
-  `blood test` never launches Godot; `--verify-release` verifies all 259 registered cases
+  `blood test` never launches Godot; `--verify-release` verifies all 281 registered cases
   through the release binary offline. The upstream GDScript corpus triage above records every
   included, adapted, and excluded upstream file and the known divergences; see "Out of scope"
   for excluded subsystems.
@@ -2745,7 +2777,7 @@ to match the checked-in golden, Bloodot's trace to match the oracle, capture sid
 the golden under their image policy, and each fixture's file hashes to be unchanged. A mismatch
 exits 1 with a case-specific diagnostic including the image diff summary; success prints one
   `ok <case> (oracle)` or `ok <case> (bloodot-only)` line per case and separate counts such as
-  `verified 157 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 102
+  `verified 166 conformance cases against oracle 4.9.dev.custom_build.b729a56c8; verified 115
   Bloodot-only cases against runtime goldens`. Oracle-derived goldens record
   `"generator": "bloodot-conformance --oracle"` plus their Godot oracle provenance block;
   runtime-generated goldens (for Bloodot-only synthetic classes, import/diagnostic traces, and
@@ -3133,15 +3165,23 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `Color(...)`/`#hex`, untyped and typed `Array`/`Dictionary` forms, all `Packed*Array` types
   (including `Pool*`/`ByteArray` aliases), and strict base64 packed byte arrays. Malformed or
   trailing input reports `variant.malformed` instead of trapping.
-- `ConfigFile` text (`ConfigFile.parse`): sections, quoted/escaped keys and sections, `=`
-  assignments, trailing comments, top-level section `""`, insertion-ordered sections and keys,
-  null value erasure, and atomic parse failure with `config.malformed`.
+- `ConfigFile` text (`ConfigFile.parse` and script `load`/`save`): sections, quoted/escaped keys
+  and sections, `=` assignments, trailing comments, top-level section `""`, insertion-ordered
+  sections and keys, null value erasure, canonical transactional writes, and atomic parse
+  failure with `config.malformed`/`43`.
+- JSON text (`bloodot.formats.json` and script-facing `JSON`): bounded RFC 8259-style parsing
+  with Godot trailing-comma acceptance, double-precision float values, string escape/UTF-16
+  surrogate decoding, deterministic sorted-key/indented stringification, and explicit rejection
+  of non-JSON Variant types (`json.unsupported_type`) and depth/item/circular/input limits
+  (`json.limit_exceeded`).
 - Deterministic network formats (`bloodot.net`): `net_stream_buffer` (positioned byte buffers
   and `StreamPeerBuffer` primitive/string/UTF-8 encodings), `net_variant_binary` (u32 type/flag
-  header with little-endian variant payloads), and `net_packet_frame` (16-byte little-endian
-  header with kind/mode/channel/sequence/fragment metadata and bounded 1024-byte payload
-  fragments). Malformed frames/variants and limit violations report `net.packet_malformed`/
-  `net.packet_oversized`/`net.invalid_mode`/`net.invalid_channel`/`net.buffer_limit`.
+  header with little-endian variant payloads, including bounded full-object `FileAccess.store_var`
+  encoding for `InputEventKey`/`InputEventMouseButton`/`InputEventMouseMotion`), and
+  `net_packet_frame` (16-byte little-endian header with kind/mode/channel/sequence/fragment
+  metadata and bounded 1024-byte payload fragments). Malformed frames/variants and limit
+  violations report `net.packet_malformed`/`net.packet_oversized`/`net.invalid_mode`/
+  `net.invalid_channel`/`net.buffer_limit`.
 - GDScript source (`.gd`): read-only `GDScript`/`Script` resources with `.gd.uid` sidecar UIDs,
   content-addressed compilation cache entries, external/resource dependency tracking, and
   transactional load/compile diagnostics; `.gd` files are executable script fixtures and
@@ -3446,8 +3486,11 @@ members (raw `send_bytes`, auth handshake, and some lifecycle signals).
 - GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler
   output, Godot C++ test harness internals, and requiring a tests/editor-capable oracle build
   or `gdscript_test_runner`.
-- Script-facing OS/Logger/FileAccess/DirAccess APIs, source scanning to synthesize global class
-  names, and host I/O/process/environment APIs from scripts.
+- Script-facing OS/Logger/DirAccess APIs, source scanning to synthesize global class names,
+  host I/O/process/environment APIs from scripts, and unsupported `FileAccess` methods/encodings
+  (compressed/encrypted starts, object IDs, arbitrary host writes outside the `user://` sandbox)
+  remain out of scope; the supported sandboxed `FileAccess`/`JSON`/`ConfigFile` subset is
+  documented above.
 - Real network sockets/ENet/WebSocket/TCP/UDP/TLS/HTTP transports and live cross-machine
   networking; deterministic virtual transport and the Stage 5 multiplayer/RPC/spawner surface
   are implemented as a Partial slice described above. Threads/workers and audio effects remain
