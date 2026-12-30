@@ -1,0 +1,372 @@
+namespace bloodot.runtime
+
+priv fn pcli_run(args: [str]) -> (u8, str, str) needs {
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Stdio.CaptureControl,
+} fails { std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code: u8 = execute(args)
+    let out: str = std.sys.Stdio.Capture.stdout_text()?
+    let err: str = std.sys.Stdio.Capture.stderr_text()?
+    (code, out, err)
+}
+
+priv fn pcli_tree(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path)?
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering {
+        a.name.cmp(b.name)
+    })
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < entries.len() {
+        out.push("${entries[i].name}=${std.sys.Fs.read_text(std.path.join(path, entries[i].name))?};")
+        i += 1u64
+    }
+    out
+}
+
+priv fn pcli_refusal(args: [str]) -> (str, bloodot.core.ExitClass) {
+    try {
+        let _ = parse_command(args)?
+        ("none", .Project)
+    } catch {
+        bloodot.core.Fault { code, class, .. } => (code, class),
+    }
+}
+
+test "project command parsing accepts create, info, and validate options" {
+    let created = parse_command([
+        "project",
+        "create",
+        "--path",
+        "build/demo",
+        "--name",
+        "Demo Project",
+        "--template",
+        "3d",
+        "--script",
+    ])?
+    match created {
+        .Project { command } => match command {
+            ProjectCommand.Create { target_path, project_name, template, script } => {
+                assert target_path == "build/demo"
+                assert project_name == .Some("Demo Project")
+                assert template is .ThreeD
+                assert script
+            },
+            ProjectCommand.Info { .. } | ProjectCommand.Validate { .. } => assert false,
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+    let created_equal = parse_command([
+        "project",
+        "create",
+        "--path=build/equal",
+        "--name=Equal",
+        "--template=2d",
+    ])?
+    match created_equal {
+        .Project { command } => match command {
+            ProjectCommand.Create { target_path, project_name, template, script } => {
+                assert target_path == "build/equal"
+                assert project_name == .Some("Equal")
+                assert template is .TwoD
+                assert !script
+            },
+            ProjectCommand.Info { .. } | ProjectCommand.Validate { .. } => assert false,
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+
+    let info = parse_command(["project", "info", "--path", "fixtures/hello"])?
+    match info {
+        .Project { command } => match command {
+            ProjectCommand.Info { project_path } => assert project_path == "fixtures/hello",
+            ProjectCommand.Create { .. } | ProjectCommand.Validate { .. } => assert false,
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+    let validate = parse_command(["project", "validate", "--path=fixtures/hello"])?
+    match validate {
+        .Project { command } => match command {
+            ProjectCommand.Validate { project_path } => assert project_path == "fixtures/hello",
+            ProjectCommand.Create { .. } | ProjectCommand.Info { .. } => assert false,
+        },
+        .Run { .. } | .Scenario { .. } | .Capabilities | .Help => assert false,
+    }
+    let helped = parse_command(["project", "create", "--help"])?
+    assert helped is .Help
+    let helped_root = parse_command(["project", "--help"])?
+    assert helped_root is .Help
+    assert USAGE.contains("bloodot project create --path <dir>")
+    assert USAGE.contains("bloodot project info --path <project>")
+    assert USAGE.contains("bloodot project validate --path <project>")
+}
+
+test "project command parsing rejects misuse with stable codes and exit classes" {
+    let missing_sub = pcli_refusal(["project"])
+    assert missing_sub.0 == "cli.missing_command"
+    assert missing_sub.1 is .Cli
+    let unknown_sub = pcli_refusal(["project", "build", "--path", "p"])
+    assert unknown_sub.0 == "cli.unknown_command"
+    assert unknown_sub.1 is .Cli
+    let missing_path = pcli_refusal(["project", "info"])
+    assert missing_path.0 == "cli.missing_path"
+    assert missing_path.1 is .Cli
+    let empty_path = pcli_refusal(["project", "validate", "--path="])
+    assert empty_path.0 == "cli.missing_value"
+    assert empty_path.1 is .Cli
+    let missing_name = pcli_refusal(["project", "create", "--path", "p", "--name"])
+    assert missing_name.0 == "cli.missing_value"
+    assert missing_name.1 is .Cli
+    let missing_template = pcli_refusal(["project", "create", "--path", "p", "--template"])
+    assert missing_template.0 == "cli.missing_value"
+    assert missing_template.1 is .Cli
+    let bad_template = pcli_refusal(["project", "create", "--path", "p", "--template", "4d"])
+    assert bad_template.0 == "author.template_unsupported"
+    assert bad_template.1 is .Unsupported
+    let name_on_info = pcli_refusal(["project", "info", "--path", "p", "--name", "x"])
+    assert name_on_info.0 == "cli.unknown_option"
+    assert name_on_info.1 is .Cli
+    let script_on_validate = pcli_refusal(["project", "validate", "--path", "p", "--script"])
+    assert script_on_validate.0 == "cli.unknown_option"
+    assert script_on_validate.1 is .Cli
+    let unknown_option = pcli_refusal(["project", "validate", "--path", "p", "--nope"])
+    assert unknown_option.0 == "cli.unknown_option"
+    assert unknown_option.1 is .Cli
+    let extra = pcli_refusal(["project", "info", "--path", "p", "extra"])
+    assert extra.0 == "cli.unexpected_argument"
+    assert extra.1 is .Cli
+}
+
+test "project create scaffolds deterministically and info/validate are read-only" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let create = pcli_run([
+            "project",
+            "create",
+            "--path",
+            "/work/demo",
+            "--name",
+            "Bloodot Demo",
+            "--script",
+        ])?
+        assert create.0 == 0u8
+        assert create.1 == ""
+        assert create.2 == ""
+        let root_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/work")?
+        assert root_entries.len() == 1u64
+        assert root_entries[0u64].name == "demo"
+        let files: Vec<std.sys.DirEntry> = std.sys.Fs.list("/work/demo")?
+        assert files.len() == 3u64
+        let config: str = std.sys.Fs.read_text("/work/demo/project.godot")?
+        assert config.contains("config/name=\"Bloodot Demo\"")
+        assert config.contains("run/main_scene=\"res://main.tscn\"")
+        assert config.contains("config/features=PackedStringArray(\"4.9\", \"GL Compatibility\")")
+        let scene: str = std.sys.Fs.read_text("/work/demo/main.tscn")?
+        assert scene.contains("[node name=\"Main\" type=\"Node2D\"]")
+        assert scene.contains("script = ExtResource(\"1_main\")")
+        let script: str = std.sys.Fs.read_text("/work/demo/main.gd")?
+        assert script == "extends Node2D\n\nfunc greeting():\n\treturn \"Hello from Bloodot\"\n"
+        let before: str = pcli_tree("/work/demo")?
+
+        let info_first = pcli_run(["project", "info", "--path", "/work/demo"])?
+        let info_second = pcli_run(["project", "info", "--path", "/work/demo"])?
+        assert info_first.0 == 0u8
+        assert info_first.2 == ""
+        assert info_first.1 == info_second.1
+        assert info_first.1.ends_with("}\n")
+        assert info_first.1.contains("\"schema\":1")
+        assert info_first.1.contains("\"name\":\"Bloodot Demo\"")
+        assert info_first.1.contains("\"root_class\":\"Node2D\"")
+        assert info_first.1.contains("\"scripts\":[\"res://main.gd\"]")
+        assert pcli_tree("/work/demo")? == before
+
+        let validate_first = pcli_run(["project", "validate", "--path", "/work/demo"])?
+        let validate_second = pcli_run(["project", "validate", "--path", "/work/demo"])?
+        assert validate_first.0 == 0u8
+        assert validate_first.2 == ""
+        assert validate_first.1 == "{\"schema\":1,\"valid\":true,\"diagnostics\":[]}\n"
+        assert validate_second.1 == validate_first.1
+        assert pcli_tree("/work/demo")? == before
+
+        let run = pcli_run(["run", "--headless", "--path", "/work/demo"])?
+        assert run.0 == 0u8
+        assert run.2 == ""
+        assert run.1.contains("\"event\":\"script_loaded\",\"path\":\"res://main.gd\"")
+        assert run.1.contains("\"event\":\"node_added\",\"path\":\"/root/Main\",\"class\":\"Node2D\"")
+        assert pcli_tree("/work/demo")? == before
+    }
+}
+
+test "project create supports 3d templates and replaces an empty directory atomically" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/work/empty")?
+        let created = pcli_run([
+            "project",
+            "create",
+            "--path",
+            "/work/empty",
+            "--template",
+            "3d",
+        ])?
+        assert created.0 == 0u8
+        assert created.1 == ""
+        assert created.2 == ""
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/work/empty")?
+        assert entries.len() == 2u64
+        let scene: str = std.sys.Fs.read_text("/work/empty/main.tscn")?
+        assert scene == "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node3D\"]\n"
+        let config: str = std.sys.Fs.read_text("/work/empty/project.godot")?
+        assert config.contains("config/name=\"Bloodot Project\"")
+        let parent_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/work")?
+        assert parent_entries.len() == 1u64
+        assert parent_entries[0u64].name == "empty"
+        let validate = pcli_run(["project", "validate", "--path", "/work/empty"])?
+        assert validate.0 == 0u8
+    }
+}
+
+test "project create refuses unsafe, conflicting, and non-empty targets without residue" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let vfs = pcli_run(["project", "create", "--path", "res://x"])?
+        assert vfs.0 == 2u8
+        assert vfs.1 == ""
+        assert vfs.2.contains("author.path_unsafe")
+        let root = pcli_run(["project", "create", "--path", "/"])?
+        assert root.0 == 2u8
+        assert root.2.contains("author.path_unsafe")
+        let bad_name = pcli_run([
+            "project",
+            "create",
+            "--path",
+            "/work/bad",
+            "--name",
+            "bad\nname",
+        ])?
+        assert bad_name.0 == 2u8
+        assert bad_name.2.contains("author.option_invalid")
+
+        std.sys.Fs.make_dir_all("/work/existing")?
+        std.sys.Fs.write("/work/existing/keep.txt", std.bytes.of_str("keep"))?
+        let nonempty = pcli_run(["project", "create", "--path", "/work/existing"])?
+        assert nonempty.0 == 1u8
+        assert nonempty.1 == ""
+        assert nonempty.2 == "bloodot: author.target_not_empty: target directory '/work/existing' is not empty\n"
+        assert std.sys.Fs.read_text("/work/existing/keep.txt")? == "keep"
+        assert std.sys.Fs.list("/work/existing")?.len() == 1u64
+
+        std.sys.Fs.write("/work/file.txt", std.bytes.of_str("file"))?
+        let conflict = pcli_run(["project", "create", "--path", "/work/file.txt"])?
+        assert conflict.0 == 1u8
+        assert conflict.2 == "bloodot: author.target_conflict: target path '/work/file.txt' already exists and is not a directory\n"
+        assert std.sys.Fs.read_text("/work/file.txt")? == "file"
+
+        let parent_entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/work")?
+        let i: u64 = 0u64
+        while i < parent_entries.len() {
+            assert !parent_entries[i].name.starts_with(".bloodot-project-")
+            i += 1u64
+        }
+        let refused_template = pcli_run([
+            "project",
+            "create",
+            "--path",
+            "/work/never",
+            "--template",
+            "4d",
+        ])?
+        assert refused_template.0 == 3u8
+        assert !std.sys.Fs.exists("/work/never")?
+    }
+}
+
+test "project validate reports missing projects, malformed settings, and invalid scripts" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let missing = pcli_run(["project", "validate", "--path", "/missing"])?
+        assert missing.0 == 1u8
+        assert missing.1 == ""
+        assert missing.2 == "bloodot: project.settings_missing: project.godot not found in '/missing'\n"
+
+        let created = pcli_run([
+            "project",
+            "create",
+            "--path",
+            "/work/invalid",
+            "--script",
+        ])?
+        assert created.0 == 0u8
+        let before: str = pcli_tree("/work/invalid")?
+        std.sys.Fs.write(
+            "/work/invalid/main.gd",
+            std.bytes.of_str("extends Node2D\n\nfunc greeting(:\n"),
+        )?
+        let script_before: str = std.sys.Fs.read_text("/work/invalid/main.gd")?
+        let invalid_script = pcli_run(["project", "validate", "--path", "/work/invalid"])?
+        assert invalid_script.0 == 1u8
+        assert invalid_script.1 == ""
+        assert invalid_script.2.contains("bloodot: project.script_invalid:")
+        assert invalid_script.2.contains("res://main.gd")
+        assert std.sys.Fs.read_text("/work/invalid/main.gd")? == script_before
+        let info = pcli_run(["project", "info", "--path", "/work/invalid"])?
+        assert info.0 == 0u8
+        assert info.1.contains("\"name\":\"Bloodot Project\"")
+        let _ = before
+
+        std.sys.Fs.write(
+            "/work/invalid/main.tscn",
+            std.bytes.of_str("[gd_scene format=3]\n[node name=\"Main\"]\n"),
+        )?
+        let malformed_scene = pcli_run(["project", "info", "--path", "/work/invalid"])?
+        assert malformed_scene.0 == 1u8
+        assert malformed_scene.1 == ""
+        assert malformed_scene.2.contains("project.document_malformed")
+        let validate_scene = pcli_run(["project", "validate", "--path", "/work/invalid"])?
+        assert validate_scene.0 == 1u8
+        assert validate_scene.2.contains("project.document_malformed")
+    }
+}
+
+test "project validate detects global class cache and metadata problems without mutating files" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let created = pcli_run([
+            "project",
+            "create",
+            "--path",
+            "/work/meta",
+            "--script",
+        ])?
+        assert created.0 == 0u8
+        std.sys.Fs.make_dir_all("/work/meta/.godot")?
+        std.sys.Fs.write(
+            "/work/meta/.godot/global_script_class_cache.cfg",
+            std.bytes.of_str("[bad\n"),
+        )?
+        let malformed_cache = pcli_run(["project", "validate", "--path", "/work/meta"])?
+        assert malformed_cache.0 == 1u8
+        assert malformed_cache.1 == ""
+        assert malformed_cache.2.contains("project.global_class_malformed")
+        assert std.sys.Fs.read_text("/work/meta/.godot/global_script_class_cache.cfg")? == "[bad\n"
+
+        std.sys.Fs.write(
+            "/work/meta/.godot/global_script_class_cache.cfg",
+            std.bytes.of_str("list=[{\"class\": \"Svc\", \"base\": \"RefCounted\", \"path\": \"res://main.gd\", \"language\": \"GDScript\", \"is_abstract\": false, \"is_tool\": false}]\n"),
+        )?
+        std.sys.Fs.write(
+            "/work/meta/project.godot",
+            std.bytes.of_str("config_version=5\n\n[application]\n\nconfig/name=\"Meta\"\nrun/main_scene=\"res://main.tscn\"\n\n[autoload]\n\nSvc=\"*res://main.gd\"\n"),
+        )?
+        let duplicate = pcli_run(["project", "validate", "--path", "/work/meta"])?
+        assert duplicate.0 == 1u8
+        assert duplicate.2.contains("project.autoload_duplicate")
+
+        let info = pcli_run(["project", "info", "--path", "/work/meta"])?
+        assert info.0 == 0u8
+        assert info.1.contains("\"global_classes\":{\"present\":true")
+        assert info.1.contains("\"autoloads\":[{\"name\":\"Svc\"")
+        let tree: str = pcli_tree("/work/meta")?
+        assert tree.contains("global_script_class_cache.cfg")
+    }
+}
