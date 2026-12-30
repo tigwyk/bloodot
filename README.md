@@ -49,7 +49,13 @@ Stage 5 adds deterministic writers in `bloodot.formats` for Godot 4.9 text forma
 Variants and property fields, `ConfigFile`/`project.godot`, text `.tres` resources, and text
 `.tscn` scenes (headers, UIDs, external/internal resources, nodes, groups, instances,
 properties, and connections). Writers emit canonical syntax with bounded output and fail with
-stable `format.*` diagnostics/limits instead of approximating unsupported values.
+stable `format.*` diagnostics/limits instead of approximating unsupported values. It also adds
+the `bloodot project` manager commands: `create` scaffolds a canonical Godot 4.9 project
+transactionally into a new/empty directory, `info` prints deterministic machine-readable
+project/settings/inventory JSON, and `validate` checks settings, dependencies, UIDs, scripts,
+global classes, autoloads, and import/export metadata read-only with stable `project.*`
+diagnostics and bounded scanning limits (`project.max_scan_files`, `project.max_scan_depth`,
+`project.max_text_file_bytes`).
 
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
@@ -366,8 +372,9 @@ explicit oracle jobs below.
   `ExtResource`/`SubResource` references, UID canonicalization, `ConfigFile` (`parse`,
   `set_value`, `get_value`, `get_sections`, `has_section`, `has_section_key`,
   `get_section_keys`), `ProjectSettings` parsing/lookup and validation (including physics and
-  UI settings), WAV/FLAC/BMFont/glTF 2.0 source readers, and PNG/atlas helpers. No capabilities,
-  no FFI; depends on `bloodot.core`, `image`, and `flac`.
+  UI settings), project scaffold/info/validation models, WAV/FLAC/BMFont/glTF 2.0 source
+  readers, and PNG/atlas helpers. No capabilities, no FFI; depends on `bloodot.core`, `image`,
+  and `flac`.
 - `bloodot.scene` — pure node model with ids, owners, groups, unique-name flags, scene file
   paths, stored connections, recursion/path lookup and mutation helpers, a minimal `SceneTree`,
   `Node` state, `Timer` processing helpers, `CanvasItem`/`Node2D`/`Node3D`/`Control` state and
@@ -416,6 +423,9 @@ bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [
   [--rendering-driver software] [--audio-driver dummy|system]
   [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
+bloodot project create --path <dir> [--name <name>] [--template 2d|3d] [--script]
+bloodot project info --path <project>
+bloodot project validate --path <project>
 bloodot capabilities
 ```
 
@@ -507,6 +517,21 @@ bloodot capabilities
   `capture.name_invalid`/`capture.name_duplicate`/`capture.target_unsupported`/
   `capture.path_invalid` without leaving a trace.
 - `-h` / `--help` prints usage and exits 0.
+- `project create` scaffolds `project.godot`, `main.tscn`, and optional `main.gd` in a new or
+  empty target directory using deterministic canonical writer output and a staged transactional
+  rename/rollback; `--name` defaults to `Bloodot Project`, `--template` accepts `2d` (default,
+  `Node2D`) or `3d` (`Node3D`), and `--script` generates and attaches `main.gd`. Existing
+  non-empty targets, conflicting files, root/VFS paths, and unsupported templates are refused
+  without residue (`author.target_not_empty`, `author.target_conflict`,
+  `author.path_unsafe`, `author.template_unsupported`, `author.option_invalid`,
+  `author.write_failed`).
+- `project info` prints deterministic compact JSON (schema 1) describing project name/main
+  scene, normalized settings, main scene root/nodes/ext-resources/connections, sorted
+  inventory, import/export metadata, global classes, and UIDs without writing project files.
+- `project validate` is read-only and fails with the first stable diagnostic from project
+  settings, main scene, text/binary documents, UID/reference checks, autoloads, global class
+  cache, `.import`/`export_presets.cfg` metadata, or GDScript compilation; success prints
+  `{"schema":1,"valid":true,"diagnostics":[]}`.
 - `capabilities` prints the self-contained machine-readable supported-surface JSON report
   (supported classes/members, built-ins with verified methods, utilities, global enums and
   constants, diagnostics, formats, flags, and deterministic `limits` with evidence; unsupported
@@ -519,10 +544,10 @@ bloodot capabilities
 
 | Status | Meaning | Examples |
 | --- | --- | --- |
-| `0` | Success or help | Fixture run, scenario run (including nonfatal runtime script errors recorded as diagnostics/trace events), `capabilities`, `--help`, trace file write |
+| `0` | Success or help | Fixture run, scenario run (including nonfatal runtime script errors recorded as diagnostics/trace events), `project create`/`info`/`validate`, `capabilities`, `--help`, trace file write |
 | `1` | Project or runtime failure | Missing project, scenario, or scene file; missing main scene; invalid project setting (including physics ticks/steps/gravity/damping and malformed UI theme/font projects); malformed project, scene, resource, ConfigFile, or text Variant; malformed BMFont/glTF/shader/theme inputs; missing resource dependency; resource dependency cycle; invalid resource property value; invalid VFS path; cache write/unavailable failure (`cache.*`, `import.cache_failed`); trace file write failure (`io.write_failed`); container type mismatch or index out of range; missing scenario target; invalid tree operation (`scenario.tree_invalid`); invalid `ViewportTexture` binding (`scene.reference_invalid`); freed capture target (`capture.target_invalid`); script load/parse/analyze/compile failure, missing script/preload, inheritance cycle, warning escalated to error, or script limit breach (`script.*`, `autoload.*`); I/O failure |
-| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
-| `3` | Unsupported feature request | Unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), unsupported physics engine/interpolation or UI project setting, unsupported font/glTF/shader/particles/animation/tilemap/navigation/render3d feature or mode, exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`), unsupported GDScript syntax/annotation/language feature, unsupported script base/native class/member/built-in/utility (`script.unsupported_feature`, `script.base_unsupported`, `script.native_class_unsupported`, `script.native_member_unsupported`, `script.builtin_unsupported`, `script.utility_unsupported`), and unsupported autoload/input-event resource type |
+| `2` | Command-line or scenario configuration failure | Unknown option, missing `--path`/`--scenario`/option value, unsafe `project create` path/name (`author.path_unsafe`/`author.option_invalid`), invalid numeric flag value (`cli.invalid_value`), invalid or empty `--scene`, `--trace` path inside the project or using `res://`/`user://` (`cli.trace_invalid`), cache or `--capture-dir` path inside the project (`cli.capture_invalid`), `capture.name_invalid`/`capture.name_duplicate`, `--write-movie` path inside the project or using `res://`/`user://` (`cli.movie_invalid`), unknown scenario action, malformed scenario JSON, missing variable, invalid argument |
+| `3` | Unsupported feature request | Unsupported `project create --template` (`author.template_unsupported`), unsupported project/script/document classes or features (`project.main_scene_unsupported`, `project.document_unsupported`, `project.script_unsupported`, `project.global_class_unsupported`, `project.feature_unsupported`), unsupported display/rendering/audio options, unsupported `config_version` or project feature tag, UID main scene, unsupported scene override scheme, unsupported VFS path scheme, unsupported `.tscn`/`.tres` format, compressed `RSCC` or unsupported binary format/flags/script/variant/type, unsupported resource class/type/extension or resource property, unsupported node class or scene node property, unsupported scenario schema version, unsupported property/method/class/conversion, unsupported presentation or window setting (`project.setting_unsupported`, `window.setting_unsupported`), unsupported physics engine/interpolation or UI project setting, unsupported font/glTF/shader/particles/animation/tilemap/navigation/render3d feature or mode, exclusive fullscreen, unsupported capture target (`capture.target_unsupported`), cyclic `ViewportTexture` composition (`viewport.composition_cycle`), unsupported movie container/extension (`cli.movie_unsupported`), unsupported GDScript syntax/annotation/language feature, unsupported script base/native class/member/built-in/utility (`script.unsupported_feature`, `script.base_unsupported`, `script.native_class_unsupported`, `script.native_member_unsupported`, `script.builtin_unsupported`, `script.utility_unsupported`), and unsupported autoload/input-event resource type |
 
 ## Diagnostics
 
@@ -538,6 +563,17 @@ runtime, CLI, capture, and resource codes:
 - `project.settings_missing`, `project.malformed`, `project.config_unsupported`,
   `project.feature_unsupported`, `project.main_scene_missing`, `project.setting_invalid`,
   `project.setting_unsupported`, `project.input_event_unsupported`
+- `project.main_scene_unsupported`, `project.document_malformed`,
+  `project.document_unsupported`, `project.reference_missing`, `project.reference_invalid`,
+  `project.script_missing`, `project.script_invalid`, `project.script_unsupported`,
+  `project.uid_invalid`, `project.uid_duplicate`, `project.uid_missing`,
+  `project.uid_mismatch`, `project.autoload_missing`, `project.global_class_malformed`,
+  `project.global_class_missing`, `project.global_class_unsupported`,
+  `project.global_class_invalid`, `project.import_malformed`, `project.import_source_missing`,
+  `project.export_malformed`, `project.path_unsafe`, `project.read_failed`,
+  `project.limit_exceeded`
+- `author.path_unsafe`, `author.target_conflict`, `author.target_not_empty`,
+  `author.template_unsupported`, `author.option_invalid`, `author.write_failed`
 - `window.open_failed`, `window.present_failed`, `window.render_failed`,
   `window.setting_unsupported`, `window.mode_unsupported`, `window.size_invalid`
 - `path.invalid`, `path.unsupported`
@@ -2795,11 +2831,44 @@ output. The registered oracle-derived `stage5-text-roundtrip` case loads that fi
 the pinned Godot oracle and Bloodot runtime and verifies project settings, resources, scene
 references, node overrides, groups, and bound connection delivery.
 
+## Stage 5 project manager
+
+`bloodot project create|info|validate` is split between the pure `bloodot.formats` project
+model (`build_project_scaffold`, `parse_global_class_cache`, `project_global_classes`,
+`validate_project`, `project_info_json`) and the host-capability runtime command implementation
+(`runtime/project_cli.blood`). Create builds all scaffold content through the text writers before
+touching the filesystem, writes staged files atomically in a sibling staging directory, and
+commits by rename (replacing an empty existing directory via backup with rollback on failure).
+Create success is silent; failures use `author.*` codes with CLI/usage errors exiting 2 and
+unsupported templates exiting 3.
+
+`info` and `validate` scan the project deterministically in sorted path order, reject symlink
+escapes and unsafe paths, enforce `project.max_scan_files` (4096), `project.max_scan_depth`
+(64), and `project.max_text_file_bytes` (8388608), and never write files or caches. `info` is
+lenient for malformed metadata/global-class caches (reporting empty sections) while failing on
+missing/malformed project settings or malformed main scenes; `validate` reports the first
+`project.*` diagnostic for settings, main scene, text/binary documents, external references,
+UID index/reference consistency, autoload targets/conflicts, global class cache entries and base
+cycles, `.import` metadata, `export_presets.cfg`, and compiled project scripts (including
+path-based `extends "res://..."` chains and autoload bindings). Validation limits are static
+scanning/parsing checks only: it does not execute scripts, import assets, export presets,
+resolve editor UID sidecar conflicts beyond first-seen deterministic indexing, or validate
+engine behavior beyond the supported surface.
+
+`fixtures/stage5-project-scaffold/` is byte-identical to `bloodot project create --name
+"Bloodot Stage5 Scaffold" --script`; `formats/project_manager_tests.blood`,
+`runtime/project_cli_tests.blood`, and `conformance/project_tests.blood` cover scaffold
+determinism/templates, transactional target refusals, info/validate read-only behavior, script
+and metadata diagnostics, and created-project runs. The registered oracle-derived
+`stage5-project-scaffold` case loads the scaffold fixture in both the pinned Godot oracle and
+Bloodot runtime, verifying script attachment and scene startup.
+
 ## Out of scope
 
-- Editor, project manager, debugger, profiler, remote inspector, script editor, language
-  server, autocomplete/completion, syntax highlighting, documentation generation, script
-  templates, and editor-only resource tools.
+- Interactive GUI project manager/editor, debugger, profiler, remote inspector, script editor,
+  language server, autocomplete/completion, syntax highlighting, documentation generation, and
+  editor-only resource tools (the deterministic `bloodot project create|info|validate` CLI is
+documented above).
 - Live script hot reload/file watchers, editor `@tool` execution, and editor-side scene
   editing; `@tool` metadata is parsed/reflected only and runtime editor hint is false.
 - C#/.NET, GDExtension, other scripting languages, binary compiled script formats, embedded
