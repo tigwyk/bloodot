@@ -51,6 +51,21 @@ Variants and property fields, `ConfigFile`/`project.godot`, text `.tres` resourc
 properties, and connections). Writers emit canonical syntax with bounded output and fail with
 stable `format.*` diagnostics/limits instead of approximating unsupported values.
 
+Stage 5 export adds the pure `bloodot.export` package: `export_presets.cfg` parsing, validation,
+canonical writing, and preset/runnable resolution; a deterministic export manifest builder with
+include/exclude globs, dependency closure, UID/remap hooks, feature tags, and bounded limits;
+and a Godot PCK v4 writer/reader with MD5 digests, alignment, removal entries, and explicit
+unsupported diagnostics for encryption, delta, and sparse packs. The shared binding layer
+exposes a constructible `PCKPacker` class (`pck_start`, `add_file`, `add_file_from_buffer`,
+`add_file_removal`, `flush`) with Godot-compatible defaults and error returns, and
+`bloodot export --path <project> --pack <file> [--preset <name>]` writes validated packs
+transactionally outside the project tree. The writer output is byte-identical to the pinned
+Godot 4.9 oracle for the checked PCK fixture; the `stage5-pck-packer` scenario/golden is
+oracle-derived. Ticket 05 `.import` remap/dependency metadata is accepted through manifest
+inventory hooks but is not parsed by runtime export yet, and `PCKPacker.add_file` in script
+reflection resolves preloaded project (`res://`) sources; other source paths return Godot
+`ERR_FILE_CANT_OPEN` (12) until a capability-bearing scripting file resolver lands.
+
 Godot value semantics are implemented over an explicit engine
 store: UTF-32 `GodotString`, interned `StringName`, segment `NodePath`, a closed `Variant` sum,
 typed `Array`/`Dictionary`, shared handle-backed `Packed*Array` storage, numeric conversions,
@@ -125,6 +140,7 @@ blood build bloodot.runtime.main -o ./bloodot
 ./bloodot scenario --headless --path fixtures/script-resources \
   --scenario conformance/scenarios/script-resources-preload-load.json
 ./bloodot capabilities
+./bloodot export --path fixtures/stage5-export --pack /tmp/stage5-export.pck --preset Linux
 ./bloodot run --headless --path fixtures/settings \
   --scene res://scenes/alt.tscn --cache-dir /tmp/bloodot-cache \
   --fixed-fps 30 --quit-after 4 --seed 42 --trace /tmp/trace.jsonl
@@ -357,7 +373,10 @@ explicit oracle jobs below.
   method dispatch, lifecycle/process/input callbacks, physics/navigation/UI/animation/font/text/
   particle/3D/shader/glTF helper dispatch, and stable diagnostics. No capabilities, no FFI;
   depends on `bloodot.core`, `bloodot.formats`, `bloodot.scene`, `bloodot.physics`,
-  `bloodot.shader`, and `bloodot.presentation`.
+  `bloodot.shader`, `bloodot.presentation`, and `bloodot.export`.
+- `bloodot.export` — pure export preset parsing/writing/resolution, deterministic export manifest
+  selection, RFC 1321 MD5, and Godot PCK v4 encoding/decoding. No capabilities, no FFI; depends on
+  `bloodot.core` and `bloodot.formats`.
 - `bloodot.presentation` — pure deterministic 2D/3D software reference rendering, canonical
   RGBA8 PNG encoding/decoding (via the pinned Blood `image` package), and frame diff reporting.
   No capabilities, no FFI; depends on `bloodot.core`, `bloodot.shader`, and `image`.
@@ -416,11 +435,18 @@ bloodot run [--headless] --path <project> [--scene <path>] [--cache-dir <dir>] [
   [--rendering-driver software] [--audio-driver dummy|system]
   [--write-movie <base>.png]
 bloodot scenario --headless --path <project> --scenario <file> [--scene <path>] [--cache-dir <dir>] [--fixed-fps <n>] [--seed <u64>] [--trace <file>] [--capture-dir <dir>]
+bloodot export --path <project> --pack <file> [--preset <name>]
 bloodot capabilities
 ```
 
-- `--path <project>` or `--path=<project>` is required by `run` and `scenario` and names the
-  directory containing `project.godot`.
+- `--path <project>` or `--path=<project>` is required by `run`, `scenario`, and `export` and
+  names the directory containing `project.godot`.
+- `--pack <file>` or `--pack=<file>` is required by `export` and names a PCK output path outside
+  the project tree; project-contained or VFS output paths fail with `cli.pack_invalid` and no
+  partial output is written.
+- `--preset <name>` or `--preset=<name>` selects a named `export_presets.cfg` preset; omission
+  selects the unique runnable preset, and missing/ambiguous selections fail with
+  `export.preset_required`/`export.preset_ambiguous`.
 - `--scenario <file>` or `--scenario=<file>` is required by the `scenario` command and rejected
   by `run`.
 - `--scene <path>` or `--scene=<path>` overrides the effective main scene accepted by
@@ -565,6 +591,17 @@ runtime, CLI, capture, and resource codes:
 - `viewport.composition_cycle` (SubViewport `ViewportTexture` display dependencies form a cycle)
 - `viewport.limit_exceeded` (more than 32 SubViewports or more than 64,000,000 total
   SubViewport render-target pixels)
+- Stage 5 export/PCK diagnostics: `export.presets_malformed`, `export.presets_missing`,
+  `export.preset_invalid`, `export.preset_duplicate`, `export.preset_not_found`,
+  `export.preset_required`, `export.preset_ambiguous`, `export.filter_unsupported`,
+  `export.filter_invalid`, `export.option_unsupported`, `export.option_invalid`,
+  `export.feature_invalid`, `export.limit_exceeded`, `export.inventory_invalid`,
+  `export.inventory_duplicate`, `export.uid_invalid`, `export.uid_duplicate`,
+  `export.missing_file`, `export.missing_dependency`, `export.missing_uid`,
+  `export.dependency_invalid`, `export.manifest_conflict`, `export.write_failed`;
+  `pck.malformed`, `pck.version_unsupported`, `pck.feature_unsupported`,
+  `pck.invalid_parameter`, `pck.not_started`, `pck.path_invalid`, `pck.limit_exceeded`,
+  `pck.file_not_found`, `pck.checksum_mismatch`, `pck.write_forbidden`, `pck.write_failed`.
 - Stage 4 diagnostics (all 121 listed in `metadata/supported_surface.json` with linked
   scenario/golden or source evidence; deterministic limit violations use `*.limit_exceeded`
   except `render3d.mesh_limit_exceeded`, and unsupported modes/members use `*.unsupported*` or
