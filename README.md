@@ -14,7 +14,9 @@ framing/letterboxing for disabled/`canvas_items`/`viewport` modes and aspect pol
 WAV/FLAC audio import and deterministic fixed-frame `AudioStreamPlayer` playback with
 `AudioBusLayout`/`AudioServer` named-bus mixing, deterministic `Animation`/`AnimationLibrary`/
 `AnimationPlayer` value, transform, and method-track playback with interpolation, loop/ping-pong,
-seeking, pause, reverse, speed scaling, signals, and deferred callbacks, and asynchronous
+seeking, pause, reverse, speed scaling, signals, and deferred callbacks, deterministic
+`AnimationTree` blend-tree/state-machine parameter evaluation with blended value/3D tracks,
+method-track callbacks, transitions, and playback signals, and asynchronous
 windowed audio delivery
 through a host sink, keyboard/mouse/focus input queued before frame callbacks with project
 `InputMap` actions, pointer coordinate mapping, deterministic scenario input injection, and
@@ -768,15 +770,21 @@ runtime, CLI, capture, and resource codes:
   other versions report `resource.format_unsupported`). The resource type must be non-empty and
   supported; supported resource classes include `Resource`, `Gradient`, `PackedScene`,
   `TileSet`, `TileSetAtlasSource`, `ViewportTexture`, images/textures, audio stream/layout
-  resources, `Animation`, and `AnimationLibrary`. Header `uid="..."` values are
+  resources, `Animation`, `AnimationLibrary`, `AnimationTree` graph resources
+  (`AnimationNode`, `AnimationRootNode`, `AnimationNodeSync`, `AnimationNodeAnimation`,
+  `AnimationNodeBlendTree`, `AnimationNodeOutput`, `AnimationNodeBlend2`, `AnimationNodeBlend3`,
+  `AnimationNodeAdd2`, `AnimationNodeAdd3`, `AnimationNodeSub2`, `AnimationNodeTimeScale`,
+  `AnimationNodeTimeSeek`, `AnimationNodeOneShot`, `AnimationNodeTransition`,
+  `AnimationNodeStateMachine`, `AnimationNodeStateMachinePlayback`, and
+  `AnimationNodeStateMachineTransition`). Header `uid="..."` values are
   canonicalized with Godot's historical base-34 UID encoding (including the `z`/`9` digit
   overlap); malformed UID text is ignored as absent for fallback purposes.
 - `.tscn` documents use `[gd_scene format=3|4]`, a root `[node name="..." type="Node"]` section,
   optional child/override/instance node sections, optional `ext_resource`/`sub_resource`
   sections, and optional `[connection ...]` sections. Nodes may carry `parent`, `owner`, `index`,
   `groups`, and `instance=ExtResource("id")`; node classes are `Node`, `Node2D`, `Sprite2D`,
-  `Camera2D`, `CanvasLayer`, `SubViewport`, `Timer`, `AudioStreamPlayer`, `TileMapLayer`, and
-  `AnimationPlayer`.
+  `Camera2D`, `CanvasLayer`, `SubViewport`, `Timer`, `AudioStreamPlayer`, `TileMapLayer`,
+  `AnimationPlayer`, and `AnimationTree`.
   Supported audio stream properties and methods are listed under "Audio streams" below.
   Supported node properties include the base `Node` properties (`metadata/*`,
   `unique_name_in_owner`, `scene_file_path`, `name`, `owner`, `process_mode`,
@@ -798,7 +806,9 @@ runtime, CLI, capture, and resource codes:
   root_motion_track, root_motion_local, audio_max_polyphony, callback_mode_*,
   current_animation, assigned_animation, autoplay, current_animation_length,
   current_animation_position, playback_auto_capture*, playback_default_blend_time, speed_scale,
-  movie_quit_on_finish, clear_cache_on_stop, and dynamic `libraries/<name>`). Numeric and vector node values are
+  movie_quit_on_finish, clear_cache_on_stop, and dynamic `libraries/<name>`), and the
+  `AnimationTree` properties (`tree_root`, `advance_expression_base_node`, `anim_player`, and
+  dynamic `parameters/...`). Numeric and vector node values are
   quantized to Godot's f32 `real_t` precision. Embedded
   `Image.data` dictionaries and `ImageTexture.image` resources load and save through
   resource property reflection. Nested scenes
@@ -1094,7 +1104,7 @@ the fixture tree is byte-for-byte unchanged.
 | `wait_signal` | `signal` (a `watch_signal` `name` label) | Advances whole frames until the watched signal emits that label again; an unwatched label fails with `scenario.argument_invalid` |
 | `wait_timer` | `seconds` (non-negative finite number) | Advances whole frames at the injected `fixed_fps` until at least `seconds` have elapsed; zero advances no frames |
 | `read_text` | `path` (`res://...`), optional `into` | Reads a project text file into a Godot String; missing files fail with `scenario.file_missing` |
-| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`); other classes fail with `scenario.class_unsupported` |
+| `instantiate` | `class`, optional `into` | Creates a public object handle; supports `"ConfigFile"`, `"Gradient"`, `"Resource"`, `"TileSet"`, `"TileSetAtlasSource"`, `"PackedScene"`, `"ViewportTexture"`, `"WeakRef"`, `"Animation"`, `"AnimationLibrary"`, `"AnimationNode*"`/`"AnimationNodeStateMachineTransition"`/`"AnimationNodeStateMachinePlayback"` animation-tree resources, `"AudioServer"`, `"AudioBusLayout"`, the `"Input"`/`"InputMap"` singletons, audio stream resource classes, particle classes (`"CPUParticles2D"`, `"GPUParticles2D"`, `"ParticleProcessMaterial"`, `"GradientTexture1D"`), and detached node classes (`"Node"`, `"Node2D"`, `"Sprite2D"`, `"Camera2D"`, `"CanvasLayer"`, `"SubViewport"`, `"Timer"`, `"AudioStreamPlayer"`, `"TileMapLayer"`, `"AnimationPlayer"`, `"AnimationTree"`); other classes fail with `scenario.class_unsupported` |
 | `parse_variant` | `text` or `text_var`, optional `into` | Parses Godot text Variant syntax; malformed text fails with `variant.malformed` |
 | `compare` | `left`/`left_var`, `right`/`right_var`, `op`, optional `into` | Compares Godot values with `eq`/`ne`/`lt`/`le`/`gt`/`ge`; incompatible operands fail with `scenario.argument_invalid` |
 | `convert` | `value` or `value_var`, `to`, optional `into` | Converts through Godot Variant conversion rules; unknown or unsupported targets fail with `variant.type_unsupported` |
@@ -1338,6 +1348,41 @@ Value conventions:
   per-property getter/setters, `update_internals`, `notify_runtime_tile_data_update`, and
   `get/set_navigation_map`. TileSet/TileSetSource/TileSetAtlasSource/TileData methods and
   properties mirror the pinned ClassDB surface covered in `metadata/supported_surface.json`.
+- `AnimationTree` supports `AnimationNodeAnimation`, `AnimationNodeBlendTree`,
+  `AnimationNodeOutput`, `AnimationNodeBlend2`/`Blend3`, `AnimationNodeAdd2`/`Add3`,
+  `AnimationNodeSub2`, `AnimationNodeTimeScale`, `AnimationNodeTimeSeek`,
+  `AnimationNodeOneShot`, `AnimationNodeTransition`, nested/blend-tree `AnimationNodeStateMachine`
+  root and nested state machines, and `AnimationNodeStateMachineTransition` resources with
+  deterministic limits (`ANIMATION_TREE_MAX_NODES=64`, `MAX_DEPTH=16`, `MAX_STATES=64`,
+  `MAX_TRANSITIONS=128`, `MAX_INPUTS=16`, `MAX_EVALUATION_STEPS=1024`). Parameters are exposed as
+  `parameters/...` paths with per-node `current_length`/`current_position`/`current_delta`,
+  `blend_amount`, `add_amount`, `sub_amount`, `scale`, `seek_request`, one-shot request/fade
+  values, transition request/current/previous indices and xfade state, state-machine playback
+  object, and `conditions/<name>` booleans; read-only parameters reject writes. Evaluation shares
+  the fixed-frame scene-tree clock and `AnimationPlayer` sampling semantics for value tracks and
+  position/rotation/scale 3D tracks, emits deferred `animation_started`/`animation_finished`
+  node signals and state-machine playback `state_started`/`state_finished` signals, dispatches
+  method-track callbacks, and validates graphs transactionally before reporting
+  `animation.tree_node_unsupported`, `animation.tree_graph_invalid`,
+  `animation.tree_parameter_invalid`, `animation.tree_unsupported`, or
+  `animation.tree_limit_exceeded`. Resource properties/methods dispatch through the same
+  binding/native/script path as other `Resource` classes; `set_animation_player` links an
+  `AnimationPlayer`'s root and libraries and emits `animation_player_changed`.
+  **Partial/divergences (Bloodot-only, not oracle-derived):** grouped state machines
+  (`state_machine_type == 2`), node filters (`filter_enabled == true`), non-empty
+  `advance_expression`, non-zero one-shot `autorestart_random_delay`, and non-numeric value-track
+  types are rejected with stable diagnostics rather than evaluated; state-machine travel uses a
+  deterministic A* cost approximation and transitions do not implement grouped sub-machines;
+  transition `auto_advance`/blend exactness and one-shot autorestart/fade edge cases are
+  simplified; quaternion blending uses normalized slerp accumulation and custom timeline scaling
+  is simplified; `AnimationNodeBlendTree`/`AnimationNodeStateMachine` `node_changed` and
+  animation-node rename/remove signals and node-filter APIs are unclaimed; returned
+  `StringName[]` values trace as plain arrays rather than oracle `typed_array` wrappers.
+  Oracle/state-machine conformance coverage for these simplifications is intentionally marked
+  `bloodot-runtime` in `conformance/goldens/stage4-animation-tree*.json` with fixtures under
+  `fixtures/stage4-animation-tree*`. The pinned oracle driver supports the AnimationTree fixture
+  classes, properties, and methods and executes the scenario; the checked-in goldens remain
+  Bloodot-runtime provenance because of the documented trace normalization/edge semantics.
 - `Animation`, `AnimationLibrary`, and `AnimationPlayer` support value, position/rotation/scale
   3D, blend-shape, and method tracks with nearest, linear, cubic (smoothstep), linear-angle, and
   cubic-angle interpolation, transition curves, discrete update mode, markers, lengths, loop
