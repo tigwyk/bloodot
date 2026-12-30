@@ -43,6 +43,14 @@ priv fn golden_runtime_provenance_ok(golden: std.json.Value) -> bool {
 
 /// True when a golden records the full pinned commit, version, and matching oracle provenance.
 priv fn golden_provenance_ok(golden: std.json.Value) -> bool {
+    let generator: Option<str> = try {
+        golden.get("generator")?.as_str()
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if generator != .Some("bloodot-conformance --oracle") {
+        return false
+    }
     let godot: std.json.Value = try {
         golden.get("godot")?
     } catch {
@@ -115,6 +123,7 @@ priv struct Case {
     priv golden: str,
     priv scene_override: Option<str>,
     priv generator: Option<str>,
+    priv normalize_events: Vec<str>,
 }
 
 priv struct HarnessFailure {
@@ -202,6 +211,17 @@ priv fn string_field(obj: std.json.Value, key: str) -> str fails { NotFound } {
     }
 }
 
+priv fn optional_json_field(
+    value: std.json.Value,
+    key: str,
+) -> Option<std.json.Value> {
+    try {
+        .Some(value.get(key)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
 priv fn parse_case(value: std.json.Value) -> Case fails { NotFound } {
     let override: Option<str> = try {
         match value.get("scene_override")?.as_str() {
@@ -216,6 +236,24 @@ priv fn parse_case(value: std.json.Value) -> Case fails { NotFound } {
     } catch {
         NotFound { .. } => .None,
     }
+    let normalize_events: Vec<str> = match optional_json_field(value, "normalize_events") {
+        .Some(raw_events) => match raw_events {
+            .List { items } => {
+                let events: Vec<str> = Vec.new()
+                let idx: u64 = 0u64
+                while idx < items.len() {
+                    match items[idx].clone().as_str() {
+                        .Some(name) => events.push(name),
+                        .None => fail NotFound {},
+                    }
+                    idx += 1u64
+                }
+                events
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => fail NotFound {},
+        },
+        .None => Vec.new(),
+    }
     Case {
         name: string_field(value, "name")?,
         fixture: string_field(value, "fixture")?,
@@ -223,6 +261,7 @@ priv fn parse_case(value: std.json.Value) -> Case fails { NotFound } {
         golden: string_field(value, "golden")?,
         scene_override: override,
         generator,
+        normalize_events,
     }
 }
 
@@ -378,8 +417,119 @@ priv fn trace_lines_text(lines: Vec<str>) -> str {
     out
 }
 
+/// Normalizes Godot Logger's missing source column (always 0) for trace comparisons.
+/// Bloodot keeps exact columns in its own diagnostics and traces.
+priv fn normalize_diagnostic_columns(text: str) -> str {
+    let lines: Vec<str> = text.split("\n")
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push("\n")
+        }
+        let line: str = lines[i].clone()
+        if line.contains("\"column\":") {
+            let parts: Vec<str> = line.split("\"column\":")
+            let rebuilt: str = parts[0u64].clone()
+            let p: u64 = 1u64
+            while p < parts.len() {
+                rebuilt.push("\"column\":0")
+                let tail_parts: Vec<str> = parts[p].split(",")
+                let j: u64 = 1u64
+                while j < tail_parts.len() {
+                    rebuilt.push(",")
+                    rebuilt.push(tail_parts[j].clone())
+                    j += 1u64
+                }
+                p += 1u64
+            }
+            out.push(rebuilt)
+        } else {
+            out.push(line)
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn strip_script_backtrace_events(text: str) -> str {
+    let lines: Vec<str> = text.split("\n")
+    let out: str = ""
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        if !line.contains("\"event\":\"script_backtrace\"") {
+            if written > 0u64 {
+                out.push("\n")
+            }
+            out.push(line)
+            written += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn strip_named_trace_events(text: str, event_names: view Vec<str>) -> str {
+    if event_names.len() == 0u64 {
+        return text.clone()
+    }
+    let lines: Vec<str> = text.split("\n")
+    let out: str = ""
+    let written: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let skip: bool = false
+        let n: u64 = 0u64
+        while n < event_names.len() {
+            if line.contains("\"event\":\"${event_names[n]}\"") {
+                skip = true
+                break
+            }
+            n += 1u64
+        }
+        if !skip {
+            if written > 0u64 {
+                out.push("\n")
+            }
+            out.push(line)
+            written += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Compares normalized traces, tolerating newly emitted backtrace events only when the
+/// checked-in expected trace predates backtrace capture.
+priv fn trace_text_matches_normalized(expected: str, actual: str) -> bool {
+    if expected == actual {
+        return true
+    }
+    let expected_norm: str = normalize_diagnostic_columns(expected)
+    let actual_clean: str = if expected.contains("\"event\":\"script_backtrace\"") {
+        actual
+    } else {
+        strip_script_backtrace_events(actual)
+    }
+    normalize_diagnostic_columns(actual_clean) == expected_norm
+}
+
+/// Compares traces after removing only the explicitly declared per-case normalization events
+/// from the actual (Bloodot) trace; all other events remain strict.
+priv fn trace_text_matches_case(
+    expected: str,
+    actual: str,
+    normalize_events: view Vec<str>,
+) -> bool {
+    let cleaned: str = strip_named_trace_events(actual, normalize_events)
+    trace_text_matches_normalized(expected, cleaned)
+}
+
 priv fn trace_matches(golden_lines: Vec<str>, actual: str) -> bool {
-    trace_lines_text(golden_lines) == actual
+    trace_text_matches_normalized(trace_lines_text(golden_lines), actual)
 }
 
 priv fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {

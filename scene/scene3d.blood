@@ -1,0 +1,2838 @@
+namespace bloodot.scene
+
+/// Deterministic mesh and render reference limits for the Stage 4 3D slice.
+pub const MESH3D_MAX_VERTICES: u64 = 65_536u64
+pub const MESH3D_MAX_INDICES: u64 = 196_608u64
+pub const MESH3D_MAX_SURFACES: u64 = 32u64
+pub const MESH3D_MAX_SUBDIVISIONS: i64 = 16i64
+pub const MESH3D_MAX_RADIAL_SEGMENTS: i64 = 128i64
+pub const MESH3D_MAX_RINGS: i64 = 64i64
+pub const SCENE3D_MAX_INSTANCES: u64 = 4_096u64
+pub const SCENE3D_MAX_TRIANGLES: u64 = 250_000u64
+pub const SCENE3D_MAX_LIGHTS: u64 = 8u64
+pub const SCENE3D_MAX_SHADOW_LIGHTS: u64 = 4u64
+pub const SCENE3D_MAX_SHADOW_TRIANGLES: u64 = 4_096u64
+pub const NODE3D_DEFAULT_ROTATION_ORDER: i64 = 2i64
+pub const SKELETON_MAX_BONES: u64 = 1_024u64
+pub const SKIN_MAX_BINDS: u64 = 1_024u64
+
+/// One resolved mesh surface: indexed triangle list with optional material reference.
+pub struct Mesh3DSurface {
+    pub vertices: Vec<bloodot.core.Vector3>,
+    pub normals: Vec<bloodot.core.Vector3>,
+    pub uvs: Vec<bloodot.core.Vector2>,
+    pub indices: Vec<i64>,
+    pub primitive: i64,
+    pub material: Option<u64>,
+    pub joints: Vec<i64>,
+    pub weights: Vec<f64>,
+}
+
+/// One Skeleton3D bone: name, parent index, rest and current local pose.
+pub struct SkeletonBone {
+    pub name: str,
+    pub parent: i64,
+    pub rest: bloodot.core.Transform3D,
+    pub pose_position: bloodot.core.Vector3,
+    pub pose_rotation: bloodot.core.Quaternion,
+    pub pose_scale: bloodot.core.Vector3,
+    pub enabled: bool,
+}
+
+/// One Skin bind: bone index (or named bind when `bone` is -1) and bind pose.
+pub struct SkinBind {
+    pub bone: i64,
+    pub name: str,
+    pub pose: bloodot.core.Transform3D,
+}
+
+pub fn skeleton_pose_basis(
+    rotation: bloodot.core.Quaternion,
+    scale: bloodot.core.Vector3,
+) -> bloodot.core.Basis {
+    bloodot.core.Basis.scaled_local(
+        bloodot.core.Basis.from_quaternion(rotation),
+        scale,
+    )
+}
+
+pub fn skeleton_pose_transform(
+    position: bloodot.core.Vector3,
+    rotation: bloodot.core.Quaternion,
+    scale: bloodot.core.Vector3,
+) -> bloodot.core.Transform3D {
+    bloodot.core.Transform3D.new(
+        skeleton_pose_basis(rotation, scale),
+        position,
+    )
+}
+
+pub fn skeleton_bone_from_rest(
+    name: str,
+    parent: i64,
+    rest: bloodot.core.Transform3D,
+) -> SkeletonBone {
+    let scale: bloodot.core.Vector3 = scene3d_quantize_vector3(
+        bloodot.core.Basis.get_scale(rest.basis),
+    )
+    let rotation: bloodot.core.Quaternion = bloodot.core.Basis.get_rotation_quaternion(
+        bloodot.core.Basis.orthonormalized(rest.basis),
+    )
+    SkeletonBone {
+        name: name.clone(),
+        parent,
+        rest: scene3d_quantize_transform3d(rest),
+        pose_position: scene3d_quantize_vector3(rest.origin),
+        pose_rotation: rotation,
+        pose_scale: scale,
+        enabled: true,
+    }
+}
+
+pub fn skeleton_bone_local_pose(bone: bloodot.scene.SkeletonBone) -> bloodot.core.Transform3D {
+    if !bone.enabled {
+        return bone.rest
+    }
+    skeleton_pose_transform(bone.pose_position, bone.pose_rotation, bone.pose_scale)
+}
+
+priv fn skeleton_global_chain(
+    bones: view Vec<bloodot.scene.SkeletonBone>,
+    index: u64,
+    use_rest: bool,
+) -> bloodot.core.Transform3D {
+    if index >= bones.len() {
+        return bloodot.core.Transform3D.new(
+            bloodot.core.Basis.identity(),
+            bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        )
+    }
+    let chain: Vec<u64> = Vec.new()
+    let guard: u64 = 0u64
+    let cursor: i64 = index.to_i64()
+    while cursor >= 0i64 && guard < SKELETON_MAX_BONES {
+        let ci: u64 = cursor.to_u64()
+        if ci >= bones.len() {
+            break
+        }
+        chain.push(ci)
+        cursor = bones[ci].parent
+        guard += 1u64
+    }
+    let cursor_t: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+        bloodot.core.Basis.identity(),
+        bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+    )
+    let i: u64 = chain.len()
+    while i > 0u64 {
+        i -= 1u64
+        let bone: view bloodot.scene.SkeletonBone = bones[chain[i]]
+        let local: bloodot.core.Transform3D = if use_rest || !bone.enabled {
+            bone.rest
+        } else {
+            skeleton_bone_local_pose(bone)
+        }
+        cursor_t = bloodot.core.Transform3D.multiply(cursor_t, local)
+    }
+    cursor_t
+}
+
+pub fn skeleton_bone_global_rest(
+    bones: view Vec<bloodot.scene.SkeletonBone>,
+    index: u64,
+) -> bloodot.core.Transform3D {
+    skeleton_global_chain(bones, index, true)
+}
+
+pub fn skeleton_bone_global_pose(
+    bones: view Vec<bloodot.scene.SkeletonBone>,
+    index: u64,
+    rest_only: bool,
+) -> bloodot.core.Transform3D {
+    skeleton_global_chain(bones, index, rest_only)
+}
+
+pub fn skeleton_find_bone(bones: view Vec<bloodot.scene.SkeletonBone>, name: str) -> i64 {
+    let i: u64 = 0u64
+    while i < bones.len() {
+        if bones[i].name == name {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+pub fn skin_init_empty(mut store: bloodot.core.ValueStore, id: u64) {
+    let entries: Vec<bloodot.core.ObjectProperty> = store.object_property_entries(id)
+    for entry in entries {
+        if entry.name.starts_with("bind/") {
+            let _ = store.object_remove_property(id, entry.name)
+        }
+    }
+    let _ = store.object_set_property(
+        id,
+        "_bind_count",
+        bloodot.core.Variant.from_int(0i64),
+    )
+}
+
+pub fn skin_bind_count(store: view bloodot.core.ValueStore, id: u64) -> u64 {
+    match store.object_get_property(id, "_bind_count") {
+        .Some(.Int { value }) => if value > 0i64 { value.to_u64() } else { 0u64 },
+        _ => 0u64,
+    }
+}
+
+pub fn skin_bind_at(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    index: u64,
+) -> Option<bloodot.scene.SkinBind> {
+    if index >= skin_bind_count(store, id) {
+        return .None
+    }
+    let bone: i64 = match store.object_get_property(id, "bind/${index}/bone") {
+        .Some(.Int { value }) => value,
+        _ => -1i64,
+    }
+    let name: str = match store.object_get_property(id, "bind/${index}/name") {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        _ => "",
+    }
+    let pose: bloodot.core.Transform3D = match store.object_get_property(id, "bind/${index}/pose") {
+        .Some(.Transform3D { value }) => value,
+        _ => bloodot.core.Transform3D.new(
+            bloodot.core.Basis.identity(),
+            bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        ),
+    }
+    .Some(bloodot.scene.SkinBind { bone, name, pose })
+}
+
+pub fn skin_clear_binds(mut store: bloodot.core.ValueStore, id: u64) {
+    bloodot.scene.skin_init_empty(mut store, id)
+}
+
+pub fn skin_set_bind_count(mut store: bloodot.core.ValueStore, id: u64, count: u64) -> bool {
+    if count > SKIN_MAX_BINDS {
+        return false
+    }
+    bloodot.scene.skin_init_empty(mut store, id)
+    let _ = store.object_set_property(
+        id,
+        "_bind_count",
+        bloodot.core.Variant.from_int(count.to_i64()),
+    )
+    true
+}
+
+pub fn skin_set_bind_bone(mut store: bloodot.core.ValueStore, id: u64, index: u64, bone: i64) {
+    if index >= skin_bind_count(store, id) {
+        return
+    }
+    let _ = store.object_set_property(
+        id,
+        "bind/${index}/bone",
+        bloodot.core.Variant.from_int(bone),
+    )
+}
+
+pub fn skin_set_bind_name(mut store: bloodot.core.ValueStore, id: u64, index: u64, name: str) {
+    if index >= skin_bind_count(store, id) {
+        return
+    }
+    let _ = store.object_set_property(
+        id,
+        "bind/${index}/name",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(name)),
+    )
+}
+
+pub fn skin_set_bind_pose(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    index: u64,
+    pose: bloodot.core.Transform3D,
+) {
+    if index >= skin_bind_count(store, id) {
+        return
+    }
+    let _ = store.object_set_property(
+        id,
+        "bind/${index}/pose",
+        bloodot.core.Variant.from_transform3d(pose),
+    )
+}
+
+pub fn skin_add_bind(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    bone: i64,
+    pose: bloodot.core.Transform3D,
+) -> Option<u64> {
+    let count: u64 = skin_bind_count(store, id)
+    if count >= SKIN_MAX_BINDS {
+        return .None
+    }
+    if !skin_set_bind_count(mut store, id, count + 1u64) {
+        return .None
+    }
+    skin_set_bind_bone(mut store, id, count, bone)
+    skin_set_bind_name(mut store, id, count, "")
+    skin_set_bind_pose(mut store, id, count, pose)
+    .Some(count)
+}
+
+pub fn skin_add_named_bind(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    name: str,
+    pose: bloodot.core.Transform3D,
+) -> Option<u64> {
+    let count: u64 = skin_bind_count(store, id)
+    if count >= SKIN_MAX_BINDS {
+        return .None
+    }
+    if !skin_set_bind_count(mut store, id, count + 1u64) {
+        return .None
+    }
+    skin_set_bind_bone(mut store, id, count, -1i64)
+    skin_set_bind_name(mut store, id, count, name)
+    skin_set_bind_pose(mut store, id, count, pose)
+    .Some(count)
+}
+
+/// Initializes an empty Skin resource matching Godot's default bind state.
+pub fn skin_init_resource(mut store: bloodot.core.ValueStore, id: u64) {
+    bloodot.scene.skin_clear_binds(mut store, id)
+}
+
+/// Material properties consumed by the Stage 4 deterministic reference renderer.
+pub struct Material3DConfig {
+    pub albedo: bloodot.core.Color,
+    pub albedo_texture: Option<u64>,
+    pub transparency: i64,
+    pub cull_mode: i64,
+    pub shading_mode: i64,
+    pub no_depth_test: bool,
+    pub render_priority: i64,
+    pub metallic: f64,
+    pub roughness: f64,
+    pub metallic_texture: Option<u64>,
+    pub roughness_texture: Option<u64>,
+    pub emission_enabled: bool,
+    pub emission: bloodot.core.Color,
+    pub emission_energy_multiplier: f64,
+    pub emission_texture: Option<u64>,
+}
+
+/// Procedural sky gradient settings consumed by the deterministic reference renderer.
+pub struct SkyMaterialConfig {
+    pub top_color: bloodot.core.Color,
+    pub horizon_color: bloodot.core.Color,
+    pub bottom_color: bloodot.core.Color,
+    pub ground_horizon_color: bloodot.core.Color,
+    pub sky_curve: f64,
+    pub ground_curve: f64,
+    pub sky_energy: f64,
+    pub ground_energy: f64,
+    pub energy_multiplier: f64,
+    /// Set when the Sky uses a ShaderMaterial with a supported `shader_type sky` program.
+    pub shader_material: Option<u64>,
+}
+
+/// Environment settings consumed by the deterministic reference renderer.
+pub struct Environment3DConfig {
+    pub background_mode: i64,
+    pub background_color: bloodot.core.Color,
+    pub background_energy: f64,
+    pub sky: Option<SkyMaterialConfig>,
+    pub ambient_source: i64,
+    pub ambient_color: bloodot.core.Color,
+    pub ambient_sky_contribution: f64,
+    pub ambient_energy: f64,
+    pub tonemap_mode: i64,
+    pub tonemap_exposure: f64,
+    pub tonemap_white: f64,
+    pub fog_enabled: bool,
+    pub fog_mode: i64,
+    pub fog_color: bloodot.core.Color,
+    pub fog_light_energy: f64,
+    pub fog_density: f64,
+    pub fog_depth_curve: f64,
+    pub fog_depth_begin: f64,
+    pub fog_depth_end: f64,
+}
+
+pub fn scene3d_quantize_f64(value: f64) -> f64 {
+    value.to_f32().to_f64()
+}
+
+pub fn scene3d_quantize_vector2(value: bloodot.core.Vector2) -> bloodot.core.Vector2 {
+    bloodot.core.Vector2.new(
+        scene3d_quantize_f64(value.x),
+        scene3d_quantize_f64(value.y),
+    )
+}
+
+pub fn scene3d_quantize_vector3(value: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(
+        scene3d_quantize_f64(value.x),
+        scene3d_quantize_f64(value.y),
+        scene3d_quantize_f64(value.z),
+    )
+}
+
+pub fn scene3d_quantize_color(value: bloodot.core.Color) -> bloodot.core.Color {
+    bloodot.core.Color.new(
+        scene3d_quantize_f64(value.r),
+        scene3d_quantize_f64(value.g),
+        scene3d_quantize_f64(value.b),
+        scene3d_quantize_f64(value.a),
+    )
+}
+
+pub fn scene3d_quantize_basis(value: bloodot.core.Basis) -> bloodot.core.Basis {
+    bloodot.core.Basis.new(
+        scene3d_quantize_vector3(value.x),
+        scene3d_quantize_vector3(value.y),
+        scene3d_quantize_vector3(value.z),
+    )
+}
+
+pub fn scene3d_quantize_transform3d(value: bloodot.core.Transform3D) -> bloodot.core.Transform3D {
+    bloodot.core.Transform3D.new(
+        scene3d_quantize_basis(value.basis),
+        scene3d_quantize_vector3(value.origin),
+    )
+}
+
+pub fn scene3d_vector3_finite(value: bloodot.core.Vector3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
+pub fn scene3d_basis_finite(value: bloodot.core.Basis) -> bool {
+    scene3d_vector3_finite(value.x)
+        && scene3d_vector3_finite(value.y)
+        && scene3d_vector3_finite(value.z)
+}
+
+fn scene3d_fault(code: str, message: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, .Project)
+}
+
+fn scene3d_property_fault(message: str) -> bloodot.core.Fault {
+    scene3d_fault("render3d.property_invalid", message)
+}
+
+// --- Variant extraction (scenario and resource conversions) ---
+
+pub fn scene3d_variant_f64(value: bloodot.core.Variant) -> Option<f64> {
+    match value {
+        .Int { value: number } => .Some(scene3d_quantize_f64(number.to_f64())),
+        .Float { value: number } => if number.is_finite() {
+            .Some(scene3d_quantize_f64(number))
+        } else {
+            .None
+        },
+        .Null | .Bool { .. } | .String { .. } | .StringName { .. } | .NodePath { .. }
+        | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+        | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+        | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. }
+        | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+        | .Object { .. } | .Callable { .. } | .Signal { .. } | .Array { .. }
+        | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
+        | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+        | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+        | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+        | .PackedVector4Array { .. } | .PackedColorArray { .. } => .None,
+    }
+}
+
+pub fn scene3d_variant_vector2(value: bloodot.core.Variant) -> Option<bloodot.core.Vector2> {
+    match value {
+        .Vector2 { value: vec } => if vec.x.is_finite() && vec.y.is_finite() {
+            .Some(scene3d_quantize_vector2(vec))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn scene3d_variant_vector3(value: bloodot.core.Variant) -> Option<bloodot.core.Vector3> {
+    match value {
+        .Vector3 { value: vec } => if scene3d_vector3_finite(vec) {
+            .Some(scene3d_quantize_vector3(vec))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn scene3d_variant_basis(value: bloodot.core.Variant) -> Option<bloodot.core.Basis> {
+    match value {
+        .Basis { value: basis } => if scene3d_basis_finite(basis) {
+            .Some(scene3d_quantize_basis(basis))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn scene3d_variant_transform3d(
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Transform3D> {
+    match value {
+        .Transform3D { value: transform } => if scene3d_basis_finite(transform.basis)
+            && scene3d_vector3_finite(transform.origin)
+        {
+            .Some(scene3d_quantize_transform3d(transform))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn scene3d_variant_quaternion(value: bloodot.core.Variant) -> Option<bloodot.core.Quaternion> {
+    match value {
+        .Quaternion { value: q } => if q.x.is_finite() && q.y.is_finite()
+            && q.z.is_finite() && q.w.is_finite()
+        {
+            .Some(bloodot.core.Quaternion.new(
+                scene3d_quantize_f64(q.x),
+                scene3d_quantize_f64(q.y),
+                scene3d_quantize_f64(q.z),
+                scene3d_quantize_f64(q.w),
+            ))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn scene3d_variant_color(value: bloodot.core.Variant) -> Option<bloodot.core.Color> {
+    match value {
+        .Color { value: color } => if color.r.is_finite() && color.g.is_finite()
+            && color.b.is_finite() && color.a.is_finite()
+        {
+            .Some(scene3d_quantize_color(color))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn scene3d_variant_aabb(value: bloodot.core.Variant) -> Option<bloodot.core.Aabb> {
+    match value {
+        .Aabb { value: box } => if scene3d_vector3_finite(box.position)
+            && scene3d_vector3_finite(box.size)
+        {
+            .Some(bloodot.core.Aabb.new(
+                scene3d_quantize_vector3(box.position),
+                scene3d_quantize_vector3(box.size),
+            ))
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+// --- Node3D transforms ---
+
+/// Local Node3D transform from position, YXZ Euler rotation (radians), and scale.
+pub fn node3d_local_transform(n: view bloodot.scene.Node) -> bloodot.core.Transform3D {
+    let basis: bloodot.core.Basis = bloodot.core.Basis.scaled_local(
+        bloodot.core.Basis.from_euler(n.n3d_rotation, n.n3d_rotation_order),
+        n.n3d_scale,
+    )
+    bloodot.core.Transform3D.new(basis, n.n3d_position)
+}
+
+pub fn node3d_global_transform(
+    n: view bloodot.scene.Node,
+    parent_global: Option<bloodot.core.Transform3D>,
+) -> bloodot.core.Transform3D {
+    let local: bloodot.core.Transform3D = node3d_local_transform(n)
+    if n.top_level {
+        return local
+    }
+    match parent_global {
+        .Some(parent) => bloodot.core.Transform3D.multiply(parent, local),
+        .None => local,
+    }
+}
+
+pub fn node3d_decompose_basis(
+    basis: bloodot.core.Basis,
+    order: i64,
+) -> (bloodot.core.Vector3, bloodot.core.Vector3) {
+    let scale: bloodot.core.Vector3 = scene3d_quantize_vector3(
+        bloodot.core.Basis.get_scale(basis),
+    )
+    let rotation: bloodot.core.Vector3 = scene3d_quantize_vector3(
+        bloodot.core.Basis.get_euler(
+            bloodot.core.Basis.orthonormalized(basis),
+            order,
+        ),
+    )
+    (rotation, scale)
+}
+
+pub fn node3d_set_local_transform(
+    mut n: bloodot.scene.Node,
+    transform: bloodot.core.Transform3D,
+) {
+    n.n3d_position = scene3d_quantize_vector3(transform.origin)
+    let (rotation, scale) = node3d_decompose_basis(transform.basis, n.n3d_rotation_order)
+    n.n3d_rotation = rotation
+    n.n3d_scale = scale
+}
+
+pub fn node3d_set_basis(
+    mut n: bloodot.scene.Node,
+    basis: bloodot.core.Basis,
+) {
+    let (rotation, scale) = node3d_decompose_basis(basis, n.n3d_rotation_order)
+    n.n3d_rotation = rotation
+    n.n3d_scale = scale
+}
+
+pub fn node3d_set_quaternion(
+    mut n: bloodot.scene.Node,
+    quaternion: bloodot.core.Quaternion,
+) {
+    let normalized: bloodot.core.Quaternion = bloodot.core.Quaternion.normalized(quaternion)
+    let rotation: bloodot.core.Vector3 = scene3d_quantize_vector3(
+        bloodot.core.Quaternion.get_euler(normalized, n.n3d_rotation_order),
+    )
+    n.n3d_rotation = rotation
+}
+
+pub fn node3d_quaternion(n: view bloodot.scene.Node) -> bloodot.core.Quaternion {
+    let basis: bloodot.core.Basis = bloodot.core.Basis.from_euler(
+        n.n3d_rotation,
+        n.n3d_rotation_order,
+    )
+    bloodot.core.Basis.get_rotation_quaternion(basis)
+}
+
+pub fn node3d_set_global_transform(
+    mut n: bloodot.scene.Node,
+    parent_global: Option<bloodot.core.Transform3D>,
+    global: bloodot.core.Transform3D,
+) {
+    if n.top_level || parent_global is .None {
+        node3d_set_local_transform(mut n, global)
+        return
+    }
+    let .Some(parent) = parent_global else {
+        node3d_set_local_transform(mut n, global)
+        return
+    }
+    let local: bloodot.core.Transform3D = bloodot.core.Transform3D.multiply(
+        bloodot.core.Transform3D.affine_inverse(parent),
+        global,
+    )
+    node3d_set_local_transform(mut n, local)
+}
+
+pub fn node3d_set_global_position(
+    mut n: bloodot.scene.Node,
+    parent_global: Option<bloodot.core.Transform3D>,
+    position: bloodot.core.Vector3,
+) {
+    let global: bloodot.core.Transform3D = node3d_global_transform(n, parent_global)
+    let updated: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+        global.basis,
+        scene3d_quantize_vector3(position),
+    )
+    node3d_set_global_transform(mut n, parent_global, updated)
+}
+
+pub fn node3d_set_global_basis(
+    mut n: bloodot.scene.Node,
+    parent_global: Option<bloodot.core.Transform3D>,
+    basis: bloodot.core.Basis,
+) {
+    let global: bloodot.core.Transform3D = node3d_global_transform(n, parent_global)
+    let updated: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+        scene3d_quantize_basis(basis),
+        global.origin,
+    )
+    node3d_set_global_transform(mut n, parent_global, updated)
+}
+
+pub fn node3d_set_global_rotation(
+    mut n: bloodot.scene.Node,
+    parent_global: Option<bloodot.core.Transform3D>,
+    rotation: bloodot.core.Vector3,
+) {
+    let global: bloodot.core.Transform3D = node3d_global_transform(n, parent_global)
+    let global_scale: bloodot.core.Vector3 = bloodot.core.Basis.get_scale(global.basis)
+    let basis: bloodot.core.Basis = bloodot.core.Basis.scaled_local(
+        bloodot.core.Basis.from_euler(rotation, n.n3d_rotation_order),
+        global_scale,
+    )
+    let updated: bloodot.core.Transform3D = bloodot.core.Transform3D.new(basis, global.origin)
+    node3d_set_global_transform(mut n, parent_global, updated)
+}
+
+// --- Camera3D projection and queries ---
+
+/// Builds the Camera3D projection for a viewport aspect ratio using Godot conventions.
+pub fn camera3d_projection_matrix(
+    n: view bloodot.scene.Node,
+    aspect: f64,
+) -> bloodot.core.Projection {
+    let safe_aspect: f64 = if aspect > 0.0f64 && aspect.is_finite() {
+        aspect
+    } else {
+        1.0f64
+    }
+    if n.camera3d_projection == 1i64 {
+        let half_size: f64 = n.camera3d_size * 0.5f64
+        let half_w: f64 = if n.camera3d_keep_aspect == 0i64 {
+            half_size
+        } else {
+            half_size * safe_aspect
+        }
+        let half_h: f64 = if n.camera3d_keep_aspect == 0i64 {
+            half_size / safe_aspect
+        } else {
+            half_size
+        }
+        return bloodot.core.Projection.create_orthogonal(
+            -half_w,
+            half_w,
+            -half_h,
+            half_h,
+            n.camera3d_near,
+            n.camera3d_far,
+        )
+    }
+    bloodot.core.Projection.create_perspective_flipped(
+        n.camera3d_fov,
+        safe_aspect,
+        n.camera3d_near,
+        n.camera3d_far,
+        n.camera3d_keep_aspect == 0i64,
+    )
+}
+
+/// Camera pose in world space, including h_offset / v_offset shifts.
+pub fn camera3d_camera_transform(
+    n: view bloodot.scene.Node,
+    global: bloodot.core.Transform3D,
+) -> bloodot.core.Transform3D {
+    let offset: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        n.camera3d_h_offset,
+        n.camera3d_v_offset,
+        0.0,
+    )
+    let shifted_local: bloodot.core.Vector3 = bloodot.core.Basis.xform(global.basis, offset)
+    bloodot.core.Transform3D.new(
+        global.basis,
+        bloodot.core.Vector3.new(
+            scene3d_quantize_f64(global.origin.x + shifted_local.x),
+            scene3d_quantize_f64(global.origin.y + shifted_local.y),
+            scene3d_quantize_f64(global.origin.z + shifted_local.z),
+        ),
+    )
+}
+
+pub fn camera3d_view_transform(
+    n: view bloodot.scene.Node,
+    global: bloodot.core.Transform3D,
+) -> bloodot.core.Transform3D {
+    bloodot.core.Transform3D.affine_inverse(camera3d_camera_transform(n, global))
+}
+
+fn camera3d_screen_to_ndc(
+    screen: bloodot.core.Vector2,
+    width: f64,
+    height: f64,
+) -> bloodot.core.Vector2 {
+    let safe_w: f64 = if width > 0.0f64 { width } else { 1.0f64 }
+    let safe_h: f64 = if height > 0.0f64 { height } else { 1.0f64 }
+    bloodot.core.Vector2.new(
+        (screen.x / safe_w) * 2.0f64 - 1.0f64,
+        1.0f64 - (screen.y / safe_h) * 2.0f64,
+    )
+}
+
+pub fn camera3d_unproject_position(
+    projection: bloodot.core.Projection,
+    camera_transform: bloodot.core.Transform3D,
+    width: f64,
+    height: f64,
+    world_point: bloodot.core.Vector3,
+) -> bloodot.core.Vector2 {
+    let view: bloodot.core.Transform3D = bloodot.core.Transform3D.affine_inverse(camera_transform)
+    let local: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(view, world_point)
+    let clip: bloodot.core.Vector4 = bloodot.core.Projection.multiply_vector4(
+        projection,
+        bloodot.core.Vector4.new(local.x, local.y, local.z, 1.0f64),
+    )
+    if clip.w == 0.0f64 {
+        return bloodot.core.Vector2.new(0.0f64, 0.0f64)
+    }
+    let ndc_x: f64 = clip.x / clip.w
+    let ndc_y: f64 = clip.y / clip.w
+    bloodot.core.Vector2.new(
+        (ndc_x * 0.5f64 + 0.5f64) * width,
+        (1.0f64 - (ndc_y * 0.5f64 + 0.5f64)) * height,
+    )
+}
+
+pub fn camera3d_project_ray_normal(
+    projection: bloodot.core.Projection,
+    camera_transform: bloodot.core.Transform3D,
+    width: f64,
+    height: f64,
+    screen: bloodot.core.Vector2,
+) -> bloodot.core.Vector3 {
+    let ndc: bloodot.core.Vector2 = camera3d_screen_to_ndc(screen, width, height)
+    if projection.is_orthogonal() {
+        return bloodot.core.vec3_normalized(
+            bloodot.core.Vector3.new(
+                -camera_transform.basis.z.x,
+                -camera_transform.basis.z.y,
+                -camera_transform.basis.z.z,
+            ),
+        )
+    }
+    let tan_x: f64 = if projection.x.x != 0.0f64 {
+        1.0f64 / projection.x.x
+    } else {
+        1.0f64
+    }
+    let tan_y: f64 = if projection.y.y != 0.0f64 {
+        1.0f64 / projection.y.y
+    } else {
+        1.0f64
+    }
+    let local_dir: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        ndc.x * tan_x,
+        ndc.y * tan_y,
+        -1.0f64,
+    )
+    bloodot.core.vec3_normalized(
+        bloodot.core.Basis.xform(camera_transform.basis, local_dir),
+    )
+}
+
+pub fn camera3d_project_ray_origin(
+    projection: bloodot.core.Projection,
+    camera_transform: bloodot.core.Transform3D,
+    width: f64,
+    height: f64,
+    screen: bloodot.core.Vector2,
+    near_value: f64,
+) -> bloodot.core.Vector3 {
+    if !projection.is_orthogonal() {
+        return camera_transform.origin
+    }
+    let ndc: bloodot.core.Vector2 = camera3d_screen_to_ndc(screen, width, height)
+    let half_x: f64 = if projection.x.x != 0.0f64 {
+        1.0f64 / projection.x.x
+    } else {
+        1.0f64
+    }
+    let half_y: f64 = if projection.y.y != 0.0f64 {
+        1.0f64 / projection.y.y
+    } else {
+        1.0f64
+    }
+    let local_origin: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+        ndc.x * half_x,
+        ndc.y * half_y,
+        -near_value,
+    )
+    bloodot.core.Transform3D.xform(camera_transform, local_origin)
+}
+
+pub fn camera3d_project_position(
+    projection: bloodot.core.Projection,
+    camera_transform: bloodot.core.Transform3D,
+    width: f64,
+    height: f64,
+    screen: bloodot.core.Vector2,
+    z_depth: f64,
+    near_value: f64,
+) -> bloodot.core.Vector3 {
+    let origin: bloodot.core.Vector3 = camera3d_project_ray_origin(
+        projection,
+        camera_transform,
+        width,
+        height,
+        screen,
+        near_value,
+    )
+    let dir: bloodot.core.Vector3 = camera3d_project_ray_normal(
+        projection,
+        camera_transform,
+        width,
+        height,
+        screen,
+    )
+    bloodot.core.Vector3.new(
+        origin.x + dir.x * z_depth,
+        origin.y + dir.y * z_depth,
+        origin.z + dir.z * z_depth,
+    )
+}
+
+pub fn camera3d_is_position_behind(
+    projection: bloodot.core.Projection,
+    camera_transform: bloodot.core.Transform3D,
+    world_point: bloodot.core.Vector3,
+) -> bool {
+    let _ = projection
+    let view: bloodot.core.Transform3D = bloodot.core.Transform3D.affine_inverse(camera_transform)
+    let local: bloodot.core.Vector3 = bloodot.core.Transform3D.xform(view, world_point)
+    local.z > 0.0f64
+}
+
+// --- Node.apply_property helper (local Node3D / Camera3D / MeshInstance3D fields) ---
+
+/// Applies a local Node3D/Camera3D/VisualInstance3D/MeshInstance3D property to `n`.
+/// Returns true when the property belongs to the 3D slice and was applied.
+pub fn scene3d_node_apply_local(
+    mut n: bloodot.scene.Node,
+    name: str,
+    value: bloodot.core.Variant,
+) -> bool {
+    if bloodot.core.surface_class_inherits(n.class, "Node3D") {
+        if name == "transform" {
+            let .Transform3D { value: transform } = value else {
+                return true
+            }
+            node3d_set_local_transform(mut n, scene3d_quantize_transform3d(transform))
+            return true
+        }
+        if name == "position" {
+            let .Vector3 { value: vec } = value else {
+                return true
+            }
+            n.n3d_position = scene3d_quantize_vector3(vec)
+            return true
+        }
+        if name == "rotation" {
+            let .Vector3 { value: vec } = value else {
+                return true
+            }
+            n.n3d_rotation = scene3d_quantize_vector3(vec)
+            return true
+        }
+        if name == "rotation_degrees" {
+            let .Vector3 { value: vec } = value else {
+                return true
+            }
+            n.n3d_rotation = scene3d_quantize_vector3(
+                bloodot.core.Vector3.new(
+                    bloodot.core.deg_to_rad(vec.x),
+                    bloodot.core.deg_to_rad(vec.y),
+                    bloodot.core.deg_to_rad(vec.z),
+                ),
+            )
+            return true
+        }
+        if name == "quaternion" {
+            let .Quaternion { value: q } = value else {
+                return true
+            }
+            node3d_set_quaternion(mut n, q)
+            return true
+        }
+        if name == "basis" {
+            let .Basis { value: basis } = value else {
+                return true
+            }
+            node3d_set_basis(mut n, scene3d_quantize_basis(basis))
+            return true
+        }
+        if name == "scale" {
+            let .Vector3 { value: vec } = value else {
+                return true
+            }
+            n.n3d_scale = scene3d_quantize_vector3(vec)
+            return true
+        }
+        if name == "rotation_order" {
+            let .Int { value: order } = value else {
+                return true
+            }
+            n.n3d_rotation_order = order
+            return true
+        }
+        if name == "top_level" {
+            let .Bool { value: flag } = value else {
+                return true
+            }
+            n.top_level = flag
+            return true
+        }
+        if name == "visible" {
+            let .Bool { value: flag } = value else {
+                return true
+            }
+            n.visible = flag
+            return true
+        }
+        if name == "global_transform" || name == "global_position"
+            || name == "global_basis" || name == "global_rotation"
+            || name == "global_rotation_degrees"
+        {
+            // Global setters require tree context and are applied by the binding layer.
+            return true
+        }
+    }
+    if bloodot.core.surface_class_inherits(n.class, "Camera3D") {
+        if name == "fov" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.camera3d_fov = number,
+                .None => (),
+            }
+            return true
+        }
+        if name == "near" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.camera3d_near = number,
+                .None => (),
+            }
+            return true
+        }
+        if name == "far" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.camera3d_far = number,
+                .None => (),
+            }
+            return true
+        }
+        if name == "size" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.camera3d_size = number,
+                .None => (),
+            }
+            return true
+        }
+        if name == "projection" {
+            let .Int { value: mode } = value else {
+                return true
+            }
+            n.camera3d_projection = mode
+            return true
+        }
+        if name == "keep_aspect" {
+            let .Int { value: mode } = value else {
+                return true
+            }
+            n.camera3d_keep_aspect = mode
+            return true
+        }
+        if name == "current" {
+            let .Bool { value: flag } = value else {
+                return true
+            }
+            n.camera3d_current = flag
+            return true
+        }
+        if name == "cull_mask" {
+            let .Int { value: mask } = value else {
+                return true
+            }
+            n.camera3d_cull_mask = mask
+            return true
+        }
+        if name == "h_offset" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.camera3d_h_offset = number,
+                .None => (),
+            }
+            return true
+        }
+        if name == "v_offset" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.camera3d_v_offset = number,
+                .None => (),
+            }
+            return true
+        }
+        if name == "frustum_offset" {
+            match scene3d_variant_vector2(value) {
+                .Some(vec) => n.camera3d_frustum_offset = vec,
+                .None => (),
+            }
+            return true
+        }
+    }
+    if bloodot.core.surface_class_inherits(n.class, "VisualInstance3D") {
+        if name == "layers" {
+            let .Int { value: layers } = value else {
+                return true
+            }
+            n.mesh_layers = layers
+            return true
+        }
+    }
+    if bloodot.core.surface_class_inherits(n.class, "GeometryInstance3D") {
+        if name == "material_override" {
+            let next: Option<u64> = match value {
+                .Object { id } => .Some(id),
+                _ => .None,
+            }
+            n.material_override = next
+            return true
+        }
+    }
+    if bloodot.core.surface_class_inherits(n.class, "MeshInstance3D") {
+        if name == "mesh" {
+            let next: Option<u64> = match value {
+                .Object { id } => .Some(id),
+                _ => .None,
+            }
+            n.mesh_instance_mesh = next
+            return true
+        }
+        if name == "skin" {
+            let next: Option<u64> = match value {
+                .Object { id } => .Some(id),
+                _ => .None,
+            }
+            n.mesh_instance_skin = next
+            return true
+        }
+        if name == "skeleton" {
+            match value {
+                .NodePath { value: path } => n.mesh_instance_skeleton =
+                    bloodot.core.GodotString.to_str_lossy(bloodot.core.NodePath.to_string(path)),
+                _ => (),
+            }
+            return true
+        }
+    }
+    if bloodot.core.surface_class_inherits(n.class, "Skeleton3D") {
+        if name == "show_rest_only" {
+            let .Bool { value: flag } = value else {
+                return true
+            }
+            n.skeleton_show_rest_only = flag
+            return true
+        }
+        if name == "_skeleton_bone_count" {
+            let .Int { value: count } = value else {
+                return true
+            }
+            n.skeleton_bones.clear()
+            let target: u64 = if count > 0i64 { count.to_u64() } else { 0u64 }
+            let identity: bloodot.core.Transform3D = bloodot.core.Transform3D.new(
+                bloodot.core.Basis.identity(),
+                bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+            )
+            let i: u64 = 0u64
+            while i < target {
+                n.skeleton_bones.push(bloodot.scene.skeleton_bone_from_rest(
+                    "",
+                    -1i64,
+                    identity,
+                ))
+                i += 1u64
+            }
+            return true
+        }
+        if name.starts_with("_skeleton_bone/") {
+            let parts: Vec<str> = name.split("/")
+            if parts.len() == 3u64 {
+                let index: u64 = match bone_index_from_text(parts[1u64]) {
+                    .Some(bone_index) => bone_index,
+                    .None => return true,
+                }
+                while n.skeleton_bones.len() <= index {
+                    n.skeleton_bones.push(bloodot.scene.skeleton_bone_from_rest(
+                        "",
+                        -1i64,
+                        bloodot.core.Transform3D.new(
+                            bloodot.core.Basis.identity(),
+                            bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+                        ),
+                    ))
+                }
+                let field: str = parts[2u64]
+                if field == "name" {
+                    match value {
+                        .String { value: text } => n.skeleton_bones[index].name =
+                            bloodot.core.GodotString.to_str_lossy(text),
+                        _ => (),
+                    }
+                } else if field == "parent" {
+                    match value {
+                        .Int { value: parent } => {
+                            n.skeleton_bones[index].parent = parent
+                        },
+                        _ => (),
+                    }
+                } else if field == "rest" {
+                    match value {
+                        .Transform3D { value: rest } => {
+                            let rebuilt: bloodot.scene.SkeletonBone =
+                                bloodot.scene.skeleton_bone_from_rest(
+                                    n.skeleton_bones[index].name.clone(),
+                                    n.skeleton_bones[index].parent,
+                                    rest,
+                                )
+                            n.skeleton_bones[index] = rebuilt
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            return true
+        }
+    }
+    if bloodot.core.surface_class_inherits(n.class, "Light3D") {
+        if name == "light_color" {
+            match scene3d_variant_color(value) {
+                .Some(color) => n.light_color = color,
+                .None => (),
+            }
+            return true
+        }
+        if name == "light_energy" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.light_energy = number,
+                .None => (),
+            }
+            return true
+        }
+        if name == "light_cull_mask" {
+            let .Int { value: mask } = value else {
+                return true
+            }
+            n.light_cull_mask = mask
+            return true
+        }
+        if name == "shadow_enabled" {
+            let .Bool { value: flag } = value else {
+                return true
+            }
+            n.light_shadow_enabled = flag
+            return true
+        }
+        if name == "shadow_opacity" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => n.light_shadow_opacity = number,
+                .None => (),
+            }
+            return true
+        }
+        if bloodot.core.surface_class_inherits(n.class, "OmniLight3D") {
+            if name == "omni_range" {
+                match scene3d_variant_f64(value) {
+                    .Some(number) => n.omni_range = number,
+                    .None => (),
+                }
+                return true
+            }
+            if name == "omni_attenuation" {
+                match scene3d_variant_f64(value) {
+                    .Some(number) => n.omni_attenuation = number,
+                    .None => (),
+                }
+                return true
+            }
+        }
+        if bloodot.core.surface_class_inherits(n.class, "SpotLight3D") {
+            if name == "spot_range" {
+                match scene3d_variant_f64(value) {
+                    .Some(number) => n.spot_range = number,
+                    .None => (),
+                }
+                return true
+            }
+            if name == "spot_attenuation" {
+                match scene3d_variant_f64(value) {
+                    .Some(number) => n.spot_attenuation = number,
+                    .None => (),
+                }
+                return true
+            }
+            if name == "spot_angle" {
+                match scene3d_variant_f64(value) {
+                    .Some(number) => n.spot_angle = number,
+                    .None => (),
+                }
+                return true
+            }
+            if name == "spot_angle_attenuation" {
+                match scene3d_variant_f64(value) {
+                    .Some(number) => n.spot_angle_attenuation = number,
+                    .None => (),
+                }
+                return true
+            }
+        }
+    }
+    if n.class == "WorldEnvironment" && name == "environment" {
+        let next: Option<u64> = match value {
+            .Object { id } => .Some(id),
+            _ => .None,
+        }
+        n.world_env_environment = next
+        return true
+    }
+    false
+}
+
+priv fn bone_index_from_text(text: str) -> Option<u64> {
+    if text.len() == 0u64 {
+        return .None
+    }
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        if value > 1_000_000u64 {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(value)
+}
+
+// --- Validation for scenario/debug property assignment (stable render3d.* diagnostics) ---
+
+pub fn scene3d_node_class(class_name: str) -> bool {
+    bloodot.core.surface_class_inherits(class_name, "Node3D")
+        || class_name == "WorldEnvironment"
+}
+
+pub fn scene3d_resource_class(class_name: str) -> bool {
+    class_name == "Material"
+        || class_name == "BaseMaterial3D"
+        || bloodot.core.surface_class_inherits(class_name, "BaseMaterial3D")
+        || class_name == "Environment"
+        || class_name == "Sky"
+        || class_name == "ProceduralSkyMaterial"
+        || class_name == "Mesh"
+        || bloodot.core.surface_class_inherits(class_name, "Mesh")
+}
+
+fn scene3d_object_class_is(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    base: str,
+) -> bool {
+    match store.object_class_name(id) {
+        .Some(class_name) => class_name == base
+            || bloodot.core.surface_class_inherits(class_name, base)
+            || bloodot.core.classdb_is_a(class_name, base),
+        .None => false,
+    }
+}
+
+fn scene3d_shader_material_program(
+    store: view bloodot.core.ValueStore,
+    material_id: u64,
+) -> Option<bloodot.shader.ShaderProgram> fails { bloodot.core.Fault } {
+    let shader_id: u64 = match store.object_get_property(material_id, "shader") {
+        .Some(.Object { id }) => id,
+        .Some(.Null) => return .None,
+        _ => return .None,
+    }
+    if !store.object_is_valid(shader_id) {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "ShaderMaterial.shader is no longer valid",
+        )
+    }
+    let .Some(class_name) = store.object_class_name(shader_id) else {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "ShaderMaterial.shader is no longer valid",
+        )
+    }
+    if !bloodot.scene.resource_class_inherits(class_name, "Shader") {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "ShaderMaterial.shader must be a Shader resource or null",
+        )
+    }
+    let code: str = bloodot.scene.shader_code_text(store, shader_id)
+    if code.len() == 0u64 {
+        return .None
+    }
+    .Some(bloodot.shader.shader_compile(code)?)
+}
+
+pub fn scene3d_material_variant_valid(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Null => value.clone(),
+        .Object { id } => {
+            if !store.object_is_valid(id) {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Material resource or null",
+                )
+            }
+            match store.object_class_name(id) {
+                .Some(class_name) => {
+                    if !scene3d_object_class_is(store, id, "Material") {
+                        fail scene3d_fault(
+                            "render3d.resource_invalid",
+                            "property '$property' requires a Material resource or null",
+                        )
+                    }
+                    if class_name == "ShaderMaterial" {
+                        match scene3d_shader_material_program(store, id)? {
+                            .Some(program) => if program.mode != "spatial" {
+                                fail scene3d_fault(
+                                    "render3d.material_unsupported",
+                                    "3D ShaderMaterial requires a spatial shader, found shader_type '${program.mode}'",
+                                )
+                            },
+                            .None => (),
+                        }
+                    }
+                    value.clone()
+                },
+                .None => fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Material resource or null",
+                ),
+            }
+        },
+        _ => fail scene3d_property_fault(
+            "property '$property' requires a Material resource or null",
+        ),
+    }
+}
+
+fn scene3d_texture_variant_valid(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Null => value.clone(),
+        .Object { id } => {
+            if !store.object_is_valid(id) {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Texture2D resource or null",
+                )
+            }
+            if !scene3d_object_class_is(store, id, "Texture2D") {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a Texture2D resource or null",
+                )
+            }
+            value.clone()
+        },
+        _ => fail scene3d_property_fault(
+            "property '$property' requires a Texture2D resource or null",
+        ),
+    }
+}
+
+fn scene3d_mesh_variant_valid(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Null => value.clone(),
+        .Object { id } => {
+            if !store.object_is_valid(id) {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Mesh resource or null",
+                )
+            }
+            if !scene3d_object_class_is(store, id, "Mesh") {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a Mesh resource or null",
+                )
+            }
+            value.clone()
+        },
+        _ => fail scene3d_property_fault("property '$property' requires a Mesh resource or null"),
+    }
+}
+
+fn scene3d_positive_f64(
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match scene3d_variant_f64(value) {
+        .Some(number) => if number > 0.0f64 {
+            bloodot.core.Variant.from_float(number)
+        } else {
+            fail scene3d_property_fault("property '$property' must be positive")
+        },
+        .None => fail scene3d_property_fault("property '$property' requires a number"),
+    }
+}
+
+fn scene3d_nonnegative_f64(
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match scene3d_variant_f64(value) {
+        .Some(number) => if number >= 0.0f64 {
+            bloodot.core.Variant.from_float(number)
+        } else {
+            fail scene3d_property_fault("property '$property' must not be negative")
+        },
+        .None => fail scene3d_property_fault("property '$property' requires a number"),
+    }
+}
+
+fn scene3d_int_range(
+    value: bloodot.core.Variant,
+    property: str,
+    min: i64,
+    max: i64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Int { value: number } => if number >= min && number <= max {
+            bloodot.core.Variant.from_int(number)
+        } else {
+            fail scene3d_property_fault(
+                "property '$property' must be between $min and $max",
+            )
+        },
+        _ => fail scene3d_property_fault("property '$property' requires an integer"),
+    }
+}
+
+fn scene3d_int_limit(
+    value: bloodot.core.Variant,
+    property: str,
+    min: i64,
+    max: i64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Int { value: number } => if number < min {
+            fail scene3d_property_fault(
+                "property '$property' must be at least $min",
+            )
+        } else if number > max {
+            fail scene3d_fault(
+                "render3d.mesh_limit_exceeded",
+                "property '$property' exceeds the deterministic limit $max",
+            )
+        } else {
+            bloodot.core.Variant.from_int(number)
+        },
+        _ => fail scene3d_property_fault("property '$property' requires an integer"),
+    }
+}
+
+fn scene3d_unit_f64(
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match scene3d_variant_f64(value) {
+        .Some(number) => if number >= 0.0f64 && number <= 1.0f64 {
+            bloodot.core.Variant.from_float(number)
+        } else {
+            fail scene3d_property_fault(
+                "property '$property' must be between 0 and 1",
+            )
+        },
+        .None => fail scene3d_property_fault("property '$property' requires a number"),
+    }
+}
+
+fn scene3d_color_value(
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match scene3d_variant_color(value) {
+        .Some(color) => bloodot.core.Variant.Color { value: color },
+        .None => fail scene3d_property_fault(
+            "property '$property' requires a finite Color",
+        ),
+    }
+}
+
+fn scene3d_bool_value(
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Bool { .. } => value.clone(),
+        _ => fail scene3d_property_fault("property '$property' requires a bool"),
+    }
+}
+
+fn scene3d_environment_variant_valid(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Null => value.clone(),
+        .Object { id } => {
+            if !store.object_is_valid(id) {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Environment resource or null",
+                )
+            }
+            match store.object_class_name(id) {
+                .Some(class_name) => if scene3d_object_class_is(
+                    store,
+                    id,
+                    "Environment",
+                ) {
+                    value.clone()
+                } else {
+                    fail scene3d_fault(
+                        "render3d.resource_invalid",
+                        "property '$property' requires an Environment resource or null",
+                    )
+                },
+                .None => fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Environment resource or null",
+                ),
+            }
+        },
+        _ => fail scene3d_property_fault(
+            "property '$property' requires an Environment resource or null",
+        ),
+    }
+}
+
+fn scene3d_sky_variant_valid(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Null => value.clone(),
+        .Object { id } => {
+            if !store.object_is_valid(id) {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Sky resource or null",
+                )
+            }
+            match store.object_class_name(id) {
+                .Some(class_name) => if scene3d_object_class_is(store, id, "Sky") {
+                    value.clone()
+                } else {
+                    fail scene3d_fault(
+                        "render3d.resource_invalid",
+                        "property '$property' requires a Sky resource or null",
+                    )
+                },
+                .None => fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid Sky resource or null",
+                ),
+            }
+        },
+        _ => fail scene3d_property_fault(
+            "property '$property' requires a Sky resource or null",
+        ),
+    }
+}
+
+fn scene3d_sky_material_variant_valid(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+    property: str,
+    defer_missing_shader: bool,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match value {
+        .Null => value.clone(),
+        .Object { id } => {
+            if !store.object_is_valid(id) {
+                fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid ProceduralSkyMaterial or null",
+                )
+            }
+            match store.object_class_name(id) {
+                .Some(class_name) => {
+                    if class_name == "ShaderMaterial" {
+                        match scene3d_shader_material_program(store, id)? {
+                            .Some(program) => if program.mode != "sky" {
+                                fail scene3d_fault(
+                                    "render3d.unsupported",
+                                    "sky ShaderMaterial requires a shader_type sky shader, found '${program.mode}'",
+                                )
+                            },
+                            .None => if !defer_missing_shader {
+                                fail scene3d_fault(
+                                    "render3d.resource_invalid",
+                                    "sky ShaderMaterial requires a Shader with shader_type sky",
+                                )
+                            },
+                        }
+                        value.clone()
+                    } else if scene3d_object_class_is(store, id, "ProceduralSkyMaterial") {
+                        value.clone()
+                    } else {
+                        fail scene3d_fault(
+                            "render3d.resource_invalid",
+                            "property '$property' requires a ProceduralSkyMaterial or null",
+                        )
+                    }
+                },
+                .None => fail scene3d_fault(
+                    "render3d.resource_invalid",
+                    "property '$property' requires a valid ProceduralSkyMaterial or null",
+                ),
+            }
+        },
+        _ => fail scene3d_property_fault(
+            "property '$property' requires a ProceduralSkyMaterial or null",
+        ),
+    }
+}
+
+/// Validates and normalizes one Node3D/Camera3D/VisualInstance3D/MeshInstance3D property.
+/// Returns Ok(None) when the property is not part of the 3D node slice (caller falls through).
+pub fn scene3d_validate_node_property(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if !scene3d_node_class(class_name) {
+        return .None
+    }
+    if bloodot.core.surface_class_inherits(class_name, "Node3D") {
+        if name == "transform" || name == "global_transform" {
+            match scene3d_variant_transform3d(value) {
+                .Some(transform) => return .Some(
+                    bloodot.core.Variant.from_transform3d(transform),
+                ),
+                .None => fail scene3d_property_fault(
+                    "property '$name' requires a finite Transform3D",
+                ),
+            }
+        }
+        if name == "position" || name == "rotation" || name == "rotation_degrees"
+            || name == "scale" || name == "global_position"
+            || name == "global_rotation" || name == "global_rotation_degrees"
+        {
+            match scene3d_variant_vector3(value) {
+                .Some(vec) => return .Some(bloodot.core.Variant.Vector3 { value: vec }),
+                .None => fail scene3d_property_fault(
+                    "property '$name' requires a finite Vector3",
+                ),
+            }
+        }
+        if name == "quaternion" {
+            match scene3d_variant_quaternion(value) {
+                .Some(q) => return .Some(bloodot.core.Variant.from_quaternion(q)),
+                .None => fail scene3d_property_fault(
+                    "property 'quaternion' requires a finite Quaternion",
+                ),
+            }
+        }
+        if name == "basis" || name == "global_basis" {
+            match scene3d_variant_basis(value) {
+                .Some(basis) => return .Some(bloodot.core.Variant.from_basis(basis)),
+                .None => fail scene3d_property_fault(
+                    "property '$name' requires a finite Basis",
+                ),
+            }
+        }
+        if name == "rotation_order" {
+            return .Some(scene3d_int_range(value, name, 0i64, 5i64)?)
+        }
+        if name == "top_level" || name == "visible" {
+            match value {
+                .Bool { .. } => return .Some(value.clone()),
+                _ => fail scene3d_property_fault("property '$name' requires a bool"),
+            }
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "Camera3D") {
+        if name == "fov" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => if number > 0.0f64 && number < 180.0f64 {
+                    return .Some(bloodot.core.Variant.from_float(number))
+                } else {
+                    fail scene3d_property_fault(
+                        "property 'fov' must be greater than 0 and less than 180",
+                    )
+                },
+                .None => fail scene3d_property_fault("property 'fov' requires a number"),
+            }
+        }
+        if name == "near" {
+            return .Some(scene3d_positive_f64(value, name)?)
+        }
+        if name == "far" {
+            return .Some(scene3d_positive_f64(value, name)?)
+        }
+        if name == "size" {
+            return .Some(scene3d_positive_f64(value, name)?)
+        }
+        if name == "projection" {
+            match value {
+                .Int { value: mode } => {
+                    if mode == 2i64 {
+                        fail scene3d_fault(
+                            "render3d.unsupported",
+                            "Camera3D frustum projection is not supported in this stage",
+                        )
+                    }
+                    if mode != 0i64 && mode != 1i64 {
+                        fail scene3d_property_fault(
+                            "property 'projection' must be PERSPECTIVE (0) or ORTHOGONAL (1)",
+                        )
+                    }
+                    return .Some(value.clone())
+                },
+                _ => fail scene3d_property_fault("property 'projection' requires an integer"),
+            }
+        }
+        if name == "keep_aspect" {
+            match value {
+                .Int { value: mode } => if mode == 0i64 || mode == 1i64 {
+                    return .Some(value.clone())
+                } else {
+                    fail scene3d_property_fault(
+                        "property 'keep_aspect' must be KEEP_WIDTH (0) or KEEP_HEIGHT (1)",
+                    )
+                },
+                _ => fail scene3d_property_fault("property 'keep_aspect' requires an integer"),
+            }
+        }
+        if name == "current" {
+            match value {
+                .Bool { .. } => return .Some(value.clone()),
+                _ => fail scene3d_property_fault("property 'current' requires a bool"),
+            }
+        }
+        if name == "cull_mask" {
+            return .Some(scene3d_int_range(value, name, 0i64, 1_048_575i64)?)
+        }
+        if name == "h_offset" || name == "v_offset" {
+            match scene3d_variant_f64(value) {
+                .Some(number) => return .Some(bloodot.core.Variant.from_float(number)),
+                .None => fail scene3d_property_fault("property '$name' requires a number"),
+            }
+        }
+        if name == "frustum_offset" {
+            match scene3d_variant_vector2(value) {
+                .Some(vec) => return .Some(bloodot.core.Variant.Vector2 { value: vec }),
+                .None => fail scene3d_property_fault(
+                    "property 'frustum_offset' requires a finite Vector2",
+                ),
+            }
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "VisualInstance3D") && name == "layers" {
+        return .Some(scene3d_int_range(value, name, 1i64, 0x000F_FFFFi64)?)
+    }
+    if bloodot.core.surface_class_inherits(class_name, "GeometryInstance3D")
+        && name == "material_override"
+    {
+        let checked: bloodot.core.Variant =
+            scene3d_material_variant_valid(store, value, name)?
+        return .Some(checked)
+    }
+    if bloodot.core.surface_class_inherits(class_name, "MeshInstance3D") && name == "mesh" {
+        let checked: bloodot.core.Variant = scene3d_mesh_variant_valid(store, value, name)?
+        return .Some(checked)
+    }
+    if bloodot.core.surface_class_inherits(class_name, "MeshInstance3D") && name == "skin" {
+        match value {
+            .Null => return .Some(bloodot.core.Variant.nil()),
+            .Object { id } => {
+                if !store.object_is_valid(id) || !scene3d_object_class_is(store, id, "Skin") {
+                    fail scene3d_fault(
+                        "render3d.resource_invalid",
+                        "property 'skin' requires a valid Skin resource or null",
+                    )
+                }
+                return .Some(value.clone())
+            },
+            _ => fail scene3d_property_fault(
+                "property 'skin' requires a Skin resource or null",
+            ),
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "MeshInstance3D") && name == "skeleton" {
+        match value {
+            .NodePath { .. } => return .Some(value.clone()),
+            .String { value: text } => return .Some(bloodot.core.Variant.from_node_path(
+                bloodot.core.NodePath.from_string(text),
+            )),
+            .Null => return .Some(bloodot.core.Variant.from_node_path(
+                bloodot.core.NodePath.from_string(
+                    bloodot.core.GodotString.from_str(""),
+                ),
+            )),
+            _ => fail scene3d_property_fault(
+                "property 'skeleton' requires a NodePath",
+            ),
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "Skeleton3D") && name == "show_rest_only" {
+        return .Some(scene3d_bool_value(value, name)?)
+    }
+    if bloodot.core.surface_class_inherits(class_name, "Light3D") {
+        if name == "light_color" {
+            return .Some(scene3d_color_value(value, name)?)
+        }
+        if name == "light_energy" {
+            return .Some(scene3d_nonnegative_f64(value, name)?)
+        }
+        if name == "light_cull_mask" {
+            return .Some(scene3d_int_range(value, name, 0i64, 4_294_967_295i64)?)
+        }
+        if name == "shadow_enabled" {
+            return .Some(scene3d_bool_value(value, name)?)
+        }
+        if name == "shadow_opacity" {
+            return .Some(scene3d_unit_f64(value, name)?)
+        }
+        if bloodot.core.surface_class_inherits(class_name, "OmniLight3D") {
+            if name == "omni_range" {
+                return .Some(scene3d_positive_f64(value, name)?)
+            }
+            if name == "omni_attenuation" {
+                return .Some(scene3d_nonnegative_f64(value, name)?)
+            }
+        }
+        if bloodot.core.surface_class_inherits(class_name, "SpotLight3D") {
+            if name == "spot_range" {
+                return .Some(scene3d_positive_f64(value, name)?)
+            }
+            if name == "spot_attenuation" || name == "spot_angle_attenuation" {
+                return .Some(scene3d_nonnegative_f64(value, name)?)
+            }
+            if name == "spot_angle" {
+                match scene3d_variant_f64(value) {
+                    .Some(number) => if number >= 0.0f64 && number < 180.0f64 {
+                        return .Some(bloodot.core.Variant.from_float(number))
+                    } else {
+                        fail scene3d_property_fault(
+                            "property 'spot_angle' must be between 0 and 180",
+                        )
+                    },
+                    .None => fail scene3d_property_fault(
+                        "property 'spot_angle' requires a number",
+                    ),
+                }
+            }
+        }
+    }
+    if class_name == "WorldEnvironment" && name == "environment" {
+        return .Some(scene3d_environment_variant_valid(store, value, name)?)
+    }
+    .None
+}
+
+/// Validates and normalizes one 3D resource property. Returns Ok(None) for non-3D properties.
+pub fn scene3d_validate_resource_property(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    scene3d_validate_resource_property_impl(store, class_name, name, value, false)?
+}
+
+/// Load-time variant that permits staged sky ShaderMaterial dependencies whose properties are
+/// applied after the referencing resource has been staged. Render-time validation remains strict.
+pub fn scene3d_validate_resource_property_for_load(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    scene3d_validate_resource_property_impl(store, class_name, name, value, true)?
+}
+
+priv fn scene3d_validate_resource_property_impl(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    value: bloodot.core.Variant,
+    defer_missing_shader: bool,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if !scene3d_resource_class(class_name) {
+        return .None
+    }
+    if class_name == "Material" || bloodot.core.surface_class_inherits(class_name, "BaseMaterial3D") {
+        if name == "render_priority" {
+            match value {
+                .Int { .. } => return .Some(value.clone()),
+                _ => fail scene3d_property_fault("property 'render_priority' requires an integer"),
+            }
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "BaseMaterial3D") {
+        if name == "albedo_color" {
+            match scene3d_variant_color(value) {
+                .Some(color) => return .Some(bloodot.core.Variant.Color { value: color }),
+                .None => fail scene3d_property_fault(
+                    "property 'albedo_color' requires a finite Color",
+                ),
+            }
+        }
+        if name == "albedo_texture" {
+            let checked: bloodot.core.Variant =
+                scene3d_texture_variant_valid(store, value, name)?
+            return .Some(checked)
+        }
+        if name == "transparency" {
+            match value {
+                .Int { value: mode } => {
+                    if mode < 0i64 || mode > 4i64 {
+                        fail scene3d_property_fault(
+                            "property 'transparency' must be between 0 and 4",
+                        )
+                    }
+                    if mode >= 3i64 {
+                        fail scene3d_fault(
+                            "render3d.material_unsupported",
+                            "material transparency mode $mode is not supported in this stage",
+                        )
+                    }
+                    return .Some(value.clone())
+                },
+                _ => fail scene3d_property_fault("property 'transparency' requires an integer"),
+            }
+        }
+        if name == "cull_mode" {
+            return .Some(scene3d_int_range(value, name, 0i64, 2i64)?)
+        }
+        if name == "shading_mode" {
+            match value {
+                .Int { value: mode } => {
+                    if mode < 0i64 || mode > 2i64 {
+                        fail scene3d_property_fault(
+                            "property 'shading_mode' must be between 0 and 2",
+                        )
+                    }
+                    if mode == 2i64 {
+                        fail scene3d_fault(
+                            "render3d.material_unsupported",
+                            "per-vertex material shading is not supported in this stage",
+                        )
+                    }
+                    return .Some(value.clone())
+                },
+                _ => fail scene3d_property_fault("property 'shading_mode' requires an integer"),
+            }
+        }
+        if name == "no_depth_test" {
+            match value {
+                .Bool { .. } => return .Some(value.clone()),
+                _ => fail scene3d_property_fault("property 'no_depth_test' requires a bool"),
+            }
+        }
+        if name == "metallic" || name == "roughness" {
+            return .Some(scene3d_unit_f64(value, name)?)
+        }
+        if name == "metallic_texture" || name == "roughness_texture"
+            || name == "emission_texture"
+        {
+            let checked: bloodot.core.Variant =
+                scene3d_texture_variant_valid(store, value, name)?
+            return .Some(checked)
+        }
+        if name == "emission_enabled" {
+            return .Some(scene3d_bool_value(value, name)?)
+        }
+        if name == "emission" {
+            return .Some(scene3d_color_value(value, name)?)
+        }
+        if name == "emission_energy_multiplier" {
+            return .Some(scene3d_nonnegative_f64(value, name)?)
+        }
+        if name == "normal_enabled" || name == "rim_enabled"
+            || name == "clearcoat_enabled" || name == "anisotropy_enabled"
+            || name == "ao_enabled" || name == "heightmap_enabled"
+            || name == "backlight_enabled" || name == "refraction_enabled"
+            || name == "detail_enabled" || name == "billboard_mode"
+            || name == "blend_mode" || name == "depth_draw_mode"
+            || name == "diffuse_mode" || name == "specular_mode"
+            || name == "vertex_color_use_as_albedo" || name == "emission_operator"
+        {
+            fail scene3d_fault(
+                "render3d.material_unsupported",
+                "material feature '$name' is not supported in this stage",
+            )
+        }
+    }
+    if class_name == "ProceduralSkyMaterial" {
+        if name == "sky_top_color" || name == "sky_horizon_color"
+            || name == "ground_bottom_color" || name == "ground_horizon_color"
+        {
+            return .Some(scene3d_color_value(value, name)?)
+        }
+        if name == "sky_curve" || name == "ground_curve"
+            || name == "sky_energy_multiplier" || name == "ground_energy_multiplier"
+            || name == "energy_multiplier"
+        {
+            return .Some(scene3d_nonnegative_f64(value, name)?)
+        }
+    }
+    if class_name == "Sky" {
+        if name == "sky_material" {
+            return .Some(scene3d_sky_material_variant_valid(
+                store,
+                value,
+                name,
+                defer_missing_shader,
+            )?)
+        }
+    }
+    if class_name == "Environment" {
+        if name == "background_mode" {
+            match value {
+                .Int { value: mode } => {
+                    if mode == 3i64 || mode == 4i64 || mode == 5i64 {
+                        fail scene3d_fault(
+                            "render3d.unsupported",
+                            "Environment background mode $mode is not supported in this stage",
+                        )
+                    }
+                    if mode < 0i64 || mode > 5i64 {
+                        fail scene3d_property_fault(
+                            "property 'background_mode' must be between 0 and 5",
+                        )
+                    }
+                    return .Some(value.clone())
+                },
+                _ => fail scene3d_property_fault(
+                    "property 'background_mode' requires an integer",
+                ),
+            }
+        }
+        if name == "background_color" || name == "ambient_light_color"
+            || name == "fog_light_color"
+        {
+            return .Some(scene3d_color_value(value, name)?)
+        }
+        if name == "background_energy_multiplier" || name == "ambient_light_energy"
+            || name == "fog_light_energy" || name == "fog_density"
+            || name == "fog_depth_begin"
+        {
+            return .Some(scene3d_nonnegative_f64(value, name)?)
+        }
+        if name == "sky" {
+            return .Some(scene3d_sky_variant_valid(store, value, name)?)
+        }
+        if name == "ambient_light_source" {
+            return .Some(scene3d_int_range(value, name, 0i64, 3i64)?)
+        }
+        if name == "ambient_light_sky_contribution" {
+            return .Some(scene3d_unit_f64(value, name)?)
+        }
+        if name == "tonemap_mode" {
+            match value {
+                .Int { value: mode } => {
+                    if mode == 4i64 {
+                        fail scene3d_fault(
+                            "render3d.unsupported",
+                            "Environment AgX tone mapping is not supported in this stage",
+                        )
+                    }
+                    if mode < 0i64 || mode > 4i64 {
+                        fail scene3d_property_fault(
+                            "property 'tonemap_mode' must be between 0 and 4",
+                        )
+                    }
+                    return .Some(value.clone())
+                },
+                _ => fail scene3d_property_fault(
+                    "property 'tonemap_mode' requires an integer",
+                ),
+            }
+        }
+        if name == "tonemap_exposure" || name == "tonemap_white"
+            || name == "fog_depth_curve" || name == "fog_depth_end"
+        {
+            return .Some(scene3d_positive_f64(value, name)?)
+        }
+        if name == "fog_enabled" {
+            return .Some(scene3d_bool_value(value, name)?)
+        }
+        if name == "fog_mode" {
+            return .Some(scene3d_int_range(value, name, 0i64, 1i64)?)
+        }
+        if name == "glow_enabled" || name == "ssr_enabled" || name == "ssao_enabled"
+            || name == "ssil_enabled" || name == "sdfgi_enabled"
+            || name == "volumetric_fog_enabled" || name == "adjustment_enabled"
+        {
+            fail scene3d_fault(
+                "render3d.unsupported",
+                "Environment feature '$name' is not supported in this stage",
+            )
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "PrimitiveMesh") {
+        if name == "material" {
+            let checked: bloodot.core.Variant =
+                scene3d_material_variant_valid(store, value, name)?
+            return .Some(checked)
+        }
+        if name == "custom_aabb" {
+            match scene3d_variant_aabb(value) {
+                .Some(box) => {
+                    let checked: bloodot.core.Variant = bloodot.core.Variant.Aabb {
+                        value: box,
+                    }
+                    return .Some(checked)
+                },
+                .None => fail scene3d_property_fault(
+                    "property 'custom_aabb' requires a finite AABB",
+                ),
+            }
+        }
+        if name == "flip_faces" {
+            match value {
+                .Bool { .. } => return .Some(value.clone()),
+                _ => fail scene3d_property_fault("property 'flip_faces' requires a bool"),
+            }
+        }
+    }
+    if class_name == "BoxMesh" {
+        if name == "size" {
+            match scene3d_variant_vector3(value) {
+                .Some(vec) => {
+                    if vec.x <= 0.0f64 || vec.y <= 0.0f64 || vec.z <= 0.0f64 {
+                        fail scene3d_property_fault(
+                            "BoxMesh.size components must be positive",
+                        )
+                    }
+                    return .Some(bloodot.core.Variant.Vector3 { value: vec })
+                },
+                .None => fail scene3d_property_fault(
+                    "property 'size' requires a finite Vector3",
+                ),
+            }
+        }
+        if name == "subdivide_width" || name == "subdivide_height"
+            || name == "subdivide_depth"
+        {
+            return .Some(scene3d_int_limit(
+                value,
+                name,
+                0i64,
+                MESH3D_MAX_SUBDIVISIONS,
+            )?)
+        }
+    }
+    if class_name == "SphereMesh" {
+        if name == "radius" || name == "height" {
+            return .Some(scene3d_positive_f64(value, name)?)
+        }
+        if name == "radial_segments" {
+            return .Some(scene3d_int_limit(
+                value,
+                name,
+                3i64,
+                MESH3D_MAX_RADIAL_SEGMENTS,
+            )?)
+        }
+        if name == "rings" {
+            return .Some(scene3d_int_limit(value, name, 2i64, MESH3D_MAX_RINGS)?)
+        }
+        if name == "is_hemisphere" {
+            match value {
+                .Bool { .. } => return .Some(value.clone()),
+                _ => fail scene3d_property_fault("property 'is_hemisphere' requires a bool"),
+            }
+        }
+    }
+    if class_name == "PlaneMesh" || class_name == "QuadMesh" {
+        if name == "size" {
+            match scene3d_variant_vector2(value) {
+                .Some(vec) => {
+                    if vec.x <= 0.0f64 || vec.y <= 0.0f64 {
+                        fail scene3d_property_fault(
+                            "PlaneMesh.size components must be positive",
+                        )
+                    }
+                    return .Some(bloodot.core.Variant.Vector2 { value: vec })
+                },
+                .None => fail scene3d_property_fault(
+                    "property 'size' requires a finite Vector2",
+                ),
+            }
+        }
+        if name == "subdivide_width" || name == "subdivide_depth" {
+            return .Some(scene3d_int_limit(
+                value,
+                name,
+                0i64,
+                MESH3D_MAX_SUBDIVISIONS,
+            )?)
+        }
+        if name == "center_offset" {
+            match scene3d_variant_vector3(value) {
+                .Some(vec) => return .Some(bloodot.core.Variant.Vector3 { value: vec }),
+                .None => fail scene3d_property_fault(
+                    "property 'center_offset' requires a finite Vector3",
+                ),
+            }
+        }
+        if name == "orientation" {
+            return .Some(scene3d_int_range(value, name, 0i64, 2i64)?)
+        }
+    }
+    if class_name == "CapsuleMesh" {
+        if name == "radius" || name == "height" {
+            return .Some(scene3d_positive_f64(value, name)?)
+        }
+        if name == "radial_segments" {
+            return .Some(scene3d_int_limit(
+                value,
+                name,
+                3i64,
+                MESH3D_MAX_RADIAL_SEGMENTS,
+            )?)
+        }
+        if name == "rings" {
+            return .Some(scene3d_int_limit(value, name, 1i64, MESH3D_MAX_RINGS)?)
+        }
+    }
+    if class_name == "CylinderMesh" {
+        if name == "top_radius" || name == "bottom_radius" {
+            return .Some(scene3d_nonnegative_f64(value, name)?)
+        }
+        if name == "height" {
+            return .Some(scene3d_positive_f64(value, name)?)
+        }
+        if name == "radial_segments" {
+            return .Some(scene3d_int_limit(
+                value,
+                name,
+                3i64,
+                MESH3D_MAX_RADIAL_SEGMENTS,
+            )?)
+        }
+        if name == "rings" {
+            return .Some(scene3d_int_limit(value, name, 1i64, MESH3D_MAX_RINGS)?)
+        }
+        if name == "cap_top" || name == "cap_bottom" {
+            match value {
+                .Bool { .. } => return .Some(value.clone()),
+                _ => fail scene3d_property_fault("property '$name' requires a bool"),
+            }
+        }
+    }
+    .None
+}
+
+// --- Material configuration ---
+
+fn material_read_f64(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    name: str,
+    fallback: f64,
+) -> f64 {
+    match store.object_get_property(id, name) {
+        .Some(.Float { value }) => value,
+        .Some(.Int { value }) => value.to_f64(),
+        _ => fallback,
+    }
+}
+
+fn material_read_int(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    name: str,
+    fallback: i64,
+) -> i64 {
+    match store.object_get_property(id, name) {
+        .Some(.Int { value }) => value,
+        .Some(.Float { value }) => value.to_i64(),
+        _ => fallback,
+    }
+}
+
+fn material_read_bool(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    name: str,
+    fallback: bool,
+) -> bool {
+    match store.object_get_property(id, name) {
+        .Some(.Bool { value }) => value,
+        _ => fallback,
+    }
+}
+
+fn material_read_color(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    name: str,
+    fallback: bloodot.core.Color,
+) -> bloodot.core.Color {
+    match store.object_get_property(id, name) {
+        .Some(.Color { value }) => scene3d_quantize_color(value),
+        _ => fallback,
+    }
+}
+
+fn material_read_texture(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+    name: str,
+) -> Option<u64> {
+    match store.object_get_property(id, name) {
+        .Some(.Object { id: texture_id }) => if store.object_is_valid(texture_id) {
+            .Some(texture_id)
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Default material used by MeshInstance3D when no material is assigned.
+pub fn material3d_default() -> Material3DConfig {
+    Material3DConfig {
+        albedo: bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
+        albedo_texture: .None,
+        transparency: 0i64,
+        cull_mode: 0i64,
+        shading_mode: 0i64,
+        no_depth_test: false,
+        render_priority: 0i64,
+        metallic: 0.0f64,
+        roughness: 1.0f64,
+        metallic_texture: .None,
+        roughness_texture: .None,
+        emission_enabled: false,
+        emission: bloodot.core.Color.new(0.0, 0.0, 0.0, 1.0),
+        emission_energy_multiplier: 1.0f64,
+        emission_texture: .None,
+    }
+}
+
+/// Resolves material properties for the deterministic reference renderer.
+pub fn material3d_config(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+) -> Material3DConfig fails { bloodot.core.Fault } {
+    let .Some(class_name) = store.object_class_name(id) else {
+        fail scene3d_fault("render3d.resource_invalid", "material resource is no longer valid")
+    }
+    if class_name == "ShaderMaterial" {
+        match scene3d_shader_material_program(store, id)? {
+            .Some(program) => if program.mode != "spatial" {
+                fail scene3d_fault(
+                    "render3d.material_unsupported",
+                    "3D ShaderMaterial requires a spatial shader, found shader_type '${program.mode}'",
+                )
+            },
+            .None => (),
+        }
+        let mut_default: Material3DConfig = material3d_default()
+        mut_default.render_priority = material_read_int(store, id, "render_priority", 0i64)
+        return mut_default
+    }
+    if class_name != "Material" && !bloodot.core.surface_class_inherits(class_name, "BaseMaterial3D") {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "object '$class_name' is not a supported Material",
+        )
+    }
+    let mut_config: Material3DConfig = material3d_default()
+    mut_config.render_priority = material_read_int(store, id, "render_priority", 0i64)
+    if class_name != "Material" {
+        let color: bloodot.core.Variant = match store.object_get_property(
+            id,
+            "albedo_color",
+        ) {
+            .Some(value) => value,
+            .None => bloodot.core.Variant.Color {
+                value: bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
+            },
+        }
+        mut_config.albedo = match scene3d_variant_color(color) {
+            .Some(found) => found,
+            .None => bloodot.core.Color.new(1.0, 1.0, 1.0, 1.0),
+        }
+        mut_config.albedo_texture = material_read_texture(store, id, "albedo_texture")
+        let metallic: f64 = material_read_f64(store, id, "metallic", 0.0f64)
+        if metallic < 0.0f64 || metallic > 1.0f64 {
+            fail scene3d_property_fault("material metallic is out of range")
+        }
+        mut_config.metallic = metallic
+        let roughness: f64 = material_read_f64(store, id, "roughness", 1.0f64)
+        if roughness < 0.0f64 || roughness > 1.0f64 {
+            fail scene3d_property_fault("material roughness is out of range")
+        }
+        mut_config.roughness = roughness
+        mut_config.metallic_texture = material_read_texture(store, id, "metallic_texture")
+        mut_config.roughness_texture = material_read_texture(store, id, "roughness_texture")
+        mut_config.emission_enabled = material_read_bool(store, id, "emission_enabled", false)
+        mut_config.emission = material_read_color(
+            store,
+            id,
+            "emission",
+            bloodot.core.Color.new(0.0, 0.0, 0.0, 1.0),
+        )
+        let emission_energy: f64 = material_read_f64(
+            store,
+            id,
+            "emission_energy_multiplier",
+            1.0f64,
+        )
+        if emission_energy < 0.0f64 {
+            fail scene3d_property_fault("material emission_energy_multiplier must not be negative")
+        }
+        mut_config.emission_energy_multiplier = emission_energy
+        mut_config.emission_texture = material_read_texture(store, id, "emission_texture")
+        let transparency: i64 = material_read_int(store, id, "transparency", 0i64)
+        if transparency >= 3i64 {
+            fail scene3d_fault(
+                "render3d.material_unsupported",
+                "material transparency mode $transparency is not supported in this stage",
+            )
+        }
+        mut_config.transparency = transparency
+        let cull_mode: i64 = material_read_int(store, id, "cull_mode", 0i64)
+        if cull_mode < 0i64 || cull_mode > 2i64 {
+            fail scene3d_property_fault("material cull_mode is out of range")
+        }
+        mut_config.cull_mode = cull_mode
+        let shading: i64 = material_read_int(store, id, "shading_mode", 1i64)
+        if shading == 2i64 {
+            fail scene3d_fault(
+                "render3d.material_unsupported",
+                "per-vertex material shading is not supported in this stage",
+            )
+        }
+        if shading < 0i64 || shading > 1i64 {
+            fail scene3d_property_fault("material shading_mode is out of range")
+        }
+        mut_config.shading_mode = shading
+        mut_config.no_depth_test = material_read_bool(store, id, "no_depth_test", false)
+    }
+    mut_config
+}
+
+/// Resolves ProceduralSkyMaterial properties for the deterministic reference renderer.
+pub fn sky_material_config(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+) -> SkyMaterialConfig fails { bloodot.core.Fault } {
+    let .Some(class_name) = store.object_class_name(id) else {
+        fail scene3d_fault("render3d.resource_invalid", "sky material resource is no longer valid")
+    }
+    if class_name == "ShaderMaterial" {
+        let program: bloodot.shader.ShaderProgram = match scene3d_shader_material_program(
+            store,
+            id,
+        )? {
+            .Some(found) => found,
+            .None => fail scene3d_fault(
+                "render3d.resource_invalid",
+                "sky ShaderMaterial requires a Shader with shader_type sky",
+            ),
+        }
+        if program.mode != "sky" {
+            fail scene3d_fault(
+                "render3d.unsupported",
+                "sky ShaderMaterial requires a shader_type sky shader, found '${program.mode}'",
+            )
+        }
+        return SkyMaterialConfig {
+            top_color: bloodot.core.Color.new(0.385, 0.454, 0.55, 1.0),
+            horizon_color: bloodot.core.Color.new(0.6463, 0.6558, 0.6708, 1.0),
+            bottom_color: bloodot.core.Color.new(0.2, 0.169, 0.133, 1.0),
+            ground_horizon_color: bloodot.core.Color.new(0.6463, 0.6558, 0.6708, 1.0),
+            sky_curve: 0.15f64,
+            ground_curve: 0.02f64,
+            sky_energy: 1.0f64,
+            ground_energy: 1.0f64,
+            energy_multiplier: 1.0f64,
+            shader_material: .Some(id),
+        }
+    }
+    let supported: bool = class_name == "ProceduralSkyMaterial"
+        || bloodot.core.classdb_is_a(class_name, "ProceduralSkyMaterial")
+    if !supported {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "object '$class_name' is not a supported sky material",
+        )
+    }
+    let top: bloodot.core.Color = material_read_color(
+        store,
+        id,
+        "sky_top_color",
+        bloodot.core.Color.new(0.385, 0.454, 0.55, 1.0),
+    )
+    let horizon: bloodot.core.Color = material_read_color(
+        store,
+        id,
+        "sky_horizon_color",
+        bloodot.core.Color.new(0.6463, 0.6558, 0.6708, 1.0),
+    )
+    let bottom: bloodot.core.Color = material_read_color(
+        store,
+        id,
+        "ground_bottom_color",
+        bloodot.core.Color.new(0.2, 0.169, 0.133, 1.0),
+    )
+    let ground_horizon: bloodot.core.Color = material_read_color(
+        store,
+        id,
+        "ground_horizon_color",
+        bloodot.core.Color.new(0.6463, 0.6558, 0.6708, 1.0),
+    )
+    let sky_curve: f64 = material_read_f64(store, id, "sky_curve", 0.15f64)
+    let ground_curve: f64 = material_read_f64(store, id, "ground_curve", 0.02f64)
+    let sky_energy: f64 = material_read_f64(store, id, "sky_energy_multiplier", 1.0f64)
+    let ground_energy: f64 = material_read_f64(store, id, "ground_energy_multiplier", 1.0f64)
+    let energy: f64 = material_read_f64(store, id, "energy_multiplier", 1.0f64)
+    if sky_curve < 0.0f64 || ground_curve < 0.0f64 || sky_energy < 0.0f64
+        || ground_energy < 0.0f64 || energy < 0.0f64
+    {
+        fail scene3d_property_fault("sky material parameters must not be negative")
+    }
+    SkyMaterialConfig {
+        top_color: top,
+        horizon_color: horizon,
+        bottom_color: bottom,
+        ground_horizon_color: ground_horizon,
+        sky_curve,
+        ground_curve,
+        sky_energy,
+        ground_energy,
+        energy_multiplier: energy,
+        shader_material: .None,
+    }
+}
+
+fn sky_resource_material(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+) -> Option<u64> fails { bloodot.core.Fault } {
+    let .Some(class_name) = store.object_class_name(id) else {
+        fail scene3d_fault("render3d.resource_invalid", "sky resource is no longer valid")
+    }
+    if class_name != "Sky" && !bloodot.core.classdb_is_a(class_name, "Sky") {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "object '$class_name' is not a supported Sky resource",
+        )
+    }
+    match store.object_get_property(id, "sky_material") {
+        .Some(.Object { id: material_id }) => if store.object_is_valid(material_id) {
+            .Some(material_id)
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
+/// Resolves Environment properties for the deterministic reference renderer.
+pub fn environment3d_config(
+    store: view bloodot.core.ValueStore,
+    id: u64,
+) -> Environment3DConfig fails { bloodot.core.Fault } {
+    let .Some(class_name) = store.object_class_name(id) else {
+        fail scene3d_fault("render3d.resource_invalid", "environment resource is no longer valid")
+    }
+    if class_name != "Environment" && !bloodot.core.classdb_is_a(class_name, "Environment") {
+        fail scene3d_fault(
+            "render3d.resource_invalid",
+            "object '$class_name' is not a supported Environment resource",
+        )
+    }
+    let background_mode: i64 = material_read_int(store, id, "background_mode", 0i64)
+    if background_mode >= 3i64 {
+        fail scene3d_fault(
+            "render3d.unsupported",
+            "Environment background mode $background_mode is not supported in this stage",
+        )
+    }
+    if background_mode < 0i64 || background_mode > 2i64 {
+        fail scene3d_property_fault("Environment background_mode is out of range")
+    }
+    let background_color: bloodot.core.Color = material_read_color(
+        store,
+        id,
+        "background_color",
+        bloodot.core.Color.new(0.0, 0.0, 0.0, 1.0),
+    )
+    let background_energy: f64 = material_read_f64(
+        store,
+        id,
+        "background_energy_multiplier",
+        1.0f64,
+    )
+    if background_energy < 0.0f64 {
+        fail scene3d_property_fault("Environment background_energy_multiplier must not be negative")
+    }
+    let mut_sky: Option<SkyMaterialConfig> = .None
+    match store.object_get_property(id, "sky") {
+        .Some(.Object { id: sky_id }) => if store.object_is_valid(sky_id) {
+            let maybe_material: Option<u64> = sky_resource_material(store, sky_id)?
+            match maybe_material {
+                .Some(material_id) => {
+                    mut_sky = .Some(sky_material_config(store, material_id)?)
+                },
+                .None => (),
+            }
+        },
+        _ => (),
+    }
+    let ambient_source: i64 = material_read_int(store, id, "ambient_light_source", 0i64)
+    if ambient_source < 0i64 || ambient_source > 3i64 {
+        fail scene3d_property_fault("Environment ambient_light_source is out of range")
+    }
+    let ambient_color: bloodot.core.Color = material_read_color(
+        store,
+        id,
+        "ambient_light_color",
+        bloodot.core.Color.new(0.0, 0.0, 0.0, 1.0),
+    )
+    let ambient_sky_contribution: f64 = material_read_f64(
+        store,
+        id,
+        "ambient_light_sky_contribution",
+        1.0f64,
+    )
+    if ambient_sky_contribution < 0.0f64 || ambient_sky_contribution > 1.0f64 {
+        fail scene3d_property_fault("Environment ambient_light_sky_contribution is out of range")
+    }
+    let ambient_energy: f64 = material_read_f64(store, id, "ambient_light_energy", 1.0f64)
+    if ambient_energy < 0.0f64 {
+        fail scene3d_property_fault("Environment ambient_light_energy must not be negative")
+    }
+    let tonemap_mode: i64 = material_read_int(store, id, "tonemap_mode", 0i64)
+    if tonemap_mode == 4i64 {
+        fail scene3d_fault(
+            "render3d.unsupported",
+            "Environment AgX tone mapping is not supported in this stage",
+        )
+    }
+    if tonemap_mode < 0i64 || tonemap_mode > 4i64 {
+        fail scene3d_property_fault("Environment tonemap_mode is out of range")
+    }
+    let tonemap_exposure: f64 = material_read_f64(store, id, "tonemap_exposure", 1.0f64)
+    let tonemap_white: f64 = material_read_f64(store, id, "tonemap_white", 1.0f64)
+    if tonemap_exposure <= 0.0f64 || tonemap_white <= 0.0f64 {
+        fail scene3d_property_fault("Environment tone mapping exposure and white must be positive")
+    }
+    let fog_enabled: bool = material_read_bool(store, id, "fog_enabled", false)
+    let fog_mode: i64 = material_read_int(store, id, "fog_mode", 0i64)
+    if fog_mode < 0i64 || fog_mode > 1i64 {
+        fail scene3d_property_fault("Environment fog_mode is out of range")
+    }
+    let fog_color: bloodot.core.Color = material_read_color(
+        store,
+        id,
+        "fog_light_color",
+        bloodot.core.Color.new(0.518, 0.553, 0.608, 1.0),
+    )
+    let fog_light_energy: f64 = material_read_f64(store, id, "fog_light_energy", 1.0f64)
+    let fog_density: f64 = material_read_f64(store, id, "fog_density", 0.01f64)
+    let fog_depth_curve: f64 = material_read_f64(store, id, "fog_depth_curve", 1.0f64)
+    let fog_depth_begin: f64 = material_read_f64(store, id, "fog_depth_begin", 10.0f64)
+    let fog_depth_end: f64 = material_read_f64(store, id, "fog_depth_end", 100.0f64)
+    if fog_light_energy < 0.0f64 || fog_density < 0.0f64 || fog_depth_curve <= 0.0f64
+        || fog_depth_begin < 0.0f64 || fog_depth_end <= 0.0f64
+    {
+        fail scene3d_property_fault("Environment fog parameters are out of range")
+    }
+    if fog_enabled && fog_mode == 1i64 && fog_depth_end <= fog_depth_begin {
+        fail scene3d_property_fault(
+            "Environment fog_depth_end must be greater than fog_depth_begin",
+        )
+    }
+    Environment3DConfig {
+        background_mode,
+        background_color,
+        background_energy,
+        sky: mut_sky,
+        ambient_source,
+        ambient_color,
+        ambient_sky_contribution,
+        ambient_energy,
+        tonemap_mode,
+        tonemap_exposure,
+        tonemap_white,
+        fog_enabled,
+        fog_mode,
+        fog_color,
+        fog_light_energy,
+        fog_density,
+        fog_depth_curve,
+        fog_depth_begin,
+        fog_depth_end,
+    }
+}
+
+// --- Model-space AABB for meshes ---
+
+pub fn mesh3d_bounds(surfaces: view Vec<Mesh3DSurface>) -> bloodot.core.Aabb {
+    let mut_found: bool = false
+    let mut_min: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let mut_max: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let si: u64 = 0u64
+    while si < surfaces.len() {
+        let vertices: Vec<bloodot.core.Vector3> = surfaces[si].vertices.clone()
+        let vi: u64 = 0u64
+        while vi < vertices.len() {
+            let vertex: bloodot.core.Vector3 = vertices[vi]
+            if !mut_found {
+                mut_min = vertex
+                mut_max = vertex
+                mut_found = true
+            } else {
+                mut_min = bloodot.core.Vector3.new(
+                    if vertex.x < mut_min.x { vertex.x } else { mut_min.x },
+                    if vertex.y < mut_min.y { vertex.y } else { mut_min.y },
+                    if vertex.z < mut_min.z { vertex.z } else { mut_min.z },
+                )
+                mut_max = bloodot.core.Vector3.new(
+                    if vertex.x > mut_max.x { vertex.x } else { mut_max.x },
+                    if vertex.y > mut_max.y { vertex.y } else { mut_max.y },
+                    if vertex.z > mut_max.z { vertex.z } else { mut_max.z },
+                )
+            }
+            vi += 1u64
+        }
+        si += 1u64
+    }
+    bloodot.core.Aabb.new(
+        mut_min,
+        bloodot.core.Vector3.new(
+            mut_max.x - mut_min.x,
+            mut_max.y - mut_min.y,
+            mut_max.z - mut_min.z,
+        ),
+    )
+}

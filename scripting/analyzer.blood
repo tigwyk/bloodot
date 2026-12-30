@@ -1,0 +1,5275 @@
+namespace bloodot.scripting
+
+priv enum ConstValue {
+    Null,
+    Bool { value: bool },
+    Int { value: i64 },
+    Float { value: f64 },
+    Str { value: str },
+}
+
+priv struct NamedConst {
+    name: str,
+    value: ConstValue,
+    span: Span,
+}
+
+priv struct EnumInfo {
+    name: str,
+    member_names: Vec<str>,
+    member_values: Vec<i64>,
+    span: Span,
+}
+
+priv struct FieldTypeInfo {
+    name: str,
+    type_name: str,
+}
+
+priv struct LocalTypeInfo {
+    function: str,
+    name: str,
+    type_name: str,
+}
+
+priv struct Analysis {
+    constants: Vec<NamedConst>,
+    enums: Vec<EnumInfo>,
+    runtime_consts: Vec<str>,
+    field_types: Vec<FieldTypeInfo>,
+    local_types: Vec<LocalTypeInfo>,
+    static_types: Vec<FieldTypeInfo>,
+    static_vars: Vec<StaticVarMeta>,
+    compile_class_index: u64,
+    compile_owner_depth: u64,
+    compile_class_key: str,
+    compile_class_refs: Vec<ClassRefEntry>,
+    compile_base_alias: str,
+    base_class: str,
+    global_bindings: Vec<GlobalClassBinding>,
+    autoloads: Vec<AutoloadBinding>,
+}
+
+priv struct LocalInfo {
+    name: str,
+    is_const: bool,
+    type_name: Option<str>,
+}
+
+priv struct ParamInfo {
+    name: str,
+    type_name: Option<str>,
+    has_default: bool,
+    variadic: bool,
+    span: Span,
+}
+
+priv struct FunctionSig {
+    name: str,
+    params: Vec<ParamInfo>,
+    return_type: Option<str>,
+    required_count: u64,
+    variadic: bool,
+    is_static: bool,
+    is_abstract: bool,
+    is_coroutine: bool,
+    owner_depth: u64,
+    span: Span,
+}
+
+priv struct KnownClass {
+    name: str,
+    key: str,
+    parent_key: str,
+    base_text: str,
+    is_abstract: bool,
+    base_native: str,
+    is_inner: bool,
+    methods: Vec<FunctionSig>,
+}
+
+priv struct AnalyzeCtx {
+    path: str,
+    function: str,
+    base_class: str,
+    class_name: str,
+    is_static_func: bool,
+    is_abstract_class: bool,
+    is_root_class: bool,
+    field_names: Vec<str>,
+    field_types: Vec<FieldTypeInfo>,
+    static_names: Vec<str>,
+    static_types: Vec<FieldTypeInfo>,
+    const_names: Vec<str>,
+    enum_names: Vec<str>,
+    signal_names: Vec<str>,
+    function_names: Vec<str>,
+    functions: Vec<FunctionSig>,
+    base_functions: Vec<FunctionSig>,
+    consts: Vec<NamedConst>,
+    known_classes: Vec<KnownClass>,
+    global_bindings: Vec<GlobalClassBinding>,
+    autoloads: Vec<AutoloadBinding>,
+    in_await: bool,
+}
+
+priv struct MatchBinding {
+    name: str,
+    span: Span,
+}
+
+priv fn analyze_error(
+    path: str,
+    span: Span,
+    function: str,
+    code: str,
+    message: str,
+    class: bloodot.core.ExitClass,
+) -> ScriptError {
+    ScriptError {
+        diagnostic: ScriptDiagnostic.error(.Analyze, code, path, span, function, message, class),
+    }
+}
+
+priv fn base_class_supported(base: str, supported_bases: view Vec<str>) -> bool {
+    let i: u64 = 0u64
+    while i < supported_bases.len() {
+        if supported_bases[i] == base {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_const(consts: view Vec<NamedConst>, name: str) -> Option<ConstValue> {
+    let i: u64 = 0u64
+    while i < consts.len() {
+        if consts[i].name == name {
+            return .Some(consts[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn const_truthy(constant: view ConstValue) -> bool {
+    match constant {
+        .Null => false,
+        .Bool { value } => value,
+        .Int { value } => value != 0i64,
+        .Float { value } => value != 0.0,
+        .Str { value } => !value.is_empty(),
+    }
+}
+
+priv fn const_int(constant: view ConstValue) -> Option<i64> {
+    match constant {
+        .Int { value } => .Some(value),
+        .Bool { value } => .Some(if value { 1i64 } else { 0i64 }),
+        .Float { value } => .Some(value.to_i64()),
+        .Str { .. } | .Null => .None,
+    }
+}
+
+priv fn const_float(constant: view ConstValue) -> Option<f64> {
+    match constant {
+        .Float { value } => .Some(value),
+        .Int { value } => .Some(value.to_f64()),
+        .Bool { value } => .Some(if value { 1.0 } else { 0.0 }),
+        .Str { .. } | .Null => .None,
+    }
+}
+
+priv fn eval_const_unary(op: str, operand: ConstValue) -> Option<ConstValue> {
+    if op == "not" {
+        return .Some(ConstValue.Bool { value: !const_truthy(operand) })
+    }
+    if op == "-" {
+        match operand {
+            .Int { value } => return .Some(ConstValue.Int { value: -value }),
+            .Float { value } => return .Some(ConstValue.Float { value: -value }),
+            _ => return .None,
+        }
+    }
+    if op == "+" {
+        return .Some(operand.clone())
+    }
+    if op == "~" {
+        return match const_int(operand) {
+            .Some(value) => .Some(ConstValue.Int { value: ~value }),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+priv fn eval_const_binary(op: str, left: ConstValue, right: ConstValue) -> Option<ConstValue> {
+    if op == "+" {
+        match (left, right) {
+            (.Str { value: a }, .Str { value: b }) => {
+                let out: str = a.clone()
+                out.push(b)
+                return .Some(ConstValue.Str { value: out })
+            },
+            _ => (),
+        }
+    }
+    if op == "==" || op == "!=" {
+        let equal: bool = match (left.clone(), right.clone()) {
+            (.Null, .Null) => true,
+            (.Bool { value: a }, .Bool { value: b }) => a == b,
+            (.Int { value: a }, .Int { value: b }) => a == b,
+            (.Float { value: a }, .Float { value: b }) => a == b,
+            (.Int { value: a }, .Float { value: b }) => a.to_f64() == b,
+            (.Float { value: a }, .Int { value: b }) => a == b.to_f64(),
+            (.Str { value: a }, .Str { value: b }) => a == b,
+            _ => false,
+        }
+        return .Some(ConstValue.Bool { value: if op == "==" { equal } else { !equal } })
+    }
+    if op == "and" || op == "or" {
+        let a: bool = const_truthy(left)
+        let b: bool = const_truthy(right)
+        return .Some(ConstValue.Bool { value: if op == "and" { a && b } else { a || b } })
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        if left is .Str || right is .Str {
+            let .Str { value: a } = left else {
+                return .None
+            }
+            let .Str { value: b } = right else {
+                return .None
+            }
+            let left_g: bloodot.core.GodotString = bloodot.core.GodotString.from_str(a)
+            let right_g: bloodot.core.GodotString = bloodot.core.GodotString.from_str(b)
+            let order: i32 = bloodot.core.GodotString.compare(left_g, right_g)
+            let result: bool = if op == "<" {
+                order < 0
+            } else if op == "<=" {
+                order <= 0
+            } else if op == ">" {
+                order > 0
+            } else {
+                order >= 0
+            }
+            return .Some(ConstValue.Bool { value: result })
+        }
+        let .Some(a) = const_float(left) else {
+            return .None
+        }
+        let .Some(b) = const_float(right) else {
+            return .None
+        }
+        let result: bool = if op == "<" {
+            a < b
+        } else if op == "<=" {
+            a <= b
+        } else if op == ">" {
+            a > b
+        } else {
+            a >= b
+        }
+        return .Some(ConstValue.Bool { value: result })
+    }
+    if op == "and" || op == "or" {
+        return .None
+    }
+    let both_int: bool = left is .Int && right is .Int
+    if both_int {
+        let .Int { value: a } = left else {
+            return .None
+        }
+        let .Int { value: b } = right else {
+            return .None
+        }
+        if op == "+" {
+            return .Some(ConstValue.Int { value: a.wrapping_add(b) })
+        }
+        if op == "-" {
+            return .Some(ConstValue.Int { value: a.wrapping_sub(b) })
+        }
+        if op == "*" {
+            return .Some(ConstValue.Int { value: a.wrapping_mul(b) })
+        }
+        if op == "/" {
+            if b == 0i64 {
+                return .None
+            }
+            return .Some(ConstValue.Int { value: a / b })
+        }
+        if op == "%" {
+            if b == 0i64 {
+                return .None
+            }
+            return .Some(ConstValue.Int { value: a % b })
+        }
+        if op == "&" {
+            return .Some(ConstValue.Int { value: a & b })
+        }
+        if op == "|" {
+            return .Some(ConstValue.Int { value: a | b })
+        }
+        if op == "^" {
+            return .Some(ConstValue.Int { value: a ^ b })
+        }
+        if op == "<<" {
+            if b < 0i64 || b >= 64i64 {
+                return .Some(ConstValue.Int { value: 0i64 })
+            }
+            return .Some(ConstValue.Int { value: a << b })
+        }
+        if op == ">>" {
+            if b < 0i64 || b >= 64i64 {
+                return .Some(ConstValue.Int { value: if a < 0i64 { -1i64 } else { 0i64 } })
+            }
+            return .Some(ConstValue.Int { value: a >> b })
+        }
+        if op == "**" {
+            if b < 0i64 {
+                return .None
+            }
+            let result: i64 = 1i64
+            let i: i64 = 0i64
+            while i < b {
+                result = result.wrapping_mul(a)
+                i += 1i64
+            }
+            return .Some(ConstValue.Int { value: result })
+        }
+        return .None
+    }
+    let .Some(a) = const_float(left) else {
+        return .None
+    }
+    let .Some(b) = const_float(right) else {
+        return .None
+    }
+    if op == "+" {
+        return .Some(ConstValue.Float { value: a + b })
+    }
+    if op == "-" {
+        return .Some(ConstValue.Float { value: a - b })
+    }
+    if op == "*" {
+        return .Some(ConstValue.Float { value: a * b })
+    }
+    if op == "/" {
+        if b == 0.0 {
+            return .None
+        }
+        return .Some(ConstValue.Float { value: a / b })
+    }
+    if op == "%" {
+        if b == 0.0 {
+            return .None
+        }
+        return .Some(ConstValue.Float { value: a % b })
+    }
+    if op == "**" {
+        return .None
+    }
+    .None
+}
+
+priv fn eval_const_expr(
+    expr: view Expr,
+    base_class: str,
+    consts: view Vec<NamedConst>,
+) -> Option<ConstValue> {
+    match expr {
+        .IntLit { value, .. } => .Some(ConstValue.Int { value: value }),
+        .FloatLit { value, .. } => .Some(ConstValue.Float { value: value }),
+        .BoolLit { value, .. } => .Some(ConstValue.Bool { value: value }),
+        .StrLit { value, .. } => .Some(ConstValue.Str { value: value.clone() }),
+        .NullLit { .. } => .Some(ConstValue.Null),
+        .Ident { name, .. } => match find_const(consts, name) {
+            .Some(value) => .Some(value),
+            .None => match native_constant_value(base_class, name) {
+                .Some(value) => .Some(ConstValue.Int { value }),
+                .None => .None,
+            },
+        },
+        .Member { object, property, .. } => match object.view() {
+            .Ident { name, .. } => {
+                let qualified: str = "${name}.${property}"
+                match find_const(consts, qualified) {
+                    .Some(value) => .Some(value),
+                    .None => if bloodot.core.surface_script_class_supported(name) {
+                        match bloodot.core.classdb_integer_constant(name, property) {
+                            .Some(value) => .Some(ConstValue.Int { value }),
+                            .None => .None,
+                        }
+                    } else {
+                        match native_enum_member(base_class, name, property) {
+                            .Some(value) => .Some(ConstValue.Int { value }),
+                            .None => .None,
+                        }
+                    },
+                }
+            },
+            .Member { object: inner, property: enum_name, .. } => match inner.view() {
+                .Ident { name, .. } => {
+                    if bloodot.core.surface_script_class_supported(name) {
+                        match bloodot.core.classdb_enum_value(name, enum_name, property) {
+                            .Some(value) => .Some(ConstValue.Int { value }),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            },
+            _ => .None,
+        },
+        .Unary { op, operand, .. } => {
+            let .Some(value) = eval_const_expr(operand.view(), base_class, consts) else {
+                return .None
+            }
+            eval_const_unary(op, value)
+        },
+        .Binary { op, left, right, .. } => {
+            let .Some(a) = eval_const_expr(left.view(), base_class, consts) else {
+                return .None
+            }
+            let .Some(b) = eval_const_expr(right.view(), base_class, consts) else {
+                return .None
+            }
+            eval_const_binary(op, a, b)
+        },
+        .Ternary { cond, true_expr, false_expr, .. } => {
+            let .Some(c) = eval_const_expr(cond.view(), base_class, consts) else {
+                return .None
+            }
+            if const_truthy(c) {
+                eval_const_expr(true_expr.view(), base_class, consts)
+            } else {
+                eval_const_expr(false_expr.view(), base_class, consts)
+            }
+        },
+        .TypeTest { op, value, type_name, .. } => {
+            if op == "as" {
+                return eval_const_expr(value.view(), base_class, consts)
+            }
+            let .Some(inner) = eval_const_expr(value.view(), base_class, consts) else {
+                return .None
+            }
+            let matches: bool = const_type_matches(inner, type_name)
+            let result: bool = if op == "is not" { !matches } else { matches }
+            .Some(ConstValue.Bool { value: result })
+        },
+        .Call { .. } | .SelfRef { .. } | .SuperRef { .. } | .StringNameLit { .. }
+            | .NodePathLit { .. } | .Index { .. } | .ArrayLit { .. }
+            | .DictLit { .. } | .Lambda { .. } | .Await { .. } => .None,
+    }
+}
+
+priv fn const_type_matches(value: view ConstValue, type_name: str) -> bool {
+    if type_name == "Variant" {
+        return true
+    }
+    if type_name == "int" {
+        return value is .Int
+    }
+    if type_name == "float" {
+        return value is .Float
+    }
+    if type_name == "bool" {
+        return value is .Bool
+    }
+    if type_name == "String" {
+        return value is .Str
+    }
+    value is .Null && type_name == "Object"
+}
+
+priv fn is_builtin_type_name(name: str) -> bool {
+    name == "Variant" || name == "Callable" || name == "Signal"
+        || bloodot.core.extension_api_builtin_exists(name)
+}
+
+priv fn type_annotation_base(type_name: str) -> str {
+    let i: u64 = 0u64
+    while i < type_name.len() {
+        if type_name.byte(i) == 91u8 {
+            return type_name[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    type_name.clone()
+}
+
+priv fn literal_const_type(expr: view Expr, consts: view Vec<NamedConst>) -> Option<ConstValue> {
+    eval_const_expr(expr, "", consts)
+}
+
+priv fn type_accepts_const(type_name: str, value: view ConstValue) -> Option<bool> {
+    let base: str = type_annotation_base(type_name)
+    if base == "Variant" || base.len() == 0u64 {
+        return .Some(true)
+    }
+    if base == "int" {
+        return .Some(value is .Int || value is .Bool)
+    }
+    if base == "float" {
+        return .Some(value is .Float || value is .Int || value is .Bool)
+    }
+    if base == "bool" {
+        return .Some(value is .Bool)
+    }
+    if base == "String" {
+        return .Some(value is .Str)
+    }
+    if base == "StringName" || base == "NodePath" {
+        return .Some(value is .Str || value is .Null)
+    }
+    if value is .Null {
+        // Nil is accepted by reference/object/container typed variables.
+        if base == "Vector2" || base == "Vector2i" || base == "Vector3" || base == "Vector3i"
+            || base == "Vector4" || base == "Vector4i" || base == "Rect2"
+            || base == "Transform2D" || base == "Color"
+        {
+            return .Some(false)
+        }
+        return .Some(true)
+    }
+    if base == "Array" || base == "Dictionary" {
+        return .None
+    }
+    if base == "Vector2" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn const_value_type_name(value: view ConstValue) -> str {
+    match value {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Int { .. } => "int",
+        .Float { .. } => "float",
+        .Str { .. } => "String",
+    }
+}
+
+priv fn trim_type_part(text: str) -> str {
+    let start: u64 = 0u64
+    while start < text.len() && (text.byte(start) == 32u8 || text.byte(start) == 9u8) {
+        start += 1u64
+    }
+    let end_at: u64 = text.len()
+    let mut_end: u64 = end_at
+    while mut_end > start && (text.byte(mut_end - 1u64) == 32u8 || text.byte(mut_end - 1u64) == 9u8) {
+        mut_end -= 1u64
+    }
+    text[start..mut_end].clone()
+}
+
+priv fn type_annotation_args(type_name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let mut_start: u64 = 0u64
+    while mut_start < type_name.len() && type_name.byte(mut_start) != 91u8 {
+        mut_start += 1u64
+    }
+    if mut_start >= type_name.len() {
+        return out
+    }
+    let open: u64 = mut_start + 1u64
+    if type_name.len() <= open {
+        return out
+    }
+    let end: u64 = type_name.len() - 1u64
+    if end <= open {
+        return out
+    }
+    let inner: str = type_name[open..end].clone()
+    let depth: i64 = 0i64
+    let part_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < inner.len() {
+        let b: u8 = inner.byte(i)
+        if b == 91u8 {
+            depth += 1i64
+        } else if b == 93u8 {
+            depth -= 1i64
+        } else if b == 44u8 && depth == 0i64 {
+            let part: str = inner[part_start..i].clone()
+            out.push(trim_type_part(part))
+            part_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let last: str = inner[part_start..].clone()
+    out.push(trim_type_part(last))
+    out
+}
+
+priv fn is_object_type_name(name: str) -> bool {
+    if name == "Object" {
+        return true
+    }
+    if bloodot.core.surface_class_is_supported(name) {
+        return true
+    }
+    bloodot.core.classdb_exists(name)
+}
+
+priv fn script_class_matches_name(
+    ctx: view AnalyzeCtx,
+    start_name: str,
+    target_name: str,
+) -> bool {
+    let current: str = start_name.clone()
+    let depth: u64 = 0u64
+    while depth < 64u64 {
+        let Some(kc) = known_class_of(ctx, current) else {
+            return false
+        }
+        if kc.name == target_name || (kc.key.len() > 0u64 && kc.key == target_name) {
+            return true
+        }
+        if kc.base_text.len() > 0u64 {
+            if kc.base_text == target_name {
+                return true
+            }
+            if is_object_type_name(target_name)
+                && bloodot.core.classdb_is_a(kc.base_text, target_name)
+            {
+                return true
+            }
+            if !kc.base_text.contains(".") && kc.parent_key.len() > 0u64 {
+                let candidate: str = "${kc.parent_key}.${kc.base_text}"
+                if candidate == target_name {
+                    return true
+                }
+            }
+        }
+        if kc.base_native.len() > 0u64 {
+            if kc.base_native == target_name {
+                return true
+            }
+            if is_object_type_name(target_name)
+                && bloodot.core.classdb_is_a(kc.base_native, target_name)
+            {
+                return true
+            }
+        }
+        let base_text: str = kc.base_text.clone()
+        if base_text.len() == 0u64 || base_text == "RefCounted"
+            || base_text == "Object" || bloodot.core.classdb_exists(base_text)
+        {
+            return false
+        }
+        let next_opt: Option<KnownClass> = if !base_text.contains(".")
+            && kc.parent_key.len() > 0u64
+        {
+            match known_class_of(ctx, "${kc.parent_key}.${base_text}") {
+                .Some(found) => .Some(found),
+                .None => known_class_of(ctx, base_text),
+            }
+        } else {
+            known_class_of(ctx, base_text)
+        }
+        match next_opt {
+            .Some(next) => {
+                if next.key.len() > 0u64 && next.key != "@base" {
+                    current = next.key.clone()
+                } else {
+                    current = next.name.clone()
+                }
+            },
+            .None => return false,
+        }
+        depth += 1u64
+    }
+    false
+}
+
+priv fn types_compatible(ctx: view AnalyzeCtx, src: str, target: str) -> bool {
+    if target.len() == 0u64 || target == "Variant" {
+        return true
+    }
+    if src.len() == 0u64 || src == "Variant" {
+        return true
+    }
+    if src == "void" || target == "void" {
+        return src == target
+    }
+    if src == target {
+        return true
+    }
+    let tb: str = type_annotation_base(target)
+    let sb: str = type_annotation_base(src)
+    let source_native_enum: bool = is_native_enum_type(ctx, sb)
+    if source_native_enum && (tb == "int" || tb == "float" || tb == "bool") {
+        return true
+    }
+    if is_native_enum_type(ctx, tb) {
+        return sb == "int" || sb == "bool" || source_native_enum
+    }
+    if tb == "int" {
+        return sb == "int" || sb == "float" || sb == "bool"
+    }
+    if tb == "float" {
+        return sb == "float" || sb == "int" || sb == "bool"
+    }
+    if tb == "bool" {
+        return sb == "bool" || sb == "int" || sb == "float"
+    }
+    if tb == "String" {
+        return sb == "String" || sb == "StringName" || sb == "NodePath"
+    }
+    if tb == "StringName" {
+        return sb == "StringName" || sb == "String"
+    }
+    if tb == "NodePath" {
+        return sb == "NodePath" || sb == "String" || sb == "StringName"
+    }
+    if tb == "Array" {
+        if sb != "Array" {
+            return false
+        }
+        let targs: Vec<str> = type_annotation_args(target)
+        if targs.len() == 0u64 {
+            return true
+        }
+        let sargs: Vec<str> = type_annotation_args(src)
+        if sargs.len() == 0u64 {
+            return true
+        }
+        return types_compatible(ctx, sargs[0u64], targs[0u64])
+    }
+    if tb == "Dictionary" {
+        if sb != "Dictionary" {
+            return false
+        }
+        let targs: Vec<str> = type_annotation_args(target)
+        if targs.len() == 0u64 {
+            return true
+        }
+        let sargs: Vec<str> = type_annotation_args(src)
+        if sargs.len() == 0u64 {
+            return true
+        }
+        if sargs.len() != targs.len() {
+            return false
+        }
+        let i: u64 = 0u64
+        while i < targs.len() {
+            if !types_compatible(ctx, sargs[i], targs[i]) {
+                return false
+            }
+            i += 1u64
+        }
+        return true
+    }
+    let target_script_class: bool = known_class_of(ctx, tb).is_some()
+    let source_script_class: bool = known_class_of(ctx, sb).is_some()
+    if src == "null" {
+        return is_object_type_name(tb) || target_script_class
+    }
+    if is_builtin_type_name(tb) {
+        return sb == tb
+    }
+    if tb == "Object" {
+        if source_script_class {
+            return script_class_matches_name(ctx, sb, tb)
+        }
+        return is_object_type_name(sb)
+    }
+    if target_script_class {
+        if source_script_class {
+            return script_class_matches_name(ctx, sb, tb)
+        }
+        return false
+    }
+    if is_object_type_name(tb) {
+        if source_script_class {
+            return script_class_matches_name(ctx, sb, tb)
+        }
+        if !is_object_type_name(sb) {
+            return false
+        }
+        return sb == tb || bloodot.core.classdb_is_a(sb, tb)
+    }
+    false
+}
+
+priv fn validate_type_name(
+    ctx: view AnalyzeCtx,
+    type_name: str,
+    span: Span,
+    allow_void: bool,
+) fails { ScriptError } {
+    let base: str = type_annotation_base(type_name)
+    if base == "void" {
+        if allow_void && type_name == "void" {
+            return
+        }
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "\"void\" is only allowed for a function return type.",
+            .Project,
+        )
+    }
+    if bloodot.core.extension_api_builtin_exists(base)
+        && !script_builtin_value_supported(base)
+    {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.builtin_unsupported",
+            "Built-in type \"$base\" is not supported in this stage.",
+            .Unsupported,
+        )
+    }
+    if base == "Array" || base == "Dictionary" {
+        let args: Vec<str> = type_annotation_args(type_name)
+        if base == "Array" && args.len() > 1u64 {
+            fail analyze_error(
+                ctx.path.clone(),
+                span,
+                ctx.function.clone(),
+                "script.analyze_error",
+                "Could not find type \"$type_name\" in the current scope.",
+                .Project,
+            )
+        }
+        if base == "Dictionary" && args.len() != 0u64 && args.len() != 2u64 {
+            fail analyze_error(
+                ctx.path.clone(),
+                span,
+                ctx.function.clone(),
+                "script.analyze_error",
+                "Could not find type \"$type_name\" in the current scope.",
+                .Project,
+            )
+        }
+        for arg in args {
+            validate_type_name(ctx, arg, span, false)?
+        }
+        return
+    }
+    if is_builtin_type_name(base) || in_names(ctx.enum_names, base)
+        || class_name_known(ctx, base) || is_native_enum_type(ctx, base)
+    {
+        return
+    }
+    match global_binding_of(ctx, base) {
+        .Some(binding) => {
+            if binding.state != .Resolved {
+                fail_global_reference(ctx, base, binding, span, "type")?
+            }
+            return
+        },
+        .None => (),
+    }
+    if bloodot.core.surface_class_is_supported(base)
+        || base == "Object"
+        || base == "RefCounted"
+    {
+        return
+    }
+    fail analyze_error(
+        ctx.path.clone(),
+        span,
+        ctx.function.clone(),
+        "script.analyze_error",
+        "Could not find type \"$base\" in the current scope.",
+        .Project,
+    )
+}
+
+priv fn field_type_of(field_types: view Vec<FieldTypeInfo>, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < field_types.len() {
+        if field_types[i].name == name {
+            if field_types[i].type_name.len() > 0u64 {
+                return .Some(field_types[i].type_name.clone())
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_function_sig(functions: view Vec<FunctionSig>, name: str) -> Option<FunctionSig> {
+    let chosen: Option<FunctionSig> = .None
+    let best_depth: i64 = -1i64
+    let i: u64 = 0u64
+    while i < functions.len() {
+        if functions[i].name == name {
+            let depth: i64 = functions[i].owner_depth.to_i64()
+            if chosen.is_none() || depth >= best_depth {
+                chosen = .Some(functions[i].clone())
+                best_depth = depth
+            }
+        }
+        i += 1u64
+    }
+    chosen
+}
+
+priv fn find_base_function_sig(
+    functions: view Vec<FunctionSig>,
+    name: str,
+) -> Option<FunctionSig> {
+    find_function_sig(functions, name)
+}
+
+priv fn static_type_of(static_types: view Vec<FieldTypeInfo>, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < static_types.len() {
+        if static_types[i].name == name {
+            if static_types[i].type_name.len() > 0u64 {
+                return .Some(static_types[i].type_name.clone())
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn known_class_from_global(binding: view GlobalClassBinding) -> Option<KnownClass> {
+    let .Some(module) = binding.module.clone() else {
+        return .None
+    }
+    if module.classes.len() == 0u64 {
+        return .None
+    }
+    let root: view CompiledClass = module.classes[0u64]
+    let base_text: str = if root.meta.base_script_class.len() > 0u64 {
+        root.meta.base_script_class.clone()
+    } else if root.direct_base.len() > 0u64 {
+        root.direct_base.clone()
+    } else {
+        root.base_class.clone()
+    }
+    let methods: Vec<FunctionSig> = Vec.new()
+    for method in root.functions {
+        if !method.name.starts_with("@") {
+            methods.push(function_sig_from_compiled(method))
+        }
+    }
+    .Some(KnownClass {
+        name: binding.entry.name.clone(),
+        key: binding.entry.name.clone(),
+        parent_key: "",
+        base_text,
+        is_abstract: root.is_abstract,
+        base_native: root.base_class.clone(),
+        is_inner: false,
+        methods,
+    })
+}
+
+priv fn known_class_of(ctx: view AnalyzeCtx, name: str) -> Option<KnownClass> {
+    let i: u64 = 0u64
+    while i < ctx.known_classes.len() {
+        if ctx.known_classes[i].name == name || ctx.known_classes[i].key == name {
+            return .Some(ctx.known_classes[i].clone())
+        }
+        i += 1u64
+    }
+    match global_binding_lookup(ctx.global_bindings, name) {
+        .Some(binding) => known_class_from_global(binding),
+        .None => .None,
+    }
+}
+
+priv fn class_name_known(ctx: view AnalyzeCtx, name: str) -> bool {
+    known_class_of(ctx, name).is_some()
+}
+
+priv fn global_binding_of(ctx: view AnalyzeCtx, name: str) -> Option<GlobalClassBinding> {
+    global_binding_lookup(ctx.global_bindings, name)
+}
+
+priv fn autoload_of(ctx: view AnalyzeCtx, name: str) -> Option<AutoloadBinding> {
+    autoload_binding_lookup(ctx.autoloads, name)
+}
+
+priv fn autoload_call_return_type(
+    binding: view AutoloadBinding,
+    method_name: str,
+) -> Option<str> {
+    match binding.module.clone() {
+        .Some(module) => if module.classes.len() > 0u64 {
+            let root: CompiledClass = module.classes[0u64].clone()
+            let fi: u64 = 0u64
+            while fi < root.functions.len() {
+                if root.functions[fi].name == method_name {
+                    return .Some(root.functions[fi].return_type.clone())
+                }
+                fi += 1u64
+            }
+            .None
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn autoload_member_type(
+    binding: view AutoloadBinding,
+    property: str,
+) -> Option<str> {
+    match binding.module.clone() {
+        .Some(module) => if module.classes.len() > 0u64 {
+            let root: CompiledClass = module.classes[0u64].clone()
+            let pi: u64 = 0u64
+            while pi < root.meta.properties.len() {
+                if root.meta.properties[pi].name == property {
+                    if root.meta.properties[pi].type_name.len() > 0u64 {
+                        return .Some(root.meta.properties[pi].type_name.clone())
+                    }
+                    return .None
+                }
+                pi += 1u64
+            }
+            let fi: u64 = 0u64
+            while fi < root.functions.len() {
+                if root.functions[fi].name == property && !property.starts_with("@") {
+                    return .Some("Callable")
+                }
+                fi += 1u64
+            }
+            for sig in root.meta.signals {
+                if sig.name == property {
+                    return .Some("Signal")
+                }
+            }
+            .None
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn fail_global_reference(
+    ctx: view AnalyzeCtx,
+    name: str,
+    binding: view GlobalClassBinding,
+    span: Span,
+    usage: str,
+) fails { ScriptError } {
+    fail analyze_error(
+        ctx.path.clone(),
+        span,
+        ctx.function.clone(),
+        "script.analyze_error",
+        global_reference_message(binding, name, usage),
+        .Project,
+    )
+}
+
+priv fn is_node_derived(base: str) -> bool {
+    if base == "Node" || base == "Object" {
+        return base == "Node"
+    }
+    bloodot.core.classdb_is_a(base, "Node")
+        || bloodot.core.surface_node_class_supported(base)
+}
+
+priv fn global_call_return_type(name: str) -> Option<str> {
+    if name == "Callable" || name == "Signal" {
+        return .Some(name.clone())
+    }
+    if name == "print" || name == "assert" {
+        return .Some("void")
+    }
+    if name == "str" || name == "String" {
+        return .Some("String")
+    }
+    if name == "int" {
+        return .Some("int")
+    }
+    if name == "float" {
+        return .Some("float")
+    }
+    if name == "bool" {
+        return .Some("bool")
+    }
+    if name == "StringName" {
+        return .Some("StringName")
+    }
+    if name == "NodePath" {
+        return .Some("NodePath")
+    }
+    if name == "Vector2" {
+        return .Some("Vector2")
+    }
+    if name == "Vector2i" {
+        return .Some("Vector2i")
+    }
+    if name == "len" || name == "typeof" {
+        return .Some("int")
+    }
+    if name == "range" || name == "Array" {
+        return .Some("Array")
+    }
+    if name == "Dictionary" {
+        return .Some("Dictionary")
+    }
+    if name == "abs" || name == "min" || name == "max" || name == "clamp" {
+        return .Some("")
+    }
+    if bloodot.core.extension_api_utility_exists(name) {
+        match bloodot.core.extension_api_utility(name) {
+            .Some(info) => {
+                let rt: str = info.return_type
+                if rt == "void" {
+                    return .Some("void")
+                }
+                if rt == "Variant" {
+                    return .Some("")
+                }
+                if is_builtin_type_name(rt) || rt == "Object" {
+                    return .Some(rt)
+                }
+                return .Some("")
+            },
+            .None => return .Some(""),
+        }
+    }
+    if is_builtin_type_name(name) {
+        return .Some(name.clone())
+    }
+    .None
+}
+
+priv fn native_constant_value(base_class: str, name: str) -> Option<i64> {
+    if base_class.len() > 0u64 {
+        if bloodot.core.classdb_integer_constant(base_class, name) is .Some(value) {
+            return .Some(value)
+        }
+    }
+    bloodot.core.classdb_integer_constant("Object", name)
+}
+
+priv fn native_enum_member(base_class: str, enum_name: str, member_name: str) -> Option<i64> {
+    if base_class.len() == 0u64 {
+        return .None
+    }
+    let .Some(found) = bloodot.core.classdb_find_enum(base_class, enum_name) else {
+        return .None
+    }
+    for value in found.values {
+        if value.name == member_name {
+            return .Some(value.value)
+        }
+    }
+    .None
+}
+
+priv fn split_qualified_type_name(type_name: str) -> Option<(str, str)> {
+    let i: u64 = 0u64
+    while i < type_name.len() {
+        if type_name.byte(i) == 46u8 {
+            return .Some((type_name[0u64..i].clone(), type_name[i + 1u64..].clone()))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_native_enum_type(ctx: view AnalyzeCtx, type_name: str) -> bool {
+    match split_qualified_type_name(type_name) {
+        .Some((class_name, enum_name)) => {
+            if enum_name.contains(".") {
+                return false
+            }
+            bloodot.core.surface_script_class_supported(class_name)
+                && bloodot.core.classdb_enum_exists(class_name, enum_name)
+        },
+        .None => bloodot.core.classdb_find_enum(ctx.base_class, type_name) is .Some(_),
+    }
+}
+
+priv fn is_known_global_identifier(name: str) -> bool {
+    if name == "Input" || name == "InputMap" {
+        return true
+    }
+    if global_call_return_type(name) is .Some(_) {
+        return true
+    }
+    if bloodot.core.extension_api_find_global_constant(name) is .Some(_) {
+        return true
+    }
+    bloodot.core.extension_api_global_enum(name) is .Some(_)
+}
+
+priv fn classdb_method_return_type(class_name: str, method: str) -> Option<str> {
+    match bloodot.core.classdb_find_method(class_name, method) {
+        .Some(info) => {
+            if info.return_class.len() > 0u64 {
+                return .Some(info.return_class.clone())
+            }
+            let type_name: str = bloodot.core.classdb_type_name(info.return_type)
+            if type_name == "Nil" || type_name == "void" || type_name == "Unknown"
+                || type_name == "Variant"
+            {
+                return .None
+            }
+            .Some(type_name)
+        },
+        .None => .None,
+    }
+}
+
+priv fn classdb_property_type(class_name: str, property: str) -> Option<str> {
+    match bloodot.core.classdb_find_property(class_name, property) {
+        .Some(info) => {
+            if info.class_name.len() > 0u64 {
+                return .Some(info.class_name.clone())
+            }
+            let type_name: str = bloodot.core.classdb_type_name(info.type_id)
+            if type_name == "Nil" || type_name == "Unknown" || type_name == "Variant" {
+                return .None
+            }
+            .Some(type_name)
+        },
+        .None => .None,
+    }
+}
+
+priv fn builtin_member_type(object_type: str, property: str) -> Option<str> {
+    let base: str = type_annotation_base(object_type)
+    if base == "Vector2" && (property == "x" || property == "y") {
+        return .Some("float")
+    }
+    if base == "Vector2i" && (property == "x" || property == "y") {
+        return .Some("int")
+    }
+    if base == "Vector3" && (property == "x" || property == "y" || property == "z") {
+        return .Some("float")
+    }
+    if base == "Vector3i" && (property == "x" || property == "y" || property == "z") {
+        return .Some("int")
+    }
+    if (base == "Vector4" || base == "Color")
+        && (property == "x" || property == "y" || property == "z" || property == "w"
+            || property == "r" || property == "g" || property == "b" || property == "a"
+            || property == "h" || property == "s" || property == "v")
+    {
+        return .Some("float")
+    }
+    if base == "Vector4" && (property == "x" || property == "y" || property == "z" || property == "w") {
+        return .Some("float")
+    }
+    if base == "Vector4i" && (property == "x" || property == "y" || property == "z" || property == "w") {
+        return .Some("int")
+    }
+    if base == "Color" && (property == "r8" || property == "g8" || property == "b8" || property == "a8") {
+        return .Some("int")
+    }
+    if base == "Rect2" && (property == "position" || property == "size" || property == "end") {
+        return .Some("Vector2")
+    }
+    if base == "Transform2D" && (property == "x" || property == "y" || property == "origin") {
+        return .Some("Vector2")
+    }
+    .None
+}
+
+priv fn builtin_call_return_type(object_type: str, method: str) -> Option<str> {
+    let base: str = type_annotation_base(object_type)
+    if base == "Callable" {
+        if method == "bind" || method == "bindv" || method == "unbind" {
+            return .Some("Callable")
+        }
+        if method == "get_method" {
+            return .Some("StringName")
+        }
+        if method == "get_object" {
+            return .Some("Object")
+        }
+        if method == "get_object_id" || method == "get_bound_arguments_count"
+            || method == "get_unbound_arguments_count" || method == "get_argument_count"
+            || method == "hash"
+        {
+            return .Some("int")
+        }
+        if method == "get_bound_arguments" {
+            return .Some("Array")
+        }
+        if method == "is_valid" || method == "is_null" || method == "is_custom"
+            || method == "is_standard"
+        {
+            return .Some("bool")
+        }
+        if method == "call_deferred" {
+            return .Some("void")
+        }
+    }
+    if base == "Signal" {
+        if method == "connect" || method == "get_object_id" {
+            return .Some("int")
+        }
+        if method == "get_name" {
+            return .Some("StringName")
+        }
+        if method == "get_object" {
+            return .Some("Object")
+        }
+        if method == "get_connections" {
+            return .Some("Array")
+        }
+        if method == "has_connections" || method == "is_connected" || method == "is_null" {
+            return .Some("bool")
+        }
+        if method == "disconnect" || method == "emit" {
+            return .Some("void")
+        }
+    }
+    if base == "String" || base == "StringName" {
+        if method == "length" || method == "size" || method == "count" {
+            return .Some("int")
+        }
+        if method == "is_empty" || method == "contains" || method == "begins_with"
+            || method == "ends_with"
+        {
+            return .Some("bool")
+        }
+        if method == "substr" || method == "to_lower" || method == "to_upper" {
+            return .Some("String")
+        }
+    }
+    if base == "Array" {
+        if method == "size" || method == "length" || method == "find" || method == "count" {
+            return .Some("int")
+        }
+        if method == "is_empty" || method == "has" {
+            return .Some("bool")
+        }
+        if method == "slice" || method == "duplicate" {
+            return .Some(object_type.clone())
+        }
+        if method == "append" || method == "push_back" {
+            return .Some("void")
+        }
+    }
+    if base == "Dictionary" {
+        if method == "size" || method == "length" {
+            return .Some("int")
+        }
+        if method == "is_empty" || method == "has" {
+            return .Some("bool")
+        }
+        if method == "keys" || method == "values" {
+            return .Some("Array")
+        }
+        let args: Vec<str> = type_annotation_args(object_type)
+        if method == "get" && args.len() == 2u64 {
+            return .Some(args[1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn check_builtin_method_call(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    builtin_base: str,
+    method: str,
+    args: [Expr],
+    span: Span,
+) fails { ScriptError } {
+    let .Some(method_def) = bloodot.core.extension_api_builtin_find_method(
+        builtin_base,
+        method,
+    ) else {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Function \"$method()\" not found in base \"$builtin_base\".",
+            .Project,
+        )
+    }
+    let required: u64 = 0u64
+    for arg in method_def.args {
+        if arg.default_value.len() == 0u64 {
+            required += 1u64
+        }
+    }
+    if args.len() < required {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Too few arguments for \"$method()\" call. Expected at least $required but received ${args.len()}.",
+            .Project,
+        )
+    }
+    if !method_def.is_vararg && args.len() > method_def.args.len() {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Too many arguments for \"$method()\" call. Expected at most ${method_def.args.len()} but received ${args.len()}.",
+            .Project,
+        )
+    }
+    let arg_types: Vec<Option<str>> = Vec.new()
+    let ai: u64 = 0u64
+    while ai < args.len() {
+        arg_types.push(check_expr(ctx, locals, args[ai])?)
+        ai += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < arg_types.len() && pi < method_def.args.len() {
+        let expected: str = method_def.args[pi].type_name.clone()
+        if expected.len() > 0u64 && expected != "Variant" {
+            match arg_types[pi] {
+                .Some(actual) => if !builtin_arg_compatible(ctx, actual, expected) {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Invalid argument for \"$method()\" function: argument ${pi + 1u64} should be \"$expected\" but is \"$actual\".",
+                        .Project,
+                    )
+                },
+                .None => (),
+            }
+        }
+        pi += 1u64
+    }
+}
+
+priv fn builtin_arg_compatible(
+    ctx: view AnalyzeCtx,
+    actual: str,
+    expected: str,
+) -> bool {
+    let actual_base: str = type_annotation_base(actual)
+    if expected.starts_with("Packed")
+        && (actual_base == "Array" || actual_base.starts_with("Packed"))
+    {
+        return true
+    }
+    types_compatible(ctx, actual, expected)
+}
+
+priv fn binary_result_type(op: str, left: Option<str>, right: Option<str>) -> Option<str> {
+    if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
+        || op == "and" || op == "or" || op == "in" || op == "not in"
+    {
+        return .Some("bool")
+    }
+    let lt: str = left ?? ""
+    let rt: str = right ?? ""
+    if op == "%" && lt == "String" {
+        return .Some("String")
+    }
+    if op == "+" && lt == "String" && rt == "String" {
+        return .Some("String")
+    }
+    if lt.len() == 0u64 || rt.len() == 0u64 {
+        return .None
+    }
+    let lb: str = type_annotation_base(lt)
+    let rb: str = type_annotation_base(rt)
+    if lb == "int" || lb == "float" || lb == "bool" {
+        if rb == "int" || rb == "float" || rb == "bool" {
+            if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" {
+                return .Some("int")
+            }
+            if lb == "float" || rb == "float" {
+                return .Some("float")
+            }
+            return .Some("int")
+        }
+    }
+    .None
+}
+
+priv fn unary_result_type(op: str, operand: Option<str>) -> Option<str> {
+    if op == "not" {
+        return .Some("bool")
+    }
+    if op == "~" {
+        return .Some("int")
+    }
+    if op == "-" || op == "+" {
+        match operand {
+            .Some(name) => {
+                let base: str = type_annotation_base(name)
+                if base == "int" || base == "float" || base == "bool" {
+                    return .Some(if base == "float" { "float" } else { "int" })
+                }
+                return .None
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn index_result_type(object_type: Option<str>) -> Option<str> {
+    let .Some(ot) = object_type else {
+        return .None
+    }
+    let base: str = type_annotation_base(ot)
+    if base == "String" {
+        return .Some("String")
+    }
+    if base == "Array" {
+        let args: Vec<str> = type_annotation_args(ot)
+        if args.len() == 1u64 {
+            return .Some(args[0u64].clone())
+        }
+        return .None
+    }
+    if base == "Dictionary" {
+        let args: Vec<str> = type_annotation_args(ot)
+        if args.len() == 2u64 {
+            return .Some(args[1u64].clone())
+        }
+    }
+    .None
+}
+
+priv fn in_names(names: view Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_local(locals: view Vec<LocalInfo>, name: str) -> Option<LocalInfo> {
+    let i: u64 = locals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if locals[i].name == name {
+            return .Some(locals[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn declare_local(
+    path: str,
+    function: str,
+    mut locals: Vec<LocalInfo>,
+    name: str,
+    span: Span,
+    is_const: bool,
+    type_name: Option<str>,
+) fails { ScriptError } {
+    if find_local(locals, name) is .Some(_) {
+        fail analyze_error(
+            path,
+            span,
+            function,
+            "script.analyze_error",
+            "variable '$name' is already declared in '$function'",
+            .Project,
+        )
+    }
+    locals.push(LocalInfo {
+        name: name.clone(),
+        is_const,
+        type_name: type_name.clone(),
+    })
+}
+
+priv fn is_self_member(ctx: view AnalyzeCtx, name: str) -> bool {
+    if name == "name" {
+        return true
+    }
+    if bloodot.core.classdb_has_property(ctx.base_class, name) {
+        return true
+    }
+    if bloodot.core.classdb_has_method(ctx.base_class, name) {
+        return true
+    }
+    if bloodot.core.surface_class_is_supported(ctx.base_class) {
+        if bloodot.core.surface_property_spec(ctx.base_class, name).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_typed_literal(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    expr: view Expr,
+    target_type: str,
+) fails { ScriptError } {
+    let base: str = type_annotation_base(target_type)
+    let targs: Vec<str> = type_annotation_args(target_type)
+    if base == "Array" && targs.len() == 1u64 {
+        match expr {
+            .ArrayLit { items, .. } => {
+                let elem_type: str = targs[0u64].clone()
+                for item in items {
+                    let item_type: Option<str> = check_expr(ctx, locals, item)?
+                    match item_type {
+                        .Some(it) => if !types_compatible(ctx, it, elem_type) {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(item),
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot have an element of type \"$it\" in an array of type \"$target_type\".",
+                                .Project,
+                            )
+                        },
+                        .None => (),
+                    }
+                    check_typed_literal(ctx, locals, item, elem_type)?
+                }
+            },
+            _ => (),
+        }
+    }
+    if base == "Dictionary" && targs.len() == 2u64 {
+        match expr {
+            .DictLit { keys, values, .. } => {
+                let key_type: str = targs[0u64].clone()
+                let value_type: str = targs[1u64].clone()
+                let di: u64 = 0u64
+                while di < keys.len() && di < values.len() {
+                    let key_expr: view Expr = keys[di]
+                    let value_expr: view Expr = values[di]
+                    let actual_key: Option<str> = check_expr(ctx, locals, key_expr)?
+                    match actual_key {
+                        .Some(kt) => if !types_compatible(ctx, kt, key_type) {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(key_expr),
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot have a key of type \"$kt\" in a dictionary of type \"$target_type\".",
+                                .Project,
+                            )
+                        },
+                        .None => (),
+                    }
+                    let actual_value: Option<str> = check_expr(ctx, locals, value_expr)?
+                    match actual_value {
+                        .Some(vt) => if !types_compatible(ctx, vt, value_type) {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(value_expr),
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot have an element of type \"$vt\" in a dictionary of type \"$target_type\".",
+                                .Project,
+                            )
+                        },
+                        .None => (),
+                    }
+                    check_typed_literal(ctx, locals, key_expr, key_type)?
+                    check_typed_literal(ctx, locals, value_expr, value_type)?
+                    di += 1u64
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn check_script_call(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    sig: FunctionSig,
+    args: [Expr],
+    span: Span,
+    allow_void_result: bool,
+) -> Option<str> fails { ScriptError } {
+    if ctx.is_static_func && !sig.is_static {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Cannot call instance function \"${sig.name}()\" from a static function.",
+            .Project,
+        )
+    }
+    let arg_types: Vec<Option<str>> = Vec.new()
+    for arg in args {
+        arg_types.push(check_expr(ctx, locals, arg)?)
+    }
+    let argc: u64 = args.len()
+    if sig.is_coroutine && !ctx.in_await && !allow_void_result {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Function \"${sig.name}()\" is a coroutine, so it must be called with \"await\".",
+            .Project,
+        )
+    }
+    if argc < sig.required_count {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Too few arguments for \"${sig.name}()\" call. Expected at least ${sig.required_count} but received ${argc}.",
+            .Project,
+        )
+    }
+    let fixed_count: u64 = if sig.variadic {
+        sig.params.len() - 1u64
+    } else {
+        sig.params.len()
+    }
+    if !sig.variadic && argc > fixed_count {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Too many arguments for \"${sig.name}()\" call. Expected at most ${fixed_count} but received ${argc}.",
+            .Project,
+        )
+    }
+    let check_count: u64 = if argc < fixed_count { argc } else { fixed_count }
+    let i: u64 = 0u64
+    while i < check_count {
+        match sig.params[i].type_name {
+            .Some(pt) => {
+                match arg_types[i] {
+                    . Some(at) => if !types_compatible(ctx, at, pt) {
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            span,
+                            ctx.function.clone(),
+                            "script.analyze_error",
+                            "Invalid argument for \"${sig.name}()\" function: argument ${i + 1u64} should be \"$pt\" but is \"$at\".",
+                            .Project,
+                        )
+                    },
+                    .None => (),
+                }
+                check_typed_literal(ctx, locals, args[i], pt)?
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    match sig.return_type {
+        .Some(rt) => {
+            if rt == "void" {
+                if !allow_void_result {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Cannot get return value of call to \"${sig.name}()\" because it returns \"void\".",
+                        .Project,
+                    )
+                }
+                return .Some("void")
+            }
+            .Some(rt.clone())
+        },
+        .None => .None,
+    }
+}
+
+priv fn global_module_root(binding: view GlobalClassBinding) -> Option<CompiledClass> {
+    match binding.module.clone() {
+        .Some(module) => if module.classes.len() > 0u64 {
+            .Some(module.classes[0u64].clone())
+        } else {
+            .None
+        },
+        .None => .None,
+    }
+}
+
+priv fn global_static_member_type(
+    binding: view GlobalClassBinding,
+    property: str,
+) -> Option<str> {
+    let .Some(root) = global_module_root(binding) else {
+        return .None
+    }
+    let mi: u64 = 0u64
+    while mi < root.meta.methods.len() {
+        if root.meta.methods[mi].name == property && root.meta.methods[mi].is_static {
+            return .Some("Callable")
+        }
+        mi += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < root.meta.properties.len() {
+        if root.meta.properties[pi].name == property && root.meta.properties[pi].is_static {
+            if root.meta.properties[pi].type_name.len() > 0u64 {
+                return .Some(root.meta.properties[pi].type_name.clone())
+            }
+            return .None
+        }
+        pi += 1u64
+    }
+    .None
+}
+
+priv fn check_global_class_call(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    binding: view GlobalClassBinding,
+    method_name: str,
+    args: [Expr],
+    span: Span,
+    allow_void_result: bool,
+) -> Option<str> fails { ScriptError } {
+    let .Some(root) = global_module_root(binding) else {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            global_reference_message(binding, binding.entry.name.clone(), "identifier"),
+            .Project,
+        )
+    }
+    if method_name == "new" {
+        if root.is_abstract {
+            fail analyze_error(
+                ctx.path.clone(),
+                span,
+                ctx.function.clone(),
+                "script.analyze_error",
+                "Cannot construct abstract class \"${binding.entry.name}\".",
+                .Project,
+            )
+        }
+        for arg in args {
+            let _ = check_expr(ctx, locals, arg)?
+        }
+        return .Some(binding.entry.name.clone())
+    }
+    let fi: u64 = 0u64
+    while fi < root.functions.len() {
+        if root.functions[fi].name == method_name && !root.functions[fi].name.starts_with("@") {
+            let sig: FunctionSig = function_sig_from_compiled(root.functions[fi])
+            if !sig.is_static {
+                fail analyze_error(
+                    ctx.path.clone(),
+                    span,
+                    ctx.function.clone(),
+                    "script.analyze_error",
+                    "Cannot call non-static function \"${method_name}()\" on the class directly. Please instantiate it first.",
+                    .Project,
+                )
+            }
+            return check_script_call(ctx, locals, sig, args, span, allow_void_result)?
+        }
+        fi += 1u64
+    }
+    for arg in args {
+        let _ = check_expr(ctx, locals, arg)?
+    }
+    .None
+}
+
+priv fn check_call_expr(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    callee: view Expr,
+    args: [Expr],
+    span: Span,
+    allow_void_result: bool,
+) -> Option<str> fails { ScriptError } {
+    match callee {
+        .SuperRef { .. } => {
+            if ctx.is_static_func {
+                fail analyze_error(
+                    ctx.path.clone(),
+                    span,
+                    ctx.function.clone(),
+                    "script.analyze_error",
+                    "Cannot use 'super' in a static function.",
+                    .Project,
+                )
+            }
+            match find_base_function_sig(ctx.base_functions, ctx.function.clone()) {
+                .Some(sig) => check_script_call(
+                    ctx,
+                    locals,
+                    sig,
+                    args,
+                    span,
+                    allow_void_result,
+                )?,
+                .None => fail analyze_error(
+                    ctx.path.clone(),
+                    span,
+                    ctx.function.clone(),
+                    "script.analyze_error",
+                    "Function \"${ctx.function}()\" not found in base.",
+                    .Project,
+                ),
+            }
+        },
+        .Ident { name, .. } => {
+            let callee_name: str = name.clone()
+            if callee_name == "preload" {
+                return .None
+            }
+            match find_function_sig(ctx.functions, callee_name) {
+                .Some(sig) => return check_script_call(
+                    ctx,
+                    locals,
+                    sig,
+                    args,
+                    span,
+                    allow_void_result,
+                )?,
+                .None => (),
+            }
+            match global_call_return_type(callee_name) {
+                .Some(ret) => {
+                    for arg in args {
+                        let _ = check_expr(ctx, locals, arg)?
+                    }
+                    if ret == "void" {
+                        if !allow_void_result {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                span,
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot get return value of call to \"${callee_name}()\" because it returns \"void\".",
+                                .Project,
+                            )
+                        }
+                        return .Some("void")
+                    }
+                    if ret.len() > 0u64 {
+                        return .Some(ret.clone())
+                    }
+                    return .None
+                },
+                .None => (),
+            }
+            if bloodot.core.classdb_has_method(ctx.base_class, callee_name) {
+                for arg in args {
+                    let _ = check_expr(ctx, locals, arg)?
+                }
+                return classdb_method_return_type(ctx.base_class, callee_name)
+            }
+            fail analyze_error(
+                ctx.path.clone(),
+                span,
+                ctx.function.clone(),
+                "script.analyze_error",
+                "Function \"${callee_name}()\" not found in base self.",
+                .Project,
+            )
+        },
+        .Member { object, property, .. } => {
+            match object.view() {
+                .SuperRef { .. } => {
+                    if ctx.is_static_func {
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            span,
+                            ctx.function.clone(),
+                            "script.analyze_error",
+                            "Cannot use 'super' in a static function.",
+                            .Project,
+                        )
+                    }
+                    match find_base_function_sig(ctx.base_functions, property) {
+                        .Some(sig) => return check_script_call(
+                            ctx,
+                            locals,
+                            sig,
+                            args,
+                            span,
+                            allow_void_result,
+                        )?,
+                        .None => fail analyze_error(
+                            ctx.path.clone(),
+                            span,
+                            ctx.function.clone(),
+                            "script.analyze_error",
+                            "Function \"$property()\" not found in base.",
+                            .Project,
+                        ),
+                    }
+                },
+                .Ident { name, .. } => {
+                    let class_name_text: str = name.clone()
+                    match global_binding_of(ctx, class_name_text) {
+                        .Some(binding) => {
+                            if binding.state != .Resolved {
+                                fail_global_reference(ctx, class_name_text, binding, span, "identifier")?
+                            }
+                            return check_global_class_call(
+                                ctx,
+                                locals,
+                                binding,
+                                property,
+                                args,
+                                span,
+                                allow_void_result,
+                            )?
+                        },
+                        .None => (),
+                    }
+                    if autoload_of(ctx, class_name_text) is .Some(binding) {
+                        for arg in args {
+                            let _ = check_expr(ctx, locals, arg)?
+                        }
+                        match autoload_call_return_type(binding, property) {
+                            .Some(ret) => if ret == "void" {
+                                if !allow_void_result {
+                                    fail analyze_error(
+                                        ctx.path.clone(),
+                                        span,
+                                        ctx.function.clone(),
+                                        "script.analyze_error",
+                                        "Cannot get return value of call to \"${property}()\" because it returns \"void\".",
+                                        .Project,
+                                    )
+                                }
+                                return .Some("void")
+                            } else {
+                                return .Some(ret.clone())
+                            },
+                            .None => if binding.base_class.len() > 0u64 {
+                                return classdb_method_return_type(binding.base_class, property)
+                            },
+                        }
+                        return .None
+                    }
+                    if known_class_of(ctx, class_name_text) is .Some(known) {
+                        if property != "new" {
+                            if find_function_sig(known.methods, property) is .Some(sig) {
+                                return check_script_call(
+                                    ctx,
+                                    locals,
+                                    sig,
+                                    args,
+                                    span,
+                                    allow_void_result,
+                                )?
+                            }
+                        }
+                        if property == "new" {
+                            if known.is_abstract {
+                                fail analyze_error(
+                                    ctx.path.clone(),
+                                    span,
+                                    ctx.function.clone(),
+                                    "script.analyze_error",
+                                    "Cannot construct abstract class \"$class_name_text\".",
+                                    .Project,
+                                )
+                            }
+                            for arg in args {
+                                let _ = check_expr(ctx, locals, arg)?
+                            }
+                            return .Some(class_name_text)
+                        }
+                        for arg in args {
+                            let _ = check_expr(ctx, locals, arg)?
+                        }
+                        return .None
+                    }
+                    if bloodot.core.surface_script_class_supported(class_name_text) {
+                        if property == "new" {
+                            if !bloodot.core.surface_script_class_constructible(class_name_text) {
+                                fail analyze_error(
+                                    ctx.path.clone(),
+                                    span,
+                                    ctx.function.clone(),
+                                    "script.analyze_error",
+                                    "Cannot instantiate native class \"$class_name_text\".",
+                                    .Project,
+                                )
+                            }
+                            if args.len() != 0u64 {
+                                fail analyze_error(
+                                    ctx.path.clone(),
+                                    span,
+                                    ctx.function.clone(),
+                                    "script.analyze_error",
+                                    "Native constructor \"${class_name_text}.new\" takes no arguments.",
+                                    .Project,
+                                )
+                            }
+                            return .Some(class_name_text)
+                        }
+                        if bloodot.core.classdb_integer_constant(
+                            class_name_text,
+                            property,
+                        ) is .Some(_) {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                span,
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot call constant \"$property\" on native class \"$class_name_text\".",
+                                .Project,
+                            )
+                        }
+                        if bloodot.core.surface_script_class_singleton(class_name_text) {
+                            for arg in args {
+                                let _ = check_expr(ctx, locals, arg)?
+                            }
+                            return classdb_method_return_type(
+                                class_name_text,
+                                property,
+                            )
+                        }
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            span,
+                            ctx.function.clone(),
+                            "script.native_member_unsupported",
+                            "Static member \"$property\" is not supported on native class \"$class_name_text\".",
+                            .Unsupported,
+                        )
+                    }
+                },
+                _ => (),
+            }
+            let object_type: Option<str> = check_expr(ctx, locals, object.view())?
+            for arg in args {
+                let _ = check_expr(ctx, locals, arg)?
+            }
+            match object.view() {
+                .SelfRef { .. } => {
+                    let member_name: str = property.clone()
+                    match find_function_sig(ctx.functions, member_name) {
+                        .Some(sig) => return check_script_call(
+                            ctx,
+                            locals,
+                            sig,
+                            args,
+                            span,
+                            allow_void_result,
+                        )?,
+                        .None => (),
+                    }
+                    if bloodot.core.classdb_has_method(ctx.base_class, member_name) {
+                        return classdb_method_return_type(ctx.base_class, member_name)
+                    }
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Function \"${member_name}()\" not found in base self.",
+                        .Project,
+                    )
+                },
+                _ => (),
+            }
+            match object_type {
+                .Some(ot) => {
+                    let builtin_base: str = type_annotation_base(ot)
+                    if bloodot.core.extension_api_builtin_exists(builtin_base) {
+                        check_builtin_method_call(
+                            ctx,
+                            locals,
+                            builtin_base,
+                            property,
+                            args,
+                            span,
+                        )?
+                    }
+                    match builtin_call_return_type(ot, property) {
+                        .Some(ret) => {
+                            if ret == "void" {
+                                if !allow_void_result {
+                                    fail analyze_error(
+                                        ctx.path.clone(),
+                                        span,
+                                        ctx.function.clone(),
+                                        "script.analyze_error",
+                                        "Cannot get return value of call to \"${property}()\" because it returns \"void\".",
+                                        .Project,
+                                    )
+                                }
+                                return .Some("void")
+                            }
+                            return .Some(ret.clone())
+                        },
+                        .None => (),
+                    }
+                    if known_class_of(ctx, type_annotation_base(ot)) is .Some(known) {
+                        if find_function_sig(known.methods, property) is .Some(sig) {
+                            return check_script_call(
+                                ctx,
+                                locals,
+                                sig,
+                                args,
+                                span,
+                                allow_void_result,
+                            )?
+                        }
+                    }
+                    if is_object_type_name(type_annotation_base(ot)) {
+                        return classdb_method_return_type(type_annotation_base(ot), property)
+                    }
+                },
+                .None => (),
+            }
+            .None
+        },
+        _ => {
+            let _ = check_expr(ctx, locals, callee)?
+            for arg in args {
+                let _ = check_expr(ctx, locals, arg)?
+            }
+            .None
+        },
+    }
+}
+
+priv fn check_expr_allowing_void(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    expr: view Expr,
+) -> Option<str> fails { ScriptError } {
+    match expr {
+        .Call { callee, args, span } => check_call_expr(
+            ctx,
+            locals,
+            callee.view(),
+            args.view_of(),
+            span,
+            true,
+        )?,
+        _ => check_expr(ctx, locals, expr)?,
+    }
+}
+
+priv fn check_expr(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    expr: view Expr,
+) -> Option<str> fails { ScriptError } {
+    match expr {
+        .IntLit { .. } => .Some("int"),
+        .FloatLit { .. } => .Some("float"),
+        .StrLit { .. } => .Some("String"),
+        .BoolLit { .. } => .Some("bool"),
+        .NullLit { .. } => .Some("null"),
+        .StringNameLit { .. } => .Some("StringName"),
+        .NodePathLit { .. } => .Some("NodePath"),
+        .SelfRef { span } => {
+            if ctx.is_static_func {
+                fail analyze_error(
+                    ctx.path.clone(),
+                    span,
+                    ctx.function.clone(),
+                    "script.analyze_error",
+                    "Cannot use \"self\" in a static function.",
+                    .Project,
+                )
+            }
+            .Some(ctx.base_class.clone())
+        },
+        .SuperRef { span } => fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "Invalid use of 'super'.",
+            .Project,
+        ),
+        .Ident { name, span } => {
+            let ident_name: str = name.clone()
+            if find_local(locals, ident_name) is .Some(local) {
+                return local.type_name.clone()
+            }
+            if find_const(ctx.consts, ident_name) is .Some(value) {
+                return .Some(const_value_type_name(value))
+            }
+            if in_names(ctx.static_names, ident_name) {
+                return static_type_of(ctx.static_types, ident_name)
+            }
+            if in_names(ctx.field_names, ident_name) {
+                if ctx.is_static_func {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Cannot access instance member \"$ident_name\" from a static function.",
+                        .Project,
+                    )
+                }
+                return field_type_of(ctx.field_types, ident_name)
+            }
+            if in_names(ctx.signal_names, ident_name) {
+                return .Some("Signal")
+            }
+            if find_function_sig(ctx.functions, ident_name) is .Some(_) {
+                return .Some("Callable")
+            }
+            if class_name_known(ctx, ident_name) {
+                return .None
+            }
+            match global_binding_of(ctx, ident_name) {
+                .Some(binding) => {
+                    if binding.state != .Resolved {
+                        fail_global_reference(ctx, ident_name, binding, span, "identifier")?
+                    }
+                    return .None
+                },
+                .None => (),
+            }
+            if autoload_of(ctx, ident_name) is .Some(binding) {
+                if binding.base_class.len() > 0u64 {
+                    return .Some(binding.base_class.clone())
+                }
+                return .None
+            }
+            if bloodot.core.surface_script_class_supported(ident_name) {
+                return .None
+            }
+            if in_names(ctx.const_names, ident_name) || in_names(ctx.enum_names, ident_name) {
+                return .None
+            }
+            if is_self_member(ctx, ident_name) {
+                return classdb_property_type(ctx.base_class, ident_name)
+            }
+            if bloodot.core.extension_api_find_global_constant(ident_name) is .Some(constant) {
+                if constant.value.contains(".") || constant.value == "inf"
+                    || constant.value == "nan"
+                {
+                    return .Some("float")
+                }
+                return .Some("int")
+            }
+            if bloodot.core.extension_api_global_enum(ident_name) is .Some(_) {
+                return .Some("")
+            }
+            if native_constant_value(ctx.base_class, ident_name) is .Some(_) {
+                return .Some("int")
+            }
+            if is_known_global_identifier(ident_name) {
+                return .None
+            }
+            if bloodot.core.classdb_find_signal(ctx.base_class, ident_name) is .Some(_) {
+                return .Some("Signal")
+            }
+            if bloodot.core.classdb_has_method(ctx.base_class, ident_name) {
+                return .Some("Callable")
+            }
+            if bloodot.core.classdb_exists(ident_name) {
+                fail analyze_error(
+                    ctx.path.clone(),
+                    span,
+                    ctx.function.clone(),
+                    "script.native_class_unsupported",
+                    "Native class \"$ident_name\" is not supported in this stage.",
+                    .Unsupported,
+                )
+            }
+            fail analyze_error(
+                ctx.path.clone(),
+                span,
+                ctx.function.clone(),
+                "script.analyze_error",
+                "Identifier \"$ident_name\" not declared in the current scope.",
+                .Project,
+            )
+        },
+        .Await { operand, .. } => {
+            let awaited_ctx: AnalyzeCtx = await_variant(ctx)
+            let operand_type: Option<str> = check_expr(awaited_ctx, locals, operand.view())?
+            match operand_type {
+                .Some(t) => if t == "Signal" || t == "void" {
+                    .None
+                } else {
+                    .Some(t)
+                },
+                .None => .None,
+            }
+        },
+        .Unary { op, operand, .. } => {
+            let operand_type: Option<str> = check_expr(ctx, locals, operand.view())?
+            unary_result_type(op, operand_type)
+        },
+        .Binary { op, left, right, .. } => {
+            let left_type: Option<str> = check_expr(ctx, locals, left.view())?
+            let right_type: Option<str> = check_expr(ctx, locals, right.view())?
+            binary_result_type(op, left_type, right_type)
+        },
+        .TypeTest { op, value, type_name, span } => {
+            let _ = check_expr(ctx, locals, value.view())?
+            if bloodot.core.extension_api_builtin_exists(type_name)
+                && !script_builtin_value_supported(type_name)
+            {
+                fail analyze_error(
+                    ctx.path.clone(),
+                    span,
+                    ctx.function.clone(),
+                    "script.builtin_unsupported",
+                    "Built-in type \"$type_name\" is not supported in this stage.",
+                    .Unsupported,
+                )
+            }
+            if !is_builtin_type_name(type_name)
+                && !bloodot.core.surface_class_is_supported(type_name)
+                && type_name != "Object"
+                && type_name != "RefCounted"
+                && !in_names(ctx.enum_names, type_name)
+                && !class_name_known(ctx, type_name)
+            {
+                match global_binding_of(ctx, type_name) {
+                    .Some(binding) => {
+                        if binding.state != .Resolved {
+                            fail_global_reference(ctx, type_name, binding, span, "type")?
+                        }
+                    },
+                    .None => fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Could not find type \"$type_name\" in the current scope.",
+                        .Project,
+                    ),
+                }
+            }
+            if op == "as" {
+                .Some(type_name.clone())
+            } else {
+                .Some("bool")
+            }
+        },
+        .Ternary { cond, true_expr, false_expr, .. } => {
+            let _ = check_expr(ctx, locals, cond.view())?
+            let true_type: Option<str> = check_expr(ctx, locals, true_expr.view())?
+            let false_type: Option<str> = check_expr(ctx, locals, false_expr.view())?
+            match (true_type, false_type) {
+                (.Some(a), .Some(b)) => if a == b { .Some(a.clone()) } else { .None },
+                _ => .None,
+            }
+        },
+        .Call { callee, args, span } => check_call_expr(
+            ctx,
+            locals,
+            callee.view(),
+            args.view_of(),
+            span,
+            false,
+        )?,
+        .Lambda { params, return_type, body, .. } => {
+            let lambda_ctx: AnalyzeCtx = function_variant(
+                ctx,
+                ctx.function.clone(),
+                ctx.is_static_func,
+            )
+            let mut_lambda_locals: Vec<LocalInfo> = locals.to_owned()
+            let seen_params: Vec<str> = Vec.new()
+            for param in params {
+                if in_names(seen_params, param.name) {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        param.span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Parameter with name \"${param.name}\" was already declared for this function.",
+                        .Project,
+                    )
+                }
+                seen_params.push(param.name.clone())
+                let resolved_type: Option<str> = match param.type_name {
+                    .Some(pt) => {
+                        validate_type_name(lambda_ctx, pt, param.span, false)?
+                        .Some(pt.clone())
+                    },
+                    .None => .None,
+                }
+                match param.default {
+                    .Some(default_expr) => {
+                        let default_type: Option<str> = check_expr(ctx, locals, default_expr)?
+                        match resolved_type {
+                            .Some(pt) => match default_type {
+                                .Some(dt) => if !types_compatible(ctx, dt, pt) {
+                                    fail analyze_error(
+                                        ctx.path.clone(),
+                                        param.span,
+                                        ctx.function.clone(),
+                                        "script.analyze_error",
+                                        "Cannot assign a value of type $dt to parameter \"${param.name}\" with specified type $pt.",
+                                        .Project,
+                                    )
+                                },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                        match resolved_type {
+                            .Some(pt) => check_typed_literal(ctx, locals, default_expr, pt)?,
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+                mut_lambda_locals.push(LocalInfo {
+                    name: param.name.clone(),
+                    is_const: false,
+                    type_name: resolved_type,
+                })
+            }
+            match return_type {
+                .Some(rt) => validate_type_name(lambda_ctx, rt, expr_span(expr), true)?,
+                .None => (),
+            }
+            let mut_lambda_types: Vec<LocalTypeInfo> = Vec.new()
+            check_stmt_list(
+                lambda_ctx,
+                mut mut_lambda_locals,
+                mut mut_lambda_types,
+                body,
+                0u64,
+                return_type,
+            )?
+            match return_type {
+                .Some(rt) => if rt != "void" && rt.len() > 0u64 {
+                    if !stmt_list_always_returns(body.view_of()) {
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            expr_span(expr),
+                            ctx.function.clone(),
+                            "script.analyze_error",
+                            "Not all code paths return a value.",
+                            .Project,
+                        )
+                    }
+                },
+                .None => (),
+            }
+            .Some("Callable")
+        },
+        .Member { object, property, .. } => {
+            match object.view() {
+                .Member { object: inner, property: enum_name, .. } => match inner.view() {
+                    .Ident { name, .. } => {
+                        if bloodot.core.surface_script_class_supported(name)
+                            && bloodot.core.classdb_enum_exists(name, enum_name)
+                        {
+                            if bloodot.core.classdb_enum_value(name, enum_name, property) is .Some(_) {
+                                return .Some("int")
+                            }
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(expr),
+                                ctx.function.clone(),
+                                "script.native_member_unsupported",
+                                "Static member \"$property\" is not supported on native enum \"${name}.${enum_name}\".",
+                                .Unsupported,
+                            )
+                        }
+                    },
+                    _ => (),
+                },
+                _ => (),
+            }
+            match object.view() {
+                .SuperRef { span } => {
+                    return fail analyze_error(
+                        ctx.path.clone(),
+                        span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Invalid use of 'super'.",
+                        .Project,
+                    )
+                },
+                .Ident { name, .. } => {
+                    let qualified: str = "${name}.${property}"
+                    if find_const(ctx.consts, qualified) is .Some(value) {
+                        return .Some(const_value_type_name(value))
+                    }
+                    if class_name_known(ctx, name) {
+                        return .None
+                    }
+                    if bloodot.core.classdb_find_enum(ctx.base_class, name) is .Some(found) {
+                        for value in found.values {
+                            if value.name == property {
+                                return .Some("int")
+                            }
+                        }
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            expr_span(expr),
+                            ctx.function.clone(),
+                            "script.native_member_unsupported",
+                            "Static member \"$property\" is not supported on native enum \"$name\".",
+                            .Unsupported,
+                        )
+                    }
+                    match global_binding_of(ctx, name) {
+                        .Some(binding) => {
+                            if binding.state != .Resolved {
+                                fail_global_reference(ctx, name, binding, expr_span(expr), "identifier")?
+                            }
+                            return global_static_member_type(binding, property)
+                        },
+                        .None => (),
+                    }
+                    if autoload_of(ctx, name) is .Some(binding) {
+                        match autoload_member_type(binding, property) {
+                            .Some(t) => return .Some(t.clone()),
+                            .None => (),
+                        }
+                        if binding.base_class.len() > 0u64 {
+                            match classdb_property_type(binding.base_class, property) {
+                                .Some(t) => return .Some(t.clone()),
+                                .None => (),
+                            }
+                            if bloodot.core.classdb_has_method(binding.base_class, property) {
+                                return .Some("Callable")
+                            }
+                            if bloodot.core.classdb_find_signal(binding.base_class, property) is .Some(_) {
+                                return .Some("Signal")
+                            }
+                        }
+                        return .None
+                    }
+                    if bloodot.core.surface_script_class_supported(name) {
+                        if bloodot.core.classdb_integer_constant(
+                            name,
+                            property,
+                        ) is .Some(_) {
+                            return .Some("int")
+                        }
+                        if property == "new" {
+                            return .None
+                        }
+                        if bloodot.core.surface_script_class_singleton(name) {
+                            match classdb_property_type(name, property) {
+                                .Some(t) => return .Some(t),
+                                .None => (),
+                            }
+                            if bloodot.core.classdb_has_method(name, property) {
+                                return .Some("Callable")
+                            }
+                            if bloodot.core.classdb_find_signal(name, property) is .Some(_) {
+                                return .Some("Signal")
+                            }
+                            return .None
+                        }
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            expr_span(expr),
+                            ctx.function.clone(),
+                            "script.native_member_unsupported",
+                            "Static member \"$property\" is not supported on native class \"$name\".",
+                            .Unsupported,
+                        )
+                    }
+                },
+                _ => (),
+            }
+            let object_type: Option<str> = check_expr(ctx, locals, object.view())?
+            match object_type {
+                .Some(ot) => {
+                    match builtin_member_type(ot, property) {
+                        .Some(t) => return .Some(t.clone()),
+                        .None => (),
+                    }
+                    let base: str = type_annotation_base(ot)
+                    if is_object_type_name(base) {
+                        match classdb_property_type(base, property) {
+                            .Some(t) => return .Some(t.clone()),
+                            .None => (),
+                        }
+                        if bloodot.core.classdb_has_method(base, property) {
+                            return .Some("Callable")
+                        }
+                        if bloodot.core.classdb_find_signal(base, property) is .Some(_) {
+                            return .Some("Signal")
+                        }
+                    }
+                },
+                .None => (),
+            }
+            match object.view() {
+                .SelfRef { .. } => {
+                    if in_names(ctx.static_names, property) {
+                        return static_type_of(ctx.static_types, property)
+                    }
+                    if in_names(ctx.field_names, property) {
+                        if ctx.is_static_func {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                expr_span(expr),
+                                ctx.function.clone(),
+                                "script.analyze_error",
+                                "Cannot access instance member \"$property\" from a static function.",
+                                .Project,
+                            )
+                        }
+                        return field_type_of(ctx.field_types, property)
+                    }
+                    if in_names(ctx.const_names, property) {
+                        return field_type_of(ctx.field_types, property)
+                    }
+                    if in_names(ctx.signal_names, property) {
+                        return .Some("Signal")
+                    }
+                    if find_function_sig(ctx.functions, property) is .Some(_) {
+                        return .Some("Callable")
+                    }
+                    if bloodot.core.classdb_has_method(ctx.base_class, property) {
+                        return .Some("Callable")
+                    }
+                    if bloodot.core.classdb_find_signal(ctx.base_class, property) is .Some(_) {
+                        return .Some("Signal")
+                    }
+                },
+                _ => (),
+            }
+            .None
+        },
+        .Index { object, index, .. } => {
+            let object_type: Option<str> = check_expr(ctx, locals, object.view())?
+            let _ = check_expr(ctx, locals, index.view())?
+            index_result_type(object_type)
+        },
+        .ArrayLit { items, .. } => {
+            for item in items {
+                let _ = check_expr(ctx, locals, item)?
+            }
+            .Some("Array")
+        },
+        .DictLit { keys, values, .. } => {
+            for key in keys {
+                let _ = check_expr(ctx, locals, key)?
+            }
+            for value in values {
+                let _ = check_expr(ctx, locals, value)?
+            }
+            .Some("Dictionary")
+        },
+    }
+}
+
+priv fn assign_target_type(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    target: view Expr,
+) -> Option<str> {
+    match target {
+        .Ident { name, .. } => {
+            match find_local(locals, name) {
+                .Some(local) => local.type_name,
+                .None => if in_names(ctx.static_names, name) {
+                    static_type_of(ctx.static_types, name)
+                } else if in_names(ctx.field_names, name) {
+                    field_type_of(ctx.field_types, name)
+                } else {
+                    .None
+                },
+            }
+        },
+        .Member { object, property, .. } => match object.view() {
+            .SelfRef { .. } => {
+                if in_names(ctx.static_names, property) {
+                    static_type_of(ctx.static_types, property)
+                } else {
+                    field_type_of(ctx.field_types, property)
+                }
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn check_assign_target(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    target: view Expr,
+    span: Span,
+) fails { ScriptError } {
+    match target {
+        .Ident { name, span: ident_span } => {
+            if find_local(locals, name) is .Some(local) {
+                if local.is_const {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        ident_span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Cannot assign a new value to a constant.",
+                        .Project,
+                    )
+                }
+                return
+            }
+            if in_names(ctx.const_names, name) || in_names(ctx.enum_names, name) {
+                fail analyze_error(
+                    ctx.path.clone(),
+                    ident_span,
+                    ctx.function.clone(),
+                    "script.analyze_error",
+                    "Cannot assign a new value to a constant.",
+                    .Project,
+                )
+            }
+            if in_names(ctx.static_names, name) {
+                return
+            }
+            if in_names(ctx.field_names, name) {
+                if ctx.is_static_func {
+                    fail analyze_error(
+                        ctx.path.clone(),
+                        ident_span,
+                        ctx.function.clone(),
+                        "script.analyze_error",
+                        "Cannot access instance member \"$name\" from a static function.",
+                        .Project,
+                    )
+                }
+                return
+            }
+            if is_self_member(ctx, name) {
+                return
+            }
+            fail analyze_error(
+                ctx.path.clone(),
+                ident_span,
+                ctx.function.clone(),
+                "script.analyze_error",
+                "Identifier \"$name\" not declared in the current scope.",
+                .Project,
+            )
+        },
+        .Member { object, .. } => {
+            let _ = check_expr(ctx, locals, object.view())?
+        },
+        .Index { object, index, .. } => {
+            let _ = check_expr(ctx, locals, object.view())?
+            let _ = check_expr(ctx, locals, index.view())?
+        },
+        _ => fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.analyze_error",
+            "invalid assignment target",
+            .Project,
+        ),
+    }
+}
+
+priv fn collect_pattern_bindings(pattern: view Pattern, mut out: Vec<MatchBinding>) {
+    match pattern {
+        .Wildcard { .. } | .ExprPattern { .. } => (),
+        .Binding { name, span } => out.push(MatchBinding { name: name.clone(), span }),
+        .ArrayPattern { items, .. } => {
+            for item in items {
+                collect_pattern_bindings(item, mut out)
+            }
+        },
+        .DictPattern { patterns, .. } => {
+            for item in patterns {
+                collect_pattern_bindings(item, mut out)
+            }
+        },
+    }
+}
+
+priv fn check_pattern(
+    ctx: view AnalyzeCtx,
+    locals: view Vec<LocalInfo>,
+    pattern: view Pattern,
+) fails { ScriptError } {
+    match pattern {
+        .Wildcard { .. } | .Binding { .. } => (),
+        .ExprPattern { expr, .. } => {
+            let _ = check_expr(ctx, locals, expr)?
+        },
+        .ArrayPattern { items, .. } => {
+            for item in items {
+                check_pattern(ctx, locals, item)?
+            }
+        },
+        .DictPattern { keys, patterns, .. } => {
+            for key in keys {
+                let _ = check_expr(ctx, locals, key)?
+            }
+            for item in patterns {
+                check_pattern(ctx, locals, item)?
+            }
+        },
+    }
+}
+
+priv fn check_stmt_list(
+    ctx: view AnalyzeCtx,
+    mut locals: Vec<LocalInfo>,
+    mut local_types: Vec<LocalTypeInfo>,
+    stmts: Vec<Stmt>,
+    loop_depth: u64,
+    return_type: Option<str>,
+) fails { ScriptError } {
+    let stmt_path: str = ctx.path.clone()
+    let stmt_function: str = ctx.function.clone()
+    for stmt in stmts {
+        let locals_snapshot: Vec<LocalInfo> = locals.clone()
+        match stmt {
+            .VarDecl { name, type_name, init, inferred, is_const, span } => {
+                let decl_name: str = name.clone()
+                let mut_resolved: Option<str> = type_name.clone()
+                match type_name {
+                    .Some(type_text) => validate_type_name(ctx, type_text, span, false)?,
+                    .None => (),
+                }
+                match init {
+                    .Some(expr) => {
+                        let init_type: Option<str> = check_expr(ctx, locals_snapshot, expr)?
+                        match type_name {
+                            .Some(type_text) => {
+                                match init_type {
+                                    .Some(it) => if !types_compatible(ctx, it, type_text) {
+                                        fail analyze_error(
+                                            stmt_path,
+                                            span,
+                                            stmt_function,
+                                            "script.analyze_error",
+                                            "Cannot assign a value of type $it to variable \"$name\" with specified type $type_text.",
+                                            .Project,
+                                        )
+                                    },
+                                    .None => (),
+                                }
+                                check_typed_literal(ctx, locals_snapshot, expr, type_text)?
+                            },
+                            .None => if inferred {
+                                match init_type {
+                                    .Some(it) => mut_resolved = .Some(it.clone()),
+                                    .None => fail analyze_error(
+                                        stmt_path,
+                                        span,
+                                        stmt_function,
+                                        "script.analyze_error",
+                                        "Cannot infer the type of \"$name\" variable because the value doesn't have a set type.",
+                                        .Project,
+                                    ),
+                                }
+                            },
+                        }
+                    },
+                    .None => (),
+                }
+                match mut_resolved {
+                    .Some(rt) => local_types.push(LocalTypeInfo {
+                        function: stmt_function.clone(),
+                        name: decl_name.clone(),
+                        type_name: rt.clone(),
+                    }),
+                    .None => (),
+                }
+                declare_local(
+                    stmt_path,
+                    stmt_function,
+                    mut locals,
+                    decl_name,
+                    span,
+                    is_const,
+                    mut_resolved,
+                )?
+            },
+            .Assign { target, op, value, span } => {
+                check_assign_target(ctx, locals_snapshot, target, span)?
+                let value_type: Option<str> = check_expr(ctx, locals_snapshot, value)?
+                let target_type: Option<str> = assign_target_type(ctx, locals_snapshot, target)
+                let target_span: Span = match target {
+                    .Ident { span: s, .. } => s,
+                    .Member { span: s, .. } => s,
+                    _ => span,
+                }
+                if op == "=" {
+                    match target_type {
+                        .Some(tt) => {
+                            match value_type {
+                                . Some(vt) => if !types_compatible(ctx, vt, tt) {
+                                    fail analyze_error(
+                                        stmt_path,
+                                        target_span,
+                                        stmt_function,
+                                        "script.analyze_error",
+                                        "Value of type \"$vt\" cannot be assigned to a variable of type \"$tt\".",
+                                        .Project,
+                                    )
+                                },
+                                .None => (),
+                            }
+                            check_typed_literal(ctx, locals_snapshot, value, tt)?
+                        },
+                        .None => (),
+                    }
+                } else {
+                    let base_op: str = base_assign_op_name(op)
+                    let result_type: Option<str> = binary_result_type(
+                        base_op,
+                        target_type,
+                        value_type,
+                    )
+                    match target_type {
+                        .Some(tt) => match result_type {
+                            . Some(rt) => if !types_compatible(ctx, rt, tt) {
+                                fail analyze_error(
+                                    stmt_path,
+                                    target_span,
+                                    stmt_function,
+                                    "script.analyze_error",
+                                    "Value of type \"$rt\" cannot be assigned to a variable of type \"$tt\".",
+                                    .Project,
+                                )
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .ExprStmt { expr, .. } => {
+                let _ = check_expr_allowing_void(ctx, locals_snapshot, expr)?
+            },
+            .If { branches, else_body, .. } => {
+                for branch in branches {
+                    let _ = check_expr(ctx, locals_snapshot, branch.cond)?
+                    let branch_locals_if: Vec<LocalInfo> = locals_snapshot.clone()
+                    check_stmt_list(
+                        ctx,
+                        mut branch_locals_if,
+                        mut local_types,
+                        branch.body,
+                        loop_depth,
+                        return_type,
+                    )?
+                }
+                match else_body {
+                    .Some(body) => {
+                        let branch_locals_else: Vec<LocalInfo> = locals_snapshot.clone()
+                        check_stmt_list(
+                            ctx,
+                            mut branch_locals_else,
+                            mut local_types,
+                            body,
+                            loop_depth,
+                            return_type,
+                        )?
+                    },
+                    .None => (),
+                }
+            },
+            .While { cond, body, .. } => {
+                let _ = check_expr(ctx, locals_snapshot, cond)?
+                let loop_locals: Vec<LocalInfo> = locals_snapshot.clone()
+                check_stmt_list(
+                    ctx,
+                    mut loop_locals,
+                    mut local_types,
+                    body,
+                    loop_depth + 1u64,
+                    return_type,
+                )?
+            },
+            .For { var_name, iterable, body, span } => {
+                let loop_var: str = var_name.clone()
+                let _ = check_expr(ctx, locals_snapshot, iterable)?
+                let loop_locals: Vec<LocalInfo> = locals_snapshot.clone()
+                declare_local(
+                    stmt_path,
+                    stmt_function,
+                    mut loop_locals,
+                    loop_var,
+                    span,
+                    false,
+                    .None,
+                )?
+                check_stmt_list(
+                    ctx,
+                    mut loop_locals,
+                    mut local_types,
+                    body,
+                    loop_depth + 1u64,
+                    return_type,
+                )?
+            },
+            .Match { subject, branches, .. } => {
+                let _ = check_expr(ctx, locals_snapshot, subject)?
+                for branch in branches {
+                    let bindings: Vec<MatchBinding> = Vec.new()
+                    for pattern in branch.patterns {
+                        check_pattern(ctx, locals_snapshot, pattern)?
+                        collect_pattern_bindings(pattern, mut bindings)
+                    }
+                    let branch_locals: Vec<LocalInfo> = locals_snapshot.clone()
+                    for binding in bindings {
+                        declare_local(
+                            stmt_path,
+                            stmt_function,
+                            mut branch_locals,
+                            binding.name,
+                            binding.span,
+                            false,
+                            .None,
+                        )?
+                    }
+                    match branch.guard {
+                        .Some(guard) => {
+                            let _ = check_expr(ctx, branch_locals, guard)?
+                        },
+                        .None => (),
+                    }
+                    check_stmt_list(
+                        ctx,
+                        mut branch_locals,
+                        mut local_types,
+                        branch.body,
+                        loop_depth,
+                        return_type,
+                    )?
+                }
+            },
+            .Break { span } => if loop_depth == 0u64 {
+                fail analyze_error(
+                    stmt_path,
+                    span,
+                    stmt_function,
+                    "script.analyze_error",
+                    "Cannot use \"break\" outside of a loop.",
+                    .Project,
+                )
+            },
+            .Continue { span } => if loop_depth == 0u64 {
+                fail analyze_error(
+                    stmt_path,
+                    span,
+                    stmt_function,
+                    "script.analyze_error",
+                    "Cannot use \"continue\" outside of a loop.",
+                    .Project,
+                )
+            },
+            .Return { value, span } => {
+                match return_type {
+                    .None => match value {
+                        .Some(expr) => {
+                            let _ = check_expr(ctx, locals_snapshot, expr)?
+                        },
+                        .None => (),
+                    },
+                    .Some(rt) => if rt == "void" {
+                        match value {
+                            .Some(expr) => {
+                                let vt: Option<str> = check_expr_allowing_void(
+                                    ctx,
+                                    locals_snapshot,
+                                    expr,
+                                )?
+                                if vt != .Some("void") {
+                                    fail analyze_error(
+                                        stmt_path,
+                                        span,
+                                        stmt_function,
+                                        "script.analyze_error",
+                                        "A void function cannot return a value.",
+                                        .Project,
+                                    )
+                                }
+                            },
+                            .None => (),
+                        }
+                    } else {
+                        match value {
+                            .Some(expr) => {
+                                let vt: Option<str> = check_expr(ctx, locals_snapshot, expr)?
+                                check_typed_literal(ctx, locals_snapshot, expr, rt)?
+                                match vt {
+                                    . Some(actual) => if !types_compatible(ctx, actual, rt) {
+                                        fail analyze_error(
+                                            stmt_path,
+                                            span,
+                                            stmt_function,
+                                            "script.analyze_error",
+                                            "Cannot return value of type \"$actual\" because the function return type is \"$rt\".",
+                                            .Project,
+                                        )
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            . None => if !types_compatible(ctx, "null", rt) {
+                                fail analyze_error(
+                                    stmt_path,
+                                    span,
+                                    stmt_function,
+                                    "script.analyze_error",
+                                    "Cannot return value of type \"null\" because the function return type is \"$rt\".",
+                                    .Project,
+                                )
+                            },
+                        }
+                    },
+                }
+            },
+            .Pass { .. } => (),
+        }
+    }
+}
+
+priv fn base_assign_op_name(op: str) -> str {
+    let text: str = op.clone()
+    if text.len() > 1u64 {
+        let last: u64 = text.len() - 1u64
+        if text.byte(last) == 61u8 {
+            return text[0u64..last].clone()
+        }
+    }
+    text
+}
+
+@derive(Copy)
+priv struct TopDeclRef {
+    kind: u8,
+    index: u64,
+    line: u64,
+}
+
+priv fn evaluate_enums_and_constants(
+    ast: view ClassDecl,
+    path: str,
+    mut analysis: Analysis,
+    mut ctx: AnalyzeCtx,
+) fails { ScriptError } {
+    let decls: Vec<TopDeclRef> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < ast.constants.len() {
+        decls.push(TopDeclRef {
+            kind: 0u8,
+            index: ci,
+            line: ast.constants[ci].span.line,
+        })
+        ci += 1u64
+    }
+    let ei: u64 = 0u64
+    while ei < ast.enums.len() {
+        decls.push(TopDeclRef {
+            kind: 1u8,
+            index: ei,
+            line: ast.enums[ei].span.line,
+        })
+        ei += 1u64
+    }
+    // Insertion sort by source line so cross-references follow declaration order.
+    let i: u64 = 1u64
+    while i < decls.len() {
+        let current: TopDeclRef = decls[i]
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && decls[j.to_u64()].line > current.line {
+            decls[j.to_u64() + 1u64] = decls[j.to_u64()]
+            j -= 1i64
+        }
+        decls[(j + 1i64).to_u64()] = current
+        i += 1u64
+    }
+    for decl in decls {
+        if decl.kind == 0u8 {
+            let constant: ConstDecl = ast.constants[decl.index].clone()
+            if in_names(ctx.const_names, constant.name) {
+                fail analyze_error(
+                    path,
+                    constant.span,
+                    "",
+                    "script.analyze_error",
+                    "Constant \"${constant.name}\" has the same name as a previously declared constant.",
+                    .Project,
+                )
+            }
+            let no_locals_const: Vec<LocalInfo> = Vec.new()
+            let init_type: Option<str> = check_expr(ctx, no_locals_const, constant.init)?
+            match constant.type_name {
+                .Some(type_text) => {
+                    validate_type_name(ctx, type_text, constant.span, false)?
+                    match init_type {
+                        .Some(it) => if !types_compatible(ctx, it, type_text) {
+                            fail analyze_error(
+                                path,
+                                constant.span,
+                                "",
+                                "script.analyze_error",
+                                "Cannot assign a value of type $it to constant \"${constant.name}\" with specified type $type_text.",
+                                .Project,
+                            )
+                        },
+                        .None => (),
+                    }
+                    check_typed_literal(ctx, no_locals_const, constant.init, type_text)?
+                    analysis.field_types.push(FieldTypeInfo {
+                        name: constant.name.clone(),
+                        type_name: type_text.clone(),
+                    })
+                },
+                .None => (),
+            }
+            // Re-check with the constant now in scope after initializer validation.
+            ctx.const_names.push(constant.name.clone())
+            match eval_const_expr(constant.init, ctx.base_class, analysis.constants) {
+                .Some(value) => {
+                    analysis.constants.push(NamedConst {
+                        name: constant.name.clone(),
+                        value: value.clone(),
+                        span: constant.span,
+                    })
+                    ctx.consts.push(NamedConst {
+                        name: constant.name.clone(),
+                        value,
+                        span: constant.span,
+                    })
+                },
+                .None => {
+                    analysis.runtime_consts.push(constant.name.clone())
+                },
+            }
+        } else {
+            let enum_decl: EnumDecl = ast.enums[decl.index].clone()
+            let entries: Vec<i64> = Vec.new()
+            let member_names: Vec<str> = Vec.new()
+            let next_value: i64 = 0i64
+            let enum_eval_consts: Vec<NamedConst> = analysis.constants.clone()
+            for entry in enum_decl.entries {
+                if in_names(member_names, entry.name) {
+                    fail analyze_error(
+                        path,
+                        entry.span,
+                        "",
+                        "script.analyze_error",
+                        "Enum member \"${entry.name}\" has the same name as a previously declared member.",
+                        .Project,
+                    )
+                }
+                let value: i64 = match entry.value {
+                    .Some(expr) => {
+                        let no_locals_enum: Vec<LocalInfo> = Vec.new()
+                        let enum_const_names: Vec<str> = ctx.const_names.clone()
+                        for known_member in member_names {
+                            if !in_names(enum_const_names, known_member) {
+                                enum_const_names.push(known_member.clone())
+                            }
+                        }
+                        let enum_ctx: AnalyzeCtx = AnalyzeCtx {
+                            path: ctx.path.clone(),
+                            function: ctx.function.clone(),
+                            base_class: ctx.base_class.clone(),
+                            class_name: ctx.class_name.clone(),
+                            is_static_func: ctx.is_static_func,
+                            is_abstract_class: ctx.is_abstract_class,
+                            is_root_class: ctx.is_root_class,
+                            field_names: ctx.field_names.clone(),
+                            field_types: ctx.field_types.clone(),
+                            static_names: ctx.static_names.clone(),
+                            static_types: ctx.static_types.clone(),
+                            const_names: enum_const_names,
+                            enum_names: ctx.enum_names.clone(),
+                            signal_names: ctx.signal_names.clone(),
+                            function_names: ctx.function_names.clone(),
+                            functions: ctx.functions.clone(),
+                            base_functions: ctx.base_functions.clone(),
+                            consts: ctx.consts.clone(),
+                            known_classes: ctx.known_classes.clone(),
+                            global_bindings: ctx.global_bindings.clone(),
+                            autoloads: ctx.autoloads.clone(),
+                            in_await: false,
+                        }
+                        check_expr(enum_ctx, no_locals_enum, expr)?
+                        match eval_const_expr(expr, ctx.base_class, enum_eval_consts) {
+                            .Some(const_value) => match const_int(const_value) {
+                                .Some(number) => number,
+                                .None => fail analyze_error(
+                                    path,
+                                    entry.span,
+                                    "",
+                                    "script.analyze_error",
+                                    "Enum value must be a constant integer.",
+                                    .Project,
+                                ),
+                            },
+                            .None => fail analyze_error(
+                                path,
+                                entry.span,
+                                "",
+                                "script.analyze_error",
+                                "Enum value must be a constant expression.",
+                                .Project,
+                            ),
+                        }
+                    },
+                    .None => next_value,
+                }
+                next_value = value + 1i64
+                member_names.push(entry.name.clone())
+                entries.push(value)
+                let qualified_name: str = match enum_decl.name {
+                    .Some(enum_name) => "${enum_name}.${entry.name}",
+                    .None => entry.name.clone(),
+                }
+                if in_names(ctx.const_names, qualified_name) {
+                    fail analyze_error(
+                        path,
+                        entry.span,
+                        "",
+                        "script.analyze_error",
+                        "Constant \"$qualified_name\" has the same name as a previously declared constant.",
+                        .Project,
+                    )
+                }
+                ctx.const_names.push(qualified_name.clone())
+                let named: NamedConst = NamedConst {
+                    name: qualified_name.clone(),
+                    value: ConstValue.Int { value },
+                    span: entry.span,
+                }
+                analysis.constants.push(named.clone())
+                ctx.consts.push(named)
+                enum_eval_consts.push(NamedConst {
+                    name: entry.name.clone(),
+                    value: ConstValue.Int { value },
+                    span: entry.span,
+                })
+                if qualified_name != entry.name {
+                    enum_eval_consts.push(NamedConst {
+                        name: qualified_name.clone(),
+                        value: ConstValue.Int { value },
+                        span: entry.span,
+                    })
+                }
+            }
+            match enum_decl.name {
+                .Some(enum_name) => {
+                    if in_names(ctx.const_names, enum_name) {
+                        fail analyze_error(
+                            path,
+                            enum_decl.span,
+                            "",
+                            "script.analyze_error",
+                            "Constant \"$enum_name\" has the same name as a previously declared constant.",
+                            .Project,
+                        )
+                    }
+                    ctx.const_names.push(enum_name.clone())
+                    ctx.enum_names.push(enum_name.clone())
+                    analysis.enums.push(EnumInfo {
+                        name: enum_name,
+                        member_names,
+                        member_values: entries,
+                        span: enum_decl.span,
+                    })
+                },
+                .None => (),
+            }
+        }
+    }
+}
+
+priv struct ClassAnnInfo {
+    annotations: Vec<AnnotationMeta>,
+    is_abstract: bool,
+    is_tool: bool,
+    icon: str,
+}
+
+priv struct FieldAnnInfo {
+    annotations: Vec<AnnotationMeta>,
+    exported: bool,
+    export_annotation: str,
+    export_args: Vec<str>,
+    onready: bool,
+}
+
+priv fn annotation_error(path: str, span: Span, code: str, message: str) -> ScriptError {
+    analyze_error(path, span, "", code, message, .Project)
+}
+
+priv fn const_value_text(value: view ConstValue) -> str {
+    match value {
+        .Null => "null",
+        .Bool { value: flag } => if flag { "true" } else { "false" },
+        .Int { value: number } => "${number}",
+        .Float { value: number } => std.json.Value.from_f64(number).encode(),
+        .Str { value: text } => text.clone(),
+    }
+}
+
+priv fn annotation_arg_text(expr: view Expr, consts: view Vec<NamedConst>) -> str {
+    match expr {
+        .StrLit { value, .. } => value.clone(),
+        .IntLit { value, .. } => "${value}",
+        .FloatLit { value, .. } => std.json.Value.from_f64(value).encode(),
+        .BoolLit { value, .. } => if value { "true" } else { "false" },
+        .NullLit { .. } => "null",
+        .Ident { name, .. } => name.clone(),
+        .Member { object, property, .. } => match object.view() {
+            .Ident { name, .. } => "${name}.${property}",
+            _ => property.clone(),
+        },
+        .Unary { op, operand, .. } => if op == "-" {
+            match operand.view() {
+                .IntLit { value, .. } => "${-value}",
+                .FloatLit { value, .. } => std.json.Value.from_f64(-value).encode(),
+                _ => annotation_arg_text(operand.view(), consts),
+            }
+        } else {
+            annotation_arg_text(operand.view(), consts)
+        },
+        _ => match eval_const_expr(expr, "", consts) {
+            .Some(value) => const_value_text(value),
+            .None => "",
+        },
+    }
+}
+
+priv fn annotation_meta(args: view Vec<Expr>, consts: view Vec<NamedConst>) -> AnnotationMeta {
+    let texts: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < args.len() {
+        texts.push(annotation_arg_text(args[i], consts))
+        i += 1u64
+    }
+    AnnotationMeta { name: "", args: texts }
+}
+
+priv fn annotation_meta_of(
+    annotation: view Annotation,
+    consts: view Vec<NamedConst>,
+) -> AnnotationMeta {
+    let texts: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < annotation.args.len() {
+        texts.push(annotation_arg_text(annotation.args[i], consts))
+        i += 1u64
+    }
+    AnnotationMeta { name: annotation.name.clone(), args: texts }
+}
+
+priv fn annotation_invalid(path: str, span: Span, message: str) -> ScriptError {
+    annotation_error(path, span, "script.annotation_invalid", message)
+}
+
+priv fn annotation_inapplicable(path: str, span: Span, message: str) -> ScriptError {
+    annotation_error(path, span, "script.annotation_inapplicable", message)
+}
+
+priv fn validate_annotation_shape(path: str, annotation: view Annotation) fails { ScriptError } {
+    let name: str = annotation.name.clone()
+    if !scripting_annotation_known(name) {
+        fail annotation_error(
+            path,
+            annotation.span,
+            "script.annotation_unknown",
+            "Unrecognized annotation: \"@$name\".",
+        )
+    }
+    let argc: u64 = annotation.args.len()
+    let min_args: u64 = 0u64
+    let max_args: u64 = 0u64
+    if name == "icon" || name == "export_placeholder" {
+        min_args = 1u64
+        max_args = 1u64
+    } else if scripting_annotation_is_warning(name) {
+        min_args = 1u64
+        max_args = 1024u64
+    } else if name == "rpc" {
+        min_args = 0u64
+        max_args = 4u64
+    } else if name == "export_range" {
+        min_args = 2u64
+        max_args = 5u64
+    } else if name == "export_enum" || name == "export_flags"
+        || name.starts_with("export_flags_2d_") || name.starts_with("export_flags_3d_")
+    {
+        min_args = 1u64
+        max_args = 64u64
+    } else if name == "export_file" || name == "export_global_file"
+        || name == "export_dir" || name == "export_global_dir"
+    {
+        min_args = 0u64
+        max_args = 1u64
+    } else if name == "export_category" || name == "export_group"
+        || name == "export_subgroup"
+    {
+        min_args = 1u64
+        max_args = 2u64
+    } else if name == "export_exp_easing" {
+        min_args = 0u64
+        max_args = 2u64
+    } else if name == "export_node_path" {
+        min_args = 1u64
+        max_args = 16u64
+    } else if scripting_annotation_is_export(name) || name == "abstract"
+        || name == "tool" || name == "onready" || name == "static_unload"
+    {
+        min_args = 0u64
+        max_args = 0u64
+    }
+    if argc < min_args || argc > max_args {
+        fail annotation_invalid(
+            path,
+            annotation.span,
+            "Annotation \"@$name\" received $argc argument(s) but expects between $min_args and $max_args.",
+        )
+    }
+    if name == "icon" || name == "export_placeholder"
+        || scripting_annotation_is_warning(name) || name == "export_category"
+        || name == "export_group" || name == "export_subgroup"
+    {
+        let i: u64 = 0u64
+        while i < annotation.args.len() {
+            match annotation.args[i] {
+                .StrLit { value, .. } => if scripting_annotation_is_warning(name) {
+                    if bloodot.core.gdscript_warning_setting_for_name(value) is .None {
+                        fail annotation_invalid(
+                            path,
+                            annotation.span,
+                            "Invalid GDScript warning \"$value\".",
+                        )
+                    }
+                },
+                _ => fail annotation_invalid(
+                    path,
+                    annotation.span,
+                    "Annotation \"@$name\" expects string literal arguments.",
+                ),
+            }
+            i += 1u64
+        }
+    }
+    if name == "rpc" {
+        let i: u64 = 0u64
+        while i < annotation.args.len() {
+            match annotation.args[i] {
+                .StrLit { value, .. } => {
+                    let valid: bool = value == "any_peer" || value == "authority"
+                        || value == "call_local" || value == "call_remote"
+                        || value == "reliable" || value == "unreliable"
+                        || value == "unreliable_ordered"
+                    if !valid {
+                        fail annotation_invalid(
+                            path,
+                            annotation.span,
+                            "Invalid @rpc option \"$value\".",
+                        )
+                    }
+                },
+                _ => fail annotation_invalid(
+                    path,
+                    annotation.span,
+                    "Annotation \"@rpc\" expects string literal arguments.",
+                ),
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn validate_class_annotations(
+    path: str,
+    annotations: view Vec<Annotation>,
+    is_root: bool,
+) -> ClassAnnInfo fails { ScriptError } {
+    let info: ClassAnnInfo = ClassAnnInfo {
+        annotations: Vec.new(),
+        is_abstract: false,
+        is_tool: false,
+        icon: "",
+    }
+    let empty_consts: Vec<NamedConst> = Vec.new()
+    let i: u64 = 0u64
+    while i < annotations.len() {
+        let annotation: Annotation = annotations[i].clone()
+        validate_annotation_shape(path, annotation)?
+        let name: str = annotation.name.clone()
+        if name == "abstract" {
+            info.is_abstract = true
+        } else if name == "tool" {
+            if !is_root {
+                fail annotation_inapplicable(
+                    path,
+                    annotation.span,
+                    "Annotation \"@tool\" can only be used on the script itself.",
+                )
+            }
+            info.is_tool = true
+        } else if name == "icon" {
+            if !is_root {
+                fail annotation_inapplicable(
+                    path,
+                    annotation.span,
+                    "Annotation \"@icon\" can only be used on the script itself.",
+                )
+            }
+            match annotation.args[0u64] {
+                .StrLit { value, .. } => info.icon = value.clone(),
+                _ => (),
+            }
+        } else if name == "static_unload" {
+            if !is_root {
+                fail annotation_inapplicable(
+                    path,
+                    annotation.span,
+                    "Annotation \"@static_unload\" can only be used on the script itself.",
+                )
+            }
+        } else if scripting_annotation_is_warning(name) {
+            ()
+        } else {
+            fail annotation_inapplicable(
+                path,
+                annotation.span,
+                "Annotation \"@$name\" cannot be used on a class.",
+            )
+        }
+        info.annotations.push(annotation_meta_of(annotation, empty_consts))
+        i += 1u64
+    }
+    info
+}
+
+priv fn validate_field_annotations(
+    path: str,
+    annotations: view Vec<Annotation>,
+    field: view FieldDecl,
+    base_native: str,
+    consts: view Vec<NamedConst>,
+) -> FieldAnnInfo fails { ScriptError } {
+    let info: FieldAnnInfo = FieldAnnInfo {
+        annotations: Vec.new(),
+        exported: false,
+        export_annotation: "",
+        export_args: Vec.new(),
+        onready: false,
+    }
+    let i: u64 = 0u64
+    while i < annotations.len() {
+        let annotation: Annotation = annotations[i].clone()
+        validate_annotation_shape(path, annotation)?
+        let name: str = annotation.name.clone()
+        if scripting_annotation_is_export(name) {
+            if field.is_static {
+                fail annotation_inapplicable(
+                    path,
+                    annotation.span,
+                    "Annotation \"@$name\" cannot be used on a static variable.",
+                )
+            }
+            if !info.exported {
+                info.exported = true
+                info.export_annotation = name.clone()
+                let meta: AnnotationMeta = annotation_meta_of(annotation, consts)
+                info.export_args = meta.args.clone()
+            }
+        } else if name == "onready" {
+            if field.is_static {
+                fail annotation_inapplicable(
+                    path,
+                    annotation.span,
+                    "Annotation \"@onready\" cannot be used on a static variable.",
+                )
+            }
+            if !is_node_derived(base_native) {
+                fail annotation_inapplicable(
+                    path,
+                    annotation.span,
+                    "Annotation \"@onready\" can only be used in classes that inherit \"Node\".",
+                )
+            }
+            info.onready = true
+        } else if scripting_annotation_is_warning(name) {
+            ()
+        } else {
+            fail annotation_inapplicable(
+                path,
+                annotation.span,
+                "Annotation \"@$name\" cannot be used on a member variable.",
+            )
+        }
+        info.annotations.push(annotation_meta_of(annotation, consts))
+        i += 1u64
+    }
+    info
+}
+
+priv fn validate_function_annotations(
+    path: str,
+    annotations: view Vec<Annotation>,
+    func: view FunctionDecl,
+    base_native: str,
+    is_abstract_class: bool,
+    consts: view Vec<NamedConst>,
+) -> Vec<AnnotationMeta> fails { ScriptError } {
+    let metas: Vec<AnnotationMeta> = Vec.new()
+    let i: u64 = 0u64
+    while i < annotations.len() {
+        let annotation: Annotation = annotations[i].clone()
+        validate_annotation_shape(path, annotation)?
+        let name: str = annotation.name.clone()
+        if name == "abstract" {
+            if !is_abstract_class {
+                fail analyze_error(
+                    path,
+                    annotation.span,
+                    func.name.clone(),
+                    "script.analyze_error",
+                    "Abstract function \"${func.name}\" can only be declared inside an abstract class.",
+                    .Project,
+                )
+            }
+        } else if name == "rpc" {
+            if !is_node_derived(base_native) {
+                fail annotation_inapplicable(
+                    path,
+                    annotation.span,
+                    "Annotation \"@rpc\" must be used on \"Node\" derived classes. Attempting to use an RPC call on this function may generate a runtime error.",
+                )
+            }
+        } else if scripting_annotation_is_warning(name) {
+            ()
+        } else {
+            fail annotation_inapplicable(
+                path,
+                annotation.span,
+                "Annotation \"@$name\" cannot be used on a function.",
+            )
+        }
+        metas.push(annotation_meta_of(annotation, consts))
+        i += 1u64
+    }
+    metas
+}
+
+priv fn validate_value_annotations(
+    path: str,
+    annotations: view Vec<Annotation>,
+    consts: view Vec<NamedConst>,
+) -> Vec<AnnotationMeta> fails { ScriptError } {
+    let metas: Vec<AnnotationMeta> = Vec.new()
+    let i: u64 = 0u64
+    while i < annotations.len() {
+        let annotation: Annotation = annotations[i].clone()
+        validate_annotation_shape(path, annotation)?
+        if !scripting_annotation_is_warning(annotation.name) {
+            fail annotation_inapplicable(
+                path,
+                annotation.span,
+                "Annotation \"@${annotation.name}\" cannot be used on a constant.",
+            )
+        }
+        metas.push(annotation_meta_of(annotation, consts))
+        i += 1u64
+    }
+    metas
+}
+
+priv fn const_value_from_meta(meta: view ConstantMeta) -> Option<ConstValue> {
+    if meta.kind == 1u8 {
+        return .Some(ConstValue.Bool { value: meta.bool_value })
+    }
+    if meta.kind == 2u8 {
+        return .Some(ConstValue.Int { value: meta.int_value })
+    }
+    if meta.kind == 3u8 {
+        return .Some(ConstValue.Float { value: meta.float_value })
+    }
+    if meta.kind == 4u8 {
+        return .Some(ConstValue.Str { value: meta.str_value.clone() })
+    }
+    if meta.kind == 0u8 {
+        return .Some(ConstValue.Null)
+    }
+    .None
+}
+
+priv fn expr_contains_await(expr: view Expr) -> bool {
+    match expr {
+        .Await { .. } => true,
+        .Unary { operand, .. } => expr_contains_await(operand.view()),
+        .Binary { left, right, .. } => {
+            expr_contains_await(left.view()) || expr_contains_await(right.view())
+        },
+        .TypeTest { value, .. } => expr_contains_await(value.view()),
+        .Ternary { cond, true_expr, false_expr, .. } => {
+            expr_contains_await(cond.view())
+                || expr_contains_await(true_expr.view())
+                || expr_contains_await(false_expr.view())
+        },
+        .Call { callee, args, .. } => {
+            if expr_contains_await(callee.view()) {
+                return true
+            }
+            for arg in args {
+                if expr_contains_await(arg) {
+                    return true
+                }
+            }
+            false
+        },
+        .Member { object, .. } => expr_contains_await(object.view()),
+        .Index { object, index, .. } => {
+            expr_contains_await(object.view()) || expr_contains_await(index.view())
+        },
+        .ArrayLit { items, .. } => {
+            for item in items {
+                if expr_contains_await(item) {
+                    return true
+                }
+            }
+            false
+        },
+        .DictLit { keys, values, .. } => {
+            for key in keys {
+                if expr_contains_await(key) {
+                    return true
+                }
+            }
+            for value in values {
+                if expr_contains_await(value) {
+                    return true
+                }
+            }
+            false
+        },
+        .IntLit { .. } | .FloatLit { .. } | .StrLit { .. } | .BoolLit { .. }
+            | .NullLit { .. } | .StringNameLit { .. } | .NodePathLit { .. }
+            | .Ident { .. } | .SelfRef { .. } | .Lambda { .. } | .SuperRef { .. } => false,
+    }
+}
+
+priv fn stmt_contains_await(stmt: view Stmt) -> bool {
+    match stmt {
+        .VarDecl { init, .. } => match init {
+            .Some(expr) => expr_contains_await(expr),
+            .None => false,
+        },
+        .Assign { target, value, .. } => {
+            expr_contains_await(target) || expr_contains_await(value)
+        },
+        .ExprStmt { expr, .. } => expr_contains_await(expr),
+        .If { branches, else_body, .. } => {
+            for branch in branches {
+                if expr_contains_await(branch.cond) || stmts_contain_await(branch.body) {
+                    return true
+                }
+            }
+            match else_body {
+                .Some(body) => stmts_contain_await(body.view_of()),
+                .None => false,
+            }
+        },
+        .While { cond, body, .. } => {
+            expr_contains_await(cond) || stmts_contain_await(body)
+        },
+        .For { iterable, body, .. } => {
+            expr_contains_await(iterable) || stmts_contain_await(body)
+        },
+        .Match { subject, branches, .. } => {
+            if expr_contains_await(subject) {
+                return true
+            }
+            for branch in branches {
+                match branch.guard {
+                    .Some(guard) => if expr_contains_await(guard) {
+                        return true
+                    },
+                    .None => (),
+                }
+                if stmts_contain_await(branch.body) {
+                    return true
+                }
+            }
+            false
+        },
+        .Return { value, .. } => match value {
+            .Some(expr) => expr_contains_await(expr),
+            .None => false,
+        },
+        .Break { .. } | .Continue { .. } | .Pass { .. } => false,
+    }
+}
+
+priv fn stmts_contain_await(stmts: [Stmt]) -> bool {
+    for stmt in stmts {
+        if stmt_contains_await(stmt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compiled_function_is_coroutine(func: view CompiledFunction) -> bool {
+    for instr in func.code {
+        if instr.op == OP_AWAIT {
+            return true
+        }
+    }
+    false
+}
+
+priv fn function_sig_from_compiled(func: view CompiledFunction) -> FunctionSig {
+    let params: Vec<ParamInfo> = Vec.new()
+    let pi: u64 = 0u64
+    while pi < func.params.len() {
+        let ptype: Option<str> = if pi < func.param_types.len()
+            && func.param_types[pi].len() > 0u64
+        {
+            .Some(func.param_types[pi].clone())
+        } else {
+            .None
+        }
+        let is_rest: bool = func.variadic && pi == func.params.len() - 1u64
+        let has_default: bool = is_rest
+            || (!func.variadic && pi >= func.required_params)
+        params.push(ParamInfo {
+            name: func.params[pi].clone(),
+            type_name: ptype,
+            has_default,
+            variadic: is_rest,
+            span: func.span,
+        })
+        pi += 1u64
+    }
+    let return_type: Option<str> = if func.return_type.len() > 0u64 {
+        .Some(func.return_type.clone())
+    } else {
+        .None
+    }
+    FunctionSig {
+        name: func.name.clone(),
+        params,
+        return_type,
+        required_count: func.required_params,
+        variadic: func.variadic,
+        is_static: func.is_static,
+        is_abstract: func.is_abstract,
+        is_coroutine: compiled_function_is_coroutine(func),
+        owner_depth: func.owner_depth,
+        span: func.span,
+    }
+}
+
+priv fn max_owner_depth(functions: view Vec<CompiledFunction>) -> u64 {
+    let max_value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < functions.len() {
+        if functions[i].owner_depth > max_value {
+            max_value = functions[i].owner_depth
+        }
+        i += 1u64
+    }
+    max_value
+}
+
+priv fn unresolved_abstracts(functions: view Vec<CompiledFunction>) -> Vec<str> {
+    let names: Vec<str> = Vec.new()
+    let depths: Vec<i64> = Vec.new()
+    let flags: Vec<bool> = Vec.new()
+    let i: u64 = 0u64
+    while i < functions.len() {
+        let fn_name: str = functions[i].name.clone()
+        if fn_name.starts_with("@") {
+            i += 1u64
+            continue
+        }
+        let depth: i64 = functions[i].owner_depth.to_i64()
+        let mut_index: i64 = -1i64
+        let j: u64 = 0u64
+        while j < names.len() {
+            if names[j] == fn_name {
+                mut_index = j.to_i64()
+            }
+            j += 1u64
+        }
+        if mut_index < 0i64 {
+            names.push(fn_name)
+            depths.push(depth)
+            flags.push(functions[i].is_abstract)
+        } else {
+            let idx: u64 = mut_index.to_u64()
+            if depth >= depths[idx] {
+                depths[idx] = depth
+                flags[idx] = functions[i].is_abstract
+            }
+        }
+        i += 1u64
+    }
+    let out: Vec<str> = Vec.new()
+    let k: u64 = 0u64
+    while k < names.len() {
+        if flags[k] {
+            out.push(names[k].clone())
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn remove_name(mut names: Vec<str>, name: str) {
+    let kept: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] != name {
+            kept.push(names[i].clone())
+        }
+        i += 1u64
+    }
+    names.clear()
+    let j: u64 = 0u64
+    while j < kept.len() {
+        names.push(kept[j].clone())
+        j += 1u64
+    }
+}
+
+pub struct AnalyzerResult {
+    priv analysis: Analysis,
+    priv class_annotations: Vec<AnnotationMeta>,
+    priv is_abstract: bool,
+    priv is_tool: bool,
+    priv icon: str,
+    priv field_metas: Vec<FieldMeta>,
+    priv static_vars: Vec<StaticVarMeta>,
+    priv properties: Vec<PropertyMeta>,
+    priv methods: Vec<MethodMeta>,
+    priv signals_meta: Vec<SignalMeta>,
+    priv constants_meta: Vec<ConstantMeta>,
+    priv enums_meta: Vec<EnumMeta>,
+    priv abstract_methods: Vec<str>,
+}
+
+priv fn stmt_list_always_returns(stmts: [Stmt]) -> bool {
+    for stmt in stmts {
+        if stmt_always_returns(stmt) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pattern_is_catchall(pattern: view Pattern) -> bool {
+    match pattern {
+        .Wildcard { .. } => true,
+        .Binding { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn stmt_always_returns(stmt: view Stmt) -> bool {
+    match stmt {
+        .Return { .. } => true,
+        .If { branches, else_body, .. } => {
+            let .Some(body) = else_body else {
+                return false
+            }
+            for branch in branches {
+                if !stmt_list_always_returns(branch.body) {
+                    return false
+                }
+            }
+            stmt_list_always_returns(body)
+        },
+        .Match { branches, .. } => {
+            if branches.len() == 0u64 {
+                return false
+            }
+            let has_catchall: bool = false
+            for branch in branches {
+                if !stmt_list_always_returns(branch.body) {
+                    return false
+                }
+                if branch.guard.is_none() {
+                    for pattern in branch.patterns {
+                        if pattern_is_catchall(pattern) {
+                            has_catchall = true
+                        }
+                    }
+                }
+            }
+            has_catchall
+        },
+        _ => false,
+    }
+}
+
+priv fn constant_meta_from_const(
+    name: str,
+    type_name: str,
+    value: view ConstValue,
+    annotations: Vec<AnnotationMeta>,
+) -> ConstantMeta {
+    let meta: ConstantMeta = ConstantMeta {
+        name: name.clone(),
+        type_name: type_name.clone(),
+        kind: 0u8,
+        bool_value: false,
+        int_value: 0i64,
+        float_value: 0.0,
+        str_value: "",
+        annotations: annotations.clone(),
+    }
+    match value {
+        .Null => (),
+        .Bool { value: flag } => {
+            meta.kind = 1u8
+            meta.bool_value = flag
+        },
+        .Int { value: number } => {
+            meta.kind = 2u8
+            meta.int_value = number
+        },
+        .Float { value: number } => {
+            meta.kind = 3u8
+            meta.float_value = number
+        },
+        .Str { value: text } => {
+            meta.kind = 4u8
+            meta.str_value = text.clone()
+        },
+    }
+    meta
+}
+
+priv fn static_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
+    AnalyzeCtx {
+        path: ctx.path.clone(),
+        function: ctx.function.clone(),
+        base_class: ctx.base_class.clone(),
+        class_name: ctx.class_name.clone(),
+        is_static_func: true,
+        is_abstract_class: ctx.is_abstract_class,
+        is_root_class: ctx.is_root_class,
+        field_names: ctx.field_names.clone(),
+        field_types: ctx.field_types.clone(),
+        static_names: ctx.static_names.clone(),
+        static_types: ctx.static_types.clone(),
+        const_names: ctx.const_names.clone(),
+        enum_names: ctx.enum_names.clone(),
+        signal_names: ctx.signal_names.clone(),
+        function_names: ctx.function_names.clone(),
+        functions: ctx.functions.clone(),
+        base_functions: ctx.base_functions.clone(),
+        consts: ctx.consts.clone(),
+        known_classes: ctx.known_classes.clone(),
+        global_bindings: ctx.global_bindings.clone(),
+        autoloads: ctx.autoloads.clone(),
+        in_await: false,
+    }
+}
+
+priv fn await_variant(ctx: view AnalyzeCtx) -> AnalyzeCtx {
+    AnalyzeCtx {
+        path: ctx.path.clone(),
+        function: ctx.function.clone(),
+        base_class: ctx.base_class.clone(),
+        class_name: ctx.class_name.clone(),
+        is_static_func: ctx.is_static_func,
+        is_abstract_class: ctx.is_abstract_class,
+        is_root_class: ctx.is_root_class,
+        field_names: ctx.field_names.clone(),
+        field_types: ctx.field_types.clone(),
+        static_names: ctx.static_names.clone(),
+        static_types: ctx.static_types.clone(),
+        const_names: ctx.const_names.clone(),
+        enum_names: ctx.enum_names.clone(),
+        signal_names: ctx.signal_names.clone(),
+        function_names: ctx.function_names.clone(),
+        functions: ctx.functions.clone(),
+        base_functions: ctx.base_functions.clone(),
+        consts: ctx.consts.clone(),
+        known_classes: ctx.known_classes.clone(),
+        global_bindings: ctx.global_bindings.clone(),
+        autoloads: ctx.autoloads.clone(),
+        in_await: true,
+    }
+}
+
+priv fn function_variant(
+    ctx: view AnalyzeCtx,
+    function_name: str,
+    is_static: bool,
+) -> AnalyzeCtx {
+    AnalyzeCtx {
+        path: ctx.path.clone(),
+        function: function_name.clone(),
+        base_class: ctx.base_class.clone(),
+        class_name: ctx.class_name.clone(),
+        is_static_func: is_static,
+        is_abstract_class: ctx.is_abstract_class,
+        is_root_class: ctx.is_root_class,
+        field_names: ctx.field_names.clone(),
+        field_types: ctx.field_types.clone(),
+        static_names: ctx.static_names.clone(),
+        static_types: ctx.static_types.clone(),
+        const_names: ctx.const_names.clone(),
+        enum_names: ctx.enum_names.clone(),
+        signal_names: ctx.signal_names.clone(),
+        function_names: ctx.function_names.clone(),
+        functions: ctx.functions.clone(),
+        base_functions: ctx.base_functions.clone(),
+        consts: ctx.consts.clone(),
+        known_classes: ctx.known_classes.clone(),
+        global_bindings: ctx.global_bindings.clone(),
+        autoloads: ctx.autoloads.clone(),
+        in_await: false,
+    }
+}
+
+priv fn analyze_class(
+    ast: view ClassDecl,
+    path: str,
+    base_native: str,
+    is_root: bool,
+    base: Option<CompiledClass>,
+    known_classes: Vec<KnownClass>,
+    globals: Vec<GlobalClassBinding>,
+    autoloads: Vec<AutoloadBinding>,
+    class_key: str,
+) -> AnalyzerResult fails { ScriptError } {
+    let class_ann: ClassAnnInfo = validate_class_annotations(path, ast.annotations, is_root)?
+    let is_abstract_class: bool = class_ann.is_abstract
+    let known: Vec<KnownClass> = known_classes.clone()
+    let base_functions: Vec<FunctionSig> = Vec.new()
+    let base_field_names: Vec<str> = Vec.new()
+    let base_field_types: Vec<FieldTypeInfo> = Vec.new()
+    let base_static_names: Vec<str> = Vec.new()
+    let base_static_types: Vec<FieldTypeInfo> = Vec.new()
+    let base_static_vars: Vec<StaticVarMeta> = Vec.new()
+    let base_consts: Vec<NamedConst> = Vec.new()
+    let base_const_names: Vec<str> = Vec.new()
+    let base_signal_names: Vec<str> = Vec.new()
+    let base_enums: Vec<EnumInfo> = Vec.new()
+    let base_enum_names: Vec<str> = Vec.new()
+    let abstract_methods: Vec<str> = Vec.new()
+    let base_enum_count: u64 = 0u64
+    let own_depth: u64 = 0u64
+    match base {
+        .Some(base_class) => {
+            own_depth = max_owner_depth(base_class.functions) + 1u64
+            let ci: u64 = 0u64
+            while ci < base_class.constants.len() {
+                let meta: ConstantMeta = base_class.constants[ci].clone()
+                base_const_names.push(meta.name.clone())
+                match const_value_from_meta(meta) {
+                    .Some(value) => base_consts.push(NamedConst {
+                        name: meta.name.clone(),
+                        value,
+                        span: Span.point(1u64, 1u64),
+                    }),
+                    .None => (),
+                }
+                ci += 1u64
+            }
+            let ei: u64 = 0u64
+            while ei < base_class.enums.len() {
+                let meta: EnumMeta = base_class.enums[ei].clone()
+                base_enums.push(EnumInfo {
+                    name: meta.name.clone(),
+                    member_names: meta.member_names.clone(),
+                    member_values: meta.member_values.clone(),
+                    span: Span.point(1u64, 1u64),
+                })
+                base_enum_names.push(meta.name.clone())
+                ei += 1u64
+            }
+            base_enum_count = base_enums.len()
+            let fi: u64 = 0u64
+            while fi < base_class.fields.len() {
+                let field_meta: FieldMeta = base_class.fields[fi].clone()
+                base_field_names.push(field_meta.name.clone())
+                if !field_meta.is_hidden && field_meta.type_name.len() > 0u64 {
+                    let info: FieldTypeInfo = FieldTypeInfo {
+                        name: field_meta.name.clone(),
+                        type_name: field_meta.type_name.clone(),
+                    }
+                    base_field_types.push(info)
+                }
+                fi += 1u64
+            }
+            let si: u64 = 0u64
+            while si < base_class.static_vars.len() {
+                let static_var: StaticVarMeta = base_class.static_vars[si].clone()
+                base_static_names.push(static_var.name.clone())
+                base_static_vars.push(static_var.clone())
+                if static_var.type_name.len() > 0u64 {
+                    let info: FieldTypeInfo = FieldTypeInfo {
+                        name: static_var.name.clone(),
+                        type_name: static_var.type_name.clone(),
+                    }
+                    base_static_types.push(info)
+                }
+                si += 1u64
+            }
+            let fni: u64 = 0u64
+            while fni < base_class.functions.len() {
+                let compiled: CompiledFunction = base_class.functions[fni].clone()
+                if !compiled.name.starts_with("@") {
+                    base_functions.push(function_sig_from_compiled(compiled))
+                }
+                fni += 1u64
+            }
+            for base_signal in base_class.meta.signals {
+                base_signal_names.push(base_signal.name.clone())
+            }
+            abstract_methods = unresolved_abstracts(base_class.functions)
+            if base_class.meta.name.len() > 0u64 {
+                let base_alias: KnownClass = KnownClass {
+                    name: base_class.meta.name.clone(),
+                    key: "@base",
+                    parent_key: "",
+                    base_text: base_class.base_class.clone(),
+                    is_abstract: base_class.is_abstract,
+                    base_native: base_class.base_class.clone(),
+                    is_inner: false,
+                    methods: base_functions.clone(),
+                }
+                known.push(base_alias)
+            }
+        },
+        .None => (),
+    }
+    let function_names: Vec<str> = Vec.new()
+    let function_sigs: Vec<FunctionSig> = Vec.new()
+    for func in ast.functions {
+        if in_names(function_names, func.name) {
+            fail analyze_error(
+                path,
+                func.span,
+                func.name,
+                "script.analyze_error",
+                "duplicate function '${func.name}'",
+                .Project,
+            )
+        }
+        function_names.push(func.name.clone())
+        let params: Vec<ParamInfo> = Vec.new()
+        let seen_params: Vec<str> = Vec.new()
+        let required: u64 = 0u64
+        let variadic: bool = false
+        for param in func.params {
+            if in_names(seen_params, param.name) {
+                fail analyze_error(
+                    path,
+                    param.span,
+                    func.name,
+                    "script.analyze_error",
+                    "Parameter with name \"${param.name}\" was already declared for this function.",
+                    .Project,
+                )
+            }
+            seen_params.push(param.name.clone())
+            if param.variadic {
+                variadic = true
+            }
+            let has_default: bool = param.default.is_some()
+            if !param.variadic && !has_default {
+                required += 1u64
+            }
+            params.push(ParamInfo {
+                name: param.name.clone(),
+                type_name: param.type_name.clone(),
+                has_default,
+                variadic: param.variadic,
+                span: param.span,
+            })
+        }
+        function_sigs.push(FunctionSig {
+            name: func.name.clone(),
+            params,
+            return_type: func.return_type.clone(),
+            required_count: required,
+            variadic,
+            is_static: func.is_static,
+            is_abstract: func.is_abstract,
+            is_coroutine: stmts_contain_await(func.body.view_of()),
+            owner_depth: own_depth,
+            span: func.span,
+        })
+    }
+    let override_i: u64 = 0u64
+    while override_i < function_sigs.len() {
+        let own_sig: FunctionSig = function_sigs[override_i].clone()
+        match find_base_function_sig(base_functions, own_sig.name) {
+            .Some(base_sig) => {
+                if own_sig.is_static != base_sig.is_static {
+                    fail analyze_error(
+                        path,
+                        own_sig.span,
+                        own_sig.name,
+                        "script.analyze_error",
+                        "The function \"${own_sig.name}\" overrides a base function but changes its static modifier.",
+                        .Project,
+                    )
+                }
+                if own_sig.variadic != base_sig.variadic {
+                    fail analyze_error(
+                        path,
+                        own_sig.span,
+                        own_sig.name,
+                        "script.analyze_error",
+                        "The function \"${own_sig.name}\" overrides a base function but changes its variadic modifier.",
+                        .Project,
+                    )
+                }
+                if !base_sig.variadic && own_sig.params.len() != base_sig.params.len() {
+                    fail analyze_error(
+                        path,
+                        own_sig.span,
+                        own_sig.name,
+                        "script.analyze_error",
+                        "The function \"${own_sig.name}\" overrides a base function with a different argument count.",
+                        .Project,
+                    )
+                }
+                if own_sig.required_count > base_sig.required_count {
+                    fail analyze_error(
+                        path,
+                        own_sig.span,
+                        own_sig.name,
+                        "script.analyze_error",
+                        "The function \"${own_sig.name}\" overrides a base function with more required parameters.",
+                        .Project,
+                    )
+                }
+                let pi: u64 = 0u64
+                while pi < own_sig.params.len() && pi < base_sig.params.len() {
+                    match base_sig.params[pi].type_name {
+                        .Some(base_type) => match own_sig.params[pi].type_name {
+                            .Some(own_type) => if base_type != own_type {
+                                fail analyze_error(
+                                    path,
+                                    own_sig.params[pi].span,
+                                    own_sig.name,
+                                    "script.analyze_error",
+                                    "The function \"${own_sig.name}\" overrides a base function with an incompatible parameter type at argument ${pi + 1u64}.",
+                                    .Project,
+                                )
+                            },
+                            .None => fail analyze_error(
+                                path,
+                                own_sig.params[pi].span,
+                                own_sig.name,
+                                "script.analyze_error",
+                                "The function \"${own_sig.name}\" overrides a base function with an untyped parameter at argument ${pi + 1u64}.",
+                                .Project,
+                            ),
+                        },
+                        .None => (),
+                    }
+                    pi += 1u64
+                }
+                match base_sig.return_type {
+                    .Some(base_ret) => match own_sig.return_type {
+                        .Some(own_ret) => if base_ret != own_ret {
+                            fail analyze_error(
+                                path,
+                                own_sig.span,
+                                own_sig.name,
+                                "script.analyze_error",
+                                "The function \"${own_sig.name}\" overrides a base function with an incompatible return type.",
+                                .Project,
+                            )
+                        },
+                        .None => fail analyze_error(
+                            path,
+                            own_sig.span,
+                            own_sig.name,
+                            "script.analyze_error",
+                            "The function \"${own_sig.name}\" overrides a base function with a missing return type.",
+                            .Project,
+                        ),
+                    },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        override_i += 1u64
+    }
+    let own_signal_names: Vec<str> = Vec.new()
+    let signal_names: Vec<str> = base_signal_names.clone()
+    for sig_decl in ast.signals {
+        if in_names(own_signal_names, sig_decl.name)
+            || in_names(base_signal_names, sig_decl.name)
+        {
+            fail analyze_error(
+                path,
+                sig_decl.span,
+                "",
+                "script.analyze_error",
+                "Signal with name \"${sig_decl.name}\" was already declared.",
+                .Project,
+            )
+        }
+        own_signal_names.push(sig_decl.name.clone())
+        signal_names.push(sig_decl.name.clone())
+    }
+    let field_names: Vec<str> = base_field_names.clone()
+    let static_names: Vec<str> = base_static_names.clone()
+    let all_own_field_names: Vec<str> = Vec.new()
+    for field in ast.fields {
+        let field_name: str = field.name.clone()
+        if in_names(all_own_field_names, field_name)
+            || in_names(base_field_names, field_name)
+            || in_names(base_static_names, field_name)
+        {
+            if in_names(all_own_field_names, field_name) {
+                fail analyze_error(
+                    path,
+                    field.span,
+                    "",
+                    "script.analyze_error",
+                    "duplicate field '$field_name'",
+                    .Project,
+                )
+            }
+            fail analyze_error(
+                path,
+                field.span,
+                "",
+                "script.analyze_error",
+                "The member \"$field_name\" already exists in parent class.",
+                .Project,
+            )
+        }
+        all_own_field_names.push(field_name.clone())
+        if field.is_static {
+            static_names.push(field_name.clone())
+        } else {
+            field_names.push(field_name.clone())
+        }
+    }
+    let enum_names: Vec<str> = base_enum_names.clone()
+    for enum_decl in ast.enums {
+        match enum_decl.name {
+            .Some(enum_name) => if !in_names(enum_names, enum_name) {
+                enum_names.push(enum_name.clone())
+            },
+            .None => (),
+        }
+    }
+    let analysis: Analysis = Analysis {
+        constants: base_consts.clone(),
+        enums: base_enums.clone(),
+        runtime_consts: Vec.new(),
+        field_types: base_field_types.clone(),
+        local_types: Vec.new(),
+        static_types: base_static_types.clone(),
+        static_vars: base_static_vars.clone(),
+        compile_class_index: 0u64,
+        compile_owner_depth: own_depth,
+        compile_class_key: class_key.clone(),
+        compile_class_refs: Vec.new(),
+        compile_base_alias: "",
+        base_class: base_native.clone(),
+        global_bindings: globals.clone(),
+        autoloads: autoloads.clone(),
+    }
+    let all_functions: Vec<FunctionSig> = base_functions.clone()
+    let fsi: u64 = 0u64
+    while fsi < function_sigs.len() {
+        all_functions.push(function_sigs[fsi].clone())
+        if function_sigs[fsi].is_abstract {
+            if !in_names(abstract_methods, function_sigs[fsi].name) {
+                abstract_methods.push(function_sigs[fsi].name.clone())
+            }
+        } else {
+            remove_name(mut abstract_methods, function_sigs[fsi].name.clone())
+        }
+        fsi += 1u64
+    }
+    let ctx: AnalyzeCtx = AnalyzeCtx {
+        path: path.clone(),
+        function: "",
+        base_class: base_native.clone(),
+        class_name: ast.name.clone(),
+        is_static_func: false,
+        is_abstract_class,
+        is_root_class: is_root,
+        field_names,
+        field_types: Vec.new(),
+        static_names,
+        static_types: Vec.new(),
+        const_names: base_const_names.clone(),
+        enum_names,
+        signal_names: signal_names.clone(),
+        function_names,
+        functions: all_functions,
+        base_functions: base_functions.clone(),
+        consts: base_consts.clone(),
+        known_classes: known,
+        global_bindings: globals.clone(),
+        autoloads: autoloads.clone(),
+        in_await: false,
+    }
+    let signals_meta: Vec<SignalMeta> = Vec.new()
+    for sig_decl in ast.signals {
+        let meta_params: Vec<str> = Vec.new()
+        let meta_param_types: Vec<str> = Vec.new()
+        let seen_signal_params: Vec<str> = Vec.new()
+        for param in sig_decl.params {
+            if in_names(seen_signal_params, param.name) {
+                fail analyze_error(
+                    path,
+                    param.span,
+                    "",
+                    "script.analyze_error",
+                    "Parameter with name \"${param.name}\" was already declared for this signal.",
+                    .Project,
+                )
+            }
+            seen_signal_params.push(param.name.clone())
+            let type_text: str = match param.type_name {
+                .Some(pt) => {
+                    validate_type_name(ctx, pt, param.span, false)?
+                    pt.clone()
+                },
+                .None => "",
+            }
+            meta_params.push(param.name.clone())
+            meta_param_types.push(type_text)
+        }
+        signals_meta.push(SignalMeta {
+            name: sig_decl.name.clone(),
+            params: meta_params,
+            param_types: meta_param_types,
+        })
+    }
+    evaluate_enums_and_constants(ast, path, mut analysis, mut ctx)?
+
+    // Resolve declared field types before checking initializers and function bodies.
+    for field in ast.fields {
+        match field.type_name {
+            .Some(type_text) => {
+                validate_type_name(ctx, type_text, field.span, false)?
+                let info: FieldTypeInfo = FieldTypeInfo {
+                    name: field.name.clone(),
+                    type_name: type_text.clone(),
+                }
+                if field.is_static {
+                    analysis.static_types.push(info.clone())
+                    ctx.static_types.push(info)
+                } else {
+                    analysis.field_types.push(info.clone())
+                    ctx.field_types.push(info)
+                }
+            },
+            .None => (),
+        }
+    }
+    let field_metas: Vec<FieldMeta> = Vec.new()
+    let own_static_vars: Vec<StaticVarMeta> = Vec.new()
+    let properties: Vec<PropertyMeta> = Vec.new()
+    let owner_suffix: str = if class_key.len() == 0u64 {
+        "__root__"
+    } else {
+        class_key.clone()
+    }
+    let class_owner_key: str = "${path}::${owner_suffix}"
+    for field in ast.fields {
+        let field_ann: FieldAnnInfo = validate_field_annotations(
+            path,
+            field.annotations,
+            field,
+            base_native,
+            analysis.constants,
+        )?
+        if field.is_static {
+            if field.getter.is_some() || field.setter.is_some() {
+                fail analyze_error(
+                    path,
+                    field.span,
+                    "",
+                    "script.analyze_error",
+                    "Static variables cannot have property getters or setters.",
+                    .Project,
+                )
+            }
+            match field.init {
+                .Some(expr) => {
+                    let static_ctx: AnalyzeCtx = static_variant(ctx)
+                    let no_locals_field: Vec<LocalInfo> = Vec.new()
+                    let init_type: Option<str> = check_expr(static_ctx, no_locals_field, expr)?
+                    match field.type_name {
+                        .Some(type_text) => {
+                            match init_type {
+                                .Some(it) => if !types_compatible(ctx, it, type_text) {
+                                    fail analyze_error(
+                                        path,
+                                        field.span,
+                                        "",
+                                        "script.analyze_error",
+                                        "Cannot assign a value of type $it to variable \"${field.name}\" with specified type $type_text.",
+                                        .Project,
+                                    )
+                                },
+                                .None => (),
+                            }
+                            check_typed_literal(static_ctx, no_locals_field, expr, type_text)?
+                        },
+                        .None => if field.inferred {
+                            match init_type {
+                                .Some(it) => {
+                                    let info: FieldTypeInfo = FieldTypeInfo {
+                                        name: field.name.clone(),
+                                        type_name: it.clone(),
+                                    }
+                                    analysis.static_types.push(info.clone())
+                                    ctx.static_types.push(info)
+                                },
+                                .None => fail analyze_error(
+                                    path,
+                                    field.span,
+                                    "",
+                                    "script.analyze_error",
+                                    "Cannot infer the type of \"${field.name}\" variable because the value doesn't have a set type.",
+                                    .Project,
+                                ),
+                            }
+                        },
+                    }
+                },
+                .None => (),
+            }
+            let static_type: str = match field.type_name {
+                .Some(t) => t.clone(),
+                .None => static_type_of(analysis.static_types, field.name) ?? "",
+            }
+            let static_var: StaticVarMeta = StaticVarMeta {
+                name: field.name.clone(),
+                type_name: static_type,
+                owner_key: class_owner_key.clone(),
+            }
+            own_static_vars.push(static_var.clone())
+            analysis.static_vars.push(static_var)
+        } else {
+            match field.init {
+                .Some(expr) => {
+                    let no_locals_field: Vec<LocalInfo> = Vec.new()
+                    let init_type: Option<str> = check_expr(ctx, no_locals_field, expr)?
+                    match field.type_name {
+                        .Some(type_text) => {
+                            match init_type {
+                                .Some(it) => if !types_compatible(ctx, it, type_text) {
+                                    fail analyze_error(
+                                        path,
+                                        field.span,
+                                        "",
+                                        "script.analyze_error",
+                                        "Cannot assign a value of type $it to variable \"${field.name}\" with specified type $type_text.",
+                                        .Project,
+                                    )
+                                },
+                                .None => (),
+                            }
+                            check_typed_literal(ctx, no_locals_field, expr, type_text)?
+                        },
+                        .None => if field.inferred {
+                            match init_type {
+                                .Some(it) => {
+                                    let info: FieldTypeInfo = FieldTypeInfo {
+                                        name: field.name.clone(),
+                                        type_name: it.clone(),
+                                    }
+                                    analysis.field_types.push(info.clone())
+                                    ctx.field_types.push(info)
+                                },
+                                .None => fail analyze_error(
+                                    path,
+                                    field.span,
+                                    "",
+                                    "script.analyze_error",
+                                    "Cannot infer the type of \"${field.name}\" variable because the value doesn't have a set type.",
+                                    .Project,
+                                ),
+                            }
+                        },
+                    }
+                },
+                .None => (),
+            }
+            let resolved_type: str = match field.type_name {
+                .Some(t) => t.clone(),
+                .None => field_type_of(analysis.field_types, field.name) ?? "",
+            }
+            field_metas.push(FieldMeta {
+                name: field.name.clone(),
+                type_name: resolved_type.clone(),
+                is_static: false,
+                is_hidden: false,
+            })
+            let getter_name: str = if field.getter.is_some() {
+                "@get:${field.name}"
+            } else {
+                ""
+            }
+            let setter_name: str = if field.setter.is_some() {
+                "@set:${field.name}"
+            } else {
+                ""
+            }
+            properties.push(PropertyMeta {
+                name: field.name.clone(),
+                type_name: resolved_type,
+                is_static: false,
+                exported: field_ann.exported,
+                export_annotation: field_ann.export_annotation.clone(),
+                export_args: field_ann.export_args.clone(),
+                onready: field_ann.onready,
+                has_getter: field.getter.is_some(),
+                has_setter: field.setter.is_some(),
+                getter_name,
+                setter_name,
+                annotations: field_ann.annotations.clone(),
+            })
+        }
+    }
+    let methods_meta: Vec<MethodMeta> = Vec.new()
+    for func in ast.functions {
+        let func_annotations: Vec<AnnotationMeta> = validate_function_annotations(
+            path,
+            func.annotations,
+            func,
+            base_native,
+            is_abstract_class,
+            analysis.constants,
+        )?
+        let local_names: Vec<LocalInfo> = Vec.new()
+        let local_types: Vec<LocalTypeInfo> = Vec.new()
+        for param in func.params {
+            let resolved_type: Option<str> = if param.variadic {
+                match param.type_name {
+                    .Some(pt) => {
+                        validate_type_name(ctx, pt, param.span, false)?
+                        if type_annotation_base(pt) != "Array" {
+                            fail analyze_error(
+                                path,
+                                param.span,
+                                func.name,
+                                "script.analyze_error",
+                                "The rest parameter type must be \"Array\", but \"$pt\" is specified.",
+                                .Project,
+                            )
+                        }
+                        if type_annotation_args(pt).len() > 0u64 {
+                            fail analyze_error(
+                                path,
+                                param.span,
+                                func.name,
+                                "script.analyze_error",
+                                "Typed arrays are currently not supported for the rest parameter.",
+                                .Project,
+                            )
+                        }
+                        .Some(pt.clone())
+                    },
+                    .None => .Some("Array"),
+                }
+            } else {
+                match param.type_name {
+                    .Some(pt) => {
+                        validate_type_name(ctx, pt, param.span, false)?
+                        .Some(pt.clone())
+                    },
+                    .None => .None,
+                }
+            }
+            match param.default {
+                .Some(expr) => {
+                    let default_type: Option<str> = check_expr(ctx, local_names, expr)?
+                    match resolved_type {
+                        .Some(pt) => {
+                            match default_type {
+                                .Some(it) => if !types_compatible(ctx, it, pt) {
+                                    fail analyze_error(
+                                        path,
+                                        param.span,
+                                        func.name,
+                                        "script.analyze_error",
+                                        "Cannot assign a value of type $it to parameter \"${param.name}\" with specified type $pt.",
+                                        .Project,
+                                    )
+                                },
+                                .None => (),
+                            }
+                            check_typed_literal(ctx, local_names, expr, pt)?
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+            local_names.push(LocalInfo {
+                name: param.name.clone(),
+                is_const: false,
+                type_name: resolved_type.clone(),
+            })
+            match resolved_type {
+                .Some(rt) => if rt.len() > 0u64 {
+                    local_types.push(LocalTypeInfo {
+                        function: func.name.clone(),
+                        name: param.name.clone(),
+                        type_name: rt.clone(),
+                    })
+                },
+                .None => (),
+            }
+        }
+        match func.return_type {
+            .Some(rt) => validate_type_name(ctx, rt, func.span, true)?,
+            .None => (),
+        }
+        let func_ctx: AnalyzeCtx = function_variant(ctx, func.name, func.is_static)
+        if !func.is_abstract {
+            check_stmt_list(
+                func_ctx,
+                mut local_names,
+                mut local_types,
+                func.body,
+                0u64,
+                func.return_type,
+            )?
+            match func.return_type {
+                .Some(rt) => if rt != "void" && rt.len() > 0u64 {
+                    if !stmt_list_always_returns(func.body.view_of()) {
+                        fail analyze_error(
+                            path,
+                            func.span,
+                            func.name,
+                            "script.analyze_error",
+                            "Not all code paths return a value.",
+                            .Project,
+                        )
+                    }
+                },
+                .None => (),
+            }
+        }
+        for item in local_types {
+            analysis.local_types.push(item.clone())
+        }
+        let meta_params: Vec<str> = Vec.new()
+        let meta_types: Vec<str> = Vec.new()
+        let meta_required: u64 = 0u64
+        let meta_variadic: bool = false
+        for param in func.params {
+            meta_params.push(param.name.clone())
+            match param.type_name {
+                .Some(pt) => meta_types.push(pt.clone()),
+                .None => meta_types.push(if param.variadic { "Array" } else { "" }),
+            }
+            if param.variadic {
+                meta_variadic = true
+            } else if param.default.is_none() {
+                meta_required += 1u64
+            }
+        }
+        let return_text: str = match func.return_type {
+            .Some(rt) => rt.clone(),
+            .None => "",
+        }
+        methods_meta.push(MethodMeta {
+            name: func.name.clone(),
+            is_static: func.is_static,
+            is_abstract: func.is_abstract,
+            return_type: return_text,
+            params: meta_params,
+            param_types: meta_types,
+            required_params: meta_required,
+            variadic: meta_variadic,
+            annotations: func_annotations,
+        })
+    }
+
+    // Analyze property getter/setter bodies as synthetic functions.
+    for field in ast.fields {
+        if field.is_static {
+            continue
+        }
+        let field_type: Option<str> = field_type_of(analysis.field_types, field.name)
+        match field.getter {
+            .Some(getter) => {
+                let getter_name: str = "@get:${field.name}"
+                let getter_ctx: AnalyzeCtx = function_variant(ctx, getter_name, false)
+                let getter_locals: Vec<LocalInfo> = Vec.new()
+                let getter_local_types: Vec<LocalTypeInfo> = Vec.new()
+                check_stmt_list(
+                    getter_ctx,
+                    mut getter_locals,
+                    mut getter_local_types,
+                    getter.body,
+                    0u64,
+                    field_type,
+                )?
+                for item in getter_local_types {
+                    analysis.local_types.push(item.clone())
+                }
+            },
+            .None => (),
+        }
+        match field.setter {
+            .Some(setter) => {
+                let setter_name: str = "@set:${field.name}"
+                let setter_ctx: AnalyzeCtx = function_variant(ctx, setter_name, false)
+                let setter_locals: Vec<LocalInfo> = Vec.new()
+                let setter_local_types: Vec<LocalTypeInfo> = Vec.new()
+                setter_locals.push(LocalInfo {
+                    name: setter.param_name.clone(),
+                    is_const: false,
+                    type_name: field_type.clone(),
+                })
+                match field_type {
+                    .Some(ft) => if ft.len() > 0u64 {
+                        setter_local_types.push(LocalTypeInfo {
+                            function: setter_name.clone(),
+                            name: setter.param_name.clone(),
+                            type_name: ft.clone(),
+                        })
+                    },
+                    .None => (),
+                }
+                check_stmt_list(
+                    setter_ctx,
+                    mut setter_locals,
+                    mut setter_local_types,
+                    setter.body,
+                    0u64,
+                    .Some("void"),
+                )?
+                for item in setter_local_types {
+                    analysis.local_types.push(item.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+
+    // Build own constant and enum metadata and validate their annotations.
+    let constants_meta: Vec<ConstantMeta> = Vec.new()
+    for constant in ast.constants {
+        let meta_list: Vec<AnnotationMeta> = validate_value_annotations(
+            path,
+            constant.annotations,
+            analysis.constants,
+        )?
+        let type_text: str = match constant.type_name {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        match find_const(analysis.constants, constant.name) {
+            .Some(value) => constants_meta.push(constant_meta_from_const(
+                constant.name,
+                type_text,
+                value,
+                meta_list,
+            )),
+            .None => constants_meta.push(ConstantMeta {
+                name: constant.name.clone(),
+                type_name: type_text,
+                kind: 5u8,
+                bool_value: false,
+                int_value: 0i64,
+                float_value: 0.0,
+                str_value: "",
+                annotations: meta_list,
+            }),
+        }
+    }
+    for enum_decl in ast.enums {
+        let enum_meta_list: Vec<AnnotationMeta> = validate_value_annotations(
+            path,
+            enum_decl.annotations,
+            analysis.constants,
+        )?
+        for entry in enum_decl.entries {
+            let qualified_name: str = match enum_decl.name {
+                .Some(enum_name) => "${enum_name}.${entry.name}",
+                .None => entry.name.clone(),
+            }
+            match find_const(analysis.constants, qualified_name) {
+                .Some(value) => constants_meta.push(constant_meta_from_const(
+                    qualified_name,
+                    "",
+                    value,
+                    enum_meta_list,
+                )),
+                .None => (),
+            }
+        }
+    }
+    let enums_meta: Vec<EnumMeta> = Vec.new()
+    let eni: u64 = base_enum_count
+    while eni < analysis.enums.len() {
+        let info: EnumInfo = analysis.enums[eni].clone()
+        enums_meta.push(EnumMeta {
+            name: info.name.clone(),
+            member_names: info.member_names.clone(),
+            member_values: info.member_values.clone(),
+        })
+        eni += 1u64
+    }
+
+    if abstract_methods.len() > 0u64 && !is_abstract_class {
+        let class_display: str = if ast.name.len() > 0u64 {
+            ast.name.clone()
+        } else {
+            "script"
+        }
+        let first_abstract: str = abstract_methods[0u64].clone()
+        fail analyze_error(
+            path,
+            ast.span,
+            "",
+            "script.analyze_error",
+            "Class \"$class_display\" must implement abstract function \"$first_abstract()\".",
+            .Project,
+        )
+    }
+
+    AnalyzerResult {
+        analysis,
+        class_annotations: class_ann.annotations,
+        is_abstract: is_abstract_class,
+        is_tool: class_ann.is_tool,
+        icon: class_ann.icon,
+        field_metas,
+        static_vars: own_static_vars,
+        properties,
+        methods: methods_meta,
+        signals_meta,
+        constants_meta,
+        enums_meta,
+        abstract_methods,
+    }
+}

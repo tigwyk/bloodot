@@ -1,0 +1,2110 @@
+namespace bloodot.scripting
+
+/// One unfiltered warning produced by the warning pass.
+priv struct RawWarning {
+    setting: str,
+    span: Span,
+    function: str,
+    message: str,
+}
+
+priv struct WarningLocal {
+    name: str,
+    span: Span,
+    is_const: bool,
+    is_param: bool,
+    skip_unused: bool,
+    has_init: bool,
+    used: bool,
+    assigned: bool,
+    warned_unassigned: bool,
+}
+
+priv struct WarningType {
+    name: str,
+    type_name: str,
+}
+
+priv struct WarningParam {
+    name: str,
+    type_name: str,
+    span: Span,
+}
+
+priv struct WarningFunctionSig {
+    name: str,
+    return_type: str,
+    params: Vec<WarningParam>,
+    is_static: bool,
+}
+
+/// Collects enabled script warnings for `source` under project warning `settings`.
+/// Diagnostics are deterministic and sorted by source position; warning level 2 and
+/// `treat_warnings_as_errors` produce error-severity diagnostics with the same stable code.
+pub fn collect_script_warnings(
+    path: str,
+    source: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+) -> Vec<ScriptDiagnostic> {
+    let tokens_opt: Option<Vec<Token>> = try {
+        .Some(tokenize(path, source)?)
+    } catch {
+        ScriptError { .. } => .None,
+    }
+    let .Some(tokens) = tokens_opt else {
+        return Vec.new()
+    }
+    let ast_opt: Option<ScriptAst> = try {
+        .Some(parse_tokens(path, tokens)?)
+    } catch {
+        ScriptError { .. } => .None,
+    }
+    let .Some(ast) = ast_opt else {
+        return Vec.new()
+    }
+    let raw: Vec<RawWarning> = Vec.new()
+    let script_names: Vec<str> = Vec.new()
+    warning_collect_all_names(ast.root, mut script_names)
+    warning_collect_class(
+        ast.root,
+        path,
+        settings,
+        source,
+        script_names,
+        true,
+        mut raw,
+    )
+    let sorted: Vec<RawWarning> = warning_sort_raw(raw)
+    let directives: Vec<WarningDirective> = warning_sort_directives(ast.warning_directives)
+    let result: Vec<ScriptDiagnostic> = Vec.new()
+    let mut_exceeded: bool = for item in sorted {
+        if warning_directive_ignored(directives, item.setting, item.span.line) {
+            continue
+        }
+        if item.setting == "integer_division"
+            && !warning_setting_explicit(settings, item.setting)
+        {
+            continue
+        }
+        if item.setting == "narrowing_conversion"
+            && !warning_setting_explicit(settings, item.setting)
+        {
+            continue
+        }
+        let level: u8 = settings.level_for(path, item.setting)
+        if level == bloodot.core.GDS_WARNING_IGNORE {
+            continue
+        }
+        if result.len() + 1u64 >= MAX_SCRIPT_DIAGNOSTICS {
+            break true
+        }
+        result.push(warning_diagnostic(path, item, level))
+    } else {
+        false
+    }
+    if mut_exceeded {
+        let last_span: Span = Span.point(1u64, 1u64)
+        if result.len() > 0u64 {
+            last_span = result[result.len() - 1u64].span
+        }
+        result.push(ScriptDiagnostic.error(
+            .Analyze,
+            "script.limit_exceeded",
+            path,
+            last_span,
+            "",
+            "script diagnostic count exceeds ${MAX_SCRIPT_DIAGNOSTICS}",
+            .Project,
+        ))
+    }
+    result
+}
+
+priv fn warning_setting_explicit(
+    settings: view bloodot.core.GdscriptWarningSettings,
+    setting: str,
+) -> bool {
+    let i: u64 = 0u64
+    while i < settings.levels.len() {
+        if settings.levels[i].0 == setting {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn warning_diagnostic(
+    path: str,
+    item: view RawWarning,
+    level: u8,
+) -> ScriptDiagnostic {
+    let severity: str = if level == bloodot.core.GDS_WARNING_ERROR {
+        "error"
+    } else {
+        "warning"
+    }
+    ScriptDiagnostic {
+        phase: .Analyze,
+        severity,
+        code: bloodot.core.gdscript_warning_diagnostic_code(item.setting.clone()),
+        path: path.clone(),
+        span: item.span,
+        function: item.function.clone(),
+        message: item.message.clone(),
+        class: .Project,
+        backtrace: Vec.new(),
+    }
+}
+
+priv fn warning_sort_raw(items: Vec<RawWarning>) -> Vec<RawWarning> {
+    let out: Vec<RawWarning> = items.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let current: RawWarning = out[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && warning_raw_before(current, out[j.to_u64()]) {
+            out[j.to_u64() + 1u64] = out[j.to_u64()].clone()
+            j -= 1i64
+        }
+        out[(j + 1i64).to_u64()] = current
+        i += 1u64
+    }
+    out
+}
+
+priv fn warning_raw_before(a: view RawWarning, b: view RawWarning) -> bool {
+    if a.span.line != b.span.line {
+        return a.span.line < b.span.line
+    }
+    if a.span.column != b.span.column {
+        return a.span.column < b.span.column
+    }
+    a.setting < b.setting
+}
+
+priv fn warning_sort_directives(items: Vec<WarningDirective>) -> Vec<WarningDirective> {
+    let out: Vec<WarningDirective> = items.clone()
+    let i: u64 = 1u64
+    while i < out.len() {
+        let current: WarningDirective = out[i].clone()
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 && warning_directive_before(current, out[j.to_u64()]) {
+            out[j.to_u64() + 1u64] = out[j.to_u64()].clone()
+            j -= 1i64
+        }
+        out[(j + 1i64).to_u64()] = current
+        i += 1u64
+    }
+    out
+}
+
+priv fn warning_directive_before(a: view WarningDirective, b: view WarningDirective) -> bool {
+    if a.line != b.line {
+        return a.line < b.line
+    }
+    if a.span.column != b.span.column {
+        return a.span.column < b.span.column
+    }
+    if a.target_line != b.target_line {
+        return a.target_line < b.target_line
+    }
+    a.kind < b.kind
+}
+
+priv fn warning_directive_ignored(
+    directives: view Vec<WarningDirective>,
+    setting: str,
+    line: u64,
+) -> bool {
+    let mut_active: bool = false
+    let i: u64 = 0u64
+    while i < directives.len() {
+        let d: WarningDirective = directives[i]
+        if d.setting == setting {
+            if d.kind == 1u8 && d.line <= line {
+                mut_active = true
+            } else if d.kind == 2u8 && d.line <= line {
+                mut_active = false
+            } else if d.kind == 0u8 && d.target_line == line {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    mut_active
+}
+
+priv fn warning_push(
+    mut out: Vec<RawWarning>,
+    setting: str,
+    span: Span,
+    function: str,
+    message: str,
+) {
+    out.push(RawWarning {
+        setting: setting.clone(),
+        span,
+        function: function.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn warning_analysis_wanted(
+    settings: view bloodot.core.GdscriptWarningSettings,
+    path: str,
+    setting: str,
+) -> bool {
+    settings.level_for(path, setting) != bloodot.core.GDS_WARNING_IGNORE
+}
+
+priv fn warning_collect_all_names(ast: view ClassDecl, mut names: Vec<str>) {
+    for field in ast.fields {
+        match field.init {
+            .Some(init) => warning_names_expr(init, mut names),
+            .None => (),
+        }
+        match field.getter {
+            .Some(getter) => warning_names_stmts(getter.body.view_of(), mut names),
+            .None => (),
+        }
+        match field.setter {
+            .Some(setter) => warning_names_stmts(setter.body.view_of(), mut names),
+            .None => (),
+        }
+    }
+    for func in ast.functions {
+        warning_add_name(mut names, func.name)
+        for param in func.params {
+            warning_add_name(mut names, param.name)
+            match param.default {
+                .Some(expr) => warning_names_expr(expr, mut names),
+                .None => (),
+            }
+        }
+        warning_names_stmts(func.body.view_of(), mut names)
+    }
+    for sig_decl in ast.signals {
+        for param in sig_decl.params {
+            match param.default {
+                .Some(expr) => warning_names_expr(expr, mut names),
+                .None => (),
+            }
+        }
+    }
+    for child in ast.inner_classes {
+        warning_collect_all_names(child, mut names)
+    }
+}
+
+priv fn warning_collect_class(
+    ast: view ClassDecl,
+    path: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+    source: str,
+    used_names: view Vec<str>,
+    is_root: bool,
+    mut out: Vec<RawWarning>,
+) {
+    let field_types: Vec<WarningType> = Vec.new()
+    let field_names: Vec<str> = Vec.new()
+    let field_private_names: Vec<str> = Vec.new()
+    let field_private_spans: Vec<Span> = Vec.new()
+    for field in ast.fields {
+        field_names.push(field.name.clone())
+        if field.name.starts_with("_") {
+            field_private_names.push(field.name.clone())
+            field_private_spans.push(field.span)
+        }
+        match field.type_name {
+            .Some(type_text) => field_types.push(WarningType {
+                name: field.name.clone(),
+                type_name: type_text.clone(),
+            }),
+            .None => (),
+        }
+    }
+    let signals: Vec<str> = Vec.new()
+    let signal_spans: Vec<Span> = Vec.new()
+    for sig_decl in ast.signals {
+        signals.push(sig_decl.name.clone())
+        signal_spans.push(sig_decl.span)
+    }
+    let function_sigs: Vec<WarningFunctionSig> = Vec.new()
+    for func in ast.functions {
+        let params: Vec<WarningParam> = Vec.new()
+        for param in func.params {
+            let ptype: str = match param.type_name {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+            params.push(WarningParam {
+                name: param.name.clone(),
+                type_name: ptype,
+                span: param.span,
+            })
+        }
+        let ret: str = match func.return_type {
+            .Some(t) => t.clone(),
+            .None => "",
+        }
+        function_sigs.push(WarningFunctionSig {
+            name: func.name.clone(),
+            return_type: ret,
+            params,
+            is_static: func.is_static,
+        })
+    }
+    if warning_analysis_wanted(settings, path, "unused_private_class_variable") {
+        let i: u64 = 0u64
+        while i < field_private_names.len() {
+            let name: str = field_private_names[i].clone()
+            if !warning_name_in(used_names, name) {
+                warning_push(
+                    mut out,
+                    "unused_private_class_variable",
+                    field_private_spans[i],
+                    "",
+                    "The class variable \"$name\" is declared but never used in the script.",
+                )
+            }
+            i += 1u64
+        }
+    }
+    if warning_analysis_wanted(settings, path, "unused_signal") {
+        let i: u64 = 0u64
+        while i < signals.len() {
+            let name: str = signals[i].clone()
+            if !warning_name_in(used_names, name) {
+                warning_push(
+                    mut out,
+                    "unused_signal",
+                    signal_spans[i],
+                    "",
+                    "The signal \"$name\" is declared but never used in the script.",
+                )
+            }
+            i += 1u64
+        }
+    }
+    if warning_analysis_wanted(settings, path, "onready_with_export") {
+        for field in ast.fields {
+            if warning_has_annotation(field.annotations, "onready")
+                && warning_has_export_annotation(field.annotations)
+            {
+                warning_push(
+                    mut out,
+                    "onready_with_export",
+                    field.span,
+                    "",
+                    "The variable \"${field.name}\" is annotated with @onready and @export. It will not be ready when the scene loads.",
+                )
+            }
+        }
+    }
+    if is_root && warning_analysis_wanted(settings, path, "empty_file")
+        && ast.fields.len() == 0u64 && ast.constants.len() == 0u64
+        && ast.enums.len() == 0u64 && ast.signals.len() == 0u64
+        && ast.functions.len() == 0u64 && ast.inner_classes.len() == 0u64
+    {
+        warning_push(
+            mut out,
+            "empty_file",
+            ast.span,
+            "",
+            "The script file is empty.",
+        )
+    }
+
+    // Field initializers are checked as an implicit constructor context.
+    for field in ast.fields {
+        match field.init {
+            .Some(init) => {
+                let locals: Vec<WarningLocal> = Vec.new()
+                let types: Vec<WarningType> = field_types.clone()
+                warning_walk_expr(
+                    init,
+                    "",
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            },
+            .None => (),
+        }
+        match field.getter {
+            .Some(getter) => {
+                let locals: Vec<WarningLocal> = Vec.new()
+                let types: Vec<WarningType> = field_types.clone()
+                warning_analyze_block(
+                    getter.body.view_of(),
+                    "@get:${field.name}",
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    Vec.new(),
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            },
+            .None => (),
+        }
+        match field.setter {
+            .Some(setter) => {
+                let locals: Vec<WarningLocal> = Vec.new()
+                let types: Vec<WarningType> = field_types.clone()
+                let params: Vec<WarningParam> = Vec.new()
+                params.push(WarningParam {
+                    name: setter.param_name.clone(),
+                    type_name: "",
+                    span: setter.span,
+                })
+                warning_analyze_block(
+                    setter.body.view_of(),
+                    "@set:${field.name}",
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    params,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            },
+            .None => (),
+        }
+    }
+    for func in ast.functions {
+        if func.is_abstract {
+            continue
+        }
+        let params: Vec<WarningParam> = Vec.new()
+        for param in func.params {
+            let ptype: str = match param.type_name {
+                .Some(t) => t.clone(),
+                .None => "",
+            }
+            params.push(WarningParam {
+                name: param.name.clone(),
+                type_name: ptype,
+                span: param.span,
+            })
+        }
+        let locals: Vec<WarningLocal> = Vec.new()
+        let types: Vec<WarningType> = field_types.clone()
+        warning_analyze_block(
+            func.body.view_of(),
+            func.name,
+            settings,
+            path,
+            field_names,
+            field_types,
+            function_sigs,
+            params,
+            mut locals,
+            mut types,
+            mut out,
+        )
+    }
+    for child in ast.inner_classes {
+        warning_collect_class(child, path, settings, source, used_names, false, mut out)
+    }
+}
+
+priv fn warning_has_annotation(annotations: view Vec<Annotation>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < annotations.len() {
+        if annotations[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn warning_has_export_annotation(annotations: view Vec<Annotation>) -> bool {
+    let i: u64 = 0u64
+    while i < annotations.len() {
+        if annotations[i].name == "export" || annotations[i].name.starts_with("export_") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn warning_name_in(names: view Vec<str>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn warning_add_name(mut names: Vec<str>, name: str) {
+    if !warning_name_in(names, name) {
+        names.push(name.clone())
+    }
+}
+
+priv fn warning_names_expr(expr: view Expr, mut names: Vec<str>) {
+    match expr {
+        .IntLit { .. } | .FloatLit { .. } | .BoolLit { .. } | .NullLit { .. }
+            | .SelfRef { .. } | .SuperRef { .. } => (),
+        .StrLit { value, .. } => warning_add_name(mut names, value),
+        .StringNameLit { value, .. } => warning_add_name(mut names, value),
+        .NodePathLit { value, .. } => warning_add_name(mut names, value),
+        .Ident { name, .. } => warning_add_name(mut names, name),
+        .Await { operand, .. } => warning_names_expr(operand.view(), mut names),
+        .Unary { operand, .. } => warning_names_expr(operand.view(), mut names),
+        .Binary { left, right, .. } => {
+            warning_names_expr(left.view(), mut names)
+            warning_names_expr(right.view(), mut names)
+        },
+        .TypeTest { value, .. } => warning_names_expr(value.view(), mut names),
+        .Ternary { cond, true_expr, false_expr, .. } => {
+            warning_names_expr(cond.view(), mut names)
+            warning_names_expr(true_expr.view(), mut names)
+            warning_names_expr(false_expr.view(), mut names)
+        },
+        .Call { callee, args, .. } => {
+            warning_names_expr(callee.view(), mut names)
+            for arg in args {
+                warning_names_expr(arg, mut names)
+            }
+        },
+        .Member { object, property, .. } => {
+            warning_names_expr(object.view(), mut names)
+            warning_add_name(mut names, property)
+        },
+        .Index { object, index, .. } => {
+            warning_names_expr(object.view(), mut names)
+            warning_names_expr(index.view(), mut names)
+        },
+        .Lambda { params, body, .. } => {
+            for param in params {
+                warning_add_name(mut names, param.name)
+                match param.default {
+                    .Some(default) => warning_names_expr(default, mut names),
+                    .None => (),
+                }
+            }
+            warning_names_stmts(body.view_of(), mut names)
+        },
+        .ArrayLit { items, .. } => {
+            for item in items {
+                warning_names_expr(item, mut names)
+            }
+        },
+        .DictLit { keys, values, .. } => {
+            for key in keys {
+                warning_names_expr(key, mut names)
+            }
+            for value in values {
+                warning_names_expr(value, mut names)
+            }
+        },
+    }
+}
+
+priv fn warning_names_stmts(stmts: [Stmt], mut names: Vec<str>) {
+    for stmt in stmts {
+        warning_names_stmt(stmt, mut names)
+    }
+}
+
+priv fn warning_names_stmt(stmt: view Stmt, mut names: Vec<str>) {
+    match stmt {
+        .VarDecl { name, init, .. } => {
+            warning_add_name(mut names, name)
+            match init {
+                .Some(expr) => warning_names_expr(expr, mut names),
+                .None => (),
+            }
+        },
+        .Assign { target, value, .. } => {
+            warning_names_expr(target, mut names)
+            warning_names_expr(value, mut names)
+        },
+        .ExprStmt { expr, .. } => warning_names_expr(expr, mut names),
+        .If { branches, else_body, .. } => {
+            for branch in branches {
+                warning_names_expr(branch.cond, mut names)
+                warning_names_stmts(branch.body.view_of(), mut names)
+            }
+            match else_body {
+                .Some(body) => warning_names_stmts(body.view_of(), mut names),
+                .None => (),
+            }
+        },
+        .While { cond, body, .. } => {
+            warning_names_expr(cond, mut names)
+            warning_names_stmts(body.view_of(), mut names)
+        },
+        .For { var_name, iterable, body, .. } => {
+            warning_add_name(mut names, var_name)
+            warning_names_expr(iterable, mut names)
+            warning_names_stmts(body.view_of(), mut names)
+        },
+        .Match { subject, branches, .. } => {
+            warning_names_expr(subject, mut names)
+            for branch in branches {
+                for pattern in branch.patterns {
+                    warning_names_pattern(pattern, mut names)
+                }
+                match branch.guard {
+                    .Some(default) => warning_names_expr(default, mut names),
+                    .None => (),
+                }
+                warning_names_stmts(branch.body.view_of(), mut names)
+            }
+        },
+        .Break { .. } | .Continue { .. } | .Pass { .. } => (),
+        .Return { value, .. } => match value {
+            .Some(expr) => warning_names_expr(expr, mut names),
+            .None => (),
+        },
+    }
+}
+
+priv fn warning_names_pattern(pattern: view Pattern, mut names: Vec<str>) {
+    match pattern {
+        .Wildcard { .. } => (),
+        .ExprPattern { expr, .. } => warning_names_expr(expr, mut names),
+        .Binding { name, .. } => warning_add_name(mut names, name),
+        .ArrayPattern { items, .. } => {
+            for item in items {
+                warning_names_pattern(item, mut names)
+            }
+        },
+        .DictPattern { keys, patterns, .. } => {
+            for key in keys {
+                warning_names_expr(key, mut names)
+            }
+            for item in patterns {
+                warning_names_pattern(item, mut names)
+            }
+        },
+    }
+}
+
+priv fn warning_analyze_block(
+    stmts: [Stmt],
+    function: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+    path: str,
+    field_names: view Vec<str>,
+    field_types: view Vec<WarningType>,
+    function_sigs: view Vec<WarningFunctionSig>,
+    params: Vec<WarningParam>,
+    mut locals: Vec<WarningLocal>,
+    mut types: Vec<WarningType>,
+    mut out: Vec<RawWarning>,
+) {
+    let skip_param_warnings: bool = warning_is_virtual_function(function)
+    for param in params {
+        let skip_unused: bool = skip_param_warnings || param.name.starts_with("_")
+        locals.push(WarningLocal {
+            name: param.name.clone(),
+            span: param.span,
+            is_const: false,
+            is_param: true,
+            skip_unused,
+            has_init: true,
+            used: false,
+            assigned: true,
+            warned_unassigned: false,
+        })
+        if param.type_name.len() > 0u64 {
+            types.push(WarningType {
+                name: param.name.clone(),
+                type_name: param.type_name.clone(),
+            })
+        }
+        if warning_analysis_wanted(settings, path, "shadowed_global_identifier")
+            && warning_is_global_identifier(param.name)
+        {
+            warning_push(
+                mut out,
+                "shadowed_global_identifier",
+                param.span,
+                function,
+                "The local variable \"${param.name}\" has the same name as the built-in \"${param.name}\".",
+            )
+        }
+    }
+    warning_walk_stmts(
+        stmts,
+        function,
+        settings,
+        path,
+        field_names,
+        field_types,
+        function_sigs,
+        mut locals,
+        mut types,
+        mut out,
+    )
+    warning_report_unused(
+        locals,
+        0u64,
+        function,
+        settings,
+        path,
+        mut out,
+    )
+}
+
+priv fn warning_report_unused(
+    locals: view Vec<WarningLocal>,
+    start: u64,
+    function: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+    path: str,
+    mut out: Vec<RawWarning>,
+) {
+    let i: u64 = start
+    while i < locals.len() {
+        let local: WarningLocal = locals[i].clone()
+        if !local.used && !local.skip_unused {
+            if local.is_param {
+                if warning_analysis_wanted(settings, path, "unused_parameter") {
+                    warning_push(
+                        mut out,
+                        "unused_parameter",
+                        local.span,
+                        function,
+                        "The parameter \"${local.name}\" is never used in the function \"${function}()\". If this is intended, prefix it with an underscore: \"_${local.name}\".",
+                    )
+                }
+            } else if local.is_const {
+                if warning_analysis_wanted(settings, path, "unused_local_constant") {
+                    warning_push(
+                        mut out,
+                        "unused_local_constant",
+                        local.span,
+                        function,
+                        "The local constant \"${local.name}\" is declared but never used in the block.",
+                    )
+                }
+            } else if warning_analysis_wanted(settings, path, "unused_variable") {
+                warning_push(
+                    mut out,
+                    "unused_variable",
+                    local.span,
+                    function,
+                    "The local variable \"${local.name}\" is declared but never used in the block.",
+                )
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn warning_is_virtual_function(name: str) -> bool {
+    name == "_init" || name == "_ready" || name == "_process"
+        || name == "_physics_process" || name == "_input"
+        || name == "_unhandled_input" || name == "_unhandled_key_input"
+        || name == "_shortcut_input" || name == "_notification"
+        || name == "_enter_tree" || name == "_exit_tree" || name == "_draw"
+        || name == "_get" || name == "_set" || name == "_to_string"
+}
+
+priv fn warning_is_global_identifier(name: str) -> bool {
+    if name == "int" || name == "float" || name == "bool" || name == "String"
+        || name == "StringName" || name == "NodePath" || name == "Array"
+        || name == "Dictionary" || name == "Object" || name == "Node"
+        || name == "Callable" || name == "Signal"
+    {
+        return true
+    }
+    bloodot.core.extension_api_builtin_exists(name)
+        || bloodot.core.extension_api_utility_exists(name)
+}
+
+priv fn warning_declare_block_locals(
+    stmts: [Stmt],
+    function: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+    path: str,
+    mut locals: Vec<WarningLocal>,
+    mut out: Vec<RawWarning>,
+) {
+    for stmt in stmts {
+        match stmt {
+            .VarDecl { name, type_name, init, inferred, is_const, span } => {
+                locals.push(WarningLocal {
+                    name: name.clone(),
+                    span,
+                    is_const,
+                    is_param: false,
+                    skip_unused: name.starts_with("_"),
+                    has_init: init.is_some(),
+                    used: false,
+                    assigned: init.is_some(),
+                    warned_unassigned: false,
+                })
+                if warning_analysis_wanted(settings, path, "shadowed_global_identifier")
+                    && warning_is_global_identifier(name)
+                {
+                    warning_push(
+                        mut out,
+                        "shadowed_global_identifier",
+                        span,
+                        function,
+                        "The local variable \"$name\" has the same name as the built-in \"$name\".",
+                    )
+                }
+                if warning_analysis_wanted(settings, path, "untyped_declaration")
+                    && type_name.is_none() && !inferred
+                {
+                    warning_push(
+                        mut out,
+                        "untyped_declaration",
+                        span,
+                        function,
+                        "The variable \"$name\" has no static type.",
+                    )
+                }
+                if warning_analysis_wanted(settings, path, "inferred_declaration")
+                    && inferred
+                {
+                    warning_push(
+                        mut out,
+                        "inferred_declaration",
+                        span,
+                        function,
+                        "The variable \"$name\" uses inferred static typing.",
+                    )
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn warning_declare_pattern_locals(pattern: view Pattern, mut locals: Vec<WarningLocal>) {
+    match pattern {
+        .Wildcard { .. } | .ExprPattern { .. } => (),
+        .Binding { name, span } => locals.push(WarningLocal {
+            name: name.clone(),
+            span,
+            is_const: false,
+            is_param: false,
+            skip_unused: name.starts_with("_"),
+            has_init: true,
+            used: false,
+            assigned: true,
+            warned_unassigned: false,
+        }),
+        .ArrayPattern { items, .. } => for item in items {
+            warning_declare_pattern_locals(item, mut locals)
+        },
+        .DictPattern { patterns, .. } => for item in patterns {
+            warning_declare_pattern_locals(item, mut locals)
+        },
+    }
+}
+
+priv fn warning_find_local(locals: view Vec<WarningLocal>, name: str) -> Option<u64> {
+    let i: u64 = locals.len()
+    while i > 0u64 {
+        i -= 1u64
+        if locals[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn warning_mark_used(mut locals: Vec<WarningLocal>, name: str) -> Option<u64> {
+    match warning_find_local(locals, name) {
+        .Some(index) => {
+            locals[index].used = true
+            .Some(index)
+        },
+        .None => .None,
+    }
+}
+
+priv fn warning_type_lookup(types: view Vec<WarningType>, name: str) -> Option<str> {
+    let i: u64 = types.len()
+    while i > 0u64 {
+        i -= 1u64
+        if types[i].name == name {
+            return .Some(types[i].type_name.clone())
+        }
+    }
+    .None
+}
+
+priv fn warning_type_add(mut types: Vec<WarningType>, name: str, type_name: str) {
+    if type_name.len() == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < types.len() {
+        if types[i].name == name {
+            types[i].type_name = type_name.clone()
+            return
+        }
+        i += 1u64
+    }
+    types.push(WarningType {
+        name: name.clone(),
+        type_name: type_name.clone(),
+    })
+}
+
+priv fn warning_function_sig(
+    sigs: view Vec<WarningFunctionSig>,
+    name: str,
+) -> Option<WarningFunctionSig> {
+    let i: u64 = 0u64
+    while i < sigs.len() {
+        if sigs[i].name == name {
+            return .Some(sigs[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn warning_walk_stmts(
+    stmts: [Stmt],
+    function: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+    path: str,
+    field_names: view Vec<str>,
+    field_types: view Vec<WarningType>,
+    function_sigs: view Vec<WarningFunctionSig>,
+    mut locals: Vec<WarningLocal>,
+    mut types: Vec<WarningType>,
+    mut out: Vec<RawWarning>,
+) {
+    let scope_start: u64 = locals.len()
+    warning_declare_block_locals(
+        stmts,
+        function,
+        settings,
+        path,
+        mut locals,
+        mut out,
+    )
+    let mut_terminated: bool = false
+    let mut_unreachable_reported: bool = false
+    for stmt in stmts {
+        if mut_terminated && !mut_unreachable_reported
+            && warning_analysis_wanted(settings, path, "unreachable_code")
+        {
+            warning_push(
+                mut out,
+                "unreachable_code",
+                warning_stmt_span(stmt),
+                function,
+                "Unreachable code.",
+            )
+            mut_unreachable_reported = true
+        }
+        match stmt {
+            .VarDecl { name, type_name, init, inferred, span, .. } => {
+                match init {
+                    .Some(expr) => {
+                        warning_walk_expr(
+                            expr,
+                            function,
+                            settings,
+                            path,
+                            field_names,
+                            field_types,
+                            function_sigs,
+                            mut locals,
+                            mut types,
+                            mut out,
+                        )
+                        if warning_analysis_wanted(settings, path, "narrowing_conversion") {
+                            match type_name {
+                                .Some(t) => if t == "int" {
+                                    match warning_expr_type(expr, types) {
+                                        .Some(vt) => if vt == "float" {
+                                            warning_push(
+                                                mut out,
+                                                "narrowing_conversion",
+                                                span,
+                                                function,
+                                                "The value of type \"float\" is narrowed to \"int\".",
+                                            )
+                                        },
+                                        .None => (),
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                        match type_name {
+                            .Some(t) => warning_type_add(mut types, name, t),
+                            .None => if inferred {
+                                match warning_expr_type(expr, types) {
+                                    .Some(t) => warning_type_add(mut types, name, t),
+                                    .None => (),
+                                }
+                            },
+                        }
+                    },
+                    .None => match type_name {
+                        .Some(t) => warning_type_add(mut types, name, t),
+                        .None => (),
+                    },
+                }
+                match warning_find_local(locals, name) {
+                    .Some(index) => {
+                        locals[index].assigned = init.is_some()
+                    },
+                    .None => (),
+                }
+            },
+            .Assign { target, op, value, span } => {
+                match target {
+                    .Ident { name, .. } => {
+                        match warning_find_local(locals, name) {
+                            .Some(index) => {
+                                if op == "=" {
+                                    locals[index].assigned = true
+                                    locals[index].used = true
+                                } else {
+                                    if !locals[index].assigned
+                                        && !locals[index].warned_unassigned
+                                        && warning_analysis_wanted(settings, path, "unassigned_variable_op_assign")
+                                    {
+                                        locals[index].warned_unassigned = true
+                                        warning_push(
+                                            mut out,
+                                            "unassigned_variable_op_assign",
+                                            span,
+                                            function,
+                                            "The variable \"$name\" is not assigned a value before using an assignment operator.",
+                                        )
+                                    }
+                                    locals[index].assigned = true
+                                    locals[index].used = true
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    _ => warning_walk_expr(
+                        target,
+                        function,
+                        settings,
+                        path,
+                        field_names,
+                        field_types,
+                        function_sigs,
+                        mut locals,
+                        mut types,
+                        mut out,
+                    ),
+                }
+                warning_walk_expr(
+                    value,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            },
+            .ExprStmt { expr, span } => {
+                match expr {
+                    .Ternary { .. } => if warning_analysis_wanted(settings, path, "standalone_ternary") {
+                        warning_push(
+                            mut out,
+                            "standalone_ternary",
+                            span,
+                            function,
+                            "Standalone ternary expression, which has no side effect.",
+                        )
+                    },
+                    .Call { callee, .. } => {
+                        if warning_analysis_wanted(settings, path, "return_value_discarded") {
+                            match warning_call_return_type(callee.view(), function_sigs) {
+                                .Some(ret) => if ret.len() > 0u64 && ret != "void" {
+                                    warning_push(
+                                        mut out,
+                                        "return_value_discarded",
+                                        span,
+                                        function,
+                                        "The function \"...\" returns a value that will be discarded if not used.",
+                                    )
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    .Await { .. } | .Lambda { .. } => (),
+                    _ => if warning_analysis_wanted(settings, path, "standalone_expression") {
+                        warning_push(
+                            mut out,
+                            "standalone_expression",
+                            span,
+                            function,
+                            "Standalone expression, which has no side effect.",
+                        )
+                    },
+                }
+                warning_walk_expr(
+                    expr,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            },
+            .If { branches, else_body, .. } => {
+                for branch in branches {
+                    warning_walk_expr(
+                        branch.cond,
+                        function,
+                        settings,
+                        path,
+                        field_names,
+                        field_types,
+                        function_sigs,
+                        mut locals,
+                        mut types,
+                        mut out,
+                    )
+                    warning_walk_stmts(
+                        branch.body.view_of(),
+                        function,
+                        settings,
+                        path,
+                        field_names,
+                        field_types,
+                        function_sigs,
+                        mut locals,
+                        mut types,
+                        mut out,
+                    )
+                }
+                match else_body {
+                    .Some(body) => warning_walk_stmts(
+                        body.view_of(),
+                        function,
+                        settings,
+                        path,
+                        field_names,
+                        field_types,
+                        function_sigs,
+                        mut locals,
+                        mut types,
+                        mut out,
+                    ),
+                    .None => (),
+                }
+            },
+            .While { cond, body, .. } => {
+                warning_walk_expr(
+                    cond,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+                warning_walk_stmts(
+                    body.view_of(),
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            },
+            .For { var_name, iterable, body, span } => {
+                warning_walk_expr(
+                    iterable,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+                let loop_start: u64 = locals.len()
+                locals.push(WarningLocal {
+                    name: var_name.clone(),
+                    span,
+                    is_const: false,
+                    is_param: false,
+                    skip_unused: var_name.starts_with("_"),
+                    has_init: true,
+                    used: false,
+                    assigned: true,
+                    warned_unassigned: false,
+                })
+                warning_walk_stmts(
+                    body.view_of(),
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+                warning_report_unused(
+                    locals,
+                    loop_start,
+                    function,
+                    settings,
+                    path,
+                    mut out,
+                )
+                locals.truncate(loop_start)
+            },
+            .Match { subject, branches, .. } => {
+                warning_walk_expr(
+                    subject,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+                let mut_catchall_seen: bool = false
+                for branch in branches {
+                    if mut_catchall_seen
+                        && warning_analysis_wanted(settings, path, "unreachable_pattern")
+                    {
+                        warning_push(
+                            mut out,
+                            "unreachable_pattern",
+                            branch.span,
+                            function,
+                            "Unreachable pattern.",
+                        )
+                    }
+                    let branch_start: u64 = locals.len()
+                    let mut_branch_catchall: bool = false
+                    for pattern in branch.patterns {
+                        warning_declare_pattern_locals(pattern, mut locals)
+                        warning_walk_pattern(
+                            pattern,
+                            function,
+                            settings,
+                            path,
+                            field_names,
+                            field_types,
+                            function_sigs,
+                            mut locals,
+                            mut types,
+                            mut out,
+                        )
+                        if branch.guard.is_none() && warning_pattern_catchall(pattern) {
+                            mut_branch_catchall = true
+                        }
+                    }
+                    match branch.guard {
+                        .Some(guard) => warning_walk_expr(
+                            guard,
+                            function,
+                            settings,
+                            path,
+                            field_names,
+                            field_types,
+                            function_sigs,
+                            mut locals,
+                            mut types,
+                            mut out,
+                        ),
+                        .None => (),
+                    }
+                    if mut_branch_catchall {
+                        mut_catchall_seen = true
+                    }
+                    warning_walk_stmts(
+                        branch.body.view_of(),
+                        function,
+                        settings,
+                        path,
+                        field_names,
+                        field_types,
+                        function_sigs,
+                        mut locals,
+                        mut types,
+                        mut out,
+                    )
+                    warning_report_unused(
+                        locals,
+                        branch_start,
+                        function,
+                        settings,
+                        path,
+                        mut out,
+                    )
+                    locals.truncate(branch_start)
+                }
+            },
+            .Return { value, span } => {
+                match value {
+                    .Some(expr) => warning_walk_expr(
+                        expr,
+                        function,
+                        settings,
+                        path,
+                        field_names,
+                        field_types,
+                        function_sigs,
+                        mut locals,
+                        mut types,
+                        mut out,
+                    ),
+                    .None => (),
+                }
+                let _ = span
+                mut_terminated = true
+            },
+            .Break { .. } | .Continue { .. } => {
+                mut_terminated = true
+            },
+            .Pass { .. } => (),
+        }
+    }
+    warning_report_unused(
+        locals,
+        scope_start,
+        function,
+        settings,
+        path,
+        mut out,
+    )
+    locals.truncate(scope_start)
+}
+
+priv fn warning_walk_pattern(
+    pattern: view Pattern,
+    function: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+    path: str,
+    field_names: view Vec<str>,
+    field_types: view Vec<WarningType>,
+    function_sigs: view Vec<WarningFunctionSig>,
+    mut locals: Vec<WarningLocal>,
+    mut types: Vec<WarningType>,
+    mut out: Vec<RawWarning>,
+) {
+    match pattern {
+        .Wildcard { .. } | .Binding { .. } => (),
+        .ExprPattern { expr, .. } => warning_walk_expr(
+            expr,
+            function,
+            settings,
+            path,
+            field_names,
+            field_types,
+            function_sigs,
+            mut locals,
+            mut types,
+            mut out,
+        ),
+        .ArrayPattern { items, .. } => for item in items {
+            warning_walk_pattern(
+                item,
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+        },
+        .DictPattern { keys, patterns, .. } => {
+            for key in keys {
+                warning_walk_expr(
+                    key,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            }
+            for item in patterns {
+                warning_walk_pattern(
+                    item,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            }
+        },
+    }
+}
+
+priv fn warning_pattern_catchall(pattern: view Pattern) -> bool {
+    match pattern {
+        .Wildcard { .. } | .Binding { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn warning_walk_expr(
+    expr: view Expr,
+    function: str,
+    settings: view bloodot.core.GdscriptWarningSettings,
+    path: str,
+    field_names: view Vec<str>,
+    field_types: view Vec<WarningType>,
+    function_sigs: view Vec<WarningFunctionSig>,
+    mut locals: Vec<WarningLocal>,
+    mut types: Vec<WarningType>,
+    mut out: Vec<RawWarning>,
+) {
+    let span: Span = expr_span(expr)
+    match expr {
+        .Ident { name, .. } => {
+            match warning_find_local(locals, name) {
+                .Some(index) => {
+                    locals[index].used = true
+                    if !locals[index].assigned && !locals[index].warned_unassigned
+                        && warning_analysis_wanted(settings, path, "unassigned_variable")
+                    {
+                        locals[index].warned_unassigned = true
+                        warning_push(
+                            mut out,
+                            "unassigned_variable",
+                            span,
+                            function,
+                            "The variable \"$name\" is not assigned a value.",
+                        )
+                    }
+                },
+                .None => (),
+            }
+        },
+        .StrLit { value, .. } => if value.len() > 0u64 {
+            let _ = value
+        },
+        .Await { operand, .. } => {
+            warning_walk_expr(
+                operand.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            match operand.view() {
+                .IntLit { .. } | .FloatLit { .. } | .StrLit { .. } | .BoolLit { .. }
+                    | .NullLit { .. } | .ArrayLit { .. } | .DictLit { .. } => {
+                    if warning_analysis_wanted(settings, path, "redundant_await") {
+                        warning_push(
+                            mut out,
+                            "redundant_await",
+                            span,
+                            function,
+                            "Redundant await on a value that is not a signal or coroutine.",
+                        )
+                    }
+                },
+                _ => (),
+            }
+        },
+        .Unary { operand, .. } => warning_walk_expr(
+            operand.view(),
+            function,
+            settings,
+            path,
+            field_names,
+            field_types,
+            function_sigs,
+            mut locals,
+            mut types,
+            mut out,
+        ),
+        .Binary { op, left, right, .. } => {
+            warning_walk_expr(
+                left.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            warning_walk_expr(
+                right.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            if op == "/"
+                && warning_analysis_wanted(settings, path, "integer_division")
+                && warning_expr_type(left.view(), types) == .Some("int")
+                && warning_expr_type(right.view(), types) == .Some("int")
+            {
+                warning_push(
+                    mut out,
+                    "integer_division",
+                    span,
+                    function,
+                    "Integer division, decimal part will be discarded.",
+                )
+            }
+        },
+        .TypeTest { op, value, .. } => {
+            warning_walk_expr(
+                value.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            if op == "as"
+                && warning_analysis_wanted(settings, path, "unsafe_cast")
+                && warning_expr_type(value.view(), types) is .None
+            {
+                warning_push(
+                    mut out,
+                    "unsafe_cast",
+                    span,
+                    function,
+                    "The value is not statically typed; this cast cannot be checked.",
+                )
+            }
+        },
+        .Ternary { cond, true_expr, false_expr, .. } => {
+            warning_walk_expr(
+                cond.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            warning_walk_expr(
+                true_expr.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            warning_walk_expr(
+                false_expr.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            if warning_analysis_wanted(settings, path, "incompatible_ternary") {
+                match (
+                    warning_expr_type(true_expr.view(), types),
+                    warning_expr_type(false_expr.view(), types),
+                ) {
+                    (.Some(a), .Some(b)) => if !warning_types_compatible(a, b) {
+                        warning_push(
+                            mut out,
+                            "incompatible_ternary",
+                            span,
+                            function,
+                            "True and false expressions cannot be mixed if their types are not compatible: \"$a\" and \"$b\".",
+                        )
+                    },
+                    _ => (),
+                }
+            }
+        },
+        .Call { callee, args, .. } => {
+            if warning_analysis_wanted(settings, path, "assert_always_true")
+                || warning_analysis_wanted(settings, path, "assert_always_false")
+            {
+                match callee.view() {
+                    .Ident { name, .. } => if name == "assert" && args.len() > 0u64 {
+                        match args[0u64] {
+                            .BoolLit { value, .. } => if value {
+                                if warning_analysis_wanted(settings, path, "assert_always_true") {
+                                    warning_push(
+                                        mut out,
+                                        "assert_always_true",
+                                        span,
+                                        function,
+                                        "Assert statement is always true.",
+                                    )
+                                }
+                            } else if warning_analysis_wanted(settings, path, "assert_always_false") {
+                                warning_push(
+                                    mut out,
+                                    "assert_always_false",
+                                    span,
+                                    function,
+                                    "Assert statement is always false.",
+                                )
+                            },
+                            _ => (),
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            match callee.view() {
+                .Ident { name, .. } => {
+                    match warning_function_sig(function_sigs, name) {
+                        .Some(sig) => if warning_analysis_wanted(settings, path, "unsafe_call_argument") {
+                            let i: u64 = 0u64
+                            while i < args.len() && i < sig.params.len() {
+                                let ptype: str = sig.params[i].type_name.clone()
+                                if ptype.len() > 0u64 && warning_expr_type(args[i], types) is .None {
+                                    warning_push(
+                                        mut out,
+                                        "unsafe_call_argument",
+                                        span,
+                                        function,
+                                        "The argument type is unknown; cannot verify it matches \"$ptype\".",
+                                    )
+                                }
+                                i += 1u64
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+                .Member { object, .. } => {
+                    if warning_analysis_wanted(settings, path, "unsafe_method_access")
+                        && !warning_is_self_value(object.view())
+                        && warning_expr_type(object.view(), types) is .None
+                        && warning_expr_type(object.view(), types) != .Some("Array")
+                    {
+                        warning_push(
+                            mut out,
+                            "unsafe_method_access",
+                            span,
+                            function,
+                            "The base object type is unknown; this method call cannot be checked.",
+                        )
+                    }
+                },
+                _ => (),
+            }
+            warning_walk_expr(
+                callee.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            for arg in args {
+                warning_walk_expr(
+                    arg,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            }
+        },
+        .Member { object, .. } => {
+            if warning_analysis_wanted(settings, path, "unsafe_property_access")
+                && !warning_is_self_value(object.view())
+                && warning_expr_type(object.view(), types) is .None
+                && warning_expr_type(object.view(), types) != .Some("Array")
+            {
+                warning_push(
+                    mut out,
+                    "unsafe_property_access",
+                    span,
+                    function,
+                    "The base object type is unknown; this property access cannot be checked.",
+                )
+            }
+            warning_walk_expr(
+                object.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+        },
+        .Index { object, index, .. } => {
+            warning_walk_expr(
+                object.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+            warning_walk_expr(
+                index.view(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+        },
+        .Lambda { params, body, .. } => {
+            for param in params {
+                match param.default {
+                    .Some(default) => warning_walk_expr(
+                        default,
+                        function,
+                        settings,
+                        path,
+                        field_names,
+                        field_types,
+                        function_sigs,
+                        mut locals,
+                        mut types,
+                        mut out,
+                    ),
+                    .None => (),
+                }
+            }
+            let lambda_start: u64 = locals.len()
+            let mut_lambda_types: Vec<WarningType> = types.clone()
+            for param in params {
+                locals.push(WarningLocal {
+                    name: param.name.clone(),
+                    span: param.span,
+                    is_const: false,
+                    is_param: true,
+                    skip_unused: param.name.starts_with("_"),
+                    has_init: true,
+                    used: false,
+                    assigned: true,
+                    warned_unassigned: false,
+                })
+                match param.type_name {
+                    .Some(type_name) => warning_type_add(
+                        mut mut_lambda_types,
+                        param.name,
+                        type_name,
+                    ),
+                    .None => (),
+                }
+            }
+            warning_walk_stmts(
+                body.view_of(),
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut mut_lambda_types,
+                mut out,
+            )
+            warning_report_unused(
+                locals,
+                lambda_start,
+                function,
+                settings,
+                path,
+                mut out,
+            )
+            locals.truncate(lambda_start)
+        },
+        .ArrayLit { items, .. } => for item in items {
+            warning_walk_expr(
+                item,
+                function,
+                settings,
+                path,
+                field_names,
+                field_types,
+                function_sigs,
+                mut locals,
+                mut types,
+                mut out,
+            )
+        },
+        .DictLit { keys, values, .. } => {
+            for key in keys {
+                warning_walk_expr(
+                    key,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            }
+            for value in values {
+                warning_walk_expr(
+                    value,
+                    function,
+                    settings,
+                    path,
+                    field_names,
+                    field_types,
+                    function_sigs,
+                    mut locals,
+                    mut types,
+                    mut out,
+                )
+            }
+        },
+        .IntLit { .. } | .FloatLit { .. } | .BoolLit { .. } | .NullLit { .. }
+            | .StringNameLit { .. } | .NodePathLit { .. } | .SelfRef { .. }
+            | .SuperRef { .. } => (),
+    }
+}
+
+priv fn warning_is_self_value(expr: view Expr) -> bool {
+    match expr {
+        .SelfRef { .. } | .SuperRef { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn warning_expr_type(expr: view Expr, types: view Vec<WarningType>) -> Option<str> {
+    match expr {
+        .IntLit { .. } => .Some("int"),
+        .FloatLit { .. } => .Some("float"),
+        .StrLit { .. } => .Some("String"),
+        .BoolLit { .. } => .Some("bool"),
+        .NullLit { .. } => .Some("null"),
+        .StringNameLit { .. } => .Some("StringName"),
+        .NodePathLit { .. } => .Some("NodePath"),
+        .Ident { name, .. } => warning_type_lookup(types, name),
+        .ArrayLit { .. } => .Some("Array"),
+        .DictLit { .. } => .Some("Dictionary"),
+        .Ternary { true_expr, false_expr, .. } => {
+            match (
+                warning_expr_type(true_expr.view(), types),
+                warning_expr_type(false_expr.view(), types),
+            ) {
+                (.Some(a), .Some(b)) => if a == b { .Some(a) } else { .None },
+                _ => .None,
+            }
+        },
+        .TypeTest { op, type_name, .. } => if op == "as" {
+            .Some(type_name.clone())
+        } else {
+            .Some("bool")
+        },
+        .Unary { op, operand, .. } => {
+            let operand_type: Option<str> = warning_expr_type(operand.view(), types)
+            if op == "not" || op == "!" {
+                .Some("bool")
+            } else if op == "~" {
+                .Some("int")
+            } else {
+                operand_type
+            }
+        },
+        .Binary { op, left, right, .. } => {
+            let lt: Option<str> = warning_expr_type(left.view(), types)
+            let rt: Option<str> = warning_expr_type(right.view(), types)
+            if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">"
+                || op == ">=" || op == "and" || op == "or" || op == "&&" || op == "||"
+                || op == "in" || op == "not in" || op == "is" || op == "is not"
+            {
+                .Some("bool")
+            } else if op == "/" || op == "**" {
+                if lt == .Some("float") || rt == .Some("float") {
+                    .Some("float")
+                } else if op == "/" {
+                    .None
+                } else if lt is .Some && rt is .Some {
+                    .Some("int")
+                } else {
+                    .None
+                }
+            } else if (op == "+" || op == "-" || op == "*" || op == "%"
+                || op == "<<"
+                || op == ">>" || op == "&" || op == "|" || op == "^")
+            {
+                if lt == .Some("String") || rt == .Some("String") {
+                    .Some("String")
+                } else if lt == .Some("float") || rt == .Some("float") {
+                    .Some("float")
+                } else if lt is .Some && rt is .Some {
+                    .Some("int")
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+        .Call { callee, .. } => match callee.view() {
+            .Ident { name, .. } => if name == "str" || name == "String" {
+                .Some("String")
+            } else if name == "range" || name == "Array" {
+                .Some("Array")
+            } else if name == "len" || name == "int" || name == "typeof" || name == "ord" {
+                .Some("int")
+            } else if name == "float" || name == "absf" || name == "sqrt" {
+                .Some("float")
+            } else if name == "bool" {
+                .Some("bool")
+            } else {
+                .None
+            },
+            _ => .None,
+        },
+        .Await { .. } => .None,
+        .Member { .. } | .Index { .. } | .Lambda { .. } | .SelfRef { .. }
+            | .SuperRef { .. } => .None,
+    }
+}
+
+priv fn warning_types_compatible(a: str, b: str) -> bool {
+    if a == b {
+        return true
+    }
+    if a == "null" || b == "null" || a == "Variant" || b == "Variant" {
+        return true
+    }
+    if (a == "int" || a == "float" || a == "bool") && (b == "int" || b == "float" || b == "bool") {
+        return true
+    }
+    false
+}
+
+priv fn warning_call_return_type(
+    callee: view Expr,
+    sigs: view Vec<WarningFunctionSig>,
+) -> Option<str> {
+    match callee {
+        .Ident { name, .. } => match warning_function_sig(sigs, name) {
+            .Some(sig) => if sig.return_type.len() > 0u64 {
+                .Some(sig.return_type.clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn warning_stmt_span(stmt: view Stmt) -> Span {
+    match stmt {
+        .VarDecl { span, .. } => span,
+        .Assign { span, .. } => span,
+        .ExprStmt { span, .. } => span,
+        .If { span, .. } => span,
+        .While { span, .. } => span,
+        .For { span, .. } => span,
+        .Match { span, .. } => span,
+        .Break { span } => span,
+        .Continue { span } => span,
+        .Return { span, .. } => span,
+        .Pass { span } => span,
+    }
+}

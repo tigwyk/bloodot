@@ -1,0 +1,197 @@
+namespace bloodot.runtime
+
+priv fn runtime_animation_dispatch_method(
+    mut state: Execution,
+    call: bloodot.binding.AnimationMethodCall,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let .Some(target) = find_node_anywhere(state, call.node_id) else {
+        return
+    }
+    if call.deferred {
+        let .Some(handle) = bloodot.binding.ensure_node_signal_handle(
+            mut state.native,
+            call.node_id,
+        ) else {
+            return
+        }
+        let method_gs: bloodot.core.GodotString =
+            bloodot.core.GodotString.from_str(call.method)
+        let method_name: bloodot.core.StringName =
+            state.native.store.intern_name(method_gs)
+        let callable_id: u64 = state.native.store.callable_new_id(handle, method_name)
+        queue_deferred_callable(mut state, callable_id, call.args)
+        return
+    }
+    if script_node_has_callback(state, call.node_id, call.method) {
+        script_node_callback(
+            mut state,
+            call.node_id,
+            call.method,
+            call.args,
+            load_miss,
+        )?
+        return
+    }
+    let target_path: Option<str> = .None
+    let _ok: bool = try {
+        let _ = node_method(
+            target_path,
+            target,
+            call.method,
+            call.args,
+            mut state,
+            load_miss,
+        )?
+        true
+    } catch {
+        bloodot.core.Fault { .. } => true,
+    }
+}
+
+/// Dispatches method-track calls and signals produced by one animation operation.
+pub fn runtime_animation_apply_outcome(
+    mut state: Execution,
+    outcome: bloodot.binding.AnimationCallOutcome,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    for call in outcome.method_calls {
+        runtime_animation_dispatch_method(mut state, call, load_miss)?
+    }
+    for event in outcome.signals {
+        emit_node_signal_ensured(
+            mut state,
+            event.node_id,
+            event.signal,
+            event.args,
+            load_miss,
+        )?
+    }
+    for event in outcome.deferred_signals {
+        let .Some(handle) = bloodot.binding.ensure_node_signal_handle(
+            mut state.native,
+            event.node_id,
+        ) else {
+            continue
+        }
+        let method_gs: bloodot.core.GodotString =
+            bloodot.core.GodotString.from_str("emit_signal")
+        let method_name: bloodot.core.StringName =
+            state.native.store.intern_name(method_gs)
+        let callable_id: u64 = state.native.store.callable_new_id(handle, method_name)
+        let full_args: Vec<bloodot.core.Variant> = Vec.new()
+        full_args.push(bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(event.signal),
+        ))
+        for arg in event.args {
+            full_args.push(arg.clone())
+        }
+        queue_deferred_callable(mut state, callable_id, full_args)
+    }
+    for event in outcome.object_signals {
+        let _ = emit_signal_on(
+            mut state,
+            event.handle,
+            event.signal,
+            event.args,
+            load_miss,
+        )?
+    }
+    outcome.value.clone()
+}
+
+/// Intercepts one `AnimationMixer`/`AnimationPlayer` method and dispatches its signals and method
+/// track callbacks. Returns none when the method is not an animation method.
+pub fn runtime_animation_node_method(
+    mut state: Execution,
+    node: view bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationMixer") {
+        return .None
+    }
+    match bloodot.binding.animation_player_call(
+        mut state.native,
+        node.id,
+        method,
+        args,
+    )? {
+        .Some(outcome) => {
+            let value: bloodot.core.Variant = runtime_animation_apply_outcome(
+                mut state,
+                outcome,
+                load_miss,
+            )?
+            .Some(value)
+        },
+        .None => .None,
+    }
+}
+
+/// Runs one frame's autoplay and advance steps for an `AnimationPlayer` node.
+pub fn runtime_animation_tick_node(
+    mut state: Execution,
+    node_id: u64,
+    delta: f64,
+    physics: bool,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let .Some(node) = state.native.tree.find_node_by_id(node_id) else {
+        return
+    }
+    if node.class == "AnimationTree" {
+        let expected_phase: i64 = if physics { 0i64 } else { 1i64 }
+        if node.anim_active && node.anim_callback_process == expected_phase {
+            let args: Vec<bloodot.core.Variant> = Vec.new()
+            args.push(bloodot.core.Variant.from_float(delta))
+            match bloodot.binding.animation_player_call(
+                mut state.native,
+                node_id,
+                "advance",
+                args,
+            )? {
+                .Some(outcome) => {
+                    let _ = runtime_animation_apply_outcome(mut state, outcome, load_miss)?
+                },
+                .None => (),
+            }
+        }
+        return
+    }
+    if !bloodot.core.surface_class_inherits(node.class, "AnimationPlayer") {
+        return
+    }
+    if !physics && node.anim_active && !node.anim_autoplay_done
+        && node.anim_autoplay.len() > 0u64
+    {
+        match bloodot.binding.animation_player_autoplay(mut state.native, node_id) {
+            .Some(outcome) => {
+                let _ = runtime_animation_apply_outcome(mut state, outcome, load_miss)?
+            },
+            .None => (),
+        }
+    }
+    let .Some(current) = state.native.tree.find_node_by_id(node_id) else {
+        return
+    }
+    let expected_phase: i64 = if physics { 0i64 } else { 1i64 }
+    if current.anim_active && current.anim_playing && !current.anim_paused
+        && current.anim_callback_process == expected_phase
+    {
+        let args: Vec<bloodot.core.Variant> = Vec.new()
+        args.push(bloodot.core.Variant.from_float(delta))
+        match bloodot.binding.animation_player_call(
+            mut state.native,
+            node_id,
+            "advance",
+            args,
+        )? {
+            .Some(outcome) => {
+                let _ = runtime_animation_apply_outcome(mut state, outcome, load_miss)?
+            },
+            .None => (),
+        }
+    }
+}

@@ -29,6 +29,7 @@ priv struct ObjectSlot {
     node_path: Option<str>,
     held: Vec<Variant>,
     signals: Vec<str>,
+    script_methods: Vec<str>,
     connections: Vec<ObjectConnection>,
     queued_for_deletion: bool,
 }
@@ -96,6 +97,7 @@ pub fn ValueStore.object_new(mut s: ValueStore, class_name: str, refcounted: boo
         node_path: .None,
         held: Vec.new(),
         signals: Vec.new(),
+        script_methods: Vec.new(),
         connections: Vec.new(),
         queued_for_deletion: false,
     })
@@ -134,6 +136,7 @@ pub fn ValueStore.object_new_node_id(
         },
         held: Vec.new(),
         signals: Vec.new(),
+        script_methods: Vec.new(),
         connections: Vec.new(),
         queued_for_deletion: false,
     })
@@ -156,6 +159,7 @@ pub fn ValueStore.object_new_weakref(mut s: ValueStore, target: u64) -> u64 {
         node_path: .None,
         held: Vec.new(),
         signals: Vec.new(),
+        script_methods: Vec.new(),
         connections: Vec.new(),
         queued_for_deletion: false,
     })
@@ -296,6 +300,7 @@ pub fn ValueStore.object_discard(mut s: ValueStore, handle: u64) -> bool {
     s.objects.slots[index].node_path = .None
     s.objects.slots[index].held.clear()
     s.objects.slots[index].signals.clear()
+    s.objects.slots[index].script_methods.clear()
     s.objects.slots[index].connections.clear()
     s.objects.slots[index].queued_for_deletion = false
     true
@@ -330,6 +335,48 @@ pub fn ValueStore.object_is_queued_for_deletion(s: view ValueStore, handle: u64)
         .Some(index) => s.objects.slots[index].queued_for_deletion,
         .None => false,
     }
+}
+
+/// Returns the methods currently registered on `handle` by an attached script.
+pub fn ValueStore.object_script_methods(s: view ValueStore, handle: u64) -> Vec<str> {
+    match object_slot_index(s, handle) {
+        .Some(index) => s.objects.slots[index].script_methods.clone(),
+        .None => Vec.new(),
+    }
+}
+
+/// Registers the script-declared method names visible on an engine object for Callable validity.
+pub fn ValueStore.object_set_script_methods(
+    mut s: ValueStore,
+    handle: u64,
+    methods: Vec<str>,
+) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    s.objects.slots[index].script_methods = methods.clone()
+    true
+}
+
+pub fn ValueStore.object_add_script_method(mut s: ValueStore, handle: u64, method: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    if method.len() == 0u64 {
+        return false
+    }
+    if signal_name_index(s.objects.slots[index].script_methods, method) is .Some(_) {
+        return false
+    }
+    s.objects.slots[index].script_methods.push(method.clone())
+    true
+}
+
+pub fn ValueStore.object_has_script_method(s: view ValueStore, handle: u64, method: str) -> bool {
+    let .Some(index) = object_slot_index(s, handle) else {
+        return false
+    }
+    signal_name_index(s.objects.slots[index].script_methods, method) is .Some(_)
 }
 
 pub fn ValueStore.object_has_user_signal(s: view ValueStore, handle: u64, name: str) -> bool {
@@ -512,6 +559,49 @@ pub fn ValueStore.object_disconnect(
     }
     s.objects.slots[index].connections = kept
     true
+}
+
+/// Removes connections across all objects whose callable targets `target` with one of `methods`.
+pub fn ValueStore.object_purge_script_connections(
+    mut s: ValueStore,
+    target: u64,
+    methods: Vec<str>,
+) -> u64 {
+    let mut_removed: u64 = 0u64
+    let slot_count: u64 = s.objects.slots.len()
+    let si: u64 = 0u64
+    while si < slot_count {
+        if s.objects.slots[si].alive {
+            let conns: Vec<ObjectConnection> = s.objects.slots[si].connections.clone()
+            let kept: Vec<ObjectConnection> = Vec.new()
+            for conn in conns {
+                let matches: bool = match ValueStore.callable_object(s, conn.callable) {
+                    .Some(object) => if object == target {
+                        match ValueStore.callable_method(s, conn.callable) {
+                            .Some(name) => {
+                                let text: str = bloodot.core.GodotString.to_str_lossy(
+                                    s.string_name_text(name),
+                                )
+                                methods.contains(text)
+                            },
+                            .None => false,
+                        }
+                    } else {
+                        false
+                    },
+                    .None => false,
+                }
+                if matches {
+                    mut_removed += 1u64
+                } else {
+                    kept.push(conn.clone())
+                }
+            }
+            s.objects.slots[si].connections = kept
+        }
+        si += 1u64
+    }
+    mut_removed
 }
 
 pub fn ValueStore.object_is_connected(
@@ -875,6 +965,7 @@ priv fn object_free_slot(mut s: ValueStore, index: u64) {
     s.objects.slots[index].metadata.clear()
     s.objects.slots[index].held.clear()
     s.objects.slots[index].signals.clear()
+    s.objects.slots[index].script_methods.clear()
     s.objects.slots[index].connections.clear()
     s.objects.slots[index].queued_for_deletion = false
     for entry in props {
@@ -939,12 +1030,19 @@ priv fn retain_variant_objects(mut s: ValueStore, value: Variant, depth: u64) {
                     retain_variant_objects(mut s, item, depth + 1u64)
                     i += 1u64
                 }
+                let capture_count: u64 = s.callables[id].captures.len()
+                let ci: u64 = 0u64
+                while ci < capture_count {
+                    let item: Variant = s.callables[id].captures[ci].clone()
+                    retain_variant_objects(mut s, item, depth + 1u64)
+                    ci += 1u64
+                }
             }
         },
         .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
-            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
-            | .Color { .. } | .PackedByteArray { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+            | .Color { .. } | .Signal { .. } | .PackedByteArray { .. }
             | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
             | .PackedFloat64Array { .. } | .PackedStringArray { .. }
             | .PackedVector2Array { .. } | .PackedVector3Array { .. }
@@ -993,12 +1091,19 @@ priv fn release_variant_objects(mut s: ValueStore, value: Variant, depth: u64) {
                     release_variant_objects(mut s, item, depth + 1u64)
                     i += 1u64
                 }
+                let capture_count: u64 = s.callables[id].captures.len()
+                let ci: u64 = 0u64
+                while ci < capture_count {
+                    let item: Variant = s.callables[id].captures[ci].clone()
+                    release_variant_objects(mut s, item, depth + 1u64)
+                    ci += 1u64
+                }
             }
         },
         .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
-            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
-            | .Color { .. } | .PackedByteArray { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+            | .Color { .. } | .Signal { .. } | .PackedByteArray { .. }
             | .PackedInt32Array { .. } | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
             | .PackedFloat64Array { .. } | .PackedStringArray { .. }
             | .PackedVector2Array { .. } | .PackedVector3Array { .. }

@@ -1,0 +1,1840 @@
+namespace bloodot.binding
+
+/// One particle signal transition computed by a simulation tick, in deterministic order.
+pub struct ParticleSignalEvent {
+    pub node_id: u64,
+    pub signal: str,
+}
+
+/// One deterministic bounded particle observation for scenario traces.
+pub struct ParticleObservation {
+    pub class_name: str,
+    pub amount: u64,
+    pub active: u64,
+    pub emitted_total: u64,
+    pub cycle: u64,
+    pub time: f64,
+    pub is_3d: bool,
+    pub entries: Vec<bloodot.scene.ParticleSampleEntry>,
+    pub entries3d: Vec<bloodot.scene.ParticleSampleEntry3D>,
+}
+
+/// True for supported 2D particle emitter node classes.
+pub fn particle_node_class(class_name: str) -> bool {
+    bloodot.core.surface_class_inherits(class_name, "CPUParticles2D")
+        || bloodot.core.surface_class_inherits(class_name, "GPUParticles2D")
+}
+
+/// True for supported 3D particle emitter node classes.
+pub fn particle_node3d_class(class_name: str) -> bool {
+    bloodot.scene.particle_is_3d_class(class_name)
+}
+
+/// True for any supported particle emitter node class (2D or 3D).
+pub fn particle_emitter_node_class(class_name: str) -> bool {
+    particle_node_class(class_name) || particle_node3d_class(class_name)
+}
+
+priv fn particle_system_index(state: view NativeState, node_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.particle_systems.len() {
+        if state.particle_systems[i].node_id == node_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the simulation state index for a particle emitter node.
+pub fn particle_system_find(state: view NativeState, node_id: u64) -> Option<u64> {
+    particle_system_index(state, node_id)
+}
+
+/// Drops particle simulation state for freed nodes.
+pub fn particle_forget_node_ids(mut state: NativeState, ids: view Vec<u64>) {
+    if ids.len() == 0u64 || state.particle_systems.len() == 0u64 {
+        return
+    }
+    let kept: Vec<bloodot.scene.ParticleSystemState> = Vec.new()
+    let i: u64 = 0u64
+    while i < state.particle_systems.len() {
+        let node_id: u64 = state.particle_systems[i].node_id
+        let drop_it: bool = false
+        let s: u64 = 0u64
+        while s < ids.len() {
+            if ids[s] == node_id {
+                drop_it = true
+                break
+            }
+            s += 1u64
+        }
+        if !drop_it {
+            kept.push(state.particle_systems[i].clone())
+        }
+        i += 1u64
+    }
+    state.particle_systems = kept
+}
+
+priv fn particle_ensure_system(
+    mut state: NativeState,
+    node_id: u64,
+    seed: u64,
+) -> u64 {
+    match particle_system_index(state, node_id) {
+        .Some(index) => {
+            if state.particle_systems[index].seed != seed {
+                bloodot.scene.particle_system_reset(mut state.particle_systems[index], seed)
+            }
+            index
+        },
+        .None => {
+            let index: u64 = state.particle_systems.len()
+            state.particle_systems.push(bloodot.scene.ParticleSystemState.new(node_id, seed))
+            index
+        },
+    }
+}
+
+/// Restarts the particle system attached to `node`, preserving or mixing its seed.
+pub fn particle_restart(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    keep_seed: bool,
+) -> bool fails { bloodot.core.Fault } {
+    if particle_node3d_class(node.class) {
+        let params: bloodot.scene.ParticleEmitter3DParams = bloodot.scene.particle_emitter3d_params(
+            state.store,
+            node,
+            state.particle_seed,
+        )
+        match bloodot.scene.particle_validate_params3d(state.store, params) {
+            .Some(fault) => fail fault,
+            .None => (),
+        }
+        let index: u64 = particle_ensure_system(mut state, node.id, params.seed)
+        let _ = bloodot.scene.particle_system_restart(
+            mut state.particle_systems[index],
+            params.seed,
+            keep_seed,
+        )
+        return true
+    }
+    if !particle_node_class(node.class) {
+        return false
+    }
+    let params: bloodot.scene.ParticleEmitterParams = bloodot.scene.particle_emitter_params(
+        state.store,
+        node,
+        state.particle_seed,
+    )
+    match bloodot.scene.particle_validate_params(state.store, params) {
+        .Some(fault) => fail fault,
+        .None => (),
+    }
+    let index: u64 = particle_ensure_system(mut state, node.id, params.seed)
+    let _ = bloodot.scene.particle_system_restart(
+        mut state.particle_systems[index],
+        params.seed,
+        keep_seed,
+    )
+    true
+}
+
+/// Advances every particle emitter in the scene tree one fixed frame. Returns one-shot `finished`
+/// signal transitions in deterministic pre-order.
+pub fn particle_step(
+    mut state: NativeState,
+    delta: f64,
+) -> Vec<bloodot.binding.ParticleSignalEvent> fails { bloodot.core.Fault } {
+    let events: Vec<bloodot.binding.ParticleSignalEvent> = Vec.new()
+    if !state.loaded || state.tree.is_destroyed() {
+        return events
+    }
+    let ids: Vec<u64> = state.tree.node_ids_preorder()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let .Some(node) = state.tree.find_node_by_id(ids[i]) else {
+            i += 1u64
+            continue
+        }
+        if !particle_emitter_node_class(node.class) {
+            i += 1u64
+            continue
+        }
+        let mut_finished: bool = false
+        if particle_node3d_class(node.class) {
+            let params: bloodot.scene.ParticleEmitter3DParams =
+                bloodot.scene.particle_emitter3d_params(
+                    state.store,
+                    node,
+                    state.particle_seed,
+                )
+            match bloodot.scene.particle_validate_params3d(state.store, params) {
+                .Some(fault) => fail fault,
+                .None => (),
+            }
+            let index: u64 = particle_ensure_system(mut state, node.id, params.seed)
+            mut_finished = bloodot.scene.particle_system3d_step(
+                state.store,
+                params,
+                mut state.particle_systems[index],
+                delta,
+            )?
+        } else {
+            let params: bloodot.scene.ParticleEmitterParams =
+                bloodot.scene.particle_emitter_params(
+                    state.store,
+                    node,
+                    state.particle_seed,
+                )
+            match bloodot.scene.particle_validate_params(state.store, params) {
+                .Some(fault) => fail fault,
+                .None => (),
+            }
+            let index: u64 = particle_ensure_system(mut state, node.id, params.seed)
+            mut_finished = bloodot.scene.particle_system_step(
+                state.store,
+                params,
+                mut state.particle_systems[index],
+                delta,
+            )?
+        }
+        if mut_finished {
+            let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+            updated.particle.emitting = false
+            let _ = install_node_update(mut state, updated)
+            events.push(bloodot.binding.ParticleSignalEvent {
+                node_id: node.id,
+                signal: "finished",
+            })
+        }
+        i += 1u64
+    }
+    events
+}
+
+/// Reads the deterministic bounded state of one particle emitter.
+pub fn particle_observe(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    limit: u64,
+) -> bloodot.binding.ParticleObservation fails { bloodot.core.Fault } {
+    if particle_node3d_class(node.class) {
+        let params: bloodot.scene.ParticleEmitter3DParams =
+            bloodot.scene.particle_emitter3d_params(
+                state.store,
+                node,
+                state.particle_seed,
+            )
+        match bloodot.scene.particle_validate_params3d(state.store, params) {
+            .Some(fault) => fail fault,
+            .None => (),
+        }
+        let index: u64 = particle_ensure_system(mut state, node.id, params.seed)
+        let sys: view bloodot.scene.ParticleSystemState = state.particle_systems[index]
+        let entries3d: Vec<bloodot.scene.ParticleSampleEntry3D> =
+            bloodot.scene.particle_system3d_sample(
+                state.store,
+                params,
+                sys,
+                limit,
+            )
+        return bloodot.binding.ParticleObservation {
+            class_name: node.class.clone(),
+            amount: params.amount,
+            active: bloodot.scene.particle3d_count_active(sys),
+            emitted_total: bloodot.scene.particle_system_emitted_total(sys),
+            cycle: bloodot.scene.particle_system_cycle_index(sys),
+            time: bloodot.scene.particle_system_time(sys),
+            is_3d: true,
+            entries: Vec.new(),
+            entries3d,
+        }
+    }
+    if !particle_node_class(node.class) {
+        fail bloodot.core.Fault.new(
+            "particles.target_invalid",
+            "node '${node.name}' is not a particle emitter",
+            .Project,
+        )
+    }
+    let params: bloodot.scene.ParticleEmitterParams = bloodot.scene.particle_emitter_params(
+        state.store,
+        node,
+        state.particle_seed,
+    )
+    match bloodot.scene.particle_validate_params(state.store, params) {
+        .Some(fault) => fail fault,
+        .None => (),
+    }
+    let index: u64 = particle_ensure_system(mut state, node.id, params.seed)
+    let sys: view bloodot.scene.ParticleSystemState = state.particle_systems[index]
+    let entries: Vec<bloodot.scene.ParticleSampleEntry> = bloodot.scene.particle_system_sample(
+        state.store,
+        params,
+        sys,
+        limit,
+    )
+    bloodot.binding.ParticleObservation {
+        class_name: node.class.clone(),
+        amount: params.amount,
+        active: bloodot.scene.particle_system_active_count(sys),
+        emitted_total: bloodot.scene.particle_system_emitted_total(sys),
+        cycle: bloodot.scene.particle_system_cycle_index(sys),
+        time: bloodot.scene.particle_system_time(sys),
+        is_3d: false,
+        entries,
+        entries3d: Vec.new(),
+    }
+}
+
+priv fn particle_fault_class(code: str) -> bloodot.core.ExitClass {
+    if code == bloodot.scene.PARTICLE_ERR_UNSUPPORTED
+        || code == bloodot.scene.PARTICLE_ERR_SHADER
+    {
+        .Unsupported
+    } else {
+        .Project
+    }
+}
+
+priv fn particle_api_no_args(args: view Vec<bloodot.core.Variant>, what: str) fails { bloodot.core.Fault } {
+    if args.len() != 0u64 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} takes no arguments",
+            .Cli,
+        )
+    }
+}
+
+priv fn particle_api_arg(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if args.len() <= index {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} requires ${index + 1u64} argument(s)",
+            .Cli,
+        )
+    }
+    args[index].clone()
+}
+
+priv fn particle_api_int(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> i64 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Int { value: number } => number,
+        .Float { value: number } => if number.is_finite() { number.to_i64() } else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "${what} argument ${index + 1u64} must be an integer",
+                .Cli,
+            )
+        },
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be an integer",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_api_number(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> f64 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Int { value: number } => number.to_f64(),
+        .Float { value: number } => number,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be a number",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_api_rect2(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Rect2 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Rect2 { value: rect } => rect,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be a Rect2",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_api_aabb(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Aabb fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Aabb { value: aabb } => aabb,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be an Aabb",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_api_bool(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bool fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Bool { value: flag } => flag,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be a bool",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_api_vec2(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Vector2 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Vector2 { value: vec } => vec,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be a Vector2",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_api_vec3(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Vector3 fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Vector3 { value: vec } => vec,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be a Vector3",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_api_color(
+    args: view Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> bloodot.core.Color fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = particle_api_arg(args, index, what)?
+    match value {
+        .Color { value: color } => color,
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "${what} argument ${index + 1u64} must be a Color",
+            .Cli,
+        ),
+    }
+}
+
+priv fn particle_node_get(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    match bloodot.scene.particle_property_variant(
+        mut state.store,
+        node.particle,
+        node.class.clone(),
+        property,
+    ) {
+        .Some(value) => value,
+        .None => fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "property '${property}' is not supported on ${node.class}",
+            .Unsupported,
+        ),
+    }
+}
+
+/// Applies one validated particle node property with object retention and returns the new value.
+pub fn particle_node_set_property_value(
+    mut state: NativeState,
+    node: view bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let class_name: str = node.class.clone()
+    let normalized: bloodot.core.Variant = bloodot.scene.particle_normalize_node_value(
+        mut state.store,
+        class_name,
+        property,
+        value,
+    )
+    let internal: bool = property == "initial_velocity_curve"
+        && (bloodot.core.surface_class_inherits(class_name, "CPUParticles2D")
+            || bloodot.core.surface_class_inherits(class_name, "CPUParticles3D"))
+    if internal {
+        match normalized.clone() {
+            .Null => (),
+            .Object { id } => {
+                let cls: str = bloodot.scene.particle_object_class_name(state.store, id)
+                if cls != "Curve" {
+                    fail bloodot.core.Fault.new(
+                        bloodot.scene.PARTICLE_ERR_RESOURCE,
+                        "initial_velocity_curve must reference a Curve resource or null",
+                        .Project,
+                    )
+                }
+            },
+            _ => fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_RESOURCE,
+                "initial_velocity_curve must reference a Curve resource or null",
+                .Project,
+            ),
+        }
+    } else {
+        match bloodot.scene.particle_node_store_check(
+            state.store,
+            class_name,
+            property,
+            normalized,
+        ) {
+            .Ok => (),
+            .Invalid { code, message } => fail bloodot.core.Fault.new(
+                code,
+                message,
+                particle_fault_class(code),
+            ),
+            .Unknown => fail bloodot.core.Fault.new(
+                "scenario.property_unsupported",
+                "property '${property}' is not supported on $class_name",
+                .Unsupported,
+            ),
+        }
+    }
+    let old_handle: Option<u64> = bloodot.scene.particle_config_object(
+        node.particle,
+        class_name,
+        property,
+    )
+    let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+    updated.apply_property(property, normalized)
+    match normalized.clone() {
+        .Object { id } => {
+            if state.store.object_is_valid(id) {
+                state.store.retain_value_objects(bloodot.core.Variant.from_object(id))
+            }
+        },
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. }
+            | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+            | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .PackedColorArray { .. } => (),
+    }
+    let _ = install_node_update(mut state, updated)
+    let new_handle: Option<u64> = bloodot.scene.particle_config_object(
+        updated.particle,
+        class_name,
+        property,
+    )
+    match old_handle {
+        .Some(old_id) => {
+            let changed: bool = match new_handle {
+                .Some(new_id) => new_id != old_id,
+                .None => true,
+            }
+            if changed && state.store.object_is_valid(old_id) {
+                state.store.release_value_objects(bloodot.core.Variant.from_object(old_id))
+            }
+        },
+        .None => (),
+    }
+    match bloodot.scene.particle_property_variant(
+        mut state.store,
+        updated.particle,
+        class_name,
+        property,
+    ) {
+        .Some(fresh) => fresh,
+        .None => normalized,
+    }
+}
+
+priv fn particle_node_method_set_prop(
+    mut state: NativeState,
+    path: Option<str>,
+    node: view bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let _ = bloodot.binding.node_set_property_for_node(
+        mut state,
+        path,
+        node.clone(),
+        property,
+        value,
+    )?
+    bloodot.core.Variant.nil()
+}
+
+priv fn particle_node_simple_getter(method: str) -> Option<str> {
+    if method == "is_emitting" {
+        return .Some("emitting")
+    }
+    if method == "get_amount" {
+        return .Some("amount")
+    }
+    if method == "get_lifetime" {
+        return .Some("lifetime")
+    }
+    if method == "get_one_shot" {
+        return .Some("one_shot")
+    }
+    if method == "get_pre_process_time" {
+        return .Some("preprocess")
+    }
+    if method == "get_explosiveness_ratio" {
+        return .Some("explosiveness")
+    }
+    if method == "get_randomness_ratio" {
+        return .Some("randomness")
+    }
+    if method == "get_lifetime_randomness" {
+        return .Some("lifetime_randomness")
+    }
+    if method == "get_use_local_coordinates" {
+        return .Some("local_coords")
+    }
+    if method == "get_fixed_fps" {
+        return .Some("fixed_fps")
+    }
+    if method == "get_fractional_delta" {
+        return .Some("fract_delta")
+    }
+    if method == "get_speed_scale" {
+        return .Some("speed_scale")
+    }
+    if method == "get_use_fixed_seed" {
+        return .Some("use_fixed_seed")
+    }
+    if method == "get_seed" {
+        return .Some("seed")
+    }
+    if method == "get_draw_order" {
+        return .Some("draw_order")
+    }
+    if method == "get_texture" {
+        return .Some("texture")
+    }
+    if method == "get_visibility_rect" {
+        return .Some("visibility_rect")
+    }
+    if method == "get_interpolate" {
+        return .Some("interpolate")
+    }
+    if method == "get_amount_ratio" {
+        return .Some("amount_ratio")
+    }
+    if method == "get_process_material" {
+        return .Some("process_material")
+    }
+    if method == "get_visibility_aabb" {
+        return .Some("visibility_aabb")
+    }
+    if method == "get_mesh" {
+        return .Some("mesh")
+    }
+    .None
+}
+
+priv fn particle_node_simple_setter(method: str) -> Option<str> {
+    if method == "set_emitting" {
+        return .Some("emitting")
+    }
+    if method == "set_amount" {
+        return .Some("amount")
+    }
+    if method == "set_lifetime" {
+        return .Some("lifetime")
+    }
+    if method == "set_one_shot" {
+        return .Some("one_shot")
+    }
+    if method == "set_pre_process_time" {
+        return .Some("preprocess")
+    }
+    if method == "set_explosiveness_ratio" {
+        return .Some("explosiveness")
+    }
+    if method == "set_randomness_ratio" {
+        return .Some("randomness")
+    }
+    if method == "set_lifetime_randomness" {
+        return .Some("lifetime_randomness")
+    }
+    if method == "set_use_local_coordinates" {
+        return .Some("local_coords")
+    }
+    if method == "set_fixed_fps" {
+        return .Some("fixed_fps")
+    }
+    if method == "set_fractional_delta" {
+        return .Some("fract_delta")
+    }
+    if method == "set_speed_scale" {
+        return .Some("speed_scale")
+    }
+    if method == "set_use_fixed_seed" {
+        return .Some("use_fixed_seed")
+    }
+    if method == "set_seed" {
+        return .Some("seed")
+    }
+    if method == "set_draw_order" {
+        return .Some("draw_order")
+    }
+    if method == "set_texture" {
+        return .Some("texture")
+    }
+    if method == "set_visibility_rect" {
+        return .Some("visibility_rect")
+    }
+    if method == "set_interpolate" {
+        return .Some("interpolate")
+    }
+    if method == "set_amount_ratio" {
+        return .Some("amount_ratio")
+    }
+    if method == "set_process_material" {
+        return .Some("process_material")
+    }
+    if method == "set_visibility_aabb" {
+        return .Some("visibility_aabb")
+    }
+    if method == "set_mesh" {
+        return .Some("mesh")
+    }
+    .None
+}
+
+priv fn particle_node_simple_property_allowed(class_name: str, property: str) -> bool {
+    let cpu2d: bool = bloodot.core.surface_class_inherits(class_name, "CPUParticles2D")
+    let gpu2d: bool = bloodot.core.surface_class_inherits(class_name, "GPUParticles2D")
+    let cpu3d: bool = bloodot.core.surface_class_inherits(class_name, "CPUParticles3D")
+    let gpu3d: bool = bloodot.core.surface_class_inherits(class_name, "GPUParticles3D")
+    let cpu: bool = cpu2d || cpu3d
+    let gpu: bool = gpu2d || gpu3d
+    let is3d: bool = cpu3d || gpu3d
+    if property == "lifetime_randomness" {
+        return cpu
+    }
+    if property == "visibility_rect" {
+        return gpu2d
+    }
+    if property == "visibility_aabb" {
+        return is3d
+    }
+    if property == "interpolate" || property == "amount_ratio"
+        || property == "process_material"
+    {
+        return gpu
+    }
+    if property == "texture" {
+        return !is3d
+    }
+    if property == "mesh" {
+        return cpu3d
+    }
+    true
+}
+
+priv fn particle_node_simple_value(
+    method: str,
+    property: str,
+    args: view Vec<bloodot.core.Variant>,
+    what: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if property == "emitting" || property == "one_shot" || property == "local_coords"
+        || property == "fract_delta" || property == "use_fixed_seed" || property == "interpolate"
+    {
+        return bloodot.core.Variant.from_bool(particle_api_bool(args, 0u64, what)?)
+    }
+    if property == "amount" || property == "fixed_fps" || property == "seed"
+        || property == "draw_order"
+    {
+        return bloodot.core.Variant.from_int(particle_api_int(args, 0u64, what)?)
+    }
+    if property == "lifetime" || property == "preprocess" || property == "explosiveness"
+        || property == "randomness" || property == "speed_scale"
+        || property == "lifetime_randomness" || property == "amount_ratio"
+    {
+        return bloodot.core.Variant.from_float(particle_api_number(args, 0u64, what)?)
+    }
+    if property == "visibility_rect" {
+        return .Rect2 { value: particle_api_rect2(args, 0u64, what)? }
+    }
+    if property == "visibility_aabb" {
+        return .Aabb { value: particle_api_aabb(args, 0u64, what)? }
+    }
+    let _ = method
+    particle_api_arg(args, 0u64, what)?
+}
+
+/// Dispatches supported methods on 2D and 3D CPU/GPU particle nodes.
+pub fn particle_node_method(
+    mut state: NativeState,
+    path: Option<str>,
+    node: view bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let class_name: str = node.class.clone()
+    if !particle_emitter_node_class(class_name) {
+        return .None
+    }
+    let cpu2d: bool = bloodot.core.surface_class_inherits(class_name, "CPUParticles2D")
+    let gpu2d: bool = bloodot.core.surface_class_inherits(class_name, "GPUParticles2D")
+    let cpu3d: bool = bloodot.core.surface_class_inherits(class_name, "CPUParticles3D")
+    let gpu3d: bool = bloodot.core.surface_class_inherits(class_name, "GPUParticles3D")
+    let cpu: bool = cpu2d || cpu3d
+    let gpu: bool = gpu2d || gpu3d
+    let is3d: bool = cpu3d || gpu3d
+    let getter: Option<str> = particle_node_simple_getter(method)
+    match getter {
+        .Some(property) => {
+            if !particle_node_simple_property_allowed(class_name, property) {
+                return .None
+            }
+            particle_api_no_args(args, "Particles.${method}")?
+            return .Some(particle_node_get(mut state, node, property)?)
+        },
+        .None => (),
+    }
+    let setter: Option<str> = particle_node_simple_setter(method)
+    match setter {
+        .Some(property) => {
+            if !particle_node_simple_property_allowed(class_name, property) {
+                return .None
+            }
+            let value: bloodot.core.Variant = particle_node_simple_value(
+                method,
+                property,
+                args,
+                "Particles2D.${method}",
+            )?
+            let _ = particle_node_method_set_prop(mut state, path, node, property, value)?
+            return .Some(bloodot.core.Variant.nil())
+        },
+        .None => (),
+    }
+    if method == "restart" {
+        let keep_seed: bool = if args.len() == 1u64 {
+            particle_api_bool(args, 0u64, "Particles2D.restart")?
+        } else if args.len() == 0u64 {
+            false
+        } else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Particles2D.restart accepts at most one bool argument",
+                .Cli,
+            )
+        }
+        let _ = particle_restart(mut state, node, keep_seed)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if gpu {
+        if gpu3d && (method == "set_draw_pass_mesh" || method == "get_draw_pass_mesh") {
+            let pass_index: i64 = particle_api_int(args, 0u64, "GPUParticles3D.${method}")?
+            if pass_index != 0i64 {
+                fail bloodot.core.Fault.new(
+                    bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                    "GPUParticles3D draw pass ${pass_index} is not supported (only draw_pass_1)",
+                    .Unsupported,
+                )
+            }
+            if method == "set_draw_pass_mesh" {
+                let value: bloodot.core.Variant =
+                    particle_api_arg(args, 1u64, "GPUParticles3D.set_draw_pass_mesh")?
+                let _ = particle_node_set_property_value(
+                    mut state,
+                    node,
+                    "draw_pass_1",
+                    value,
+                )?
+                return .Some(bloodot.core.Variant.nil())
+            }
+            return .Some(particle_node_get(mut state, node, "draw_pass_1")?)
+        }
+        return .None
+    }
+    if !cpu {
+        return .None
+    }
+    if method == "set_param_min" || method == "set_param_max" || method == "set_param_curve"
+        || method == "get_param_min" || method == "get_param_max" || method == "get_param_curve"
+    {
+        let param: i64 = particle_api_int(args, 0u64, "CPUParticles2D.${method}")?
+        let .Some((min_name, max_name, curve_name)) = bloodot.scene.particle_cpu_param_names(param) else {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "particle parameter ${param} is not supported for CPUParticles2D",
+                .Unsupported,
+            )
+        }
+        if method == "set_param_min" {
+            let value: f64 = particle_api_number(args, 1u64, "CPUParticles2D.set_param_min")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                min_name,
+                bloodot.core.Variant.from_float(value),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "set_param_max" {
+            let value: f64 = particle_api_number(args, 1u64, "CPUParticles2D.set_param_max")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                max_name,
+                bloodot.core.Variant.from_float(value),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "set_param_curve" {
+            let value: bloodot.core.Variant = particle_api_arg(args, 1u64, "CPUParticles2D.set_param_curve")?
+            let _ = particle_node_set_property_value(mut state, node, curve_name, value)?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "get_param_min" {
+            return .Some(particle_node_get(mut state, node, min_name)?)
+        }
+        if method == "get_param_max" {
+            return .Some(particle_node_get(mut state, node, max_name)?)
+        }
+        return .Some(particle_node_get(mut state, node, curve_name)?)
+    }
+    if method == "set_gravity" {
+        if is3d {
+            let vec: bloodot.core.Vector3 =
+                particle_api_vec3(args, 0u64, "CPUParticles3D.set_gravity")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                "gravity",
+                bloodot.core.Variant.Vector3 { value: vec },
+            )?
+        } else {
+            let vec: bloodot.core.Vector2 =
+                particle_api_vec2(args, 0u64, "CPUParticles2D.set_gravity")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                "gravity",
+                bloodot.core.Variant.from_vector2(vec),
+            )?
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_gravity" {
+        particle_api_no_args(args, "Particles.get_gravity")?
+        return .Some(particle_node_get(mut state, node, "gravity")?)
+    }
+    if method == "set_direction" {
+        if is3d {
+            let vec: bloodot.core.Vector3 =
+                particle_api_vec3(args, 0u64, "CPUParticles3D.set_direction")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                "direction",
+                bloodot.core.Variant.Vector3 { value: vec },
+            )?
+        } else {
+            let vec: bloodot.core.Vector2 =
+                particle_api_vec2(args, 0u64, "CPUParticles2D.set_direction")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                "direction",
+                bloodot.core.Variant.from_vector2(vec),
+            )?
+        }
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_direction" {
+        particle_api_no_args(args, "Particles.get_direction")?
+        return .Some(particle_node_get(mut state, node, "direction")?)
+    }
+    if method == "set_spread" {
+        let value: f64 = particle_api_number(args, 0u64, "CPUParticles2D.set_spread")?
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            "spread",
+            bloodot.core.Variant.from_float(value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_spread" {
+        particle_api_no_args(args, "CPUParticles2D.get_spread")?
+        return .Some(particle_node_get(mut state, node, "spread")?)
+    }
+    if method == "set_color" {
+        let color: bloodot.core.Color = particle_api_color(args, 0u64, "CPUParticles2D.set_color")?
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            "color",
+            bloodot.core.Variant.Color { value: color },
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_color" {
+        particle_api_no_args(args, "CPUParticles2D.get_color")?
+        return .Some(particle_node_get(mut state, node, "color")?)
+    }
+    if method == "set_color_ramp" || method == "set_color_initial_ramp" {
+        let property: str = if method == "set_color_ramp" {
+            "color_ramp"
+        } else {
+            "color_initial_ramp"
+        }
+        let value: bloodot.core.Variant = particle_api_arg(args, 0u64, "CPUParticles2D.${method}")?
+        let _ = particle_node_method_set_prop(mut state, path, node, property, value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_color_ramp" || method == "get_color_initial_ramp" {
+        let property: str = if method == "get_color_ramp" {
+            "color_ramp"
+        } else {
+            "color_initial_ramp"
+        }
+        particle_api_no_args(args, "CPUParticles2D.${method}")?
+        return .Some(particle_node_get(mut state, node, property)?)
+    }
+    if method == "set_particle_flag" {
+        let flag: i64 = particle_api_int(args, 0u64, "CPUParticles.set_particle_flag")?
+        let enabled: bool = particle_api_bool(args, 1u64, "CPUParticles.set_particle_flag")?
+        let flagged: Option<str> = if flag == 0i64 {
+            .Some("particle_flag_align_y")
+        } else if is3d && flag == 1i64 {
+            .Some("particle_flag_rotate_y")
+        } else if is3d && flag == 2i64 {
+            .Some("particle_flag_disable_z")
+        } else {
+            .None
+        }
+        let .Some(property) = flagged else {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "particle flag ${flag} is not supported on ${class_name}",
+                .Unsupported,
+            )
+        }
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            property,
+            bloodot.core.Variant.from_bool(enabled),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_particle_flag" {
+        let flag: i64 = particle_api_int(args, 0u64, "CPUParticles.get_particle_flag")?
+        let flagged: Option<str> = if flag == 0i64 {
+            .Some("particle_flag_align_y")
+        } else if is3d && flag == 1i64 {
+            .Some("particle_flag_rotate_y")
+        } else if is3d && flag == 2i64 {
+            .Some("particle_flag_disable_z")
+        } else {
+            .None
+        }
+        let .Some(property) = flagged else {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "particle flag ${flag} is not supported on ${class_name}",
+                .Unsupported,
+            )
+        }
+        return .Some(particle_node_get(mut state, node, property)?)
+    }
+    if method == "set_emission_shape" {
+        let shape: i64 = particle_api_int(args, 0u64, "CPUParticles2D.set_emission_shape")?
+        if shape < 0i64 || shape > 6i64 {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_EMISSION,
+                "emission shape ${shape} is out of range",
+                .Project,
+            )
+        }
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            "emission_shape",
+            bloodot.core.Variant.from_int(shape),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_shape" {
+        particle_api_no_args(args, "CPUParticles2D.get_emission_shape")?
+        return .Some(particle_node_get(mut state, node, "emission_shape")?)
+    }
+    if method == "set_emission_sphere_radius" {
+        let value: f64 = particle_api_number(args, 0u64, "CPUParticles2D.set_emission_sphere_radius")?
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            "emission_sphere_radius",
+            bloodot.core.Variant.from_float(value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_sphere_radius" {
+        particle_api_no_args(args, "CPUParticles2D.get_emission_sphere_radius")?
+        return .Some(particle_node_get(mut state, node, "emission_sphere_radius")?)
+    }
+    if method == "set_emission_rect_extents" {
+        if is3d {
+            return .None
+        }
+        let vec: bloodot.core.Vector2 = particle_api_vec2(args, 0u64, "CPUParticles2D.set_emission_rect_extents")?
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            "emission_rect_extents",
+            bloodot.core.Variant.from_vector2(vec),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_rect_extents" {
+        if is3d {
+            return .None
+        }
+        particle_api_no_args(args, "CPUParticles2D.get_emission_rect_extents")?
+        return .Some(particle_node_get(mut state, node, "emission_rect_extents")?)
+    }
+    if method == "set_emission_box_extents" || method == "get_emission_box_extents" {
+        if !is3d {
+            return .None
+        }
+        if method == "set_emission_box_extents" {
+            let vec: bloodot.core.Vector3 =
+                particle_api_vec3(args, 0u64, "CPUParticles3D.set_emission_box_extents")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                "emission_box_extents",
+                bloodot.core.Variant.Vector3 { value: vec },
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        particle_api_no_args(args, "CPUParticles3D.get_emission_box_extents")?
+        return .Some(particle_node_get(mut state, node, "emission_box_extents")?)
+    }
+    if method == "set_emission_ring_axis" || method == "get_emission_ring_axis" {
+        if !is3d {
+            return .None
+        }
+        if method == "set_emission_ring_axis" {
+            let vec: bloodot.core.Vector3 =
+                particle_api_vec3(args, 0u64, "CPUParticles3D.set_emission_ring_axis")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                "emission_ring_axis",
+                bloodot.core.Variant.Vector3 { value: vec },
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        particle_api_no_args(args, "CPUParticles3D.get_emission_ring_axis")?
+        return .Some(particle_node_get(mut state, node, "emission_ring_axis")?)
+    }
+    if method == "set_emission_ring_height" || method == "set_emission_ring_cone_angle"
+        || method == "get_emission_ring_height" || method == "get_emission_ring_cone_angle"
+    {
+        if !is3d {
+            return .None
+        }
+        let property: str = if method == "set_emission_ring_height"
+            || method == "get_emission_ring_height"
+        {
+            "emission_ring_height"
+        } else {
+            "emission_ring_cone_angle"
+        }
+        if method == "set_emission_ring_height" || method == "set_emission_ring_cone_angle" {
+            let value: f64 = particle_api_number(args, 0u64, "CPUParticles3D.${method}")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                property,
+                bloodot.core.Variant.from_float(value),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        particle_api_no_args(args, "CPUParticles3D.${method}")?
+        return .Some(particle_node_get(mut state, node, property)?)
+    }
+    if method == "set_flatness" || method == "get_flatness" {
+        if !is3d {
+            return .None
+        }
+        if method == "set_flatness" {
+            let value: f64 = particle_api_number(args, 0u64, "CPUParticles3D.set_flatness")?
+            let _ = particle_node_method_set_prop(
+                mut state,
+                path,
+                node,
+                "flatness",
+                bloodot.core.Variant.from_float(value),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        particle_api_no_args(args, "CPUParticles3D.get_flatness")?
+        return .Some(particle_node_get(mut state, node, "flatness")?)
+    }
+    if method == "set_emission_points" || method == "set_emission_normals"
+        || method == "set_emission_colors"
+    {
+        let property: str = if method == "set_emission_points" {
+            "emission_points"
+        } else if method == "set_emission_normals" {
+            "emission_normals"
+        } else {
+            "emission_colors"
+        }
+        let value: bloodot.core.Variant = particle_api_arg(args, 0u64, "CPUParticles2D.${method}")?
+        let _ = particle_node_method_set_prop(mut state, path, node, property, value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_points" || method == "get_emission_normals"
+        || method == "get_emission_colors"
+    {
+        let property: str = if method == "get_emission_points" {
+            "emission_points"
+        } else if method == "get_emission_normals" {
+            "emission_normals"
+        } else {
+            "emission_colors"
+        }
+        particle_api_no_args(args, "CPUParticles2D.${method}")?
+        return .Some(particle_node_get(mut state, node, property)?)
+    }
+    if method == "set_emission_ring_inner_radius" || method == "set_emission_ring_radius" {
+        let property: str = if method == "set_emission_ring_inner_radius" {
+            "emission_ring_inner_radius"
+        } else {
+            "emission_ring_radius"
+        }
+        let value: f64 = particle_api_number(args, 0u64, "CPUParticles2D.${method}")?
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            property,
+            bloodot.core.Variant.from_float(value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_ring_inner_radius" || method == "get_emission_ring_radius" {
+        let property: str = if method == "get_emission_ring_inner_radius" {
+            "emission_ring_inner_radius"
+        } else {
+            "emission_ring_radius"
+        }
+        particle_api_no_args(args, "CPUParticles2D.${method}")?
+        return .Some(particle_node_get(mut state, node, property)?)
+    }
+    if method == "set_split_scale" {
+        let flag: bool = particle_api_bool(args, 0u64, "CPUParticles2D.set_split_scale")?
+        let _ = particle_node_method_set_prop(
+            mut state,
+            path,
+            node,
+            "split_scale",
+            bloodot.core.Variant.from_bool(flag),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_split_scale" {
+        particle_api_no_args(args, "CPUParticles2D.get_split_scale")?
+        return .Some(particle_node_get(mut state, node, "split_scale")?)
+    }
+    if method == "set_scale_curve_x" || method == "set_scale_curve_y"
+        || method == "set_scale_curve_z"
+    {
+        let property: str = if method == "set_scale_curve_x" {
+            "scale_curve_x"
+        } else if method == "set_scale_curve_y" {
+            "scale_curve_y"
+        } else {
+            if !is3d {
+                return .None
+            }
+            "scale_curve_z"
+        }
+        let value: bloodot.core.Variant =
+            particle_api_arg(args, 0u64, "CPUParticles.${method}")?
+        let _ = particle_node_method_set_prop(mut state, path, node, property, value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_scale_curve_x" || method == "get_scale_curve_y"
+        || method == "get_scale_curve_z"
+    {
+        let property: str = if method == "get_scale_curve_x" {
+            "scale_curve_x"
+        } else if method == "get_scale_curve_y" {
+            "scale_curve_y"
+        } else {
+            if !is3d {
+                return .None
+            }
+            "scale_curve_z"
+        }
+        particle_api_no_args(args, "CPUParticles.${method}")?
+        return .Some(particle_node_get(mut state, node, property)?)
+    }
+    .None
+}
+
+priv fn particle_resource_get(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+) -> bloodot.core.Variant {
+    match state.store.object_get_property(id, property) {
+        .Some(value) => value,
+        .None => bloodot.core.Variant.nil(),
+    }
+}
+
+/// Applies one validated particle resource property with canonical conversion and returns the value.
+pub fn particle_resource_set_property(
+    mut state: NativeState,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let .Some(class_name) = state.store.object_class_name(id) else {
+        fail bloodot.core.Fault.new(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        )
+    }
+    if property == "initial_velocity_curve" && class_name == "ParticleProcessMaterial" {
+        match value.clone() {
+            .Null => (),
+            .Object { id: object_id } => {
+                let cls: str = bloodot.scene.particle_object_class_name(state.store, object_id)
+                if cls != "CurveTexture" && cls != "CurveXYZTexture" && cls != "GradientTexture1D" {
+                    fail bloodot.core.Fault.new(
+                        bloodot.scene.PARTICLE_ERR_RESOURCE,
+                        "parameter curve texture must reference a CurveTexture, CurveXYZTexture, or GradientTexture1D resource or null",
+                        .Project,
+                    )
+                }
+            },
+            _ => fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_RESOURCE,
+                "parameter curve texture must reference a CurveTexture, CurveXYZTexture, or GradientTexture1D resource or null",
+                .Project,
+            ),
+        }
+        let _ = state.store.object_set_property(id, property, value)
+        return bloodot.core.Variant.nil()
+    }
+    match bloodot.scene.particle_resource_store_check(
+        state.store,
+        class_name,
+        property,
+        value,
+    ) {
+        .Ok => (),
+        .Invalid { code, message } => fail bloodot.core.Fault.new(
+            code,
+            message,
+            particle_fault_class(code),
+        ),
+        .Unknown => fail bloodot.core.Fault.new(
+            "scenario.property_unsupported",
+            "property '${property}' is not supported on '$class_name'",
+            .Unsupported,
+        ),
+    }
+    let .Some(converted) = bloodot.scene.particle_resource_convert_value(
+        mut state.store,
+        class_name,
+        property,
+        value,
+    ) else {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "property '${property}' has an invalid value type",
+            .Cli,
+        )
+    }
+    let _ = bloodot.scene.resource_apply_value(
+        mut state.store,
+        id,
+        property,
+        converted,
+    )
+    bloodot.core.Variant.nil()
+}
+
+priv fn particle_material_flag_property(flag: i64) -> Option<str> {
+    if flag == 0i64 {
+        return .Some("particle_flag_align_y")
+    }
+    if flag == 1i64 {
+        return .Some("particle_flag_rotate_y")
+    }
+    if flag == 2i64 {
+        return .Some("particle_flag_disable_z")
+    }
+    if flag == 3i64 {
+        return .Some("particle_flag_damping_as_friction")
+    }
+    if flag == 4i64 {
+        return .Some("particle_flag_inherit_emitter_scale")
+    }
+    if flag == 5i64 {
+        return .Some("particle_flag_preserve_color")
+    }
+    .None
+}
+
+/// Dispatches supported methods on `ParticleProcessMaterial`.
+pub fn particle_material_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if state.store.object_class_name(id) != .Some("ParticleProcessMaterial") {
+        return .None
+    }
+    let what: str = "ParticleProcessMaterial.${method}"
+    if method == "emit_changed" {
+        particle_api_no_args(args, what)?
+        let _ = bloodot.binding.emit_signal_on(mut state, id, "changed", Vec.new())?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_param_min" || method == "set_param_max"
+        || method == "get_param_min" || method == "get_param_max"
+    {
+        let param: i64 = particle_api_int(args, 0u64, what)?
+        let .Some((_vec_name, min_name, max_name, _curve_name)) = bloodot.scene.particle_material_param_names(param) else {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "particle parameter ${param} is not supported for ParticleProcessMaterial",
+                .Unsupported,
+            )
+        }
+        if method == "set_param_min" {
+            let value: f64 = particle_api_number(args, 1u64, what)?
+            let _ = particle_resource_set_property(
+                mut state,
+                id,
+                min_name,
+                bloodot.core.Variant.from_float(value),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        if method == "set_param_max" {
+            let value: f64 = particle_api_number(args, 1u64, what)?
+            let _ = particle_resource_set_property(
+                mut state,
+                id,
+                max_name,
+                bloodot.core.Variant.from_float(value),
+            )?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        let value: bloodot.core.Variant = particle_resource_get(
+            mut state,
+            id,
+            if method == "get_param_min" { min_name } else { max_name },
+        )
+        return .Some(value)
+    }
+    if method == "set_param_texture" || method == "get_param_texture" {
+        let param: i64 = particle_api_int(args, 0u64, what)?
+        let .Some((_vec_name, _min_name, _max_name, curve_name)) = bloodot.scene.particle_material_param_names(param) else {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "particle parameter ${param} is not supported for ParticleProcessMaterial",
+                .Unsupported,
+            )
+        }
+        if method == "set_param_texture" {
+            let value: bloodot.core.Variant = particle_api_arg(args, 1u64, what)?
+            let _ = particle_resource_set_property(mut state, id, curve_name, value)?
+            return .Some(bloodot.core.Variant.nil())
+        }
+        return .Some(particle_resource_get(mut state, id, curve_name))
+    }
+    if method == "set_direction" {
+        let vec: bloodot.core.Vector3 = particle_api_vec3(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "direction",
+            bloodot.core.Variant.Vector3 { value: vec },
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_direction" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "direction"))
+    }
+    if method == "set_gravity" {
+        let vec: bloodot.core.Vector3 = particle_api_vec3(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "gravity",
+            bloodot.core.Variant.Vector3 { value: vec },
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_gravity" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "gravity"))
+    }
+    if method == "set_spread" {
+        let value: f64 = particle_api_number(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "spread",
+            bloodot.core.Variant.from_float(value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_spread" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "spread"))
+    }
+    if method == "set_flatness" {
+        let value: f64 = particle_api_number(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "flatness",
+            bloodot.core.Variant.from_float(value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_flatness" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "flatness"))
+    }
+    if method == "set_color" {
+        let color: bloodot.core.Color = particle_api_color(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "color",
+            bloodot.core.Variant.Color { value: color },
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_color" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "color"))
+    }
+    if method == "set_color_ramp" || method == "set_color_initial_ramp"
+        || method == "set_alpha_curve" || method == "set_emission_curve"
+    {
+        let property: str = if method == "set_color_ramp" {
+            "color_ramp"
+        } else if method == "set_color_initial_ramp" {
+            "color_initial_ramp"
+        } else if method == "set_alpha_curve" {
+            "alpha_curve"
+        } else {
+            "emission_curve"
+        }
+        let value: bloodot.core.Variant = particle_api_arg(args, 0u64, what)?
+        let _ = particle_resource_set_property(mut state, id, property, value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_color_ramp" || method == "get_color_initial_ramp"
+        || method == "get_alpha_curve" || method == "get_emission_curve"
+    {
+        let property: str = if method == "get_color_ramp" {
+            "color_ramp"
+        } else if method == "get_color_initial_ramp" {
+            "color_initial_ramp"
+        } else if method == "get_alpha_curve" {
+            "alpha_curve"
+        } else {
+            "emission_curve"
+        }
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, property))
+    }
+    if method == "set_lifetime_randomness" {
+        let value: f64 = particle_api_number(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "lifetime_randomness",
+            bloodot.core.Variant.from_float(value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_lifetime_randomness" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "lifetime_randomness"))
+    }
+    if method == "set_particle_flag" {
+        let flag: i64 = particle_api_int(args, 0u64, what)?
+        let enabled: bool = particle_api_bool(args, 1u64, what)?
+        let .Some(property) = particle_material_flag_property(flag) else {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "ParticleProcessMaterial particle flag ${flag} is not supported",
+                .Unsupported,
+            )
+        }
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            property,
+            bloodot.core.Variant.from_bool(enabled),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_particle_flag" {
+        let flag: i64 = particle_api_int(args, 0u64, what)?
+        let .Some(property) = particle_material_flag_property(flag) else {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "ParticleProcessMaterial particle flag ${flag} is not supported",
+                .Unsupported,
+            )
+        }
+        return .Some(particle_resource_get(mut state, id, property))
+    }
+    if method == "set_emission_shape" {
+        let shape: i64 = particle_api_int(args, 0u64, what)?
+        if shape == 4i64 || shape == 5i64 {
+            fail bloodot.core.Fault.new(
+                bloodot.scene.PARTICLE_ERR_UNSUPPORTED,
+                "ParticleProcessMaterial point emission shapes require point textures and are not supported",
+                .Unsupported,
+            )
+        }
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "emission_shape",
+            bloodot.core.Variant.from_int(shape),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_shape" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "emission_shape"))
+    }
+    if method == "set_emission_ring_axis" {
+        let vec: bloodot.core.Vector3 = particle_api_vec3(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "emission_ring_axis",
+            bloodot.core.Variant.Vector3 { value: vec },
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_ring_axis" {
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, "emission_ring_axis"))
+    }
+    if method == "set_emission_sphere_radius" || method == "set_emission_ring_radius"
+        || method == "set_emission_ring_inner_radius" || method == "set_emission_ring_cone_angle"
+        || method == "set_emission_ring_height"
+    {
+        let property: str = if method == "set_emission_sphere_radius" {
+            "emission_sphere_radius"
+        } else if method == "set_emission_ring_radius" {
+            "emission_ring_radius"
+        } else if method == "set_emission_ring_inner_radius" {
+            "emission_ring_inner_radius"
+        } else if method == "set_emission_ring_height" {
+            "emission_ring_height"
+        } else {
+            "emission_ring_cone_angle"
+        }
+        let value: f64 = particle_api_number(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            property,
+            bloodot.core.Variant.from_float(value),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_sphere_radius" || method == "get_emission_ring_radius"
+        || method == "get_emission_ring_inner_radius" || method == "get_emission_ring_cone_angle"
+        || method == "get_emission_ring_height"
+    {
+        let property: str = if method == "get_emission_sphere_radius" {
+            "emission_sphere_radius"
+        } else if method == "get_emission_ring_radius" {
+            "emission_ring_radius"
+        } else if method == "get_emission_ring_inner_radius" {
+            "emission_ring_inner_radius"
+        } else if method == "get_emission_ring_height" {
+            "emission_ring_height"
+        } else {
+            "emission_ring_cone_angle"
+        }
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, property))
+    }
+    if method == "set_emission_box_extents" || method == "set_emission_shape_offset"
+        || method == "set_emission_shape_scale"
+    {
+        let property: str = if method == "set_emission_box_extents" {
+            "emission_box_extents"
+        } else if method == "set_emission_shape_offset" {
+            "emission_shape_offset"
+        } else {
+            "emission_shape_scale"
+        }
+        let vec: bloodot.core.Vector3 = particle_api_vec3(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            property,
+            bloodot.core.Variant.Vector3 { value: vec },
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_emission_box_extents" || method == "get_emission_shape_offset"
+        || method == "get_emission_shape_scale"
+    {
+        let property: str = if method == "get_emission_box_extents" {
+            "emission_box_extents"
+        } else if method == "get_emission_shape_offset" {
+            "emission_shape_offset"
+        } else {
+            "emission_shape_scale"
+        }
+        particle_api_no_args(args, what)?
+        return .Some(particle_resource_get(mut state, id, property))
+    }
+    .None
+}
+
+/// Dispatches direct methods on `GradientTexture1D`.
+pub fn particle_gradient_texture_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if state.store.object_class_name(id) != .Some("GradientTexture1D") {
+        return .None
+    }
+    let what: str = "GradientTexture1D.${method}"
+    if method == "emit_changed" {
+        particle_api_no_args(args, what)?
+        let _ = bloodot.binding.emit_signal_on(mut state, id, "changed", Vec.new())?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_gradient" {
+        let value: bloodot.core.Variant = particle_api_arg(args, 0u64, what)?
+        let _ = particle_resource_set_property(mut state, id, "gradient", value)?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "get_gradient" {
+        particle_api_no_args(args, what)?
+        let value: bloodot.core.Variant = particle_resource_get(mut state, id, "gradient")
+        match value {
+            .Object { .. } => return .Some(value),
+            _ => return .Some(bloodot.core.Variant.nil()),
+        }
+    }
+    if method == "set_width" {
+        let width: i64 = particle_api_int(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "width",
+            bloodot.core.Variant.from_int(width),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "set_use_hdr" {
+        let flag: bool = particle_api_bool(args, 0u64, what)?
+        let _ = particle_resource_set_property(
+            mut state,
+            id,
+            "use_hdr",
+            bloodot.core.Variant.from_bool(flag),
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "is_using_hdr" {
+        particle_api_no_args(args, what)?
+        let value: bool = match particle_resource_get(mut state, id, "use_hdr") {
+            .Bool { value: flag } => flag,
+            _ => false,
+        }
+        return .Some(bloodot.core.Variant.from_bool(value))
+    }
+    .None
+}

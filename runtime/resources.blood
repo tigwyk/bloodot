@@ -22,9 +22,759 @@ priv fn resource_type_is_script(name: str) -> bool {
         || name == "ScriptExtension"
 }
 
+priv fn script_decl_supported(name: str) -> bool {
+    name == "GDScript" || name == "Script"
+}
+
 priv struct StagedProperty {
     name: str,
     value: bloodot.core.Variant,
+    is_script_override: bool,
+}
+
+priv struct ParsedNodeProperty {
+    name: str,
+    value: bloodot.core.Variant,
+    line: Option<u64>,
+}
+
+priv fn classify_scene_node_properties(
+    store: view bloodot.core.ValueStore,
+    class_opt: Option<str>,
+    is_override: bool,
+    script_index: i64,
+    entries: Vec<ParsedNodeProperty>,
+) -> (Vec<bloodot.scene.SceneProperty>, Vec<bloodot.scene.SceneProperty>) fails { bloodot.core.Fault } {
+    let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+    let runtime_properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: ParsedNodeProperty = entries[i].clone()
+        if entry.name == "script" {
+            i += 1u64
+            continue
+        }
+        if script_index >= 0i64 && i.to_i64() > script_index {
+            runtime_properties.push(bloodot.scene.SceneProperty {
+                name: entry.name.clone(),
+                value: entry.value,
+            })
+            i += 1u64
+            continue
+        }
+        if class_opt is .Some(animation_class)
+            && bloodot.core.surface_class_inherits(animation_class, "AnimationMixer")
+            && entry.name == "libraries"
+        {
+            match entry.value {
+                .Dictionary { id: dict_id } => {
+                    for item in store.dict_entries(dict_id) {
+                        let library_name_opt: Option<str> = bloodot.scene.animation_variant_text(
+                            store,
+                            item.key,
+                        )
+                        let .Some(library_name) = library_name_opt else {
+                            fail fault_at_opt(
+                                "scene.property_invalid",
+                                "AnimationMixer libraries keys must be strings",
+                                entry.line,
+                                .Project,
+                            )
+                        }
+                        properties.push(bloodot.scene.SceneProperty {
+                            name: "libraries/${library_name}",
+                            value: item.value.clone(),
+                        })
+                    }
+                },
+                _ => fail fault_at_opt(
+                    "scene.property_invalid",
+                    "AnimationMixer libraries must be a Dictionary",
+                    entry.line,
+                    .Project,
+                ),
+            }
+            i += 1u64
+            continue
+        }
+        let parsed: bloodot.core.Variant = node_scene_property_value(
+            store,
+            class_opt,
+            entry.name,
+            entry.value,
+        )
+        if class_opt is .Some(class_name) && bloodot.binding.particle_emitter_node_class(class_name) {
+            match bloodot.scene.particle_node_store_check(store, class_name, entry.name, parsed) {
+                .Invalid { code, message } => {
+                    let fault_class: bloodot.core.ExitClass = if code == bloodot.scene.PARTICLE_ERR_UNSUPPORTED
+                        || code == bloodot.scene.PARTICLE_ERR_SHADER
+                    {
+                        .Unsupported
+                    } else {
+                        .Project
+                    }
+                    fail fault_at_opt(code, message, entry.line, fault_class)
+                },
+                .Ok => (),
+                .Unknown => (),
+            }
+        }
+        if class_opt is .Some(helper_class_name) {
+            if bloodot.scene.helper_node_class(helper_class_name) {
+                match bloodot.scene.helper_node_store_check(
+                    store,
+                    helper_class_name,
+                    entry.name,
+                    parsed,
+                ) {
+                    .Invalid { code, message } => fail fault_at_opt(
+                        code,
+                        message,
+                        entry.line,
+                        .Project,
+                    ),
+                    .Ok => (),
+                    .Unknown => (),
+                }
+            }
+        }
+        let check: bloodot.scene.NodeValueCheck = match class_opt {
+            .Some(class_name) => bloodot.scene.node_check_class_property(
+                class_name,
+                entry.name,
+                parsed,
+            ),
+            .None => bloodot.scene.node_check_untyped_property(entry.name, parsed),
+        }
+        match check {
+            .Ok => {
+                validate_scene_navigation_property(
+                    store,
+                    class_opt,
+                    entry.name,
+                    parsed,
+                    entry.line,
+                )?
+                validate_scene_scene3d_property(
+                    store,
+                    class_opt,
+                    entry.name,
+                    parsed,
+                    entry.line,
+                )?
+                validate_scene_tilemap_property(
+                    store,
+                    class_opt,
+                    entry.name,
+                    parsed,
+                    entry.line,
+                )?
+                properties.push(bloodot.scene.SceneProperty {
+                    name: entry.name.clone(),
+                    value: parsed,
+                })
+            },
+            .Unknown => if is_override {
+                runtime_properties.push(bloodot.scene.SceneProperty {
+                    name: entry.name.clone(),
+                    value: entry.value.clone(),
+                })
+            } else {
+                fail fault_at_opt(
+                    "scene.property_unsupported",
+                    "node property '${entry.name}' is not supported in this stage",
+                    entry.line,
+                    .Unsupported,
+                )
+            },
+            .Invalid => fail fault_at_opt(
+                "scene.property_invalid",
+                "node property '${entry.name}' has an invalid value type",
+                entry.line,
+                .Project,
+            ),
+        }
+        i += 1u64
+    }
+    (properties, runtime_properties)
+}
+
+priv fn validate_scene_tilemap_property(
+    store: view bloodot.core.ValueStore,
+    class_opt: Option<str>,
+    name: str,
+    parsed: bloodot.core.Variant,
+    line: Option<u64>,
+) fails { bloodot.core.Fault } {
+    let .Some(class_name) = class_opt else {
+        return
+    }
+    if !bloodot.core.surface_class_inherits(class_name, "TileMapLayer") {
+        return
+    }
+    let check: bloodot.scene.TilemapValueResult = bloodot.scene.tilemap_validate_node_property(
+        store,
+        name,
+        parsed,
+    )
+    match check {
+        .Ok { .. } => (),
+        .Unknown => (),
+        .Invalid => fail fault_at_opt(
+            "tilemap.invalid_layer",
+            "TileMapLayer property '${name}' has an invalid value",
+            line,
+            .Project,
+        ),
+        .Unsupported => fail fault_at_opt(
+            "tilemap.unsupported",
+            "TileMapLayer property '${name}' uses an unsupported tilemap mode",
+            line,
+            .Unsupported,
+        ),
+        .Limit => fail fault_at_opt(
+            "tilemap.limit_exceeded",
+            "TileMapLayer property '${name}' exceeds deterministic tilemap limits",
+            line,
+            .Project,
+        ),
+    }
+}
+
+priv fn validate_scene_navigation_property(
+    store: view bloodot.core.ValueStore,
+    class_opt: Option<str>,
+    name: str,
+    parsed: bloodot.core.Variant,
+    line: Option<u64>,
+) fails { bloodot.core.Fault } {
+    let .Some(class_name) = class_opt else {
+        return
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationRegion2D")
+        && name == "navigation_polygon"
+    {
+        match parsed {
+            .Null => (),
+            .Object { id } => {
+                if !store.object_is_valid(id) {
+                    fail fault_at_opt(
+                        "navigation.resource_invalid",
+                        "navigation_polygon must be a valid NavigationPolygon resource",
+                        line,
+                        .Project,
+                    )
+                }
+                match store.object_class_name(id) {
+                    .Some(found) if found == "NavigationPolygon" => {
+                        let validate: Result<(), bloodot.core.Fault> = try {
+                            .Ok(bloodot.scene.navigation_polygon_validate(store, id)?)
+                        } catch {
+                            bloodot.core.Fault { code, message, line: _fault_line, class } => .Err(
+                                fault_at_opt(code, message, line, class),
+                            ),
+                        }
+                        let _ = validate?
+                    },
+                    _ => fail fault_at_opt(
+                        "navigation.resource_invalid",
+                        "navigation_polygon must be a NavigationPolygon resource",
+                        line,
+                        .Project,
+                    ),
+                }
+            },
+            _ => (),
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationRegion3D")
+        && name == "navigation_mesh"
+    {
+        match parsed {
+            .Null => (),
+            .Object { id } => {
+                if !store.object_is_valid(id) {
+                    fail fault_at_opt(
+                        "navigation.resource_invalid",
+                        "navigation_mesh must be a valid NavigationMesh resource",
+                        line,
+                        .Project,
+                    )
+                }
+                match store.object_class_name(id) {
+                    .Some(found) if found == "NavigationMesh" => {
+                        let validated: Result<(), bloodot.core.Fault> = try {
+                            .Ok(bloodot.scene.navigation3d_mesh_validate(store, id)?)
+                        } catch {
+                            bloodot.core.Fault { code, message, line: fault_line, class } => .Err(
+                                fault_at_opt(code, message, line, class),
+                            ),
+                        }
+                        let _ = validated?
+                    },
+                    _ => fail fault_at_opt(
+                        "navigation.resource_invalid",
+                        "navigation_mesh must be a NavigationMesh resource",
+                        line,
+                        .Project,
+                    ),
+                }
+            },
+            _ => (),
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationAgent3D") {
+        if name == "pathfinding_algorithm" {
+            match parsed {
+                .Int { value: number } => if number != 0i64 {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationAgent3D.pathfinding_algorithm ${number} is not supported; only A* (0) is supported",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if name == "path_postprocessing" {
+            match parsed {
+                .Int { value: number } => if number == 1i64 {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationAgent3D.path_postprocessing 1 (edge centered) is not supported",
+                        line,
+                        .Unsupported,
+                    )
+                } else if number != 0i64 && number != 2i64 {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationAgent3D.path_postprocessing ${number} is not supported",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if name == "use_3d_avoidance" {
+            match parsed {
+                .Bool { value: flag } => if flag {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationAgent3D.use_3d_avoidance=true is not supported",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationObstacle3D") {
+        if name == "affect_navigation_mesh" || name == "carve_navigation_mesh" {
+            match parsed {
+                .Bool { value: flag } => if flag {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationObstacle3D '${name}' is not supported",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if name == "use_3d_avoidance" {
+            match parsed {
+                .Bool { value: flag } => if flag {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationObstacle3D.use_3d_avoidance=true is not supported",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if name == "vertices" {
+            match bloodot.scene.navigation3d_extract_vertices(store, parsed) {
+                .Some(items) => {
+                    if items.len() > bloodot.scene.NAVIGATION3D_MAX_OBSTACLE_VERTICES {
+                        fail fault_at_opt(
+                            "navigation.limit_exceeded",
+                            "navigation obstacle vertex count ${items.len()} exceeds limit ${bloodot.scene.NAVIGATION3D_MAX_OBSTACLE_VERTICES}",
+                            line,
+                            .Project,
+                        )
+                    }
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        if !items[i].x.is_finite() || !items[i].y.is_finite()
+                            || !items[i].z.is_finite()
+                        {
+                            fail fault_at_opt(
+                                "navigation.invalid_polygon",
+                                "NavigationObstacle3D.vertices[${i}] must be finite",
+                                line,
+                                .Project,
+                            )
+                        }
+                        i += 1u64
+                    }
+                },
+                .None => fail fault_at_opt(
+                    "navigation.invalid_polygon",
+                    "NavigationObstacle3D.vertices must be a PackedVector3Array",
+                    line,
+                    .Project,
+                ),
+            }
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationAgent2D") {
+        if name == "pathfinding_algorithm" {
+            match parsed {
+                .Int { value: number } => if number != 0i64 {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationAgent2D.pathfinding_algorithm ${number} is not supported; only A* (0) is supported",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if name == "path_postprocessing" {
+            match parsed {
+                .Int { value: number } => if number == 1i64 {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationAgent2D.path_postprocessing 1 (edge centered) is not supported",
+                        line,
+                        .Unsupported,
+                    )
+                } else if number != 0i64 && number != 2i64 {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationAgent2D.path_postprocessing ${number} is not supported",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+    }
+    if bloodot.core.surface_class_inherits(class_name, "NavigationObstacle2D") {
+        if name == "affect_navigation_mesh" || name == "carve_navigation_mesh" {
+            match parsed {
+                .Bool { value: flag } => if flag {
+                    fail fault_at_opt(
+                        "navigation.unsupported",
+                        "NavigationObstacle2D '${name}' is not supported without mesh baking",
+                        line,
+                        .Unsupported,
+                    )
+                },
+                _ => (),
+            }
+        }
+        if name == "vertices" {
+            match bloodot.scene.navigation_extract_vertices(store, parsed) {
+                .Some(items) => {
+                    if items.len() > bloodot.scene.NAVIGATION_MAX_OBSTACLE_VERTICES {
+                        fail fault_at_opt(
+                            "navigation.limit_exceeded",
+                            "navigation obstacle vertex count ${items.len()} exceeds limit ${bloodot.scene.NAVIGATION_MAX_OBSTACLE_VERTICES}",
+                            line,
+                            .Project,
+                        )
+                    }
+                    let i: u64 = 0u64
+                    while i < items.len() {
+                        if !items[i].x.is_finite() || !items[i].y.is_finite() {
+                            fail fault_at_opt(
+                                "navigation.invalid_polygon",
+                                "NavigationObstacle2D.vertices[${i}] must be finite",
+                                line,
+                                .Project,
+                            )
+                        }
+                        i += 1u64
+                    }
+                },
+                .None => fail fault_at_opt(
+                    "navigation.invalid_polygon",
+                    "NavigationObstacle2D.vertices must be a PackedVector2Array",
+                    line,
+                    .Project,
+                ),
+            }
+        }
+    }
+}
+
+priv fn template_viewport_budget(
+    template: view bloodot.scene.SceneTemplate,
+) -> (u64, u64) {
+    let count: u64 = 0u64
+    let pixels: u64 = 0u64
+    for node in template.nodes {
+        match node.class {
+            .Some(class_name) => if bloodot.core.surface_class_inherits(
+                class_name,
+                "SubViewport",
+            ) {
+                count = count + 1u64
+                let width: i32 = 512i32
+                let height: i32 = 512i32
+                for prop in node.properties {
+                    if prop.name == "size" {
+                        match prop.value {
+                            .Vector2i { value: vec } => {
+                                width = vec.x
+                                height = vec.y
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+                if bloodot.scene.viewport_size_valid(width, height) {
+                    pixels = pixels + width.to_u64() * height.to_u64()
+                }
+            },
+            .None => (),
+        }
+    }
+    (count, pixels)
+}
+
+pub fn validate_scene_node_viewport_budget(
+    node: view bloodot.scene.Node,
+) fails { bloodot.core.Fault } {
+    let budget: (u64, u64) = bloodot.scene.node_viewport_budget(node)
+    if budget.0 > bloodot.scene.VIEWPORT_MAX_SUBVIEWPORTS {
+        fail bloodot.core.Fault.new(
+            "viewport.limit_exceeded",
+            "SubViewport count exceeds the deterministic limit ${bloodot.scene.VIEWPORT_MAX_SUBVIEWPORTS}",
+            .Project,
+        )
+    }
+    if budget.1 > bloodot.scene.VIEWPORT_TOTAL_PIXELS {
+        fail bloodot.core.Fault.new(
+            "viewport.limit_exceeded",
+            "SubViewport render target pixels exceed the deterministic limit ${bloodot.scene.VIEWPORT_TOTAL_PIXELS}",
+            .Project,
+        )
+    }
+}
+
+priv fn validate_scene_scene3d_property(
+    store: view bloodot.core.ValueStore,
+    class_opt: Option<str>,
+    name: str,
+    parsed: bloodot.core.Variant,
+    line: Option<u64>,
+) fails { bloodot.core.Fault } {
+    let .Some(class_name) = class_opt else {
+        return
+    }
+    if !bloodot.scene.scene3d_node_class(class_name) {
+        return
+    }
+    let checked: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+        .Ok(bloodot.scene.scene3d_validate_node_property(
+            store,
+            class_name,
+            name,
+            parsed,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line: _fault_line, class } => .Err(
+            fault_at_opt(code, message, line, class),
+        ),
+    }
+    let _ = checked?
+}
+
+priv fn validate_staged_navigation_polygon(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    staged: view Vec<StagedProperty>,
+) fails { bloodot.core.Fault } {
+    if class_name != "NavigationPolygon" {
+        return
+    }
+    let vertices: Vec<bloodot.core.Vector2> = Vec.new()
+    let polygons: Vec<Vec<u64>> = Vec.new()
+    let i: u64 = 0u64
+    while i < staged.len() {
+        if staged[i].name == "vertices" {
+            match bloodot.scene.navigation_extract_vertices(store, staged[i].value.clone()) {
+                .Some(items) => {
+                    vertices = items
+                },
+                .None => fail bloodot.core.Fault.new(
+                    "navigation.invalid_polygon",
+                    "NavigationPolygon.vertices must be a PackedVector2Array",
+                    .Project,
+                ),
+            }
+        } else if staged[i].name == "polygons" {
+            match bloodot.scene.navigation_extract_polygons(store, staged[i].value.clone()) {
+                .Some(items) => {
+                    polygons = items
+                },
+                .None => fail bloodot.core.Fault.new(
+                    "navigation.invalid_polygon",
+                    "NavigationPolygon.polygons must be an Array of PackedInt32Array",
+                    .Project,
+                ),
+            }
+        }
+        i += 1u64
+    }
+    bloodot.scene.navigation_validate_polygon_data(vertices, polygons)?
+}
+
+priv fn validate_staged_navigation_mesh3d(
+    store: view bloodot.core.ValueStore,
+    class_name: str,
+    staged: view Vec<StagedProperty>,
+) fails { bloodot.core.Fault } {
+    if class_name == "NavigationMesh" {
+        let vertices: Vec<bloodot.core.Vector3> = Vec.new()
+        let polygons: Vec<Vec<u64>> = Vec.new()
+        let i: u64 = 0u64
+        while i < staged.len() {
+            if staged[i].name == "vertices" {
+                match bloodot.scene.navigation3d_extract_vertices(
+                    store,
+                    staged[i].value.clone(),
+                ) {
+                    .Some(items) => {
+                        vertices = items
+                    },
+                    .None => fail bloodot.core.Fault.new(
+                        "navigation.invalid_mesh",
+                        "NavigationMesh.vertices must be a PackedVector3Array",
+                        .Project,
+                    ),
+                }
+            } else if staged[i].name == "polygons" {
+                match bloodot.scene.navigation_extract_polygons(
+                    store,
+                    staged[i].value.clone(),
+                ) {
+                    .Some(items) => {
+                        polygons = items
+                    },
+                    .None => fail bloodot.core.Fault.new(
+                        "navigation.invalid_mesh",
+                        "NavigationMesh.polygons must be an Array of PackedInt32Array",
+                        .Project,
+                    ),
+                }
+            }
+            i += 1u64
+        }
+        bloodot.scene.navigation3d_validate_mesh_data(vertices.view_of(), polygons.view_of())?
+        return
+    }
+    if class_name == "NavigationMeshSourceGeometryData3D" {
+        let flat: Vec<f32> = Vec.new()
+        let indices: Vec<i64> = Vec.new()
+        let i: u64 = 0u64
+        while i < staged.len() {
+            if staged[i].name == "vertices" {
+                flat = match staged[i].value.clone() {
+                    .PackedFloat32Array { id } => store.packed_float32_items(id),
+                    .PackedFloat64Array { id } => {
+                        let out: Vec<f32> = Vec.new()
+                        for item in store.packed_float64_items(id) {
+                            out.push(item.to_f32())
+                        }
+                        out
+                    },
+                    .Array { id } => {
+                        let out: Vec<f32> = Vec.new()
+                        for item in store.array_items(id) {
+                            match item {
+                                .Float { value: number } => out.push(number.to_f32()),
+                                .Int { value: number } => out.push(number.to_f32()),
+                                _ => fail bloodot.core.Fault.new(
+                                    "navigation.invalid_mesh",
+                                    "NavigationMeshSourceGeometryData3D.vertices must contain numbers",
+                                    .Project,
+                                ),
+                            }
+                        }
+                        out
+                    },
+                    _ => fail bloodot.core.Fault.new(
+                        "navigation.invalid_mesh",
+                        "NavigationMeshSourceGeometryData3D.vertices must be a PackedFloat32Array",
+                        .Project,
+                    ),
+                }
+            } else if staged[i].name == "indices" {
+                indices = match staged[i].value.clone() {
+                    .PackedInt32Array { id } => {
+                        let out: Vec<i64> = Vec.new()
+                        for item in store.packed_int32_items(id) {
+                            out.push(item.to_i64())
+                        }
+                        out
+                    },
+                    .PackedInt64Array { id } => store.packed_int64_items(id),
+                    .Array { id } => {
+                        let out: Vec<i64> = Vec.new()
+                        for item in store.array_items(id) {
+                            match item {
+                                .Int { value: number } => out.push(number),
+                                _ => fail bloodot.core.Fault.new(
+                                    "navigation.invalid_mesh",
+                                    "NavigationMeshSourceGeometryData3D.indices must contain integers",
+                                    .Project,
+                                ),
+                            }
+                        }
+                        out
+                    },
+                    _ => fail bloodot.core.Fault.new(
+                        "navigation.invalid_mesh",
+                        "NavigationMeshSourceGeometryData3D.indices must be a PackedInt32Array",
+                        .Project,
+                    ),
+                }
+            }
+            i += 1u64
+        }
+        if flat.len() % 3u64 != 0u64 {
+            fail bloodot.core.Fault.new(
+                "navigation.invalid_mesh",
+                "NavigationMeshSourceGeometryData3D.vertices length ${flat.len()} is not a multiple of 3",
+                .Project,
+            )
+        }
+        let vertices: Vec<bloodot.core.Vector3> = Vec.new()
+        let j: u64 = 0u64
+        while j < flat.len() {
+            vertices.push(bloodot.scene.nav3d_vector(
+                flat[j].to_f64(),
+                flat[j + 1u64].to_f64(),
+                flat[j + 2u64].to_f64(),
+            ))
+            j += 3u64
+        }
+        bloodot.scene.navigation3d_validate_source_geometry(
+            vertices.view_of(),
+            indices.view_of(),
+        )?
+    }
 }
 
 priv struct StagedEntry {
@@ -71,6 +821,13 @@ pub struct ResourceLoaderState {
     priv templates: Vec<bloodot.scene.SceneTemplateEntry>,
     priv cache_dir: Option<str>,
     priv import_reports: Vec<ImageImportReport>,
+    priv font_import_reports: Vec<FontImportReport>,
+    priv gltf_import_reports: Vec<GltfImportReport>,
+    priv diagnostics: Vec<bloodot.scripting.ScriptDiagnostic>,
+    priv global_classes: Option<Vec<bloodot.scripting.GlobalClassEntry>>,
+    priv autoloads: Vec<bloodot.scripting.AutoloadBinding>,
+    priv gdscript_warnings: bloodot.core.GdscriptWarningSettings,
+    priv seen_warning_keys: Vec<str>,
 }
 
 pub fn ResourceLoaderState.new() -> ResourceLoaderState {
@@ -80,6 +837,13 @@ pub fn ResourceLoaderState.new() -> ResourceLoaderState {
         templates: Vec.new(),
         cache_dir: .None,
         import_reports: Vec.new(),
+        font_import_reports: Vec.new(),
+        gltf_import_reports: Vec.new(),
+        diagnostics: Vec.new(),
+        global_classes: .None,
+        autoloads: Vec.new(),
+        gdscript_warnings: bloodot.core.GdscriptWarningSettings.default(),
+        seen_warning_keys: Vec.new(),
     }
 }
 
@@ -94,6 +858,664 @@ pub fn ResourceLoaderState.take_import_reports(
     mut loader: ResourceLoaderState,
 ) -> Vec<ImageImportReport> {
     std.mem.take<Vec<ImageImportReport>>(mut loader.import_reports)
+}
+
+/// Takes and clears the font import reports observed since the previous top-level load.
+pub fn ResourceLoaderState.take_font_import_reports(
+    mut loader: ResourceLoaderState,
+) -> Vec<FontImportReport> {
+    std.mem.take<Vec<FontImportReport>>(mut loader.font_import_reports)
+}
+
+
+/// Takes and clears the glTF import reports observed since the previous top-level load.
+pub fn ResourceLoaderState.take_gltf_import_reports(
+    mut loader: ResourceLoaderState,
+) -> Vec<GltfImportReport> {
+    std.mem.take<Vec<GltfImportReport>>(mut loader.gltf_import_reports)
+}
+
+/// Cache directory configured for this run, or none when the loader has no import/script cache.
+pub fn ResourceLoaderState.cache_dir_path(loader: view ResourceLoaderState) -> Option<str> {
+    loader.cache_dir.clone()
+}
+
+/// Returns the cached global class name that points at `path`, if any.
+pub fn ResourceLoaderState.global_class_name_for_path(
+    loader: view ResourceLoaderState,
+    path: str,
+) -> Option<str> {
+    match loader.global_classes {
+        .Some(entries) => {
+            let found: Option<str> = .None
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if entries[i].path == path {
+                    found = .Some(entries[i].name.clone())
+                }
+                i += 1u64
+            }
+            found
+        },
+        .None => .None,
+    }
+}
+
+/// Registers the project autoload bindings visible to script compilation.
+pub fn ResourceLoaderState.set_autoloads(
+    mut loader: ResourceLoaderState,
+    move bindings: Vec<bloodot.scripting.AutoloadBinding>,
+) {
+    loader.autoloads = bindings
+}
+
+/// Returns the registered project autoload bindings.
+pub fn ResourceLoaderState.autoload_bindings(
+    loader: view ResourceLoaderState,
+) -> Vec<bloodot.scripting.AutoloadBinding> {
+    loader.autoloads.clone()
+}
+
+/// Updates one autoload binding with its compiled base class and script module.
+pub fn ResourceLoaderState.update_autoload_binding(
+    mut loader: ResourceLoaderState,
+    name: str,
+    base_class: str,
+    module: Option<bloodot.scripting.ScriptModule>,
+    source_hash: str,
+) {
+    let i: u64 = 0u64
+    while i < loader.autoloads.len() {
+        if loader.autoloads[i].name == name {
+            loader.autoloads[i].base_class = base_class.clone()
+            loader.autoloads[i].module = module.clone()
+            loader.autoloads[i].source_hash = source_hash.clone()
+        }
+        i += 1u64
+    }
+}
+
+/// Returns the compiled module and source hash for a script cached by this loader.
+pub fn ResourceLoaderState.compiled_script_module(
+    loader: view ResourceLoaderState,
+    store: view bloodot.core.ValueStore,
+    res_path: str,
+) -> Option<(bloodot.scripting.ScriptModule, str)> {
+    let .Some(handle) = loader.cached_resource_handle(store, res_path) else {
+        return .None
+    }
+    if !store.object_is_valid(handle) {
+        return .None
+    }
+    script_module_from_handle(store, handle)
+}
+
+/// Whether the project's global class cache declares `name`.
+pub fn ResourceLoaderState.has_global_class_name(
+    mut loader: ResourceLoaderState,
+    project_path: str,
+    name: str,
+) -> bool needs { std.sys.Fs } {
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = ensure_global_classes(
+        mut loader,
+        project_path,
+    )
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn autoload_bindings_digest(bindings: view Vec<bloodot.scripting.AutoloadBinding>) -> str {
+    if bindings.len() == 0u64 {
+        return ""
+    }
+    let digest: str = ""
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let binding: bloodot.scripting.AutoloadBinding = bindings[i].clone()
+        let kind_tag: str = if binding.is_scene { "S" } else { "G" }
+        let singleton_tag: str = if binding.singleton { "1" } else { "0" }
+        digest = "${digest}${binding.name}|${binding.path}|${kind_tag}|${singleton_tag}|${binding.base_class}|${binding.source_hash}\n"
+        i += 1u64
+    }
+    digest
+}
+
+/// Appends a script diagnostic observed during resource loading.
+pub fn ResourceLoaderState.push_diagnostic(
+    mut loader: ResourceLoaderState,
+    diagnostic: bloodot.scripting.ScriptDiagnostic,
+) {
+    loader.diagnostics.push(diagnostic.clone())
+}
+
+/// Applies project GDScript warning settings to scripts compiled by this loader.
+pub fn ResourceLoaderState.set_gdscript_warnings(
+    mut loader: ResourceLoaderState,
+    settings: bloodot.core.GdscriptWarningSettings,
+) {
+    loader.gdscript_warnings = settings.clone()
+}
+
+/// Takes and clears the script diagnostics observed since the previous drain.
+pub fn ResourceLoaderState.take_diagnostics(
+    mut loader: ResourceLoaderState,
+) -> Vec<bloodot.scripting.ScriptDiagnostic> {
+    std.mem.take<Vec<bloodot.scripting.ScriptDiagnostic>>(mut loader.diagnostics)
+}
+
+priv struct PreparedGlobalClass {
+    binding: bloodot.scripting.GlobalClassBinding,
+    handle: u64,
+}
+
+/// Result of resolving the global classes referenced by one script source.
+pub struct ScriptGlobalResolution {
+    pub bindings: Vec<bloodot.scripting.GlobalClassBinding>,
+    pub base_handle: u64,
+}
+
+priv fn cache_text_value(
+    store: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Option<str> {
+    match value {
+        .String { value: text } => .Some(bloodot.core.GodotString.to_str_lossy(text)),
+        .StringName { value: name } => .Some(
+            bloodot.core.GodotString.to_str_lossy(store.string_name_text(name)),
+        ),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .NodePath { .. } | .Rid { .. }
+            | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
+            | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn cache_bool_value(value: bloodot.core.Variant) -> Option<bool> {
+    match value {
+        .Bool { value: flag } => .Some(flag),
+        .Int { value: number } => .Some(number != 0i64),
+        .Float { value: number } => .Some(number != 0.0),
+        .String { .. } | .StringName { .. } => .Some(true),
+        .Null => .Some(false),
+        .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. } => .None,
+    }
+}
+
+priv fn cache_required_text(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<str> {
+    let .Some(value) = bundle_lookup(store, dict_id, key) else {
+        return .None
+    }
+    cache_text_value(store, value)
+}
+
+priv fn cache_required_bool(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+    key: str,
+) -> Option<bool> {
+    let .Some(value) = bundle_lookup(store, dict_id, key) else {
+        return .None
+    }
+    cache_bool_value(value)
+}
+
+priv fn cache_optional_icon(store: view bloodot.core.ValueStore, dict_id: u64) -> str {
+    match bundle_lookup(store, dict_id, "icon") {
+        .Some(value) => match cache_text_value(store, value) {
+            .Some(text) => text,
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn parse_global_cache_entry(
+    store: view bloodot.core.ValueStore,
+    dict_id: u64,
+) -> Option<bloodot.scripting.GlobalClassEntry> {
+    let .Some(name) = cache_required_text(store, dict_id, "class") else {
+        return .None
+    }
+    let .Some(language) = cache_required_text(store, dict_id, "language") else {
+        return .None
+    }
+    let .Some(path) = cache_required_text(store, dict_id, "path") else {
+        return .None
+    }
+    let .Some(base) = cache_required_text(store, dict_id, "base") else {
+        return .None
+    }
+    let .Some(is_abstract) = cache_required_bool(store, dict_id, "is_abstract") else {
+        return .None
+    }
+    let .Some(is_tool) = cache_required_bool(store, dict_id, "is_tool") else {
+        return .None
+    }
+    if name.len() == 0u64 {
+        return .None
+    }
+    .Some(bloodot.scripting.GlobalClassEntry {
+        name,
+        path,
+        base,
+        language,
+        icon: cache_optional_icon(store, dict_id),
+        is_abstract,
+        is_tool,
+    })
+}
+
+priv fn global_cache_find(
+    entries: view Vec<bloodot.scripting.GlobalClassEntry>,
+    name: str,
+) -> Option<bloodot.scripting.GlobalClassEntry> {
+    let found: Option<bloodot.scripting.GlobalClassEntry> = .None
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].name == name {
+            found = .Some(entries[i].clone())
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn global_cache_would_cycle(
+    entries: view Vec<bloodot.scripting.GlobalClassEntry>,
+    name: str,
+    base: str,
+) -> bool {
+    let current: str = base.clone()
+    let guard: u64 = 0u64
+    while guard < 1024u64 {
+        if current == name {
+            return true
+        }
+        let found: Option<bloodot.scripting.GlobalClassEntry> = .None
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].name == current && entries[i].name != name {
+                found = .Some(entries[i].clone())
+            }
+            i += 1u64
+        }
+        let .Some(entry) = found else {
+            return false
+        }
+        if entry.base == current {
+            return false
+        }
+        current = entry.base.clone()
+    }
+    false
+}
+
+priv fn parse_global_class_cache(text: str) -> Vec<bloodot.scripting.GlobalClassEntry> {
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = Vec.new()
+    let store: bloodot.core.ValueStore = bloodot.core.ValueStore.new()
+    let config: bloodot.formats.ConfigFile = bloodot.formats.ConfigFile.new()
+    let parsed: bool = try {
+        config.parse(mut store, bloodot.core.GodotString.from_str(text))?
+        true
+    } catch {
+        bloodot.core.Fault { .. } => false,
+    }
+    if !parsed {
+        return entries
+    }
+    let list_value: bloodot.core.Variant = config.get_value(
+        bloodot.core.GodotString.empty(),
+        bloodot.core.GodotString.from_str("list"),
+        bloodot.core.Variant.nil(),
+    )
+    let .Array { id: array_id } = list_value else {
+        return entries
+    }
+    let items: Vec<bloodot.core.Variant> = store.array_items(array_id)
+    for item in items {
+        let .Dictionary { id: dict_id } = item else {
+            continue
+        }
+        let .Some(entry) = parse_global_cache_entry(store, dict_id) else {
+            continue
+        }
+        if global_cache_would_cycle(entries, entry.name, entry.base) {
+            continue
+        }
+        let mut_index: i64 = -1i64
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if entries[i].name == entry.name {
+                mut_index = i.to_i64()
+            }
+            i += 1u64
+        }
+        if mut_index >= 0i64 {
+            entries[mut_index.to_u64()] = entry
+        } else {
+            entries.push(entry)
+        }
+    }
+    entries
+}
+
+priv fn ensure_global_classes(
+    mut loader: ResourceLoaderState,
+    project_path: str,
+) -> Vec<bloodot.scripting.GlobalClassEntry> needs { std.sys.Fs } {
+    match loader.global_classes.clone() {
+        .Some(entries) => return entries,
+        .None => (),
+    }
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = Vec.new()
+    match contained_project_path(project_path, ".godot/global_script_class_cache.cfg") {
+        .Some(cache_path) => match optional_read_text(cache_path) {
+            .Some(text) => {
+                let parsed: Vec<bloodot.scripting.GlobalClassEntry> = parse_global_class_cache(text)
+                loader.global_classes = .Some(parsed.clone())
+                return parsed
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    loader.global_classes = .Some(entries.clone())
+    entries
+}
+
+priv fn discard_tx_tail(
+    mut store: bloodot.core.ValueStore,
+    mut tx: LoadTransaction,
+    entries_before: u64,
+) {
+    let i: u64 = entries_before
+    while i < tx.entries.len() {
+        let _ = store.object_free_if_unreferenced(tx.entries[i].handle)
+        i += 1u64
+    }
+    tx.entries.truncate(entries_before)
+}
+
+priv fn script_module_from_handle(
+    store: view bloodot.core.ValueStore,
+    handle: u64,
+) -> Option<(bloodot.scripting.ScriptModule, str)> {
+    let module_text: Option<str> = match store.object_get_property(
+        handle,
+        "_script_module",
+    ) {
+        .Some(.String { value }) => .Some(bloodot.core.GodotString.to_str_lossy(value)),
+        .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. }) | .None => .None,
+    }
+    let .Some(module_text_value) = module_text else {
+        return .None
+    }
+    let .Some(module) = bloodot.scripting.decode_module(module_text_value) else {
+        return .None
+    }
+    let source_hash: str = match store.object_get_property(handle, "_script_source_hash") {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+            | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+            | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedByteArray { .. } | .PackedInt32Array { .. }
+            | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+            | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+            | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+            | .PackedVector4Array { .. } | .PackedColorArray { .. }) | .None => "",
+    }
+    .Some((module, source_hash))
+}
+
+priv fn prepare_script_globals(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    source: str,
+    mut tx: LoadTransaction,
+) -> Vec<PreparedGlobalClass> needs { std.sys.Fs } {
+    let prepared: Vec<PreparedGlobalClass> = Vec.new()
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = ensure_global_classes(
+        mut loader,
+        project_path,
+    )
+    if entries.len() == 0u64 {
+        return prepared
+    }
+    let names: Vec<str> = Vec.new()
+    let name_i: u64 = 0u64
+    while name_i < entries.len() {
+        names.push(entries[name_i].name.clone())
+        name_i += 1u64
+    }
+    let refs: Vec<str> = bloodot.scripting.script_global_class_refs(source, names)
+    for ref_name in refs {
+        let .Some(entry) = global_cache_find(entries, ref_name) else {
+            continue
+        }
+        if entry.path == res_path {
+            continue
+        }
+        let diagnostics_before: u64 = loader.diagnostics.len()
+        let active_before: u64 = tx.active.len()
+        let entries_before: u64 = tx.entries.len()
+        let templates_before: u64 = tx.templates.len()
+        let state: bloodot.scripting.GlobalClassState = .Invalid
+        let module_opt: Option<bloodot.scripting.ScriptModule> = .None
+        let source_hash: str = ""
+        let handle: u64 = 0u64
+        if bloodot.formats.res_file_path(entry.path) is .None
+            || !entry.path.ends_with(".gd")
+        {
+            ()
+        } else {
+            let loaded: Result<LoadedDocument, bloodot.core.Fault> = try {
+                .Ok(load_document(
+                    mut loader,
+                    mut store,
+                    project_path,
+                    entry.path,
+                    .Some("GDScript"),
+                    mut tx,
+                    true,
+                )?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => {
+                    discard_tx_tail(mut store, mut tx, entries_before)
+                    tx.active.truncate(active_before)
+                    tx.templates.truncate(templates_before)
+                    loader.diagnostics.truncate(diagnostics_before)
+                    .Err(bloodot.core.Fault { code, message, line, class })
+                },
+            }
+            match loaded {
+                .Ok(doc) => {
+                    match script_module_from_handle(store, doc.handle) {
+                        .Some((module, hash)) => {
+                            state = .Resolved
+                            module_opt = .Some(module)
+                            source_hash = hash
+                            handle = doc.handle
+                        },
+                        .None => state = .Failed,
+                    }
+                },
+                .Err(fault) => if fault.code == "script.file_missing"
+                    || fault.code == "resource.path_invalid"
+                {
+                    state = .Missing
+                } else {
+                    state = .Failed
+                },
+            }
+        }
+        prepared.push(PreparedGlobalClass {
+            binding: bloodot.scripting.GlobalClassBinding {
+                entry: entry.clone(),
+                state,
+                module: module_opt,
+                source_hash,
+            },
+            handle,
+        })
+    }
+    prepared
+}
+
+/// Resolves global class bindings from the loader cache for script reloads without disk I/O.
+pub fn ResourceLoaderState.cached_script_globals_for_source(
+    loader: view ResourceLoaderState,
+    store: view bloodot.core.ValueStore,
+    res_path: str,
+    source: str,
+) -> ScriptGlobalResolution {
+    let bindings: Vec<bloodot.scripting.GlobalClassBinding> = Vec.new()
+    let entries: Vec<bloodot.scripting.GlobalClassEntry> = match loader.global_classes {
+        .Some(cached) => cached.clone(),
+        .None => Vec.new(),
+    }
+    let names: Vec<str> = Vec.new()
+    let name_i: u64 = 0u64
+    while name_i < entries.len() {
+        names.push(entries[name_i].name.clone())
+        name_i += 1u64
+    }
+    let refs: Vec<str> = bloodot.scripting.script_global_class_refs(source, names)
+    let extends_global: Option<str> = bloodot.scripting.script_extends_identifier(source)
+    let base_handle: u64 = 0u64
+    for ref_name in refs {
+        let .Some(entry) = global_cache_find(entries, ref_name) else {
+            continue
+        }
+        if entry.path == res_path {
+            continue
+        }
+        let state: bloodot.scripting.GlobalClassState = .Invalid
+        let module_opt: Option<bloodot.scripting.ScriptModule> = .None
+        let source_hash: str = ""
+        let handle: u64 = 0u64
+        if bloodot.formats.res_file_path(entry.path) is .None
+            || !entry.path.ends_with(".gd")
+        {
+            ()
+        } else {
+            match loader.cached_resource_handle(store, entry.path) {
+                .Some(cached_handle) => if store.object_is_valid(cached_handle) {
+                    match script_module_from_handle(store, cached_handle) {
+                        .Some((module, hash)) => {
+                            state = .Resolved
+                            module_opt = .Some(module)
+                            source_hash = hash
+                            handle = cached_handle
+                        },
+                        .None => state = .Failed,
+                    }
+                } else {
+                    state = .Missing
+                },
+                .None => state = .Missing,
+            }
+        }
+        if handle != 0u64 && extends_global is .Some(base_name) {
+            if entry.name == base_name {
+                base_handle = handle
+            }
+        }
+        bindings.push(bloodot.scripting.GlobalClassBinding {
+            entry,
+            state,
+            module: module_opt,
+            source_hash,
+        })
+    }
+    ScriptGlobalResolution {
+        bindings,
+        base_handle,
+    }
+}
+
+/// Resolves global class bindings for script reloads, committing loaded global scripts.
+pub fn ResourceLoaderState.prepare_script_globals_for(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    source: str,
+) -> ScriptGlobalResolution needs { std.sys.Fs } {
+    let tx: LoadTransaction = LoadTransaction {
+        entries: Vec.new(),
+        active: Vec.new(),
+        templates: Vec.new(),
+    }
+    let prepared: Vec<PreparedGlobalClass> = prepare_script_globals(
+        mut loader,
+        mut store,
+        project_path,
+        res_path,
+        source,
+        mut tx,
+    )
+    let bindings: Vec<bloodot.scripting.GlobalClassBinding> = Vec.new()
+    let base_name_opt: Option<str> = bloodot.scripting.script_extends_identifier(source)
+    let base_handle: u64 = 0u64
+    for item in prepared {
+        if base_name_opt is .Some(base_name) {
+            if item.binding.entry.name == base_name {
+                base_handle = item.handle
+            }
+        }
+        bindings.push(item.binding.clone())
+    }
+    apply_transaction(mut store, tx)
+    commit_cache_entries(mut loader, tx)
+    register_templates(mut loader, tx)
+    let retained: Vec<u64> = Vec.new()
+    for entry in tx.entries {
+        if !retained.contains(entry.handle) {
+            let _ = store.object_retain(entry.handle)
+            retained.push(entry.handle)
+        }
+    }
+    ScriptGlobalResolution {
+        bindings,
+        base_handle,
+    }
 }
 
 priv fn find_substr(hay: str, needle: str, from: u64) -> Option<u64> {
@@ -172,9 +1594,9 @@ priv fn sidecar_uid_from_text(text: str) -> Option<str> {
             bloodot.formats.canonical_uid(text_uid)
         },
         .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
-            | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
-            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
-            | .Color { .. } | .Object { .. } | .Callable { .. } | .Array { .. }
+            | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. } | .Array { .. }
             | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
             | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
             | .PackedFloat64Array { .. } | .PackedStringArray { .. }
@@ -342,7 +1764,37 @@ priv fn normalize_reference_path(current_res_path: str, raw_path: str) -> Option
     }
     if raw_path.starts_with("res://") {
         let relative: str = raw_path[6u64..].clone()
-        return res_path_from_relative(relative)
+        let parts: Vec<str> = relative.split("/")
+        let segments: Vec<str> = Vec.new()
+        for part in parts {
+            if part.len() == 0u64 {
+                return .None
+            }
+            if part == "." {
+                continue
+            }
+            if part == ".." {
+                if segments.len() == 0u64 {
+                    return .None
+                }
+                segments.truncate(segments.len() - 1u64)
+                continue
+            }
+            segments.push(part.clone())
+        }
+        if segments.len() == 0u64 {
+            return .None
+        }
+        let joined: str = ""
+        let j: u64 = 0u64
+        while j < segments.len() {
+            if j > 0u64 {
+                joined.push("/")
+            }
+            joined.push(segments[j].clone())
+            j += 1u64
+        }
+        return res_path_from_relative(joined)
     }
     if raw_path.starts_with("uid://") {
         return .None
@@ -388,6 +1840,37 @@ priv fn normalize_reference_path(current_res_path: str, raw_path: str) -> Option
         j += 1u64
     }
     res_path_from_relative(joined)
+}
+
+/// Resolves a script-referenced path without filesystem access using the loaded UID index.
+pub fn ResourceLoaderState.resolve_script_reference_loaded(
+    loader: view ResourceLoaderState,
+    from_res_path: str,
+    raw_path: str,
+) -> Option<str> {
+    if raw_path.starts_with("uid://") {
+        let .Some(uid) = bloodot.formats.canonical_uid(raw_path) else {
+            return .None
+        }
+        match loader.uid_index {
+            .Some(index) => return uid_path_lookup(index, uid),
+            .None => return .None,
+        }
+    }
+    normalize_reference_path(from_res_path, raw_path)
+}
+
+/// Resolves a script-referenced resource path (`res://`, `uid://`, or relative) from `from_res_path`.
+pub fn ResourceLoaderState.resolve_script_reference(
+    mut loader: ResourceLoaderState,
+    project_path: str,
+    from_res_path: str,
+    raw_path: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if raw_path.starts_with("uid://") {
+        ensure_uid_index(mut loader, project_path)
+    }
+    loader.resolve_script_reference_loaded(from_res_path, raw_path)
 }
 
 priv fn resolve_ext_path(
@@ -495,6 +1978,15 @@ priv fn read_resource_bytes(
     }
 }
 
+/// Looks up an already committed resource handle without filesystem access.
+pub fn ResourceLoaderState.cached_resource_handle(
+    loader: view ResourceLoaderState,
+    store: view bloodot.core.ValueStore,
+    res_path: str,
+) -> Option<u64> {
+    cache_lookup(loader, store, res_path)
+}
+
 priv fn cache_lookup(loader: view ResourceLoaderState, store: view bloodot.core.ValueStore, key: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < loader.cache.len() {
@@ -543,6 +2035,16 @@ priv fn check_expected_type(
             "resource dependency is not a valid object",
             .Project,
         ),
+    }
+    if resource_type_is_script(expected) {
+        if actual == "GDScript" {
+            return
+        }
+        fail bloodot.core.Fault.new(
+            "resource.type_mismatch",
+            "resource has class '$actual', expected '$expected'",
+            .Project,
+        )
     }
     if !bloodot.scene.resource_class_inherits(actual, expected) {
         fail bloodot.core.Fault.new(
@@ -597,6 +2099,37 @@ priv fn node_scene_property_value(
     name: str,
     value: bloodot.core.Variant,
 ) -> bloodot.core.Variant {
+    if name == "theme_type_variation" {
+        let control_applies: bool = match class_name {
+            .Some(cls) => bloodot.core.surface_class_inherits(cls, "Control"),
+            .None => true,
+        }
+        if control_applies {
+            return match value {
+                .StringName { value: interned } => {
+                    let text: str = bloodot.core.GodotString.to_str_lossy(
+                        store.string_name_text(interned),
+                    )
+                    bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(text))
+                },
+                _ => value.clone(),
+            }
+        }
+        return value.clone()
+    }
+    if class_name is .Some(cls) {
+        if bloodot.core.surface_class_inherits(cls, "AnimationPlayer")
+            && (name == "current_animation" || name == "assigned_animation"
+                || name == "autoplay")
+        {
+            return match value {
+                .StringName { value: name_id } => bloodot.core.Variant.from_string(
+                    store.string_name_text(name_id),
+                ),
+                _ => value.clone(),
+            }
+        }
+    }
     if name != "bus" {
         return value.clone()
     }
@@ -618,6 +2151,112 @@ priv fn node_scene_property_value(
     }
 }
 
+priv fn resource_script_meta_for_handle(
+    store: view bloodot.core.ValueStore,
+    handle: u64,
+    class_name: str,
+    line: Option<u64>,
+) -> Option<bloodot.scripting.ClassMeta> fails { bloodot.core.Fault } {
+    let compiled: bool = match store.object_get_property(handle, "_script_compile_ok") {
+        .Some(.Bool { value }) => value,
+        _ => false,
+    }
+    if !compiled {
+        fail fault_at_opt(
+            "script.compile_error",
+            "script resource failed to compile",
+            line,
+            .Project,
+        )
+    }
+    let module_text: str = match store.object_get_property(handle, "_script_module") {
+        .Some(.String { value }) => bloodot.core.GodotString.to_str_lossy(value),
+        _ => fail fault_at_opt(
+            "script.compile_error",
+            "script resource did not provide compiled metadata",
+            line,
+            .Project,
+        ),
+    }
+    let module_opt: Option<bloodot.scripting.ScriptModule> =
+        bloodot.scripting.decode_module(module_text)
+    let .Some(module) = module_opt else {
+        fail fault_at_opt(
+            "script.compile_error",
+            "script resource has invalid compiled metadata",
+            line,
+            .Project,
+        )
+    }
+    let meta: bloodot.scripting.ClassMeta = module.class_meta()
+    if meta.is_abstract {
+        fail fault_at_opt(
+            "script.abstract_instantiation",
+            "script '${meta.path}' is abstract and cannot be instantiated",
+            line,
+            .Project,
+        )
+    }
+    let base_class: str = meta.base_class.clone()
+    let compatible: bool = bloodot.core.classdb_is_a(class_name, base_class)
+        || bloodot.core.surface_class_inherits(class_name, base_class)
+    if !compatible {
+        fail fault_at_opt(
+            "script.base_unsupported",
+            "native base class '${base_class}' cannot be attached to a '$class_name'",
+            line,
+            .Unsupported,
+        )
+    }
+    .Some(meta)
+}
+
+priv fn stage_resource_script_property(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    name: str,
+    parsed: bloodot.core.Variant,
+    line: Option<u64>,
+    script_meta: Option<bloodot.scripting.ClassMeta>,
+) -> StagedProperty fails { bloodot.core.Fault } {
+    let .Some(meta) = script_meta else {
+        return stage_resource_property_value(
+            mut store,
+            class_name,
+            name,
+            parsed,
+            line,
+        )?
+    }
+    let .Some(script_prop) = script_meta_property(meta, name) else {
+        return stage_resource_property_value(
+            mut store,
+            class_name,
+            name,
+            parsed,
+            line,
+        )?
+    }
+    let converted: Option<bloodot.core.Variant> = script_convert_property_value(
+        mut store,
+        script_prop.type_name,
+        parsed,
+    )
+    let .Some(value) = converted else {
+        fail fault_at_opt(
+            "resource.property_invalid",
+            "property '$name' has an invalid value for type '${script_prop.type_name}'",
+            line,
+            .Project,
+        )
+    }
+    StagedProperty {
+        name: name.clone(),
+        value,
+        is_script_override: true,
+    }
+}
+
 priv fn stage_resource_property_value(
     mut store: bloodot.core.ValueStore,
     class_name: str,
@@ -626,8 +2265,273 @@ priv fn stage_resource_property_value(
     line: Option<u64>,
 ) -> StagedProperty fails { bloodot.core.Fault } {
     reject_audio_effect_property(class_name, name, line)?
+    if class_name == "NavigationMesh"
+        && (name == "sample_partition_type"
+            || name == "geometry_parsed_geometry_type"
+            || name == "geometry_collision_mask"
+            || name == "geometry_source_geometry_mode"
+            || name == "geometry_source_group_name"
+            || name == "cell_height" || name == "border_size"
+            || name == "agent_height" || name == "agent_radius"
+            || name == "agent_max_climb" || name == "region_min_size"
+            || name == "region_merge_size" || name == "edge_max_length"
+            || name == "edge_max_error" || name == "vertices_per_polygon"
+            || name == "detail_sample_distance" || name == "detail_sample_max_error"
+            || name == "filter_low_hanging_obstacles"
+            || name == "filter_ledge_spans"
+            || name == "filter_walkable_low_height_spans"
+            || name == "filter_baking_aabb"
+            || name == "filter_baking_aabb_offset")
+    {
+        fail fault_at_opt(
+            "navigation.unsupported",
+            "NavigationMesh property '${name}' is not supported",
+            line,
+            .Unsupported,
+        )
+    }
+    if class_name == "NavigationMeshSourceGeometryData3D" && name == "projected_obstructions" {
+        fail fault_at_opt(
+            "navigation.unsupported",
+            "NavigationMeshSourceGeometryData3D.projected_obstructions is not supported",
+            line,
+            .Unsupported,
+        )
+    }
+    if bloodot.scene.scene3d_resource_class(class_name) && name != "script" {
+        let checked: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+            .Ok(bloodot.scene.scene3d_validate_resource_property_for_load(
+                store,
+                class_name,
+                name,
+                parsed,
+            )?)
+        } catch {
+            bloodot.core.Fault { code, message, line: _fault_line, class } => .Err(
+                fault_at_opt(code, message, line, class),
+            ),
+        }
+        match checked? {
+            .Some(normalized) => return StagedProperty {
+                name: name.clone(),
+                value: normalized,
+                is_script_override: false,
+            },
+            .None => (),
+        }
+    }
+    if class_name == "NavigationPolygon"
+        && (name == "outlines" || name == "sample_partition_type"
+            || name == "parsed_geometry_type" || name == "parsed_collision_mask"
+            || name == "source_geometry_mode" || name == "source_geometry_group_name"
+            || name == "cell_size" || name == "border_size" || name == "agent_radius"
+            || name == "baking_rect" || name == "baking_rect_offset")
+    {
+        fail fault_at_opt(
+            "navigation.unsupported",
+            "NavigationPolygon property '${name}' is not supported without mesh baking",
+            line,
+            .Unsupported,
+        )
+    }
+    if name == "script" {
+        match parsed {
+            .Null => return StagedProperty {
+                name: name.clone(),
+                value: bloodot.core.Variant.nil(),
+                is_script_override: false,
+            },
+            .Object { id } => {
+                if store.object_class_name(id) == .Some("GDScript") {
+                    return StagedProperty {
+                        name: name.clone(),
+                        value: parsed.clone(),
+                        is_script_override: false,
+                    }
+                }
+                fail fault_at_opt(
+                    "resource.script_unsupported",
+                    "resource 'script' property on '$class_name' must reference a GDScript resource",
+                    line,
+                    .Unsupported,
+                )
+            },
+            .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+                | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Callable { .. } | .Signal { .. }
+                | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => fail fault_at_opt(
+                    "resource.property_invalid",
+                    "property 'script' on '$class_name' must reference a Script resource or null",
+                    line,
+                    .Project,
+                ),
+        }
+    }
+    if class_name == "Shader" && name == "code" {
+        if parsed is .String {
+            let code_text: str = match parsed.clone() {
+                .String { value } => bloodot.core.GodotString.to_str_lossy(value),
+                _ => "",
+            }
+            if code_text.len() > 0u64 {
+                try {
+                    let _ = bloodot.shader.shader_compile(code_text)?
+                } catch {
+                    bloodot.core.Fault { code, message, line: fault_line, class } => fail fault_at_opt(
+                        code,
+                        message,
+                        fault_line,
+                        class,
+                    ),
+                }
+            }
+        }
+    }
+    if class_name == "ShaderMaterial" && name == "shader" {
+        match parsed {
+            .Null => (),
+            .Object { id } => match store.object_class_name(id) {
+                .Some(target_class) => if !bloodot.scene.resource_class_inherits(target_class, "Shader") {
+                    fail fault_at_opt(
+                        "resource.property_invalid",
+                        "property 'shader' on 'ShaderMaterial' must reference a Shader resource or null",
+                        line,
+                        .Project,
+                    )
+                },
+                .None => fail fault_at_opt(
+                    "resource.property_invalid",
+                    "property 'shader' on 'ShaderMaterial' must reference a Shader resource or null",
+                    line,
+                    .Project,
+                ),
+            },
+            .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                | .Vector4i { .. } | .Color { .. } | .Callable { .. } | .Signal { .. }
+                | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } | .Rid { .. }
+                | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+                | .Transform3D { .. } | .Projection { .. } => fail fault_at_opt(
+                    "resource.property_invalid",
+                    "property 'shader' on 'ShaderMaterial' must reference a Shader resource or null",
+                    line,
+                    .Project,
+                ),
+        }
+    }
+    if class_name == "TileSet" || class_name == "TileSetAtlasSource" {
+        match bloodot.scene.tilemap_resource_property_check(mut store, class_name, name, parsed) {
+            .Ok { value } => return StagedProperty {
+                name: name.clone(),
+                value,
+                is_script_override: false,
+            },
+            .Invalid => fail fault_at_opt(
+                "tilemap.invalid_tileset",
+                "property '${name}' on '${class_name}' has an invalid tilemap value",
+                line,
+                .Project,
+            ),
+            .Unsupported => fail fault_at_opt(
+                "tilemap.unsupported",
+                "property '${name}' on '${class_name}' uses an unsupported tilemap mode",
+                line,
+                .Unsupported,
+            ),
+            .Limit => fail fault_at_opt(
+                "tilemap.limit_exceeded",
+                "property '${name}' on '${class_name}' exceeds deterministic tilemap limits",
+                line,
+                .Project,
+            ),
+            .Unknown => (),
+        }
+    }
+    if class_name == "ParticleProcessMaterial" || class_name == "GradientTexture1D" {
+        match bloodot.scene.particle_resource_store_check(store, class_name, name, parsed) {
+            .Invalid { code, message } => {
+                let fault_class: bloodot.core.ExitClass = if code == bloodot.scene.PARTICLE_ERR_UNSUPPORTED
+                    || code == bloodot.scene.PARTICLE_ERR_SHADER
+                {
+                    .Unsupported
+                } else {
+                    .Project
+                }
+                fail fault_at_opt(code, message, line, fault_class)
+            },
+            .Ok => (),
+            .Unknown => (),
+        }
+    }
+    if class_name == "OccluderPolygon2D" {
+        match bloodot.scene.helper_resource_store_check(store, class_name, name, parsed) {
+            .Invalid { code, message } => fail fault_at_opt(code, message, line, .Project),
+            .Ok => (),
+            .Unknown => (),
+        }
+    }
+    if class_name == "Animation" || class_name == "AnimationLibrary" {
+        match bloodot.scene.animation_property_check(store, class_name, name, parsed) {
+            .Ok { value: normalized } => return StagedProperty {
+                name: name.clone(),
+                value: normalized,
+                is_script_override: false,
+            },
+            .Unsupported { code, message } => fail fault_at_opt(
+                code,
+                message,
+                line,
+                .Unsupported,
+            ),
+            .Invalid => fail fault_at_opt(
+                "resource.property_invalid",
+                "property '$name' on '$class_name' has an invalid value type",
+                line,
+                .Project,
+            ),
+            .Unknown => (),
+        }
+    }
+    if bloodot.scene.animation_tree_resource_class(class_name) {
+        match bloodot.scene.animation_tree_resource_property_check(store, class_name, name, parsed) {
+            .Ok { value: normalized } => return StagedProperty {
+                name: name.clone(),
+                value: normalized,
+                is_script_override: false,
+            },
+            .Unsupported { code, message } => fail fault_at_opt(
+                code,
+                message,
+                line,
+                .Unsupported,
+            ),
+            .Invalid => fail fault_at_opt(
+                "resource.property_invalid",
+                "property '$name' on '$class_name' has an invalid value type",
+                line,
+                .Project,
+            ),
+            .Unknown => (),
+        }
+    }
     match bloodot.scene.resource_check_value(mut store, class_name, name, parsed) {
-        .Ok { value } => StagedProperty { name: name.clone(), value },
+        .Ok { value } => StagedProperty {
+            name: name.clone(),
+            value,
+            is_script_override: false,
+        },
         .Unknown => fail fault_at_opt(
             "resource.property_unsupported",
             "property '$name' is not supported on resource class '$class_name'",
@@ -651,16 +2555,41 @@ priv fn stage_resource_properties(
     variant_code: str,
 ) -> Vec<StagedProperty> fails { bloodot.core.Fault } {
     let staged: Vec<StagedProperty> = Vec.new()
+    let script_meta: Option<bloodot.scripting.ClassMeta> = .None
     for prop in properties {
         let parsed: bloodot.core.Variant = parse_property_value(mut store, prop, refs, variant_code)?
-        staged.push(stage_resource_property_value(
+        if prop.name == "script" {
+            let staged_script: StagedProperty = stage_resource_property_value(
+                mut store,
+                class_name,
+                prop.name,
+                parsed,
+                .Some(prop.line),
+            )?
+            script_meta = match staged_script.value.clone() {
+                .Object { id } => resource_script_meta_for_handle(
+                    store,
+                    id,
+                    class_name,
+                    .Some(prop.line),
+                )?,
+                _ => .None,
+            }
+            staged.push(staged_script)
+            continue
+        }
+        staged.push(stage_resource_script_property(
             mut store,
             class_name,
             prop.name,
             parsed,
             .Some(prop.line),
+            script_meta,
         )?)
     }
+    validate_staged_navigation_polygon(store, class_name, staged)?
+    validate_staged_tilemap_resource(mut store, class_name, staged)?
+    validate_staged_navigation_mesh3d(store, class_name, staged)?
     staged
 }
 
@@ -670,17 +2599,44 @@ priv fn stage_binary_resource_properties(
     properties: Vec<bloodot.formats.BinaryProperty>,
 ) -> Vec<StagedProperty> fails { bloodot.core.Fault } {
     let staged: Vec<StagedProperty> = Vec.new()
+    let script_meta: Option<bloodot.scripting.ClassMeta> = .None
     for prop in properties {
         if prop.name == "script" {
-            match prop.value {
+            match prop.value.clone() {
                 .Null => {
+                    script_meta = .None
+                    continue
+                },
+                .Object { id } => {
+                    let external_script: bool = store.object_class_name(id) == .Some("GDScript")
+                    if !external_script {
+                        fail bloodot.core.Fault.new(
+                            "resource.binary_script_unsupported",
+                            "embedded scripts in binary resources are not supported in this stage",
+                            .Unsupported,
+                        )
+                    }
+                    let staged_script: StagedProperty = stage_resource_property_value(
+                        mut store,
+                        class_name,
+                        prop.name,
+                        prop.value,
+                        .None,
+                    )?
+                    script_meta = resource_script_meta_for_handle(
+                        store,
+                        id,
+                        class_name,
+                        .None,
+                    )?
+                    staged.push(staged_script)
                     continue
                 },
                 .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-                    | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                    | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
                     | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
-                    | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
-                    | .Object { .. } | .Callable { .. } | .Array { .. }
+                    | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+                    | .Callable { .. } | .Signal { .. } | .Array { .. }
                     | .Dictionary { .. } | .PackedByteArray { .. }
                     | .PackedInt32Array { .. } | .PackedInt64Array { .. }
                     | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
@@ -693,15 +2649,72 @@ priv fn stage_binary_resource_properties(
                     ),
             }
         }
-        staged.push(stage_resource_property_value(
+        staged.push(stage_resource_script_property(
             mut store,
             class_name,
             prop.name,
             prop.value,
             .None,
+            script_meta,
         )?)
     }
+    validate_staged_navigation_polygon(store, class_name, staged)?
+    validate_staged_tilemap_resource(mut store, class_name, staged)?
+    validate_staged_navigation_mesh3d(store, class_name, staged)?
     staged
+}
+
+priv fn validate_staged_tilemap_resource(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    staged: view Vec<StagedProperty>,
+) fails { bloodot.core.Fault } {
+    if class_name != "TileSet" && class_name != "TileSetAtlasSource" {
+        return
+    }
+    let names: Vec<str> = Vec.new()
+    let values: Vec<bloodot.core.Variant> = Vec.new()
+    let si: u64 = 0u64
+    while si < staged.len() {
+        names.push(staged[si].name.clone())
+        values.push(staged[si].value.clone())
+        si += 1u64
+    }
+    if class_name == "TileSet" {
+        bloodot.scene.tilemap_validate_tileset_staged(store, names, values)?
+        return
+    }
+    let texture_handle: Option<u64> = .None
+    let i: u64 = 0u64
+    let found_texture: Option<u64> = texture_handle
+    let chosen_texture: Option<u64> = found_texture
+    let mut_texture: Option<u64> = chosen_texture
+    while i < staged.len() {
+        if staged[i].name == "texture" {
+            match staged[i].value.clone() {
+                .Object { id } => mut_texture = .Some(id),
+                _ => mut_texture = .None,
+            }
+        }
+        i += 1u64
+    }
+    let texture_present: bool = mut_texture is .Some(_)
+    let tex_w: i64 = match mut_texture {
+        .Some(id) => bloodot.scene.texture_width(store, id),
+        .None => 0i64,
+    }
+    let tex_h: i64 = match mut_texture {
+        .Some(id) => bloodot.scene.texture_height(store, id),
+        .None => 0i64,
+    }
+    bloodot.scene.tilemap_validate_atlas_staged(
+        store,
+        names,
+        values,
+        tex_w,
+        tex_h,
+        texture_present,
+    )?
 }
 
 priv fn ext_path_for_id(ext_paths: view Vec<(str, str)>, id: str) -> Option<str> {
@@ -825,9 +2838,9 @@ priv fn parse_connection_binds(
             }
         },
         .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. } | .Vector2i { .. }
-            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. }
-            | .Color { .. } | .Object { .. } | .Callable { .. } | .Dictionary { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. }
+            | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. }
+            | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. } | .Dictionary { .. }
             | .PackedByteArray { .. } | .PackedInt32Array { .. }
             | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
             | .PackedFloat64Array { .. } | .PackedStringArray { .. }
@@ -900,7 +2913,8 @@ priv fn build_scene_template(
             },
             .None => .None,
         }
-        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        let property_entries: Vec<ParsedNodeProperty> = Vec.new()
+        let script_path: Option<str> = .None
         let input_props: Vec<bloodot.formats.TextProperty> = node.properties.clone()
         for prop in input_props {
             let parsed: bloodot.core.Variant = parse_property_value(
@@ -909,41 +2923,91 @@ priv fn build_scene_template(
                 refs,
                 "scene.malformed",
             )?
-            let parsed: bloodot.core.Variant = node_scene_property_value(
+            property_entries.push(ParsedNodeProperty {
+                name: prop.name.clone(),
+                value: parsed,
+                line: .Some(prop.line),
+            })
+        }
+        let mut_script_index: i64 = -1i64
+        let script_i: u64 = 0u64
+        while script_i < property_entries.len() {
+            let entry: ParsedNodeProperty = property_entries[script_i].clone()
+            if entry.name == "script" {
+                mut_script_index = script_i.to_i64()
+                match entry.value {
+                    .Null => (),
+                    .Object { id } => {
+                        let ext_id_opt: Option<str> = find_ext_id_for_handle(refs, id)
+                        match ext_id_opt {
+                            .Some(ext_id) => {
+                                let decl_type: Option<str> = ext_decl_type(ext_resources, ext_id)
+                                if !matches_script_decl_type(decl_type) {
+                                    fail fault_at_opt(
+                                        "scene.script_unsupported",
+                                        "node script property must reference a Script resource",
+                                        entry.line,
+                                        .Unsupported,
+                                    )
+                                }
+                                match ext_path_for_id(ext_paths, ext_id) {
+                                    .Some(path) => {
+                                        if !path.ends_with(".gd") {
+                                            fail fault_at_opt(
+                                                "scene.script_unsupported",
+                                                "script resource '$path' must be a .gd file",
+                                                entry.line,
+                                                .Unsupported,
+                                            )
+                                        }
+                                        script_path = .Some(path)
+                                    },
+                                    .None => fail fault_at_opt(
+                                        "scene.script_unsupported",
+                                        "node script ext_resource has no resolved path",
+                                        entry.line,
+                                        .Unsupported,
+                                    ),
+                                }
+                            },
+                            .None => fail fault_at_opt(
+                                "scene.script_unsupported",
+                                "node script property must reference an ext_resource",
+                                entry.line,
+                                .Unsupported,
+                            ),
+                        }
+                    },
+                    .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+                        | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+                        | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+                        | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                        | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                        | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                        | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                        | .PackedVector4Array { .. } | .Rect2 { .. } | .Transform2D { .. }
+                        | .PackedColorArray { .. } => fail fault_at_opt(
+                            "scene.property_invalid",
+                            "node property 'script' must reference a Script resource or null",
+                            entry.line,
+                            .Project,
+                        ),
+                }
+            }
+            script_i += 1u64
+        }
+        let is_override: bool = node.class is .None && node.instance_id is .None
+            && node.parent is .Some(_)
+        let classified: (Vec<bloodot.scene.SceneProperty>, Vec<bloodot.scene.SceneProperty>) =
+            classify_scene_node_properties(
                 store,
                 node.class,
-                prop.name,
-                parsed,
-            )
-            let check: bloodot.scene.NodeValueCheck = match node.class {
-                .Some(class_name) => bloodot.scene.node_check_class_property(
-                    class_name,
-                    prop.name,
-                    parsed,
-                ),
-                .None => bloodot.scene.node_check_untyped_property(prop.name, parsed),
-            }
-            match check {
-                .Ok => {
-                    properties.push(bloodot.scene.SceneProperty {
-                        name: prop.name.clone(),
-                        value: parsed,
-                    })
-                },
-                .Unknown => fail bloodot.core.Fault.at(
-                    "scene.property_unsupported",
-                    "node property '${prop.name}' is not supported in this stage",
-                    prop.line,
-                    .Unsupported,
-                ),
-                .Invalid => fail bloodot.core.Fault.at(
-                    "scene.property_invalid",
-                    "node property '${prop.name}' has an invalid value type",
-                    prop.line,
-                    .Project,
-                ),
-            }
-        }
+                is_override,
+                mut_script_index,
+                property_entries,
+            )?
         defs.push(bloodot.scene.SceneNodeDef {
             name: node.name.clone(),
             class: node.class.clone(),
@@ -952,7 +3016,9 @@ priv fn build_scene_template(
             index: node.index,
             groups: node.groups.clone(),
             instance_path,
-            properties,
+            script_path: script_path.clone(),
+            properties: classified.0,
+            runtime_properties: classified.1,
             line: node.line,
         })
     }
@@ -987,7 +3053,7 @@ priv fn validate_binary_resource_class(type_name: str, role: str) fails { bloodo
     if resource_type_is_script(type_name) {
         fail bloodot.core.Fault.new(
             "resource.binary_script_unsupported",
-            "script resource '$type_name' is not supported in this stage",
+            "embedded/compiled script payload '$type_name' is not supported in this stage",
             .Unsupported,
         )
     }
@@ -1080,10 +3146,10 @@ priv fn bundle_lookup(
                     return .Some(entries[i].value.clone())
                 }
             },
-            .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .NodePath { .. }
+            .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .NodePath { .. } | .Rid { .. }
                 | .Vector2 { .. } | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
-                | .Vector4 { .. } | .Vector4i { .. } | .Color { .. } | .Object { .. }
-                | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+                | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
                 | .PackedByteArray { .. } | .PackedInt32Array { .. }
                 | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
                 | .PackedFloat64Array { .. } | .PackedStringArray { .. }
@@ -1120,9 +3186,9 @@ priv fn bundle_int_value(
     match bundle_lookup(store, dict_id, key) {
         .Some(.Int { value }) => value,
         .Some(.Null | .Bool { .. } | .Float { .. } | .String { .. }
-            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
             | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
-            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
             | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
             | .PackedInt32Array { .. } | .PackedInt64Array { .. }
             | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
@@ -1222,13 +3288,13 @@ priv fn bundle_node_paths(
                     .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
                         | .StringName { .. } | .Vector2 { .. } | .Vector2i { .. }
                         | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
-                        | .Vector4i { .. } | .Color { .. } | .Object { .. }
-                        | .Callable { .. } | .Array { .. } | .Dictionary { .. }
+                        | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. }
+                        | .Callable { .. } | .Signal { .. } | .Array { .. } | .Dictionary { .. }
                         | .PackedByteArray { .. } | .PackedInt32Array { .. }
                         | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
                         | .PackedFloat64Array { .. } | .PackedStringArray { .. }
                         | .PackedVector2Array { .. } | .PackedVector3Array { .. }
-                        | .PackedVector4Array { .. } | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } => fail bloodot.core.Fault.new(
+                        | .PackedVector4Array { .. } | .Rect2 { .. } | .Transform2D { .. } | .PackedColorArray { .. } | .Rid { .. } => fail bloodot.core.Fault.new(
                             "scene.malformed",
                             "packed scene node_paths entries must be NodePath values",
                             .Project,
@@ -1237,9 +3303,9 @@ priv fn bundle_node_paths(
             }
         },
         .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
             | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
-            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
             | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
             | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
             | .PackedFloat64Array { .. } | .PackedStringArray { .. }
@@ -1328,9 +3394,9 @@ priv fn build_binary_scene_template(
             )
         },
         .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-            | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
             | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
-            | .Vector4i { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. } | .Signal { .. }
             | .Dictionary { .. } | .PackedByteArray { .. } | .PackedInt32Array { .. }
             | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
             | .PackedFloat64Array { .. } | .PackedStringArray { .. }
@@ -1474,7 +3540,8 @@ priv fn build_binary_scene_template(
         } else {
             .None
         }
-        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        let property_entries: Vec<ParsedNodeProperty> = Vec.new()
+        let script_path: Option<str> = .None
         let prop_count: u64 = property_count_raw.to_u64()
         let prop_i: u64 = 0u64
         while prop_i < prop_count {
@@ -1512,23 +3579,66 @@ priv fn build_binary_scene_template(
                     .Project,
                 )
             }
-            let prop_value: bloodot.core.Variant = node_scene_property_value(
-                store,
-                class_opt,
-                prop_name,
-                variants[prop_value_index.to_u64()].clone(),
-            )
-            if prop_name == "script" {
+            property_entries.push(ParsedNodeProperty {
+                name: prop_name,
+                value: variants[prop_value_index.to_u64()].clone(),
+                line: .None,
+            })
+            prop_i += 1u64
+        }
+        let mut_script_index: i64 = -1i64
+        let script_i: u64 = 0u64
+        while script_i < property_entries.len() {
+            let entry: ParsedNodeProperty = property_entries[script_i].clone()
+            if entry.name == "script" {
+                mut_script_index = script_i.to_i64()
+                let prop_value: bloodot.core.Variant = node_scene_property_value(
+                    store,
+                    class_opt,
+                    entry.name,
+                    entry.value,
+                )
                 match prop_value {
-                    .Null => {
-                        prop_i += 1u64
-                        continue
+                    .Null => (),
+                    .Object { id } => {
+                        let ext_index_opt: Option<u64> = find_binary_ext_handle(refs, id)
+                        let .Some(ext_index) = ext_index_opt else {
+                            fail bloodot.core.Fault.new(
+                                "resource.binary_script_unsupported",
+                                "embedded scripts in binary scenes are not supported in this stage",
+                                .Unsupported,
+                            )
+                        }
+                        if ext_index >= document.ext_resources.len() || ext_index >= ext_paths.len() {
+                            fail bloodot.core.Fault.new(
+                                "scene.script_unsupported",
+                                "node '$name' script dependency is missing",
+                                .Unsupported,
+                            )
+                        }
+                        let ext_type: str = document.ext_resources[ext_index].type_name.clone()
+                        if !script_decl_supported(ext_type) {
+                            fail bloodot.core.Fault.new(
+                                "scene.script_unsupported",
+                                "node script property must reference a GDScript resource",
+                                .Unsupported,
+                            )
+                        }
+                        let resolved_script: str = ext_paths[ext_index].clone()
+                        if !resolved_script.ends_with(".gd") {
+                            fail bloodot.core.Fault.new(
+                                "scene.script_unsupported",
+                                "script resource '${resolved_script}' must be a .gd file",
+                                .Unsupported,
+                            )
+                        }
+                        script_path = .Some(resolved_script)
                     },
                     .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-                        | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
                         | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
-                        | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
-                        | .Object { .. } | .Callable { .. } | .Array { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+                        | .Callable { .. } | .Signal { .. } | .Array { .. }
                         | .Dictionary { .. } | .PackedByteArray { .. }
                         | .PackedInt32Array { .. } | .PackedInt64Array { .. }
                         | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
@@ -1541,34 +3651,19 @@ priv fn build_binary_scene_template(
                         ),
                 }
             }
-            let check: bloodot.scene.NodeValueCheck = match class_opt {
-                .Some(class_name) => bloodot.scene.node_check_class_property(
-                    class_name,
-                    prop_name,
-                    prop_value,
-                ),
-                .None => bloodot.scene.node_check_untyped_property(prop_name, prop_value),
-            }
-            match check {
-                .Ok => {
-                    properties.push(bloodot.scene.SceneProperty {
-                        name: prop_name.clone(),
-                        value: prop_value,
-                    })
-                },
-                .Unknown => fail bloodot.core.Fault.new(
-                    "scene.property_unsupported",
-                    "node property '$prop_name' is not supported in this stage",
-                    .Unsupported,
-                ),
-                .Invalid => fail bloodot.core.Fault.new(
-                    "scene.property_invalid",
-                    "node property '$prop_name' has an invalid value type",
-                    .Project,
-                ),
-            }
-            prop_i += 1u64
+            script_i += 1u64
         }
+        let is_override: bool = class_opt is .None && !instance_declared && parent_id != -1i64
+        let classified: (Vec<bloodot.scene.SceneProperty>, Vec<bloodot.scene.SceneProperty>) =
+            classify_scene_node_properties(
+                store,
+                class_opt,
+                is_override,
+                mut_script_index,
+                property_entries,
+            )?
+        let properties: Vec<bloodot.scene.SceneProperty> = classified.0
+        let runtime_properties: Vec<bloodot.scene.SceneProperty> = classified.1
         if pos >= nodes.len() {
             fail bloodot.core.Fault.new(
                 "scene.malformed",
@@ -1655,7 +3750,9 @@ priv fn build_binary_scene_template(
             index: node_index,
             groups,
             instance_path,
+            script_path: script_path.clone(),
             properties,
+            runtime_properties,
             line: 0u64,
         })
         built_paths.push(node_path)
@@ -1825,10 +3922,18 @@ priv fn load_binary_resource_document(
     }
     let check_e: u64 = 0u64
     while check_e < document.ext_resources.len() {
-        validate_binary_resource_class(
-            document.ext_resources[check_e].type_name.clone(),
-            "external resource",
-        )?
+        let ext_type: str = document.ext_resources[check_e].type_name.clone()
+        if resource_type_is_script(ext_type) {
+            if !script_decl_supported(ext_type) {
+                fail bloodot.core.Fault.new(
+                    "resource.script_unsupported",
+                    "script type '${ext_type}' is not supported in this stage",
+                    .Unsupported,
+                )
+            }
+        } else {
+            validate_binary_resource_class(ext_type, "external resource")?
+        }
         check_e += 1u64
     }
     let refs: bloodot.formats.BinaryReferences = bloodot.formats.BinaryReferences.new()
@@ -1836,6 +3941,16 @@ priv fn load_binary_resource_document(
     let e: u64 = 0u64
     while e < document.ext_resources.len() {
         let decl: bloodot.formats.BinaryExtResource = document.ext_resources[e].clone()
+        if resource_type_is_script(decl.type_name)
+            && decl.path.len() > 0u64
+            && !decl.path.ends_with(".gd")
+        {
+            fail bloodot.core.Fault.new(
+                "resource.script_unsupported",
+                "script resource '${decl.path}' must be a .gd file",
+                .Unsupported,
+            )
+        }
         let request: ExternalDependencyDecl = ExternalDependencyDecl {
             project_path: project_path.clone(),
             res_path: res_path.clone(),
@@ -1850,6 +3965,13 @@ priv fn load_binary_resource_document(
             request,
             mut tx,
         )?
+        if resource_type_is_script(decl.type_name) && !loaded.1.ends_with(".gd") {
+            fail bloodot.core.Fault.new(
+                "resource.script_unsupported",
+                "script resource '${loaded.1}' must be a .gd file",
+                .Unsupported,
+            )
+        }
         refs.ext.push(loaded.0)
         ext_paths.push(loaded.1)
         e += 1u64
@@ -1962,15 +4084,31 @@ priv fn load_binary_resource_document(
         )?
         let bundle: Option<bloodot.core.Variant> = .None
         let seen_bundle: bool = false
+        let main_script_props: Vec<StagedProperty> = Vec.new()
         for prop in main_props {
             if prop.name == "script" {
-                match prop.value {
+                match prop.value.clone() {
                     .Null => (),
+                    .Object { id } => {
+                        if store.object_class_name(id) == .Some("GDScript") {
+                            main_script_props.push(StagedProperty {
+                                name: prop.name.clone(),
+                                value: prop.value,
+                                is_script_override: false,
+                            })
+                        } else {
+                            fail bloodot.core.Fault.new(
+                                "resource.binary_script_unsupported",
+                                "embedded scripts in binary scenes are not supported in this stage",
+                                .Unsupported,
+                            )
+                        }
+                    },
                     .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
-                        | .StringName { .. } | .NodePath { .. } | .Vector2 { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
                         | .Vector2i { .. } | .Vector3 { .. } | .Vector3i { .. }
-                        | .Vector4 { .. } | .Vector4i { .. } | .Color { .. }
-                        | .Object { .. } | .Callable { .. } | .Array { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+                        | .Callable { .. } | .Signal { .. } | .Array { .. }
                         | .Dictionary { .. } | .PackedByteArray { .. }
                         | .PackedInt32Array { .. } | .PackedInt64Array { .. }
                         | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
@@ -2000,6 +4138,7 @@ priv fn load_binary_resource_document(
                 )
             }
         }
+        tx.entries[main_entry_index].properties = main_script_props
         let bundle_value: bloodot.core.Variant = match bundle {
             .Some(value) => value,
             .None => fail bloodot.core.Fault.new(
@@ -2052,6 +4191,1453 @@ priv fn load_binary_resource_document(
     tx.entries[main_entry_index].properties = main_staged
     check_expected_type(store, main_handle, expected_type)?
     LoadedDocument { handle: main_handle }
+}
+
+priv fn find_ext_id_for_handle(refs: view bloodot.formats.ResourceReferences, handle: u64) -> Option<str> {
+    let i: u64 = 0u64
+    while i < refs.ext.len() {
+        if refs.ext[i].handle == handle {
+            return .Some(refs.ext[i].id.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn matches_script_decl_type(decl_type: Option<str>) -> bool {
+    match decl_type {
+        .Some(name) => script_decl_supported(name),
+        .None => false,
+    }
+}
+
+priv fn script_preload_supported(path: str) -> bool {
+    path.ends_with(".gd") || path.ends_with(".tres") || path.ends_with(".tscn")
+        || path.ends_with(".res") || path.ends_with(".scn")
+        || bloodot.formats.is_image_source_path(path)
+        || bloodot.formats.is_audio_source_path(path)
+        || bloodot.formats.is_gltf_source_path(path)
+}
+
+priv fn script_preload_known_unsupported(path: str) -> bool {
+    path.ends_with(".ogg") || path.ends_with(".mp3") || path.ends_with(".svg")
+        || path.ends_with(".obj")
+        || path.ends_with(".ttf") || path.ends_with(".otf") || path.ends_with(".woff")
+        || path.ends_with(".woff2")
+}
+
+priv fn script_failure_fault(
+    mut loader: ResourceLoaderState,
+    diagnostic: bloodot.scripting.ScriptDiagnostic,
+) -> bloodot.core.Fault {
+    loader.diagnostics.push(diagnostic.clone())
+    bloodot.scripting.ScriptDiagnostic.to_fault(diagnostic)
+}
+
+priv fn validate_script_preloads(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    source: str,
+    mut tx: LoadTransaction,
+) -> Vec<u64> needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let handles: Vec<u64> = Vec.new()
+    let refs: Vec<bloodot.scripting.ScriptPreloadRef> = bloodot.scripting.script_preload_refs(source)
+    let project_root: str = project_path.clone()
+    let script_path: str = res_path.clone()
+    for ref in refs {
+        let resolved_opt: Option<str> = loader.resolve_script_reference(
+            project_root,
+            script_path,
+            ref.path,
+        )
+        let .Some(resolved) = resolved_opt else {
+            fail script_failure_fault(
+                mut loader,
+                bloodot.scripting.ScriptDiagnostic.error(
+                    .Parse,
+                    "script.parse_error",
+                    res_path,
+                    bloodot.scripting.Span.point(ref.line, ref.column),
+                    "",
+                    "Preload file \"${ref.path}\" does not exist.",
+                    .Project,
+                ),
+            )
+        }
+        let exists: bool = match bloodot.formats.res_file_path(resolved) {
+            .Some(relative) => try {
+                std.sys.Fs.exists(join_path(project_root, relative))?
+            } catch {
+                std.sys.IoError { .. } => false,
+            },
+            .None => false,
+        }
+        if !exists {
+            fail script_failure_fault(
+                mut loader,
+                bloodot.scripting.ScriptDiagnostic.error(
+                    .Parse,
+                    "script.parse_error",
+                    res_path,
+                    bloodot.scripting.Span.point(ref.line, ref.column),
+                    "",
+                    "Preload file \"${resolved}\" does not exist.",
+                    .Project,
+                ),
+            )
+        }
+        if !script_preload_supported(resolved) {
+            if script_preload_known_unsupported(resolved) {
+                fail script_failure_fault(
+                    mut loader,
+                    bloodot.scripting.ScriptDiagnostic.error(
+                        .Parse,
+                        "script.unsupported_feature",
+                        res_path,
+                        bloodot.scripting.Span.point(ref.line, ref.column),
+                        "",
+                        "Preload file \"${resolved}\" uses a resource type not supported in this stage.",
+                        .Unsupported,
+                    ),
+                )
+            } else {
+                fail script_failure_fault(
+                    mut loader,
+                    bloodot.scripting.ScriptDiagnostic.error(
+                        .Parse,
+                        "script.parse_error",
+                        res_path,
+                        bloodot.scripting.Span.point(ref.line, ref.column),
+                        "",
+                        "Preload file \"${resolved}\" has no resource loaders (unrecognized file extension).",
+                        .Project,
+                    ),
+                )
+            }
+        }
+        let loaded_preload: LoadedDocument = load_document(
+            mut loader,
+            mut store,
+            project_root,
+            resolved,
+            .None,
+            mut tx,
+            true,
+        )?
+        push_unique_handle(mut handles, loaded_preload.handle)
+    }
+    handles
+}
+
+priv fn load_script_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let .Some(relative) = bloodot.formats.res_file_path(res_path) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        )
+    }
+    if expected_type is .Some(expected) {
+        if resource_type_is_script(expected) {
+            if !script_decl_supported(expected) {
+                fail bloodot.core.Fault.new(
+                    "resource.script_unsupported",
+                    "script type '$expected' is not supported in this stage",
+                    .Unsupported,
+                )
+            }
+        } else {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'GDScript', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let text: str = read_text(
+        full,
+        "script.file_missing",
+        "script '$res_path' was not found or could not be read",
+    )?
+    let warnings: Vec<bloodot.scripting.ScriptDiagnostic> = bloodot.scripting.collect_script_warnings(
+        res_path,
+        text,
+        loader.gdscript_warnings,
+    )
+    let mut_warning_error: Option<bloodot.scripting.ScriptDiagnostic> = .None
+    if loader.gdscript_warnings.configured {
+        for diagnostic in warnings {
+            let key: str = "${diagnostic.path}|${diagnostic.code}|${diagnostic.span.line}|${diagnostic.span.column}|${diagnostic.severity}|${diagnostic.message}"
+            let mut_seen: bool = false
+            for existing_key in loader.seen_warning_keys {
+                if existing_key == key {
+                    mut_seen = true
+                }
+            }
+            if !mut_seen {
+                loader.seen_warning_keys.push(key)
+                loader.diagnostics.push(diagnostic.clone())
+            }
+            if diagnostic.severity == "error" && mut_warning_error.is_none() {
+                mut_warning_error = .Some(diagnostic.clone())
+            }
+        }
+    }
+    if mut_warning_error is .Some {
+        let .Some(error_diagnostic) = mut_warning_error else {
+            fail bloodot.core.Fault.new(
+                "script.limit_exceeded",
+                "script warnings could not be processed",
+                .Project,
+            )
+        }
+        fail bloodot.scripting.ScriptDiagnostic.to_fault(error_diagnostic)
+    }
+    let dependency_count: u64 = bloodot.scripting.script_preload_refs(text).len()
+        + bloodot.scripting.script_load_refs(text).len()
+    if dependency_count > bloodot.scripting.MAX_SCRIPT_DEPENDENCIES {
+        fail script_failure_fault(
+            mut loader,
+            bloodot.scripting.ScriptDiagnostic.error(
+                .Compile,
+                "script.limit_exceeded",
+                res_path,
+                bloodot.scripting.Span.point(1u64, 1u64),
+                "",
+                "script dependency count exceeds ${bloodot.scripting.MAX_SCRIPT_DEPENDENCIES}",
+                .Project,
+            ),
+        )
+    }
+    let source_hash: str = script_source_hash(res_path, text)
+    let base_module_opt: Option<bloodot.scripting.ScriptModule> = .None
+    let base_handle_opt: Option<u64> = .None
+    let effective_hash: str = source_hash.clone()
+    let prepared_globals: Vec<PreparedGlobalClass> = prepare_script_globals(
+        mut loader,
+        mut store,
+        project_path,
+        res_path,
+        text,
+        mut tx,
+    )
+    let global_bindings: Vec<bloodot.scripting.GlobalClassBinding> = Vec.new()
+    let global_handles: Vec<u64> = Vec.new()
+    let global_digest: str = ""
+    let extends_global: Option<str> = bloodot.scripting.script_extends_identifier(text)
+    for prepared in prepared_globals {
+        let state_tag: str = match prepared.binding.state {
+            .Resolved => "R",
+            .Missing => "M",
+            .Failed => "F",
+            .Invalid => "I",
+        }
+        global_digest = "${global_digest}${prepared.binding.entry.name}|${prepared.binding.entry.path}|${state_tag}|${prepared.binding.source_hash}\n"
+        if prepared.handle != 0u64 {
+            push_unique_handle(mut global_handles, prepared.handle)
+            if extends_global is .Some(base_name) {
+                if prepared.binding.entry.name == base_name {
+                    base_handle_opt = .Some(prepared.handle)
+                }
+            }
+        }
+        global_bindings.push(prepared.binding.clone())
+    }
+    match bloodot.scripting.script_base_path(text) {
+        .Some(raw_base) => {
+            let resolved_base: Option<str> = loader.resolve_script_reference(
+                project_path,
+                res_path,
+                raw_base,
+            )
+            let .Some(base_path) = resolved_base else {
+                fail bloodot.core.Fault.new(
+                    "script.path_invalid",
+                    "script '$res_path' extends unresolved path '$raw_base'",
+                    .Project,
+                )
+            }
+            if !base_path.ends_with(".gd") {
+                fail bloodot.core.Fault.new(
+                    "script.inheritance_invalid",
+                    "base script '$base_path' must be a .gd file",
+                    .Project,
+                )
+            }
+            let base_doc: LoadedDocument = load_document(
+                mut loader,
+                mut store,
+                project_path,
+                base_path,
+                .Some("GDScript"),
+                mut tx,
+                true,
+            )?
+            let base_handle: u64 = base_doc.handle
+            let base_module_text: Option<str> = match store.object_get_property(
+                base_handle,
+                "_script_module",
+            ) {
+                .Some(.String { value }) => .Some(bloodot.core.GodotString.to_str_lossy(value)),
+                .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+                    | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                    | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+                    | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+                    | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                    | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                    | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                    | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                    | .PackedVector4Array { .. } | .PackedColorArray { .. }) | .None => .None,
+            }
+            let base_hash: Option<str> = match store.object_get_property(
+                base_handle,
+                "_script_source_hash",
+            ) {
+                .Some(.String { value }) => .Some(bloodot.core.GodotString.to_str_lossy(value)),
+                .Some(.Null | .Bool { .. } | .Int { .. } | .Float { .. } | .StringName { .. }
+                    | .NodePath { .. } | .Rid { .. } | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+                    | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. } | .Vector4 { .. }
+                    | .Vector4i { .. } | .Plane { .. } | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. } | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+                    | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+                    | .PackedByteArray { .. } | .PackedInt32Array { .. }
+                    | .PackedInt64Array { .. } | .PackedFloat32Array { .. }
+                    | .PackedFloat64Array { .. } | .PackedStringArray { .. }
+                    | .PackedVector2Array { .. } | .PackedVector3Array { .. }
+                    | .PackedVector4Array { .. } | .PackedColorArray { .. }) | .None => .None,
+            }
+            let .Some(base_module_text_value) = base_module_text else {
+                fail bloodot.core.Fault.new(
+                    "script.compile_error",
+                    "base script '$base_path' did not provide compiled metadata",
+                    .Project,
+                )
+            }
+            let .Some(base_hash_value) = base_hash else {
+                fail bloodot.core.Fault.new(
+                    "script.compile_error",
+                    "base script '$base_path' did not provide a source hash",
+                    .Project,
+                )
+            }
+            let base_module_opt_val: Option<bloodot.scripting.ScriptModule> = bloodot.scripting.decode_module(
+                base_module_text_value,
+            )
+            let .Some(base_module) = base_module_opt_val else {
+                fail bloodot.core.Fault.new(
+                    "script.compile_error",
+                    "base script '$base_path' has invalid compiled metadata",
+                    .Project,
+                )
+            }
+            let material: str = "${source_hash}\n${base_hash_value}"
+            let material_bytes: Vec<u8> = std.bytes.of_str(material)
+            effective_hash = bloodot.runtime.blake3_hex_bytes(material_bytes.view_of())
+            base_module_opt = .Some(base_module)
+            base_handle_opt = .Some(base_handle)
+        },
+        .None => (),
+    }
+    if global_bindings.len() > 0u64 {
+        let global_material: str = "${effective_hash}\n${global_digest}"
+        let global_material_bytes: Vec<u8> = std.bytes.of_str(global_material)
+        effective_hash = bloodot.runtime.blake3_hex_bytes(global_material_bytes.view_of())
+    }
+    let autoload_digest: str = autoload_bindings_digest(loader.autoloads)
+    if autoload_digest.len() > 0u64 {
+        let autoload_material: str = "${effective_hash}\n${autoload_digest}"
+        let autoload_material_bytes: Vec<u8> = std.bytes.of_str(autoload_material)
+        effective_hash = bloodot.runtime.blake3_hex_bytes(autoload_material_bytes.view_of())
+    }
+    let preload_handles: Vec<u64> = validate_script_preloads(
+        mut loader,
+        mut store,
+        project_path,
+        res_path,
+        text,
+        mut tx,
+    )?
+    let cached: Option<bloodot.scripting.ScriptModule> = script_cache_load(
+        loader.cache_dir,
+        res_path,
+        effective_hash,
+    )
+    let module: bloodot.scripting.ScriptModule = match cached {
+        .Some(found) => found,
+        .None => {
+            let bases: Vec<str> = script_supported_bases()
+            let outcome: bloodot.scripting.CompileOutcome = bloodot.scripting.compile_script_with_globals_and_autoloads(
+                res_path,
+                text,
+                bases,
+                base_module_opt,
+                global_bindings,
+                loader.autoloads,
+            )
+            match outcome {
+                .Ok { module } => {
+                    script_cache_store(
+                        loader.cache_dir,
+                        res_path,
+                        effective_hash,
+                        module,
+                    )?
+                    module
+                },
+                .Err { diagnostics } => {
+                    let first: bloodot.scripting.ScriptDiagnostic = diagnostics[0u64].clone()
+                    for diagnostic in diagnostics {
+                        loader.diagnostics.push(diagnostic.clone())
+                    }
+                    fail bloodot.scripting.ScriptDiagnostic.to_fault(first)
+                },
+            }
+        },
+    }
+    let handle: u64 = store.object_new("GDScript", true)
+    let _ = store.object_set_property(
+        handle,
+        "source_code",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(text)),
+    )
+    let module_text: str = bloodot.scripting.encode_module(module)
+    let _ = store.object_set_property(
+        handle,
+        "_script_module",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(module_text)),
+    )
+    let _ = store.object_set_property(
+        handle,
+        "_script_source_hash",
+        bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(effective_hash)),
+    )
+    let _ = store.object_set_property(
+        handle,
+        "_script_compile_ok",
+        bloodot.core.Variant.from_bool(true),
+    )
+    let base_value: bloodot.core.Variant = match base_handle_opt {
+        .Some(base_handle) => bloodot.core.Variant.from_object(base_handle),
+        .None => bloodot.core.Variant.nil(),
+    }
+    let _ = store.object_set_property(handle, "_script_base", base_value)
+    let held_handles: Vec<u64> = preload_handles
+    for global_handle in global_handles {
+        if !held_handles.contains(global_handle) {
+            held_handles.push(global_handle)
+        }
+    }
+    tx.entries.push(StagedEntry {
+        handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: held_handles,
+    })
+    LoadedDocument { handle }
+}
+
+priv fn load_font_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let extension: str = match bloodot.formats.bmfont_source_extension(res_path) {
+        .Some(ext) => ext,
+        .None => fail bloodot.core.Fault.new(
+            "font.format_unsupported",
+            "font '$res_path' uses an unsupported font format",
+            .Unsupported,
+        ),
+    }
+    if expected_type is .Some(expected) {
+        if !bloodot.scene.resource_class_inherits("FontFile", expected) {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'FontFile', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(cache_dir) = loader.cache_dir else {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "no import cache directory is available for '$res_path'",
+            .Project,
+        )
+    }
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
+            .Project,
+        ),
+    }
+    let sidecar_path: str = "${full}.import"
+    let sidecar_exists: bool = try {
+        std.sys.Fs.exists(sidecar_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let options: bloodot.formats.FontImportOptions = if sidecar_exists {
+        let sidecar_text: str = try {
+            std.sys.Fs.read_text(sidecar_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' could not be read",
+                .Project,
+            ),
+            std.Malformed { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' is not valid UTF-8",
+                .Project,
+            ),
+        }
+        bloodot.formats.parse_font_import_sidecar(sidecar_text, extension)?
+    } else {
+        bloodot.formats.FontImportOptions.default()
+    }
+    let imported: ImportedFont = import_font_source(
+        cache_dir,
+        project_path,
+        res_path,
+        bytes.view_of(),
+        extension,
+        options,
+    )?
+    let handle_opt: Option<u64> = bloodot.scene.resource_create(mut store, "FontFile")
+    let .Some(handle) = handle_opt else {
+        fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type 'FontFile' is not supported in this stage",
+            .Unsupported,
+        )
+    }
+    let glyph_count: u64 = imported.glyphs.len()
+    let page_count: u64 = imported.pages.len()
+    let first_width: u32 = if page_count > 0u64 { imported.pages[0u64].width } else { 0u32 }
+    let first_height: u32 = if page_count > 0u64 { imported.pages[0u64].height } else { 0u32 }
+    let data: bloodot.scene.FontFileData = bloodot.scene.FontFileData {
+        base_size: imported.base_size,
+        ascent: imported.ascent,
+        descent: imported.descent,
+        font_style: imported.font_style,
+        font_weight: imported.font_weight,
+        font_stretch: imported.font_stretch,
+        scaling_mode: imported.scaling_mode,
+        font_name: imported.font_name,
+        style_name: imported.style_name,
+        glyphs: imported.glyphs,
+        kernings: imported.kernings,
+        pages: imported.pages,
+    }
+    bloodot.scene.font_apply_loaded_data(mut store, handle, mut data)
+    tx.entries.push(StagedEntry {
+        handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+    loader.font_import_reports.push(FontImportReport {
+        path: res_path.clone(),
+        cache: imported.cache,
+        key: imported.key,
+        base_size: imported.base_size,
+        glyphs: glyph_count,
+        pages: page_count,
+        width: first_width,
+        height: first_height,
+    })
+    LoadedDocument { handle }
+}
+
+
+priv fn gltf_create_resource(
+    mut store: bloodot.core.ValueStore,
+    class_name: str,
+    res_path: str,
+) -> u64 fails { bloodot.core.Fault } {
+    match bloodot.scene.resource_create(mut store, class_name) {
+        .Some(handle) => handle,
+        .None => fail bloodot.core.Fault.new(
+            "resource.type_unsupported",
+            "resource type '${class_name}' is not supported for '$res_path'",
+            .Unsupported,
+        ),
+    }
+}
+
+priv fn gltf_push_scene_property(
+    mut properties: Vec<bloodot.scene.SceneProperty>,
+    name: str,
+    value: bloodot.core.Variant,
+) {
+    properties.push(bloodot.scene.SceneProperty {
+        name: name.clone(),
+        value: value.clone(),
+    })
+}
+
+priv fn gltf_set_material_float(
+    mut store: bloodot.core.ValueStore,
+    handle: u64,
+    name: str,
+    value: f64,
+) {
+    let _ = store.object_set_property(handle, name, bloodot.core.Variant.from_float(value))
+}
+
+priv fn gltf_path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if path.len() == 0u64 || path == "." {
+        return out
+    }
+    for part in path.split("/") {
+        if part.len() > 0u64 {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+priv fn gltf_relative_node_path(from_path: str, to_path: str) -> str {
+    let from_segments: Vec<str> = gltf_path_segments(from_path)
+    let to_segments: Vec<str> = gltf_path_segments(to_path)
+    let mut_common: u64 = 0u64
+    while mut_common < from_segments.len() && mut_common < to_segments.len()
+        && from_segments[mut_common] == to_segments[mut_common]
+    {
+        mut_common += 1u64
+    }
+    let out: str = ""
+    let up: u64 = from_segments.len() - mut_common
+    let ui: u64 = 0u64
+    while ui < up {
+        if out.len() > 0u64 {
+            out.push("/")
+        }
+        out.push("..")
+        ui += 1u64
+    }
+    let di: u64 = mut_common
+    while di < to_segments.len() {
+        if out.len() > 0u64 {
+            out.push("/")
+        }
+        out.push(to_segments[di])
+        di += 1u64
+    }
+    if out.len() == 0u64 {
+        return "."
+    }
+    out
+}
+
+priv fn gltf_animation_player_name(
+    nodes: view Vec<bloodot.formats.GltfNodeData>,
+) -> str {
+    let mut_name: str = "AnimationPlayer"
+    let mut_suffix: u64 = 2u64
+    while true {
+        let found: bool = false
+        let i: u64 = 0u64
+        while i < nodes.len() {
+            if nodes[i].parent == 0i64 && nodes[i].name == mut_name {
+                found = true
+                break
+            }
+            i += 1u64
+        }
+        if !found {
+            return mut_name
+        }
+        mut_name = "AnimationPlayer_${mut_suffix}".clone()
+        mut_suffix += 1u64
+    }
+    "AnimationPlayer"
+}
+
+priv fn load_gltf_document(
+    mut loader: ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    project_path: str,
+    res_path: str,
+    expected_type: Option<str>,
+    mut tx: LoadTransaction,
+) -> LoadedDocument needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let extension: str = match bloodot.formats.gltf_source_extension(res_path) {
+        .Some(ext) => ext,
+        .None => fail bloodot.core.Fault.new(
+            "gltf.format_unsupported",
+            "resource '$res_path' does not name a supported glTF source",
+            .Unsupported,
+        ),
+    }
+    if expected_type is .Some(expected) {
+        if !bloodot.scene.resource_class_inherits("PackedScene", expected) {
+            fail bloodot.core.Fault.new(
+                "resource.type_mismatch",
+                "resource has class 'PackedScene', expected '$expected'",
+                .Project,
+            )
+        }
+    }
+    let .Some(cache_dir) = loader.cache_dir else {
+        fail bloodot.core.Fault.new(
+            "import.cache_failed",
+            "no import cache directory is available for '$res_path'",
+            .Project,
+        )
+    }
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(path) => path,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    let .Some(full) = contained_project_path(project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+            "resource.file_missing",
+            "resource '$res_path' was not found or could not be read",
+            .Project,
+        ),
+    }
+    let sidecar_path: str = "${full}.import"
+    let sidecar_exists: bool = try {
+        std.sys.Fs.exists(sidecar_path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let options: bloodot.formats.GltfImportOptions = if sidecar_exists {
+        let sidecar_text: str = try {
+            std.sys.Fs.read_text(sidecar_path)?
+        } catch {
+            std.sys.IoError { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' could not be read",
+                .Project,
+            ),
+            std.Malformed { .. } => fail bloodot.core.Fault.new(
+                "import.sidecar_malformed",
+                "import sidecar for '$res_path' is not valid UTF-8",
+                .Project,
+            ),
+        }
+        bloodot.formats.parse_gltf_import_sidecar(sidecar_text, extension)?
+    } else {
+        bloodot.formats.GltfImportOptions.default()
+    }
+    let imported: ImportedGltf = import_gltf_source(
+        cache_dir,
+        project_path,
+        res_path,
+        bytes.view_of(),
+        extension,
+        options,
+    )?
+    let packed_handle: u64 = gltf_create_resource(mut store, "PackedScene", res_path)?
+    let main_entry_index: u64 = tx.entries.len()
+    tx.entries.push(StagedEntry {
+        handle: packed_handle,
+        cache_key: res_path.clone(),
+        properties: Vec.new(),
+        held: Vec.new(),
+    })
+
+    // ImageTexture resources for every decoded glTF image.
+    let image_handles: Vec<u64> = Vec.new()
+    let image_i: u64 = 0u64
+    while image_i < imported.scene.images.len() {
+        let image: view bloodot.formats.GltfImageData = imported.scene.images[image_i]
+        let tex_handle: u64 = gltf_create_resource(mut store, "ImageTexture", res_path)?
+        let pixels: Vec<u8> = image.pixels.clone()
+        bloodot.scene.texture_set_state(
+            mut store,
+            tex_handle,
+            image.width.to_i64(),
+            image.height.to_i64(),
+            bloodot.scene.IMAGE_FORMAT_RGBA8,
+            false,
+            move pixels,
+        )
+        image_handles.push(tex_handle)
+        tx.entries.push(StagedEntry {
+            handle: tex_handle,
+            cache_key: "${res_path}::gltf_image_${image_i}",
+            properties: Vec.new(),
+            held: Vec.new(),
+        })
+        image_i += 1u64
+    }
+
+    // StandardMaterial3D resources converted from glTF materials.
+    let material_handles: Vec<u64> = Vec.new()
+    let material_i: u64 = 0u64
+    while material_i < imported.scene.materials.len() {
+        let material: view bloodot.formats.GltfMaterialData = imported.scene.materials[material_i]
+        let mat_handle: u64 = gltf_create_resource(mut store, "StandardMaterial3D", res_path)?
+        let mat_held: Vec<u64> = Vec.new()
+        let _ = store.object_set_property(
+            mat_handle,
+            "albedo_color",
+            bloodot.core.Variant.Color { value: material.albedo },
+        )
+        if material.albedo_image is .Some(_) {
+            let .Some(albedo_index) = material.albedo_image else {
+                continue
+            }
+            let albedo_tex: u64 = image_handles[albedo_index.to_u64()]
+            let _ = store.object_set_property(
+                mat_handle,
+                "albedo_texture",
+                bloodot.core.Variant.from_object(albedo_tex),
+            )
+            mat_held.push(albedo_tex)
+        }
+        gltf_set_material_float(mut store, mat_handle, "metallic", material.metallic)
+        gltf_set_material_float(mut store, mat_handle, "roughness", material.roughness)
+        let _ = store.object_set_property(
+            mat_handle,
+            "emission_enabled",
+            bloodot.core.Variant.from_bool(material.emission_enabled),
+        )
+        let _ = store.object_set_property(
+            mat_handle,
+            "emission",
+            bloodot.core.Variant.Color { value: material.emission },
+        )
+        gltf_set_material_float(
+            mut store,
+            mat_handle,
+            "emission_energy_multiplier",
+            material.emission_energy_multiplier,
+        )
+        if material.emission_image is .Some(_) {
+            let .Some(emission_index) = material.emission_image else {
+                continue
+            }
+            let emission_tex: u64 = image_handles[emission_index.to_u64()]
+            let _ = store.object_set_property(
+                mat_handle,
+                "emission_texture",
+                bloodot.core.Variant.from_object(emission_tex),
+            )
+            mat_held.push(emission_tex)
+        }
+        let _ = store.object_set_property(
+            mat_handle,
+            "transparency",
+            bloodot.core.Variant.from_int(material.transparency),
+        )
+        let _ = store.object_set_property(
+            mat_handle,
+            "cull_mode",
+            bloodot.core.Variant.from_int(material.cull_mode),
+        )
+        let _ = store.object_set_property(
+            mat_handle,
+            "shading_mode",
+            bloodot.core.Variant.from_int(1i64),
+        )
+        material_handles.push(mat_handle)
+        tx.entries.push(StagedEntry {
+            handle: mat_handle,
+            cache_key: "${res_path}::gltf_material_${material_i}",
+            properties: Vec.new(),
+            held: mat_held,
+        })
+        material_i += 1u64
+    }
+
+    // Shared default StandardMaterial3D for primitives without a declared glTF material.
+    let mut_needs_default: bool = false
+    let mesh_scan: u64 = 0u64
+    while mesh_scan < imported.scene.meshes.len() {
+        let scan_surfaces: view Vec<bloodot.formats.GltfSurfaceData> = imported.scene.meshes[mesh_scan].surfaces
+        let si: u64 = 0u64
+        while si < scan_surfaces.len() {
+            if scan_surfaces[si].material is .None {
+                mut_needs_default = true
+            }
+            si += 1u64
+        }
+        mesh_scan += 1u64
+    }
+    let mut_default_material: Option<u64> = .None
+    let mut_material_count: u64 = material_handles.len()
+    if mut_needs_default {
+        let default_handle: u64 = gltf_create_resource(mut store, "StandardMaterial3D", res_path)?
+        gltf_set_material_float(mut store, default_handle, "metallic", 1.0f64)
+        gltf_set_material_float(mut store, default_handle, "roughness", 1.0f64)
+        let _ = store.object_set_property(
+            default_handle,
+            "shading_mode",
+            bloodot.core.Variant.from_int(1i64),
+        )
+        mut_default_material = .Some(default_handle)
+        mut_material_count += 1u64
+        tx.entries.push(StagedEntry {
+            handle: default_handle,
+            cache_key: "${res_path}::gltf_default_material",
+            properties: Vec.new(),
+            held: Vec.new(),
+        })
+    }
+
+    // ArrayMesh resources with indexed triangle surfaces and glTF winding reversed.
+    let mesh_handles: Vec<u64> = Vec.new()
+    let mesh_i: u64 = 0u64
+    while mesh_i < imported.scene.meshes.len() {
+        let mesh_data: view bloodot.formats.GltfMeshData = imported.scene.meshes[mesh_i]
+        let mesh_handle: u64 = gltf_create_resource(mut store, "ArrayMesh", res_path)?
+        let mesh_held: Vec<u64> = Vec.new()
+        let surface_i: u64 = 0u64
+        while surface_i < mesh_data.surfaces.len() {
+            let surface: view bloodot.formats.GltfSurfaceData = mesh_data.surfaces[surface_i]
+            let material_id: u64 = match surface.material {
+                .Some(index) => material_handles[index.to_u64()],
+                .None => match mut_default_material {
+                    .Some(handle) => handle,
+                    .None => gltf_create_resource(mut store, "StandardMaterial3D", res_path)?,
+                },
+            }
+            let arrays: Vec<bloodot.core.Variant> = Vec.with_capacity<bloodot.core.Variant>(13u64)
+            let vertices: Vec<bloodot.core.Vector3> = surface.vertices.clone()
+            arrays.push(store.packed_vector3_new(move vertices))
+            let normals: Vec<bloodot.core.Vector3> = surface.normals.clone()
+            arrays.push(store.packed_vector3_new(move normals))
+            arrays.push(bloodot.core.Variant.nil())
+            arrays.push(bloodot.core.Variant.nil())
+            if surface.uvs.len() > 0u64 {
+                let uvs: Vec<bloodot.core.Vector2> = surface.uvs.clone()
+                arrays.push(store.packed_vector2_new(move uvs))
+            } else {
+                arrays.push(bloodot.core.Variant.nil())
+            }
+            let pad_i: u64 = 0u64
+            while pad_i < 5u64 {
+                arrays.push(bloodot.core.Variant.nil())
+                pad_i += 1u64
+            }
+            if surface.joints.len() > 0u64 {
+                let joints_i32: Vec<i32> = Vec.with_capacity<i32>(surface.joints.len())
+                let jvi: u64 = 0u64
+                while jvi < surface.joints.len() {
+                    joints_i32.push(surface.joints[jvi].to_i32())
+                    jvi += 1u64
+                }
+                let weights_f32: Vec<f32> = Vec.with_capacity<f32>(surface.weights.len())
+                let wvi: u64 = 0u64
+                while wvi < surface.weights.len() {
+                    weights_f32.push(surface.weights[wvi].to_f32())
+                    wvi += 1u64
+                }
+                arrays.push(store.packed_int32_new(joints_i32))
+                arrays.push(store.packed_float32_new(weights_f32))
+            } else {
+                arrays.push(bloodot.core.Variant.nil())
+                arrays.push(bloodot.core.Variant.nil())
+            }
+            let indices_i32: Vec<i32> = Vec.with_capacity<i32>(surface.indices.len())
+            let idx_i: u64 = 0u64
+            while idx_i < surface.indices.len() {
+                indices_i32.push(surface.indices[idx_i].to_i32())
+                idx_i += 1u64
+            }
+            let index_variant: bloodot.core.Variant = store.packed_int32_new(move indices_i32)
+            arrays.push(index_variant)
+            let arrays_value: bloodot.core.Variant = store.array_new(move arrays)
+            let surface_index: i64 = bloodot.scene.array_mesh_add_surface_arrays(
+                mut store,
+                mesh_handle,
+                3i64,
+                arrays_value,
+            )?
+            bloodot.scene.mesh3d_surface_set_material(
+                mut store,
+                mesh_handle,
+                surface_index,
+                bloodot.core.Variant.from_object(material_id),
+            )?
+            if !mesh_held.contains(material_id) {
+                mesh_held.push(material_id)
+            }
+            surface_i += 1u64
+        }
+        mesh_handles.push(mesh_handle)
+        tx.entries.push(StagedEntry {
+            handle: mesh_handle,
+            cache_key: "${res_path}::gltf_mesh_${mesh_i}",
+            properties: Vec.new(),
+            held: mesh_held,
+        })
+        mesh_i += 1u64
+    }
+
+    // Skin resources converted from glTF skins.
+    let skin_handles: Vec<u64> = Vec.new()
+    let skin_i: u64 = 0u64
+    while skin_i < imported.scene.skins.len() {
+        let skin_data: view bloodot.formats.GltfSkinData = imported.scene.skins[skin_i]
+        let skin_handle: u64 = gltf_create_resource(mut store, "Skin", res_path)?
+        let _ = bloodot.scene.skin_set_bind_count(
+            mut store,
+            skin_handle,
+            skin_data.binds.len(),
+        );
+        let bind_i: u64 = 0u64
+        while bind_i < skin_data.binds.len() {
+            let bind: view bloodot.formats.GltfSkinBind = skin_data.binds[bind_i]
+            bloodot.scene.skin_set_bind_bone(mut store, skin_handle, bind_i, bind.bone)
+            bloodot.scene.skin_set_bind_pose(mut store, skin_handle, bind_i, bind.pose)
+            bind_i += 1u64
+        }
+        skin_handles.push(skin_handle)
+        tx.entries.push(StagedEntry {
+            handle: skin_handle,
+            cache_key: "${res_path}::gltf_skin_${skin_i}",
+            properties: Vec.new(),
+            held: Vec.new(),
+        })
+        skin_i += 1u64
+    }
+
+    // Animation resources and their shared AnimationLibrary.
+    let animation_handles: Vec<u64> = Vec.new()
+    let anim_i: u64 = 0u64
+    while anim_i < imported.scene.animations.len() {
+        let animation: view bloodot.formats.GltfAnimationData =
+            imported.scene.animations[anim_i]
+        let anim_handle: u64 = gltf_create_resource(mut store, "Animation", res_path)?
+        let _ = store.object_set_property(
+            anim_handle,
+            "length",
+            bloodot.core.Variant.from_float(animation.length),
+        )
+        let _ = store.object_set_property(
+            anim_handle,
+            "loop_mode",
+            bloodot.core.Variant.from_int(bloodot.scene.ANIMATION_LOOP_NONE),
+        )
+        let tracks: Vec<bloodot.scene.AnimationTrack> = Vec.new()
+        let ti: u64 = 0u64
+        while ti < animation.tracks.len() {
+            let track: view bloodot.formats.GltfAnimationTrack = animation.tracks[ti]
+            let keys: Vec<bloodot.scene.AnimationKey> = Vec.new()
+            let ki: u64 = 0u64
+            while ki < track.times.len() {
+                let key_value: bloodot.core.Variant = if track.kind
+                    == bloodot.scene.ANIMATION_TRACK_ROTATION_3D
+                {
+                    bloodot.core.Variant.Quaternion { value: track.rotations[ki] }
+                } else {
+                    bloodot.core.Variant.Vector3 { value: track.vectors[ki] }
+                }
+                keys.push(bloodot.scene.AnimationKey {
+                    time: track.times[ki],
+                    transition: 1.0f64,
+                    value: key_value,
+                })
+                ki += 1u64
+            }
+            tracks.push(bloodot.scene.AnimationTrack {
+                kind: track.kind,
+                imported: true,
+                enabled: true,
+                path: track.path.clone(),
+                interpolation: track.interpolation,
+                loop_wrap: true,
+                update_mode: bloodot.scene.ANIMATION_UPDATE_CONTINUOUS,
+                keys,
+            })
+            ti += 1u64
+        }
+        bloodot.scene.animation_store_tracks(mut store, anim_handle, tracks)
+        animation_handles.push(anim_handle)
+        tx.entries.push(StagedEntry {
+            handle: anim_handle,
+            cache_key: "${res_path}::gltf_animation_${anim_i}",
+            properties: Vec.new(),
+            held: Vec.new(),
+        })
+        anim_i += 1u64
+    }
+    let mut_library_handle: Option<u64> = .None
+    if imported.scene.animations.len() > 0u64 {
+        let library_handle: u64 = gltf_create_resource(mut store, "AnimationLibrary", res_path)?
+        let library_entries: Vec<(str, u64)> = Vec.new()
+        let lei: u64 = 0u64
+        while lei < imported.scene.animations.len() {
+            library_entries.push((
+                imported.scene.animations[lei].name.clone(),
+                animation_handles[lei],
+            ))
+            lei += 1u64
+        }
+        bloodot.scene.animation_library_store_entries(
+            mut store,
+            library_handle,
+            library_entries,
+        )
+        mut_library_handle = .Some(library_handle)
+        tx.entries.push(StagedEntry {
+            handle: library_handle,
+            cache_key: "${res_path}::gltf_animation_library",
+            properties: Vec.new(),
+            held: animation_handles.clone(),
+        })
+    }
+
+    // Build the PackedScene template mirroring the converted glTF node hierarchy.
+    let defs: Vec<bloodot.scene.SceneNodeDef> = Vec.new()
+    let node_paths: Vec<str> = Vec.new()
+    let path_i: u64 = 0u64
+    while path_i < imported.scene.nodes.len() {
+        let path_node: view bloodot.formats.GltfNodeData = imported.scene.nodes[path_i]
+        let path_value: str = if path_i == 0u64 {
+            "."
+        } else if path_node.parent == 0i64 {
+            path_node.name.clone()
+        } else {
+            "${node_paths[path_node.parent.to_u64()]}/${path_node.name}"
+        }
+        node_paths.push(path_value)
+        path_i += 1u64
+    }
+    let skeleton_paths: Vec<Option<str>> = Vec.new()
+    let sp_i: u64 = 0u64
+    while sp_i < imported.scene.skeletons.len() {
+        skeleton_paths.push(.None)
+        sp_i += 1u64
+    }
+    let spn_i: u64 = 0u64
+    while spn_i < imported.scene.nodes.len() {
+        let spn: view bloodot.formats.GltfNodeData = imported.scene.nodes[spn_i]
+        if spn.class == "Skeleton3D" {
+            match spn.skeleton {
+                .Some(skin_index) => if skin_index >= 0i64
+                    && skin_index.to_u64() < skeleton_paths.len() {
+                    skeleton_paths[skin_index.to_u64()] = .Some(node_paths[spn_i].clone())
+                },
+                .None => (),
+            }
+        }
+        spn_i += 1u64
+    }
+    let node_i: u64 = 0u64
+    while node_i < imported.scene.nodes.len() {
+        let node: view bloodot.formats.GltfNodeData = imported.scene.nodes[node_i]
+        let node_path: str = node_paths[node_i].clone()
+        let parent_opt: Option<str> = if node_i == 0u64 {
+            .None
+        } else if node.parent == 0i64 {
+            .Some(".")
+        } else {
+            .Some(node_paths[node.parent.to_u64()].clone())
+        }
+        let properties: Vec<bloodot.scene.SceneProperty> = Vec.new()
+        gltf_push_scene_property(
+            mut properties,
+            "transform",
+            bloodot.core.Variant.from_transform3d(node.transform),
+        )
+        if node.class == "MeshInstance3D" {
+            let .Some(mesh_index) = node.mesh else {
+                fail bloodot.core.Fault.new(
+                    "gltf.node_invalid",
+                    "glTF mesh node '${node.name}' is missing its mesh reference",
+                    .Project,
+                )
+            }
+            gltf_push_scene_property(
+                mut properties,
+                "mesh",
+                bloodot.core.Variant.from_object(mesh_handles[mesh_index.to_u64()]),
+            )
+            match node.skin {
+                .Some(skin_index) => if skin_index >= 0i64
+                    && skin_index.to_u64() < skin_handles.len() {
+                    gltf_push_scene_property(
+                        mut properties,
+                        "skin",
+                        bloodot.core.Variant.from_object(
+                            skin_handles[skin_index.to_u64()],
+                        ),
+                    )
+                    match skeleton_paths[skin_index.to_u64()].clone() {
+                        .Some(skeleton_path) => {
+                            let relative: str = gltf_relative_node_path(
+                                node_path,
+                                skeleton_path,
+                            )
+                            gltf_push_scene_property(
+                                mut properties,
+                                "skeleton",
+                                bloodot.core.Variant.from_node_path(
+                                    bloodot.core.NodePath.from_string(
+                                        bloodot.core.GodotString.from_str(relative),
+                                    ),
+                                ),
+                            )
+                        },
+                        .None => (),
+                    }
+                },
+                .None => (),
+            }
+        } else if node.class == "Skeleton3D" {
+            let .Some(skeleton_index) = node.skeleton else {
+                fail bloodot.core.Fault.new(
+                    "gltf.node_invalid",
+                    "glTF skeleton node '${node.name}' is missing its skeleton reference",
+                    .Project,
+                )
+            }
+            let skeleton_data: view bloodot.formats.GltfSkeletonData =
+                imported.scene.skeletons[skeleton_index.to_u64()]
+            gltf_push_scene_property(
+                mut properties,
+                "_skeleton_bone_count",
+                bloodot.core.Variant.from_int(skeleton_data.bones.len().to_i64()),
+            )
+            let bone_i: u64 = 0u64
+            while bone_i < skeleton_data.bones.len() {
+                let bone: view bloodot.formats.GltfBoneData = skeleton_data.bones[bone_i]
+                gltf_push_scene_property(
+                    mut properties,
+                    "_skeleton_bone/${bone_i}/name",
+                    bloodot.core.Variant.from_string(
+                        bloodot.core.GodotString.from_str(bone.name),
+                    ),
+                )
+                gltf_push_scene_property(
+                    mut properties,
+                    "_skeleton_bone/${bone_i}/parent",
+                    bloodot.core.Variant.from_int(bone.parent),
+                )
+                gltf_push_scene_property(
+                    mut properties,
+                    "_skeleton_bone/${bone_i}/rest",
+                    bloodot.core.Variant.from_transform3d(bone.rest),
+                )
+                bone_i += 1u64
+            }
+        } else if node.class == "Camera3D" {
+            let .Some(camera_index) = node.camera else {
+                fail bloodot.core.Fault.new(
+                    "gltf.node_invalid",
+                    "glTF camera node '${node.name}' is missing its camera reference",
+                    .Project,
+                )
+            }
+            let camera: view bloodot.formats.GltfCameraData =
+                imported.scene.cameras[camera_index.to_u64()]
+            gltf_push_scene_property(mut properties, "projection", bloodot.core.Variant.from_int(camera.projection))
+            gltf_push_scene_property(mut properties, "fov", bloodot.core.Variant.from_float(camera.fov))
+            gltf_push_scene_property(mut properties, "near", bloodot.core.Variant.from_float(camera.near))
+            gltf_push_scene_property(mut properties, "far", bloodot.core.Variant.from_float(camera.far))
+            gltf_push_scene_property(mut properties, "size", bloodot.core.Variant.from_float(camera.size))
+            gltf_push_scene_property(
+                mut properties,
+                "current",
+                bloodot.core.Variant.from_bool(node.current_camera),
+            )
+        } else if node.class == "DirectionalLight3D" || node.class == "OmniLight3D"
+            || node.class == "SpotLight3D"
+        {
+            let .Some(light_index) = node.light else {
+                fail bloodot.core.Fault.new(
+                    "gltf.node_invalid",
+                    "glTF light node '${node.name}' is missing its light reference",
+                    .Project,
+                )
+            }
+            let light: view bloodot.formats.GltfLightData =
+                imported.scene.lights[light_index.to_u64()]
+            gltf_push_scene_property(
+                mut properties,
+                "light_color",
+                bloodot.core.Variant.Color { value: light.color },
+            )
+            gltf_push_scene_property(
+                mut properties,
+                "light_energy",
+                bloodot.core.Variant.from_float(light.energy),
+            )
+            if node.class == "OmniLight3D" {
+                gltf_push_scene_property(
+                    mut properties,
+                    "omni_range",
+                    bloodot.core.Variant.from_float(light.range),
+                )
+            } else if node.class == "SpotLight3D" {
+                gltf_push_scene_property(
+                    mut properties,
+                    "spot_range",
+                    bloodot.core.Variant.from_float(light.range),
+                )
+                gltf_push_scene_property(
+                    mut properties,
+                    "spot_angle",
+                    bloodot.core.Variant.from_float(light.spot_angle),
+                )
+            }
+        }
+        defs.push(bloodot.scene.SceneNodeDef {
+            name: node.name.clone(),
+            class: .Some(node.class.clone()),
+            parent: parent_opt,
+            owner: .None,
+            index: .Some(node_i.to_i64()),
+            groups: Vec.new(),
+            instance_path: .None,
+            script_path: .None,
+            properties,
+            runtime_properties: Vec.new(),
+            line: 0u64,
+        })
+        node_i += 1u64
+    }
+    match mut_library_handle {
+        .Some(library_handle) => {
+            let player_name: str = gltf_animation_player_name(
+                imported.scene.nodes,
+            )
+            let mut_player_props: Vec<bloodot.scene.SceneProperty> = Vec.new()
+            gltf_push_scene_property(
+                mut mut_player_props,
+                "libraries/",
+                bloodot.core.Variant.from_object(library_handle),
+            )
+            defs.push(bloodot.scene.SceneNodeDef {
+                name: player_name,
+                class: .Some("AnimationPlayer"),
+                parent: .Some("."),
+                owner: .None,
+                index: .Some(imported.scene.nodes.len().to_i64()),
+                groups: Vec.new(),
+                instance_path: .None,
+                script_path: .None,
+                properties: mut_player_props,
+                runtime_properties: Vec.new(),
+                line: 0u64,
+            })
+        },
+        .None => (),
+    }
+    let template: bloodot.scene.SceneTemplate = bloodot.scene.SceneTemplate {
+        scene_path: res_path.clone(),
+        nodes: defs,
+        connections: Vec.new(),
+    }
+    let combined: Vec<bloodot.scene.SceneTemplateEntry> = merged_templates(loader, tx)
+    bloodot.scene.scene_validate_template(template, combined)?
+    tx.templates.push(bloodot.scene.SceneTemplateEntry {
+        scene_path: res_path.clone(),
+        template: template.clone(),
+    })
+
+    let held: Vec<u64> = Vec.new()
+    for handle in image_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    for handle in material_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    match mut_default_material {
+        .Some(handle) => if !held.contains(handle) {
+            held.push(handle)
+        },
+        .None => (),
+    }
+    for handle in mesh_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    for handle in skin_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    for handle in animation_handles {
+        if !held.contains(handle) {
+            held.push(handle)
+        }
+    }
+    match mut_library_handle {
+        .Some(handle) => if !held.contains(handle) {
+            held.push(handle)
+        },
+        .None => (),
+    }
+    tx.entries[main_entry_index].held = held
+
+    loader.gltf_import_reports.push(GltfImportReport {
+        path: res_path.clone(),
+        cache: imported.cache,
+        key: imported.key,
+        nodes: imported.scene.nodes.len(),
+        meshes: imported.scene.meshes.len(),
+        surfaces: imported.scene.surfaces,
+        materials: mut_material_count,
+        textures: imported.scene.images.len(),
+        cameras: imported.scene.cameras.len(),
+        lights: imported.scene.lights.len(),
+        triangles: imported.scene.triangles,
+    })
+    LoadedDocument { handle: packed_handle }
 }
 
 priv fn load_image_document(
@@ -2342,6 +5928,16 @@ priv fn load_document(
             mut tx,
         )?
     }
+    if bloodot.formats.is_gltf_source_path(res_path) {
+        return load_gltf_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            mut tx,
+        )?
+    }
     if bloodot.formats.is_audio_source_path(res_path) {
         return load_audio_document(
             mut loader,
@@ -2351,6 +5947,43 @@ priv fn load_document(
             expected_type,
             mut tx,
         )?
+    }
+    if bloodot.formats.is_known_font_source_path(res_path) {
+        if bloodot.formats.is_bmfont_source_path(res_path) {
+            return load_font_document(
+                mut loader,
+                mut store,
+                project_path,
+                res_path,
+                expected_type,
+                mut tx,
+            )?
+        }
+        fail bloodot.core.Fault.new(
+            "font.format_unsupported",
+            "font '$res_path' uses an unsupported font format; Bloodot supports text BMFont .fnt/.font sources",
+            .Unsupported,
+        )
+    }
+    if res_path.ends_with(".gd") {
+        if tx_active_contains(tx, res_path) {
+            fail bloodot.core.Fault.new(
+                "script.inheritance_cycle",
+                "Inheritance cycle detected involving script '$res_path'.",
+                .Project,
+            )
+        }
+        tx.active.push(res_path.clone())
+        let loaded: LoadedDocument = load_script_document(
+            mut loader,
+            mut store,
+            project_path,
+            res_path,
+            expected_type,
+            mut tx,
+        )?
+        tx.active.truncate(tx.active.len() - 1u64)
+        return loaded
     }
     let binary_path: bool = resource_is_binary_path(res_path)
     if res_path.ends_with(".uid") || (!binary_path && !res_path.ends_with(".tres") && !res_path.ends_with(".tscn")) {
@@ -2414,7 +6047,18 @@ priv fn load_document(
                 .Unsupported,
             )
         }
-        if !bloodot.scene.resource_is_supported_class(decl.type_name) {
+        if resource_type_is_script(decl.type_name) {
+            if !script_decl_supported(decl.type_name) {
+                fail bloodot.core.Fault.at(
+                    "resource.script_unsupported",
+                    "script type '${decl.type_name}' is not supported in this stage",
+                    decl.line,
+                    .Unsupported,
+                )
+            }
+        } else if !bloodot.scene.resource_is_supported_class(decl.type_name)
+            && !bloodot.scene.resource_decl_class_supported(decl.type_name)
+        {
             fail bloodot.core.Fault.at(
                 "resource.type_unsupported",
                 "external resource type '${decl.type_name}' is not supported in this stage",
@@ -2452,6 +6096,19 @@ priv fn load_document(
                 "external resource '${decl.path}' referenced by '$res_path' could not be resolved",
                 decl.line,
                 .Project,
+            )
+        }
+        if resource_type_is_script(decl.type_name) && !target_path.ends_with(".gd") {
+            let script_code: str = if scene_file {
+                "scene.script_unsupported"
+            } else {
+                "resource.script_unsupported"
+            }
+            fail bloodot.core.Fault.at(
+                script_code,
+                "script resource '$target_path' must be a .gd file",
+                decl.line,
+                .Unsupported,
             )
         }
         let target_rel: str = match bloodot.formats.res_file_path(target_path) {
@@ -2614,12 +6271,28 @@ priv fn apply_entry_properties(
 ) {
     let handle: u64 = entry.handle
     let count: u64 = entry.properties.len()
+    let overrides: Vec<bloodot.core.Variant> = Vec.new()
     let j: u64 = 0u64
     while j < count {
         let name: str = entry.properties[j].name.clone()
         let value: bloodot.core.Variant = entry.properties[j].value.clone()
+        if entry.properties[j].is_script_override {
+            let pair_items: Vec<bloodot.core.Variant> = Vec.new()
+            pair_items.push(bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.from_str(name),
+            ))
+            pair_items.push(value.clone())
+            overrides.push(store.array_new(move pair_items))
+        }
         let _ = bloodot.scene.resource_apply_value(mut store, handle, name, value)
         j += 1u64
+    }
+    if overrides.len() > 0u64 {
+        let _ = store.object_set_property(
+            handle,
+            "_script_overrides",
+            store.array_new(move overrides),
+        )
     }
 }
 
@@ -2692,6 +6365,8 @@ pub fn ResourceLoaderState.load_resource(
 ) -> u64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
     ensure_uid_index(mut loader, project_path)
     loader.import_reports.clear()
+    loader.font_import_reports.clear()
+    loader.gltf_import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),
@@ -2722,6 +6397,26 @@ pub fn ResourceLoaderState.load_resource(
     handle
 }
 
+/// Returns the registered template for `res_path`, if the scene was loaded by this loader.
+pub fn ResourceLoaderState.scene_template_for_path(
+    loader: view ResourceLoaderState,
+    res_path: str,
+) -> Option<bloodot.scene.SceneTemplate> {
+    bloodot.scene.scene_find_template(loader.templates, res_path)
+}
+
+/// Instantiates the registered template for `res_path`, returning `None` when not registered.
+pub fn ResourceLoaderState.instantiate_scene_template(
+    loader: view ResourceLoaderState,
+    mut store: bloodot.core.ValueStore,
+    res_path: str,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    let .Some(template) = bloodot.scene.scene_find_template(loader.templates, res_path) else {
+        return .None
+    }
+    .Some(bloodot.scene.scene_instantiate_template(mut store, template, loader.templates)?)
+}
+
 /// Loads a text scene root node, resolving and retaining its metadata resources. Returns a node
 /// whose metadata owns its references in `store`.
 pub fn ResourceLoaderState.load_scene_node(
@@ -2731,10 +6426,11 @@ pub fn ResourceLoaderState.load_scene_node(
     res_path: str,
 ) -> bloodot.scene.Node needs { std.sys.Fs } fails { bloodot.core.Fault } {
     ensure_uid_index(mut loader, project_path)
-    if !resource_is_binary_path(res_path) && !res_path.ends_with(".tscn") {
+    let gltf_scene: bool = bloodot.formats.is_gltf_source_path(res_path)
+    if !gltf_scene && !resource_is_binary_path(res_path) && !res_path.ends_with(".tscn") {
         fail bloodot.core.Fault.new(
             "scene.unsupported",
-            "scene '$res_path' must be a .tscn, .scn, or .res file",
+            "scene '$res_path' must be a .tscn, .scn, .res, .gltf, or .glb file",
             .Unsupported,
         )
     }
@@ -2752,6 +6448,8 @@ pub fn ResourceLoaderState.load_scene_node(
         }
     }
     loader.import_reports.clear()
+    loader.font_import_reports.clear()
+    loader.gltf_import_reports.clear()
     let tx: LoadTransaction = LoadTransaction {
         entries: Vec.new(),
         active: Vec.new(),
@@ -2772,6 +6470,31 @@ pub fn ResourceLoaderState.load_scene_node(
             discard_transaction(mut store, tx)
             fail bloodot.core.Fault { code, message, line, class }
         },
+    }
+    let staged_templates: Vec<bloodot.scene.SceneTemplateEntry> = merged_templates(loader, tx)
+    match bloodot.scene.scene_find_template(staged_templates, res_path) {
+        .Some(template) => {
+            let budget: (u64, u64) = template_viewport_budget(template)
+            if budget.0 > bloodot.scene.VIEWPORT_MAX_SUBVIEWPORTS {
+                discard_transaction(mut store, tx)
+                fail bloodot.core.Fault.at(
+                    "viewport.limit_exceeded",
+                    "SubViewport count exceeds the deterministic limit ${bloodot.scene.VIEWPORT_MAX_SUBVIEWPORTS}",
+                    1u64,
+                    .Project,
+                )
+            }
+            if budget.1 > bloodot.scene.VIEWPORT_TOTAL_PIXELS {
+                discard_transaction(mut store, tx)
+                fail bloodot.core.Fault.at(
+                    "viewport.limit_exceeded",
+                    "SubViewport render target pixels exceed the deterministic limit ${bloodot.scene.VIEWPORT_TOTAL_PIXELS}",
+                    1u64,
+                    .Project,
+                )
+            }
+        },
+        .None => (),
     }
     apply_transaction(mut store, tx)
     commit_cache_entries(mut loader, tx)

@@ -12,6 +12,7 @@ var _pending_frames := 0
 var _frames := 0
 var _process_delta := 1.0 / 60.0
 var _vars := {}
+var _rid_ids := {}
 var _trace_lines: Array[String] = []
 var _out_path := ""
 var _root_node: Node = null
@@ -26,6 +27,10 @@ var _capture_dir: String = ""
 var _capture_names: Dictionary = {}
 var _audio_resources: Dictionary = {}
 var _pending_inputs: Array = []
+var _script_logger = null
+var _logger_active := false
+var _in_logger := false
+var _last_script_error := ""
 
 
 class WatchSink extends RefCounted:
@@ -34,6 +39,35 @@ class WatchSink extends RefCounted:
 
 	func record(_a = null, _b = null, _c = null, _d = null) -> void:
 		driver._record_watched_signal(label)
+
+
+class PhysicsSignalSink extends RefCounted:
+	var driver
+	var label: String
+
+	func record(other = null, _d = null) -> void:
+		driver._record_physics_signal(label, other)
+
+
+class ScriptCaptureLogger extends Logger:
+	var driver
+
+	func _log_message(message: String, error: bool) -> void:
+		if driver != null:
+			driver._capture_log_message(message, error)
+
+	func _log_error(
+		function: String,
+		file: String,
+		line: int,
+		code: String,
+		rationale: String,
+		editor_notify: bool,
+		error_type: int,
+		script_backtraces: Array[ScriptBacktrace]
+	) -> void:
+		if driver != null:
+			driver._capture_log_error(function, file, line, code, rationale, editor_notify, error_type)
 
 
 class ProbeNode extends Node:
@@ -68,6 +102,18 @@ class ProbeNode extends Node:
 
 func _record_watched_signal(label: String) -> void:
 	_trace_lines.append('{"v":1,"event":"signal_emitted","name":' + _js(label) + "}")
+	var current: int = int(_signal_counts.get(label, 0))
+	_signal_counts[label] = current + 1
+
+
+func _record_physics_signal(label: String, other) -> void:
+	var other_path := ""
+	if other != null and typeof(other) == TYPE_OBJECT and is_instance_valid(other) and other is Node:
+		other_path = str(other.get_path())
+	_trace_lines.append(
+		'{"v":1,"event":"physics_signal","name":' + _js(label)
+		+ ',"other":' + _js(other_path) + "}"
+	)
 	var current: int = int(_signal_counts.get(label, 0))
 	_signal_counts[label] = current + 1
 
@@ -149,6 +195,77 @@ func _initialize() -> void:
 		+ "}"
 	)
 	_register_project_uids()
+	_script_logger = ScriptCaptureLogger.new()
+	_script_logger.driver = self
+	OS.add_logger(_script_logger)
+	_logger_active = true
+
+
+func _detach_logger() -> void:
+	_logger_active = false
+	if _script_logger != null:
+		OS.remove_logger(_script_logger)
+		_script_logger = null
+
+
+func _capture_log_message(message: String, error: bool) -> void:
+	if not _logger_active or _in_logger or error:
+		return
+	_in_logger = true
+	var text := message
+	if text.ends_with("\n"):
+		text = text.substr(0, text.length() - 1)
+	_trace_lines.append('{"v":1,"event":"script_output","text":' + _js(text) + "}")
+	_in_logger = false
+
+
+func _capture_log_error(
+	function: String,
+	file: String,
+	line: int,
+	code: String,
+	rationale: String,
+	_editor_notify: bool,
+	error_type: int
+) -> void:
+	if not _logger_active or _in_logger:
+		return
+	if not (file.begins_with("res://") or file.begins_with("gdscript://")):
+		return
+	var is_parse := code.begins_with("Parse Error")
+	if error_type != 2 and not is_parse and not function.begins_with("GDScript::"):
+		return
+	_in_logger = true
+	var phase := "parse" if is_parse or function == "GDScript::reload" or function == "GDScript::compile" else "runtime"
+	var diag_code := "script.parse_error" if phase == "parse" else "script.runtime_error"
+	var diag_path := file
+	if diag_path.begins_with("gdscript://"):
+		diag_path = "res://" + diag_path.substr(11)
+	var fn_name := ""
+	if phase != "parse":
+		if function.begins_with("GDScript::"):
+			var stripped := function.substr(10)
+			if stripped != "" and stripped != "reload" and stripped != "compile":
+				fn_name = stripped
+		elif function != "":
+			fn_name = function
+	var message := rationale
+	if message == "":
+		message = code
+	if message.begins_with("Parse Error: "):
+		message = message.substr(13)
+	_trace_lines.append(
+		'{"v":1,"event":"script_diagnostic","phase":' + _js(phase)
+		+ ',"severity":"error","code":' + _js(diag_code)
+		+ ',"path":' + _js(diag_path)
+		+ ',"line":' + str(line)
+		+ ',"column":0'
+		+ ',"function":' + _js(fn_name)
+		+ ',"message":' + _js(message) + "}"
+	)
+	if phase == "parse":
+		_last_script_error = diag_code
+	_in_logger = false
 
 
 func _process(delta: float) -> bool:
@@ -357,8 +474,27 @@ func _execute_step(step: Dictionary, action: String):
 		if typeof(name) != TYPE_STRING or str(name) == "":
 			return _err("scenario.malformed", "snapshot requires field 'name'")
 		return _step_snapshot(str(name), step)
+	if action == "ui_state":
+		var state_name = step.get("name")
+		if typeof(state_name) != TYPE_STRING or str(state_name) == "":
+			return _err("scenario.malformed", "ui_state requires field 'name'")
+		return _step_ui_state(str(state_name))
 	if action == "watch_signal":
 		return _step_watch_signal(step)
+	if action == "watch_physics_signal":
+		return _step_watch_physics_signal(step)
+	if action == "physics_raycast":
+		return _step_physics_raycast(step)
+	if action == "physics_point_query":
+		return _step_physics_point_query(step)
+	if action == "physics_shape_query":
+		return _step_physics_shape_query(step)
+	if action == "physics_raycast_3d":
+		return _step_physics_raycast_3d(step)
+	if action == "physics_point_query_3d":
+		return _step_physics_point_query_3d(step)
+	if action == "physics_shape_query_3d":
+		return _step_physics_shape_query_3d(step)
 	if action == "probe":
 		return _step_probe(step)
 	if action == "expect_diagnostic":
@@ -379,6 +515,74 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = Gradient.new()
 			return null
+		if cls_name == "Curve":
+			if into != null:
+				_vars[str(into)] = Curve.new()
+			return null
+		if cls_name == "Curve2D":
+			if into != null:
+				_vars[str(into)] = Curve2D.new()
+			return null
+		if cls_name == "Curve3D":
+			if into != null:
+				_vars[str(into)] = Curve3D.new()
+			return null
+		if cls_name == "CurveTexture":
+			if into != null:
+				_vars[str(into)] = CurveTexture.new()
+			return null
+		if cls_name == "CurveXYZTexture":
+			if into != null:
+				_vars[str(into)] = CurveXYZTexture.new()
+			return null
+		if cls_name == "GradientTexture1D":
+			if into != null:
+				_vars[str(into)] = GradientTexture1D.new()
+			return null
+		if cls_name == "ParticleProcessMaterial":
+			if into != null:
+				_vars[str(into)] = ParticleProcessMaterial.new()
+			return null
+		if cls_name == "CircleShape2D":
+			if into != null:
+				_vars[str(into)] = CircleShape2D.new()
+			return null
+		if cls_name == "RectangleShape2D":
+			if into != null:
+				_vars[str(into)] = RectangleShape2D.new()
+			return null
+		if cls_name == "CapsuleShape2D":
+			if into != null:
+				_vars[str(into)] = CapsuleShape2D.new()
+			return null
+		if cls_name == "SegmentShape2D":
+			if into != null:
+				_vars[str(into)] = SegmentShape2D.new()
+			return null
+		if cls_name == "WorldBoundaryShape2D":
+			if into != null:
+				_vars[str(into)] = WorldBoundaryShape2D.new()
+			return null
+		if cls_name == "BoxShape3D":
+			if into != null:
+				_vars[str(into)] = BoxShape3D.new()
+			return null
+		if cls_name == "SphereShape3D":
+			if into != null:
+				_vars[str(into)] = SphereShape3D.new()
+			return null
+		if cls_name == "CapsuleShape3D":
+			if into != null:
+				_vars[str(into)] = CapsuleShape3D.new()
+			return null
+		if cls_name == "CylinderShape3D":
+			if into != null:
+				_vars[str(into)] = CylinderShape3D.new()
+			return null
+		if cls_name == "WorldBoundaryShape3D":
+			if into != null:
+				_vars[str(into)] = WorldBoundaryShape3D.new()
+			return null
 		if cls_name == "Resource":
 			if into != null:
 				_vars[str(into)] = Resource.new()
@@ -391,6 +595,14 @@ func _execute_step(step: Dictionary, action: String):
 			if into != null:
 				_vars[str(into)] = WeakRef.new()
 			return null
+		if cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "WorldEnvironment", "BoxMesh", "SphereMesh", "PlaneMesh", "QuadMesh", "CapsuleMesh", "CylinderMesh", "ArrayMesh", "StandardMaterial3D", "Environment", "Sky", "ProceduralSkyMaterial", "Path2D", "Path3D", "PathFollow2D", "PathFollow3D", "RayCast2D", "RayCast3D", "ShapeCast2D", "ShapeCast3D", "SpringArm3D", "RemoteTransform2D", "RemoteTransform3D", "CanvasModulate", "PointLight2D", "DirectionalLight2D", "LightOccluder2D"]:
+			if into != null:
+				_vars[str(into)] = ClassDB.instantiate(cls_name)
+			return null
+		if cls_name == "OccluderPolygon2D":
+			if into != null:
+				_vars[str(into)] = OccluderPolygon2D.new()
+			return null
 		if cls_name == "Node":
 			if into != null:
 				_vars[str(into)] = Node.new()
@@ -398,6 +610,46 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "Node2D":
 			if into != null:
 				_vars[str(into)] = Node2D.new()
+			return null
+		if cls_name == "Animation":
+			if into != null:
+				_vars[str(into)] = Animation.new()
+			return null
+		if cls_name == "AnimationLibrary":
+			if into != null:
+				_vars[str(into)] = AnimationLibrary.new()
+			return null
+		if cls_name == "AnimationPlayer":
+			if into != null:
+				_vars[str(into)] = AnimationPlayer.new()
+			return null
+		if cls_name == "AnimationTree":
+			if into != null:
+				_vars[str(into)] = AnimationTree.new()
+			return null
+		if cls_name == "AnimationNodeBlendTree":
+			if into != null:
+				_vars[str(into)] = AnimationNodeBlendTree.new()
+			return null
+		if cls_name == "AnimationNodeAnimation":
+			if into != null:
+				_vars[str(into)] = AnimationNodeAnimation.new()
+			return null
+		if cls_name == "AnimationNodeBlend2":
+			if into != null:
+				_vars[str(into)] = AnimationNodeBlend2.new()
+			return null
+		if cls_name == "AnimationNodeStateMachine":
+			if into != null:
+				_vars[str(into)] = AnimationNodeStateMachine.new()
+			return null
+		if cls_name == "AnimationNodeStateMachineTransition":
+			if into != null:
+				_vars[str(into)] = AnimationNodeStateMachineTransition.new()
+			return null
+		if cls_name == "AnimationNodeStateMachinePlayback":
+			if into != null:
+				_vars[str(into)] = AnimationNodeStateMachinePlayback.new()
 			return null
 		if cls_name == "Sprite2D":
 			if into != null:
@@ -426,6 +678,50 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "AudioServer":
 			if into != null:
 				_vars[str(into)] = Engine.get_singleton("AudioServer")
+			return null
+		if cls_name == "NavigationServer2D":
+			if into != null:
+				_vars[str(into)] = Engine.get_singleton("NavigationServer2D")
+			return null
+		if cls_name == "NavigationServer3D":
+			if into != null:
+				_vars[str(into)] = Engine.get_singleton("NavigationServer3D")
+			return null
+		if cls_name == "NavigationPolygon":
+			if into != null:
+				_vars[str(into)] = NavigationPolygon.new()
+			return null
+		if cls_name == "TileSet":
+			if into != null:
+				_vars[str(into)] = TileSet.new()
+			return null
+		if cls_name == "TileSetAtlasSource":
+			if into != null:
+				_vars[str(into)] = TileSetAtlasSource.new()
+			return null
+		if cls_name == "NavigationMesh":
+			if into != null:
+				_vars[str(into)] = NavigationMesh.new()
+			return null
+		if cls_name == "NavigationMeshSourceGeometryData3D":
+			if into != null:
+				_vars[str(into)] = NavigationMeshSourceGeometryData3D.new()
+			return null
+		if cls_name == "NavigationPathQueryParameters2D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryParameters2D.new()
+			return null
+		if cls_name == "NavigationPathQueryResult2D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryResult2D.new()
+			return null
+		if cls_name == "NavigationPathQueryParameters3D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryParameters3D.new()
+			return null
+		if cls_name == "NavigationPathQueryResult3D":
+			if into != null:
+				_vars[str(into)] = NavigationPathQueryResult3D.new()
 			return null
 		if cls_name == "Input":
 			if into != null:
@@ -466,6 +762,55 @@ func _execute_step(step: Dictionary, action: String):
 		if cls_name == "Texture":
 			if into != null:
 				_vars[str(into)] = Texture.new()
+			return null
+		if _is_control_cls(cls_name):
+			var control_instance: Node = null
+			if cls_name == "Control":
+				control_instance = Control.new()
+			elif cls_name == "Container":
+				control_instance = Container.new()
+			elif cls_name == "BoxContainer":
+				control_instance = BoxContainer.new()
+			elif cls_name == "HBoxContainer":
+				control_instance = HBoxContainer.new()
+			elif cls_name == "VBoxContainer":
+				control_instance = VBoxContainer.new()
+			elif cls_name == "MarginContainer":
+				control_instance = MarginContainer.new()
+			elif cls_name == "PanelContainer":
+				control_instance = PanelContainer.new()
+			elif cls_name == "CenterContainer":
+				control_instance = CenterContainer.new()
+			elif cls_name == "GridContainer":
+				control_instance = GridContainer.new()
+			elif cls_name == "Panel":
+				control_instance = Panel.new()
+			elif cls_name == "Label":
+				control_instance = Label.new()
+			elif cls_name == "BaseButton":
+				control_instance = BaseButton.new()
+			elif cls_name == "Button":
+				control_instance = Button.new()
+			elif cls_name == "LineEdit":
+				control_instance = LineEdit.new()
+			if into != null:
+				_vars[str(into)] = control_instance
+			return null
+		if cls_name == "Theme":
+			if into != null:
+				_vars[str(into)] = Theme.new()
+			return null
+		if cls_name == "StyleBox":
+			if into != null:
+				_vars[str(into)] = StyleBox.new()
+			return null
+		if cls_name == "StyleBoxFlat":
+			if into != null:
+				_vars[str(into)] = StyleBoxFlat.new()
+			return null
+		if cls_name == "StyleBoxEmpty":
+			if into != null:
+				_vars[str(into)] = StyleBoxEmpty.new()
 			return null
 		return _err("scenario.class_unsupported", "class '" + cls_name + "' is not supported")
 	if action == "read_text":
@@ -591,6 +936,32 @@ func _execute_step(step: Dictionary, action: String):
 		if into == null and step.has("into"):
 			return _err("scenario.malformed", "load_resource field 'into' must be a string")
 		return _step_load_resource(str(path_value), into)
+	if action == "check_script":
+		var check_path = step.get("path")
+		if typeof(check_path) != TYPE_STRING or str(check_path) == "":
+			return _err("scenario.malformed", "check_script requires field 'path'")
+		return _step_check_script(str(check_path))
+	if action == "load_script":
+		var load_path = step.get("path")
+		if typeof(load_path) != TYPE_STRING or str(load_path) == "":
+			return _err("scenario.malformed", "load_script requires field 'path'")
+		var load_into = _optional_string(step.get("into"))
+		if load_into == null and step.has("into"):
+			return _err("scenario.malformed", "load_script field 'into' must be a string")
+		return _step_load_script(str(load_path), load_into)
+	if action == "run_script":
+		var run_path = step.get("path")
+		if typeof(run_path) != TYPE_STRING or str(run_path) == "":
+			return _err("scenario.malformed", "run_script requires field 'path'")
+		var run_method := "_ready"
+		if step.has("method"):
+			if typeof(step.get("method")) != TYPE_STRING:
+				return _err("scenario.malformed", "run_script field 'method' must be a string")
+			run_method = str(step.get("method"))
+		var run_into = _optional_string(step.get("into"))
+		if run_into == null and step.has("into"):
+			return _err("scenario.malformed", "run_script field 'into' must be a string")
+		return _step_run_script(str(run_path), run_method, run_into)
 	if action == "weakref":
 		var expr = _parse_named_expr(step, "from", action)
 		if expr == null:
@@ -913,7 +1284,15 @@ func _binary_scan_variant_tag(tag: int, r: BloodotBinaryReader, strings: Array, 
 		_binary_scan_reals(r, 2)
 	elif tag == 11:
 		_binary_scan_reals(r, 4)
-	elif tag == 13 or tag == 14 or tag == 15 or tag == 16 or tag == 17 or tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
+	elif tag == 13 or tag == 14:
+		_binary_scan_reals(r, 4)
+	elif tag == 15:
+		_binary_scan_reals(r, 6)
+	elif tag == 16:
+		_binary_scan_reals(r, 9)
+	elif tag == 17:
+		_binary_scan_reals(r, 12)
+	elif tag == 23 or tag == 25 or tag == 42 or tag == 43 or tag == 46 or tag == 52:
 		return "resource.binary_variant_unsupported"
 	elif tag == 12:
 		_binary_scan_reals(r, 3)
@@ -1173,7 +1552,12 @@ func _binary_preflight(path: String, stack: Array = []) -> String:
 		if sub_error != "":
 			return sub_error
 	for i in range(ext_count):
-		var ext_class_error := _binary_class_error(str(ext_types[i]))
+		var ext_type_name := str(ext_types[i])
+		if ext_type_name == "GDScript" or ext_type_name == "Script":
+			if not str(ext_paths[i]).ends_with(".gd"):
+				return "resource.script_unsupported"
+			continue
+		var ext_class_error := _binary_class_error(ext_type_name)
 		if ext_class_error != "":
 			return ext_class_error
 	var next_stack := stack.duplicate()
@@ -1182,6 +1566,12 @@ func _binary_preflight(path: String, stack: Array = []) -> String:
 		var resolved_ext := _binary_resolve_path(path, str(ext_paths[i]))
 		if not FileAccess.file_exists(resolved_ext):
 			return "resource.dependency_missing"
+		var ext_type_script := str(ext_types[i])
+		if ext_type_script == "GDScript" or ext_type_script == "Script":
+			var loaded_script = load(resolved_ext)
+			if loaded_script == null:
+				return "resource.dependency_missing"
+			continue
 		if resolved_ext.ends_with(".res") or resolved_ext.ends_with(".scn"):
 			var dep_error := _binary_preflight(resolved_ext, next_stack)
 			if dep_error != "":
@@ -1207,11 +1597,24 @@ func _binary_preflight(path: String, stack: Array = []) -> String:
 			var tag: int = pr.u32()
 			if pr.failed:
 				return "resource.binary_malformed"
+			if prop_name == "script":
+				if tag == 1:
+					continue
+				if tag == 24:
+					var object_kind: int = pr.u32()
+					if pr.failed:
+						return "resource.binary_malformed"
+					if object_kind == 3:
+						var ext_idx: int = pr.u32()
+						if not pr.failed and ext_idx >= 0 and ext_idx < ext_count:
+							var ext_script_type := str(ext_types[ext_idx])
+							if (ext_script_type == "GDScript" or ext_script_type == "Script") \
+									and str(ext_paths[ext_idx]).ends_with(".gd"):
+								continue
+				return "resource.binary_script_unsupported"
 			var code: String = _binary_scan_variant_tag(tag, pr, strings, ext_count, internal_count, 0)
 			if code != "":
 				return code
-			if prop_name == "script" and tag != 1:
-				return "resource.binary_script_unsupported"
 	return ""
 
 
@@ -1251,7 +1654,10 @@ func _step_load_scene(scene: String):
 	var scene_error := _binary_preflight(scene)
 	if scene_error != "":
 		return _err(scene_error, "binary scene '" + scene + "' failed validation")
+	_last_script_error = ""
 	var packed = load(scene)
+	if _last_script_error != "":
+		return _err(_last_script_error, "scene '" + scene + "' has a script that failed to compile")
 	if packed == null:
 		if scene.ends_with(".res") or scene.ends_with(".scn"):
 			return _err("resource.file_missing", "resource '" + scene + "' was not found or could not be read")
@@ -1263,12 +1669,89 @@ func _step_load_scene(scene: String):
 	var instance = packed.instantiate()
 	if instance == null or not (instance is Node):
 		return _err("scene.malformed", "scene root must be a Node")
+	var seen := {}
+	_emit_script_loaded_for_tree(instance, seen)
 	if _root_node != null:
 		root.remove_child(_root_node)
 		_root_node.free()
 	_root_node = instance
 	root.add_child(_root_node)
 	_emit_node_added(_root_node)
+	return null
+
+
+func _emit_script_loaded_for_tree(node: Node, seen: Dictionary) -> void:
+	var script = node.get_script()
+	if script != null:
+		var path := str(script.resource_path)
+		if path.begins_with("res://") and path.ends_with(".gd") and not seen.has(path):
+			seen[path] = true
+			_trace_lines.append('{"v":1,"event":"script_loaded","path":' + _js(path) + "}")
+	for child in node.get_children():
+		_emit_script_loaded_for_tree(child, seen)
+
+
+func _compile_script_preflight(path: String):
+	_last_script_error = ""
+	var script := GDScript.new()
+	script.source_code = FileAccess.get_file_as_string(path)
+	script.resource_path = path
+	var code := script.reload()
+	if code != OK or _last_script_error != "":
+		var err_code := _last_script_error if _last_script_error != "" else "script.parse_error"
+		return _err(err_code, "script '" + path + "' failed to compile")
+	return null
+
+
+func _step_check_script(path: String):
+	if not _valid_res_path(path):
+		return _err("script.path_invalid", "script '" + path + "' must name a file under res://")
+	if not FileAccess.file_exists(path):
+		return _err("script.file_missing", "script '" + path + "' not found")
+	var preflight = _compile_script_preflight(path)
+	if preflight != null:
+		return preflight
+	_trace_lines.append('{"v":1,"event":"script_checked","path":' + _js(path) + "}")
+	return null
+
+
+func _step_load_script(path: String, into):
+	if not _valid_res_path(path):
+		return _err("script.path_invalid", "script '" + path + "' must name a file under res://")
+	if not FileAccess.file_exists(path):
+		return _err("script.file_missing", "script '" + path + "' not found")
+	var preflight = _compile_script_preflight(path)
+	if preflight != null:
+		return preflight
+	var script = load(path)
+	if script == null:
+		return _err("script.load_failed", "script '" + path + "' could not be loaded")
+	_trace_lines.append('{"v":1,"event":"script_loaded","path":' + _js(path) + "}")
+	if into != null:
+		_vars[str(into)] = script
+	return null
+
+
+func _step_run_script(path: String, method: String, into):
+	if not _valid_res_path(path):
+		return _err("script.path_invalid", "script '" + path + "' must name a file under res://")
+	if not FileAccess.file_exists(path):
+		return _err("script.file_missing", "script '" + path + "' not found")
+	var preflight = _compile_script_preflight(path)
+	if preflight != null:
+		return preflight
+	var script = load(path)
+	if script == null:
+		return _err("script.load_failed", "script '" + path + "' could not be loaded")
+	_trace_lines.append('{"v":1,"event":"script_loaded","path":' + _js(path) + "}")
+	var instance = script.new()
+	if instance == null:
+		return _err("script.instantiate_failed", "script '" + path + "' could not be instantiated")
+	if not instance.has_method(method):
+		return _err("script.function_missing", "script '" + path + "' has no function '" + method + "'")
+	var result = instance.call(method)
+	if into != null:
+		_vars[str(into)] = result
 	return null
 
 
@@ -1310,6 +1793,484 @@ func _step_watch_signal(step: Dictionary):
 		return _err("scenario.argument_invalid", "could not watch signal '" + sig + "'")
 	if not _signal_counts.has(sink.label):
 		_signal_counts[sink.label] = 0
+	return null
+
+
+func _step_watch_physics_signal(step: Dictionary):
+	var target = _parse_target(step, "watch_physics_signal")
+	if target == null:
+		return _err("scenario.malformed", "watch_physics_signal requires 'target' or 'target_var'")
+	var sig_value = step.get("signal")
+	if typeof(sig_value) != TYPE_STRING or str(sig_value) == "":
+		return _err("scenario.malformed", "watch_physics_signal requires field 'signal'")
+	var label_value = step.get("name")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "watch_physics_signal requires field 'name'")
+	var target_obj
+	if target["kind"] == "node":
+		var node = _find_node(str(target["path"]))
+		if node == null:
+			return _err("scenario.target_not_found", "node target '" + str(target["path"]) + "' was not found")
+		target_obj = node
+	else:
+		var var_name := str(target["name"])
+		if not _vars.has(var_name):
+			return _err("scenario.variable_missing", "scenario variable '" + var_name + "' is not defined")
+		var raw_target = _vars[var_name]
+		if typeof(raw_target) != TYPE_OBJECT:
+			return _err("scenario.argument_invalid", "watch_physics_signal target variable '" + var_name + "' must be an object")
+		if not is_instance_valid(raw_target):
+			return _err("scenario.target_invalid", "scenario object is no longer valid")
+		target_obj = raw_target
+	var sig := str(sig_value)
+	if not target_obj.has_signal(sig):
+		return _err("scenario.argument_invalid", "object has no signal '" + sig + "'")
+	var sink = PhysicsSignalSink.new()
+	sink.driver = self
+	sink.label = str(label_value)
+	_watch_sinks.append(sink)
+	var code = target_obj.connect(sig, Callable(sink, "record").bind(str(label_value)), 0)
+	if code != OK:
+		return _err("scenario.argument_invalid", "could not watch signal '" + sig + "'")
+	if not _signal_counts.has(sink.label):
+		_signal_counts[sink.label] = 0
+	return null
+
+
+func _query_num(step: Dictionary, key: String, default_value: float):
+	if not step.has(key):
+		return {"ok": true, "value": default_value}
+	var raw = step.get(key)
+	if typeof(raw) != TYPE_INT and typeof(raw) != TYPE_FLOAT:
+		return {"ok": false}
+	return {"ok": true, "value": float(raw)}
+
+
+func _query_int(step: Dictionary, key: String, default_value: int):
+	if not step.has(key):
+		return {"ok": true, "value": default_value}
+	var raw = step.get(key)
+	if not _is_integer(raw):
+		return {"ok": false}
+	return {"ok": true, "value": int(raw)}
+
+
+func _query_bool(step: Dictionary, key: String, default_value: bool):
+	if not step.has(key):
+		return {"ok": true, "value": default_value}
+	var raw = step.get(key)
+	if typeof(raw) != TYPE_BOOL:
+		return {"ok": false}
+	return {"ok": true, "value": bool(raw)}
+
+
+func _bloodot_float(value: float) -> String:
+	if value == floor(value) and value >= -9007199254740991.0 and value <= 9007199254740991.0:
+		return str(int(value))
+	var text := String.num(value, 18)
+	if text.find(".") >= 0:
+		while text.ends_with("0"):
+			text = text.substr(0, text.length() - 1)
+		if text.ends_with("."):
+			text = text.substr(0, text.length() - 1)
+	return text
+
+
+func _physics_query_event(label: String, kind: String, hits: Array) -> String:
+	return '{"v":1,"event":"physics_query","label":' + _js(label) + ',"kind":' + _js(kind) + ',"hits":[' + ",".join(hits) + "]}"
+
+
+func _physics_ray_hit_json(path: String, shape_index: int, point: Vector2, normal: Vector2) -> String:
+	return '{"path":' + _js(path) + ',"shape":' + str(shape_index) \
+		+ ',"point":[' + _bloodot_float(point.x) + "," + _bloodot_float(point.y) + "]" \
+		+ ',"normal":[' + _bloodot_float(normal.x) + "," + _bloodot_float(normal.y) + "]}"
+
+
+func _physics_overlap_hit_json(path: String, shape_index: int) -> String:
+	return '{"path":' + _js(path) + ',"shape":' + str(shape_index) + "}"
+
+
+func _physics_overlap_hits(results: Array) -> Array:
+	var entries := []
+	for result in results:
+		var cid := int(result.get("collider_id", 0))
+		var collider = instance_from_id(cid)
+		var path := ""
+		if collider != null and collider is Node:
+			path = str(collider.get_path())
+		entries.append({"path": path, "shape": int(result.get("shape", 0))})
+	entries.sort_custom(func(a, b):
+		if a["path"] < b["path"]:
+			return true
+		if a["path"] > b["path"]:
+			return false
+		return a["shape"] < b["shape"])
+	var hits := []
+	for entry in entries:
+		hits.append(_physics_overlap_hit_json(entry["path"], entry["shape"]))
+	return hits
+
+
+func _step_physics_raycast(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_raycast requires field 'label'")
+	var field_names := ["from_x", "from_y", "to_x", "to_y"]
+	var fields := {}
+	for field in field_names:
+		var parsed = _query_num(step, field, 0.0)
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_raycast field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'areas' must be a bool")
+	var inside_field = _query_bool(step, "hit_from_inside", false)
+	if not inside_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast field 'hit_from_inside' must be a bool")
+	var space = _physics_space()
+	var query := PhysicsRayQueryParameters2D.create(
+		Vector2(fields["from_x"], fields["from_y"]),
+		Vector2(fields["to_x"], fields["to_y"]),
+		mask
+	)
+	query.collide_with_bodies = bool(bodies_field["value"])
+	query.collide_with_areas = bool(areas_field["value"])
+	query.hit_from_inside = bool(inside_field["value"])
+	var result = space.intersect_ray(query)
+	var hits := []
+	if not result.is_empty():
+		var collider = result.get("collider")
+		var path := ""
+		if collider != null and collider is Node:
+			path = str(collider.get_path())
+		hits.append(
+			_physics_ray_hit_json(
+				path,
+				int(result.get("shape", 0)),
+				result.get("position", Vector2.ZERO),
+				result.get("normal", Vector2.ZERO)
+			)
+		)
+	_trace_lines.append(_physics_query_event(str(label_value), "ray", hits))
+	return null
+
+
+func _step_physics_point_query(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_point_query requires field 'label'")
+	var x_field = _query_num(step, "x", 0.0)
+	if not x_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'x' must be a number")
+	var y_field = _query_num(step, "y", 0.0)
+	if not y_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'y' must be a number")
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query field 'areas' must be a bool")
+	var space = _physics_space()
+	var params := PhysicsPointQueryParameters2D.new()
+	params.position = Vector2(x_field["value"], y_field["value"])
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_point(params, 128)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "point", hits))
+	return null
+
+
+func _step_physics_shape_query(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_shape_query requires field 'label'")
+	var cls_value = step.get("shape_class")
+	if typeof(cls_value) != TYPE_STRING or str(cls_value) == "":
+		return _err("scenario.malformed", "physics_shape_query requires field 'shape_class'")
+	var defaults := {
+		"radius": 10.0,
+		"width": 20.0,
+		"height": 30.0,
+		"a_x": 0.0,
+		"a_y": 0.0,
+		"b_x": 0.0,
+		"b_y": 10.0,
+		"normal_x": 0.0,
+		"normal_y": -1.0,
+		"distance": 0.0,
+		"x": 0.0,
+		"y": 0.0,
+		"rotation": 0.0,
+	}
+	var fields := {}
+	for field in defaults.keys():
+		var parsed = _query_num(step, field, float(defaults[field]))
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_shape_query field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'areas' must be a bool")
+	var max_field = _query_int(step, "max_results", 32)
+	if not max_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query field 'max_results' must be an integer")
+	var max_results: int = int(max_field["value"])
+	if max_results <= 0 or max_results > 128:
+		return _err("physics.limit_exceeded", "physics query max_results must be between 1 and 128")
+	var cls_name := str(cls_value)
+	var shape: Shape2D
+	if cls_name == "CircleShape2D":
+		var circle := CircleShape2D.new()
+		circle.radius = float(fields["radius"])
+		shape = circle
+	elif cls_name == "RectangleShape2D":
+		var rect := RectangleShape2D.new()
+		rect.size = Vector2(fields["width"], fields["height"])
+		shape = rect
+	elif cls_name == "CapsuleShape2D":
+		var capsule := CapsuleShape2D.new()
+		capsule.radius = float(fields["radius"])
+		capsule.height = float(fields["height"])
+		shape = capsule
+	elif cls_name == "SegmentShape2D":
+		var segment := SegmentShape2D.new()
+		segment.a = Vector2(fields["a_x"], fields["a_y"])
+		segment.b = Vector2(fields["b_x"], fields["b_y"])
+		shape = segment
+	elif cls_name == "WorldBoundaryShape2D":
+		var boundary := WorldBoundaryShape2D.new()
+		boundary.normal = Vector2(fields["normal_x"], fields["normal_y"])
+		boundary.distance = float(fields["distance"])
+		shape = boundary
+	else:
+		return _err("physics.unsupported_shape", "shape class '" + cls_name + "' is not supported in this stage")
+	var space = _physics_space()
+	var params := PhysicsShapeQueryParameters2D.new()
+	params.shape = shape
+	params.transform = Transform2D(float(fields["rotation"]), Vector2(fields["x"], fields["y"]))
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_shape(params, max_results)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "shape", hits))
+	return null
+
+
+func _physics_space():
+	return root.find_world_2d().direct_space_state
+
+
+func _physics_space_3d():
+	return root.find_world_3d().direct_space_state
+
+
+func _physics_ray_hit_json_3d(path: String, shape_index: int, point: Vector3, normal: Vector3) -> String:
+	return '{"path":' + _js(path) + ',"shape":' + str(shape_index) \
+		+ ',"point":[' + _bloodot_float(point.x) + "," + _bloodot_float(point.y) + "," + _bloodot_float(point.z) + "]" \
+		+ ',"normal":[' + _bloodot_float(normal.x) + "," + _bloodot_float(normal.y) + "," + _bloodot_float(normal.z) + "]}"
+
+
+func _step_physics_raycast_3d(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_raycast_3d requires field 'label'")
+	var field_names := ["from_x", "from_y", "from_z", "to_x", "to_y", "to_z"]
+	var fields := {}
+	for field in field_names:
+		var parsed = _query_num(step, field, 0.0)
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_raycast_3d field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'areas' must be a bool")
+	var inside_field = _query_bool(step, "hit_from_inside", false)
+	if not inside_field["ok"]:
+		return _err("scenario.malformed", "physics_raycast_3d field 'hit_from_inside' must be a bool")
+	var space = _physics_space_3d()
+	var query := PhysicsRayQueryParameters3D.create(
+		Vector3(fields["from_x"], fields["from_y"], fields["from_z"]),
+		Vector3(fields["to_x"], fields["to_y"], fields["to_z"]),
+		mask
+	)
+	query.collide_with_bodies = bool(bodies_field["value"])
+	query.collide_with_areas = bool(areas_field["value"])
+	query.hit_from_inside = bool(inside_field["value"])
+	var result = space.intersect_ray(query)
+	var hits := []
+	if not result.is_empty():
+		var collider = result.get("collider")
+		var path := ""
+		if collider != null and collider is Node:
+			path = str(collider.get_path())
+		hits.append(
+			_physics_ray_hit_json_3d(
+				path,
+				int(result.get("shape", 0)),
+				result.get("position", Vector3.ZERO),
+				result.get("normal", Vector3.ZERO)
+			)
+		)
+	_trace_lines.append(_physics_query_event(str(label_value), "ray3d", hits))
+	return null
+
+
+func _step_physics_point_query_3d(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_point_query_3d requires field 'label'")
+	var x_field = _query_num(step, "x", 0.0)
+	var y_field = _query_num(step, "y", 0.0)
+	var z_field = _query_num(step, "z", 0.0)
+	if not x_field["ok"] or not y_field["ok"] or not z_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d fields x, y, z must be numbers")
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_point_query_3d field 'areas' must be a bool")
+	var space = _physics_space_3d()
+	var params := PhysicsPointQueryParameters3D.new()
+	params.position = Vector3(x_field["value"], y_field["value"], z_field["value"])
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_point(params, 128)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "point3d", hits))
+	return null
+
+
+func _step_physics_shape_query_3d(step: Dictionary):
+	var label_value = step.get("label")
+	if typeof(label_value) != TYPE_STRING or str(label_value) == "":
+		return _err("scenario.malformed", "physics_shape_query_3d requires field 'label'")
+	var cls_value = step.get("shape_class")
+	if typeof(cls_value) != TYPE_STRING or str(cls_value) == "":
+		return _err("scenario.malformed", "physics_shape_query_3d requires field 'shape_class'")
+	var defaults := {
+		"radius": 0.5,
+		"height": 2.0,
+		"sx": 1.0,
+		"sy": 1.0,
+		"sz": 1.0,
+		"normal_x": 0.0,
+		"normal_y": 1.0,
+		"normal_z": 0.0,
+		"distance": 0.0,
+		"x": 0.0,
+		"y": 0.0,
+		"z": 0.0,
+		"rotation_x": 0.0,
+		"rotation_y": 0.0,
+		"rotation_z": 0.0,
+	}
+	var fields := {}
+	for field in defaults.keys():
+		var parsed = _query_num(step, field, float(defaults[field]))
+		if not parsed["ok"]:
+			return _err("scenario.malformed", "physics_shape_query_3d field '" + field + "' must be a number")
+		fields[field] = parsed["value"]
+	var mask_field = _query_int(step, "mask", 4294967295)
+	if not mask_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'mask' must be an integer")
+	var mask: int = int(mask_field["value"])
+	if mask < 0 or mask > 4294967295:
+		return _err("scenario.argument_invalid", "physics query mask must be a 32-bit unsigned integer")
+	var bodies_field = _query_bool(step, "bodies", true)
+	if not bodies_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'bodies' must be a bool")
+	var areas_field = _query_bool(step, "areas", false)
+	if not areas_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'areas' must be a bool")
+	var max_field = _query_int(step, "max_results", 32)
+	if not max_field["ok"]:
+		return _err("scenario.malformed", "physics_shape_query_3d field 'max_results' must be an integer")
+	var max_results: int = int(max_field["value"])
+	if max_results <= 0 or max_results > 128:
+		return _err("physics.limit_exceeded", "physics query max_results must be between 1 and 128")
+	var cls_name := str(cls_value)
+	var shape: Shape3D
+	if cls_name == "SphereShape3D":
+		var sphere := SphereShape3D.new()
+		sphere.radius = float(fields["radius"])
+		shape = sphere
+	elif cls_name == "BoxShape3D":
+		var box := BoxShape3D.new()
+		box.size = Vector3(fields["sx"], fields["sy"], fields["sz"])
+		shape = box
+	elif cls_name == "CapsuleShape3D":
+		var capsule := CapsuleShape3D.new()
+		capsule.radius = float(fields["radius"])
+		capsule.height = float(fields["height"])
+		shape = capsule
+	elif cls_name == "CylinderShape3D":
+		var cylinder := CylinderShape3D.new()
+		cylinder.radius = float(fields["radius"])
+		cylinder.height = float(fields["height"])
+		shape = cylinder
+	elif cls_name == "WorldBoundaryShape3D":
+		var boundary := WorldBoundaryShape3D.new()
+		boundary.plane = Plane(Vector3(fields["normal_x"], fields["normal_y"], fields["normal_z"]), float(fields["distance"]))
+		shape = boundary
+	else:
+		return _err("physics.unsupported_shape", "shape class '" + cls_name + "' is not supported in this stage")
+	var space = _physics_space_3d()
+	var params := PhysicsShapeQueryParameters3D.new()
+	params.shape = shape
+	var basis := Basis.from_euler(Vector3(fields["rotation_x"], fields["rotation_y"], fields["rotation_z"]), 2)
+	params.transform = Transform3D(basis, Vector3(fields["x"], fields["y"], fields["z"]))
+	params.collision_mask = mask
+	params.collide_with_bodies = bool(bodies_field["value"])
+	params.collide_with_areas = bool(areas_field["value"])
+	var results = space.intersect_shape(params, max_results)
+	var hits := _physics_overlap_hits(results)
+	_trace_lines.append(_physics_query_event(str(label_value), "shape3d", hits))
 	return null
 
 
@@ -1394,11 +2355,102 @@ func _emit_node_added(node: Node) -> void:
 		_emit_node_added(child)
 
 
+func _is_control_cls(cls_name: String) -> bool:
+	return cls_name in [
+		"Control", "Container", "BoxContainer", "HBoxContainer", "VBoxContainer",
+		"MarginContainer", "PanelContainer", "CenterContainer", "GridContainer",
+		"Panel", "Label", "BaseButton", "Button", "LineEdit",
+	]
+
+
+func _is_canvas_item_prop(prop: String) -> bool:
+	return prop in [
+		"visible", "modulate", "self_modulate", "show_behind_parent", "top_level",
+		"z_as_relative", "y_sort_enabled", "use_parent_material", "material",
+		"clip_children", "oversampling_with_scale", "light_mask", "visibility_layer",
+		"z_index", "texture_filter", "texture_repeat",
+	]
+
+
+func _canvas_item_property_kind(prop: String) -> String:
+	if prop in ["visible", "show_behind_parent", "top_level", "z_as_relative", "y_sort_enabled", "use_parent_material"]:
+		return "bool"
+	if prop in ["modulate", "self_modulate"]:
+		return "color"
+	if prop == "material":
+		return "object"
+	if prop in ["clip_children", "oversampling_with_scale", "light_mask", "visibility_layer", "z_index", "texture_filter", "texture_repeat"]:
+		return "int"
+	return ""
+
+
+func _control_property_kind(cls_name: String, prop: String) -> String:
+	if prop.begins_with("theme_override_colors/"):
+		return "color" if prop.length() > 22 else ""
+	if prop.begins_with("theme_override_constants/"):
+		return "int" if prop.length() > 25 else ""
+	if prop.begins_with("theme_override_fonts/"):
+		return "object" if prop.length() > 22 else ""
+	if prop.begins_with("theme_override_font_sizes/"):
+		return "int" if prop.length() > 27 else ""
+	if prop.begins_with("theme_override_styles/"):
+		return "object" if prop.length() > 23 else ""
+	var canvas_kind := _canvas_item_property_kind(prop)
+	if canvas_kind != "":
+		return canvas_kind
+	if prop in ["custom_minimum_size", "size", "position", "global_position"]:
+		return "vector2"
+	if prop in ["clip_contents"]:
+		return "bool"
+	if prop in ["anchor_left", "anchor_top", "anchor_right", "anchor_bottom",
+			"offset_left", "offset_top", "offset_right", "offset_bottom",
+			"size_flags_stretch_ratio"]:
+		return "float"
+	if prop in ["grow_horizontal", "grow_vertical", "size_flags_horizontal", "size_flags_vertical", "focus_mode", "mouse_filter"]:
+		return "int"
+	if prop in ["focus_neighbor_left", "focus_neighbor_top", "focus_neighbor_right", "focus_neighbor_bottom", "focus_next", "focus_previous"]:
+		return "node_path"
+	if cls_name in ["BaseButton", "Button"] and prop == "action_mode":
+		return "int"
+	if prop == "theme":
+		return "object"
+	if prop == "theme_type_variation":
+		return "string_name"
+	if cls_name in ["BoxContainer", "HBoxContainer", "VBoxContainer", "Button", "LineEdit"] and prop == "alignment":
+		return "int"
+	if cls_name == "GridContainer" and prop == "columns":
+		return "int"
+	if cls_name == "Label":
+		if prop == "text":
+			return "string"
+		if prop in ["horizontal_alignment", "vertical_alignment", "autowrap_mode", "text_overrun_behavior"]:
+			return "int"
+		if prop == "clip_text":
+			return "bool"
+	if cls_name in ["BaseButton", "Button"]:
+		if prop in ["disabled", "toggle_mode", "button_pressed"]:
+			return "bool"
+		if cls_name == "Button" and prop == "text":
+			return "string"
+		if cls_name == "Button" and prop == "clip_text":
+			return "bool"
+	if cls_name == "LineEdit":
+		if prop in ["text", "placeholder_text"]:
+			return "string"
+		if prop in ["alignment", "max_length", "caret_column"]:
+			return "int"
+		if prop == "editable":
+			return "bool"
+	return ""
+
+
 func _node2d_property_kind(prop: String) -> String:
 	if prop in ["visible", "show_behind_parent", "top_level", "z_as_relative", "y_sort_enabled", "use_parent_material"]:
 		return "bool"
 	if prop in ["modulate", "self_modulate"]:
 		return "color"
+	if prop == "material":
+		return "object"
 	if prop in ["position", "scale", "global_position", "global_scale"]:
 		return "vector2"
 	if prop in ["rotation", "rotation_degrees", "skew", "global_rotation", "global_rotation_degrees", "global_skew"]:
@@ -1408,8 +2460,327 @@ func _node2d_property_kind(prop: String) -> String:
 	return ""
 
 
+func _particle_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name != "CPUParticles2D" and cls_name != "GPUParticles2D":
+		return ""
+	var cpu := cls_name == "CPUParticles2D"
+	var gpu := cls_name == "GPUParticles2D"
+	if prop in ["emitting", "one_shot", "use_fixed_seed", "fract_delta", "local_coords"]:
+		return "bool"
+	if gpu and prop == "interpolate":
+		return "bool"
+	if cpu and prop in ["split_scale", "particle_flag_align_y"]:
+		return "bool"
+	if prop in ["amount", "seed", "fixed_fps", "draw_order"]:
+		return "int"
+	if cpu and prop == "emission_shape":
+		return "int"
+	if prop in ["lifetime", "preprocess", "speed_scale", "explosiveness", "randomness"]:
+		return "float"
+	if cpu and prop == "lifetime_randomness":
+		return "float"
+	if gpu and prop == "amount_ratio":
+		return "float"
+	if gpu and prop == "visibility_rect":
+		return "rect2"
+	if prop == "texture":
+		return "object"
+	if gpu and prop == "process_material":
+		return "object"
+	if cpu and prop in [
+		"direction", "gravity", "emission_rect_extents",
+	]:
+		return "vector2"
+	if cpu and prop in ["emission_points", "emission_normals"]:
+		return "packed_vector2"
+	if cpu and prop == "emission_colors":
+		return "packed_color"
+	if cpu and prop == "color":
+		return "color"
+	if cpu and prop in ["color_ramp", "color_initial_ramp"]:
+		return "object"
+	if cpu and (prop in [
+		"emission_sphere_radius", "emission_ring_inner_radius", "emission_ring_radius",
+		"spread", "initial_velocity_min", "initial_velocity_max",
+		"angular_velocity_min", "angular_velocity_max", "orbit_velocity_min",
+		"orbit_velocity_max", "linear_accel_min", "linear_accel_max",
+		"radial_accel_min", "radial_accel_max", "tangential_accel_min",
+		"tangential_accel_max", "damping_min", "damping_max",
+		"angle_min", "angle_max", "scale_amount_min", "scale_amount_max",
+		"hue_variation_min", "hue_variation_max",
+	]):
+		return "float"
+	if cpu and prop.ends_with("_curve"):
+		return "object"
+	if cpu and prop in ["scale_curve_x", "scale_curve_y"]:
+		return "object"
+	return ""
+
+
 func _is_node2d_cls(cls_name: String) -> bool:
-	return cls_name == "Node2D" or cls_name == "Sprite2D" or cls_name == "Camera2D"
+	return cls_name == "Node2D" or cls_name == "Sprite2D" or cls_name == "Camera2D" \
+		or cls_name == "StaticBody2D" or cls_name == "RigidBody2D" \
+		or cls_name == "CharacterBody2D" or cls_name == "Area2D" \
+		or cls_name == "CollisionShape2D" or cls_name == "CPUParticles2D" \
+		or cls_name == "GPUParticles2D" or cls_name in ["Path2D", "PathFollow2D", "RayCast2D", "ShapeCast2D", "RemoteTransform2D", "CanvasModulate", "Light2D", "PointLight2D", "DirectionalLight2D", "LightOccluder2D"]
+
+
+func _is_node3d_cls(cls_name: String) -> bool:
+	return cls_name in ["Node3D", "Camera3D", "MeshInstance3D", "DirectionalLight3D", "OmniLight3D", "SpotLight3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D", "Path3D", "PathFollow3D", "RayCast3D", "ShapeCast3D", "SpringArm3D", "RemoteTransform3D"]
+
+
+func _helper_node_class(cls_name: String) -> bool:
+	return cls_name in ["Path2D", "Path3D", "PathFollow2D", "PathFollow3D", "RayCast2D", "RayCast3D", "ShapeCast2D", "ShapeCast3D", "SpringArm3D", "RemoteTransform2D", "RemoteTransform3D", "CanvasModulate", "Light2D", "PointLight2D", "DirectionalLight2D", "LightOccluder2D"]
+
+
+func _helper_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "Path2D":
+		return "object" if prop == "curve" else ""
+	if cls_name == "Path3D":
+		if prop == "curve":
+			return "object"
+		return "color" if prop == "debug_custom_color" else ""
+	if cls_name == "PathFollow2D" or cls_name == "PathFollow3D":
+		if prop in ["progress", "progress_ratio", "h_offset", "v_offset"]:
+			return "float"
+		if prop == "rotates" and cls_name == "PathFollow2D":
+			return "bool"
+		if prop in ["cubic_interp", "loop", "use_model_front", "tilt_enabled"]:
+			return "bool"
+		return "int" if prop == "rotation_mode" else ""
+	if cls_name == "RayCast2D" or cls_name == "RayCast3D":
+		if prop in ["enabled", "exclude_parent", "hit_from_inside", "collide_with_areas", "collide_with_bodies", "hit_back_faces"]:
+			return "bool"
+		if prop == "target_position":
+			return "vector3" if cls_name == "RayCast3D" else "vector2"
+		if prop in ["collision_mask", "debug_shape_thickness"]:
+			return "int"
+		if prop == "debug_shape_custom_color":
+			return "color"
+		return ""
+	if cls_name == "ShapeCast2D" or cls_name == "ShapeCast3D":
+		if prop in ["enabled", "exclude_parent", "collide_with_areas", "collide_with_bodies"]:
+			return "bool"
+		if prop == "shape":
+			return "object"
+		if prop == "target_position":
+			return "vector3" if cls_name == "ShapeCast3D" else "vector2"
+		if prop == "margin":
+			return "float"
+		if prop in ["max_results", "collision_mask"]:
+			return "int"
+		if prop == "collision_result":
+			return "any"
+		return "color" if prop == "debug_shape_custom_color" else ""
+	if cls_name == "SpringArm3D":
+		if prop == "shape":
+			return "object"
+		if prop in ["spring_length", "margin"]:
+			return "float"
+		return "int" if prop == "collision_mask" else ""
+	if cls_name == "RemoteTransform2D" or cls_name == "RemoteTransform3D":
+		if prop == "remote_path":
+			return "node_path"
+		if prop in ["use_global_coordinates", "update_position", "update_rotation", "update_scale"]:
+			return "bool"
+		return ""
+	if cls_name == "CanvasModulate":
+		return "color" if prop == "color" else ""
+	if cls_name in ["Light2D", "PointLight2D", "DirectionalLight2D"]:
+		if prop in ["enabled", "editor_only", "shadow_enabled"]:
+			return "bool"
+		if prop in ["color", "shadow_color"]:
+			return "color"
+		if prop in ["energy", "shadow_filter_smooth", "texture_scale", "height", "max_distance"]:
+			return "float"
+		if prop in ["blend_mode", "range_z_min", "range_z_max", "range_layer_min", "range_layer_max", "range_item_cull_mask", "shadow_filter", "shadow_item_cull_mask"]:
+			return "int"
+		if prop in ["texture"]:
+			return "object"
+		if prop == "offset":
+			return "vector2"
+		return ""
+	if cls_name == "LightOccluder2D":
+		if prop == "occluder":
+			return "object"
+		if prop == "sdf_collision":
+			return "bool"
+		return "int" if prop == "occluder_light_mask" else ""
+	return ""
+
+
+func _helper_node_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Path2D" or cls_name == "Path3D":
+		if method in ["set_curve", "get_curve"]:
+			return true
+		return cls_name == "Path3D" and method in ["set_debug_custom_color", "get_debug_custom_color"]
+	if cls_name == "PathFollow2D" or cls_name == "PathFollow3D":
+		if method in ["set_progress", "get_progress", "set_progress_ratio", "get_progress_ratio", "set_h_offset", "get_h_offset", "set_v_offset", "get_v_offset", "set_cubic_interpolation", "get_cubic_interpolation", "set_loop", "has_loop"]:
+			return true
+		if cls_name == "PathFollow2D" and method in ["set_rotates", "is_rotating"]:
+			return true
+		return cls_name == "PathFollow3D" and method in ["set_rotation_mode", "get_rotation_mode", "set_use_model_front", "is_using_model_front", "set_tilt_enabled", "is_tilt_enabled"]
+	if cls_name == "RayCast2D" or cls_name == "RayCast3D":
+		if method in ["set_enabled", "is_enabled", "set_target_position", "get_target_position", "is_colliding", "force_raycast_update", "get_collider", "get_collider_shape", "get_collision_point", "get_collision_normal", "add_exception", "remove_exception", "clear_exceptions", "set_collision_mask", "get_collision_mask", "set_collision_mask_value", "get_collision_mask_value", "set_exclude_parent_body", "get_exclude_parent_body", "set_collide_with_areas", "is_collide_with_areas_enabled", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_hit_from_inside", "is_hit_from_inside_enabled"]:
+			return true
+		return cls_name == "RayCast3D" and method in ["get_collision_face_index", "set_hit_back_faces", "is_hit_back_faces_enabled"]
+	if cls_name == "ShapeCast2D" or cls_name == "ShapeCast3D":
+		return method in ["set_enabled", "is_enabled", "set_shape", "get_shape", "set_target_position", "get_target_position", "set_margin", "get_margin", "set_max_results", "get_max_results", "is_colliding", "get_collision_count", "force_shapecast_update", "get_closest_collision_safe_fraction", "get_closest_collision_unsafe_fraction", "get_collision_result"]
+	if cls_name == "SpringArm3D":
+		return method in ["get_hit_length", "set_length", "get_length", "set_shape", "get_shape", "add_excluded_object", "remove_excluded_object", "clear_excluded_objects", "set_collision_mask", "get_collision_mask", "set_margin", "get_margin"]
+	if cls_name == "RemoteTransform2D" or cls_name == "RemoteTransform3D":
+		return method in ["set_remote_node", "get_remote_node", "force_update_cache", "set_use_global_coordinates", "get_use_global_coordinates", "set_update_position", "get_update_position", "set_update_rotation", "get_update_rotation", "set_update_scale", "get_update_scale"]
+	return false
+
+
+func _helper_node_call(node, method: String, args: Array):
+	var call_args := args.duplicate()
+	if method in ["set_progress", "set_progress_ratio", "set_h_offset", "set_v_offset", "set_length", "set_margin"]:
+		if call_args.size() == 1:
+			call_args[0] = float(call_args[0])
+	elif method == "set_collision_mask_value":
+		if call_args.size() == 2:
+			call_args[0] = int(call_args[0])
+			call_args[1] = bool(call_args[1])
+	return {"value": node.callv(method, call_args)}
+
+
+
+func _node3d_property_kind(cls_name: String, prop: String) -> String:
+	if prop == "transform" or prop == "global_transform":
+		return "transform3d"
+	if prop == "quaternion":
+		return "quaternion"
+	if prop == "basis" or prop == "global_basis":
+		return "basis"
+	if prop in ["position", "rotation", "rotation_degrees", "scale", "global_position", "global_rotation", "global_rotation_degrees"]:
+		return "vector3"
+	if prop == "rotation_order":
+		return "int"
+	if prop == "top_level" or prop == "visible":
+		return "bool"
+	if cls_name == "Camera3D":
+		if prop in ["fov", "near", "far", "size", "h_offset", "v_offset"]:
+			return "float"
+		if prop in ["projection", "keep_aspect", "cull_mask"]:
+			return "int"
+		if prop == "current":
+			return "bool"
+		if prop == "frustum_offset":
+			return "vector2"
+	if cls_name == "MeshInstance3D":
+		if prop == "layers":
+			return "int"
+		if prop == "material_override" or prop == "mesh":
+			return "object"
+	if cls_name in ["DirectionalLight3D", "OmniLight3D", "SpotLight3D"]:
+		if prop == "light_color":
+			return "color"
+		if prop in ["light_energy", "shadow_opacity"]:
+			return "float"
+		if prop == "light_cull_mask":
+			return "int"
+		if prop == "shadow_enabled":
+			return "bool"
+		if cls_name == "OmniLight3D":
+			if prop in ["omni_range", "omni_attenuation"]:
+				return "float"
+		if cls_name == "SpotLight3D":
+			if prop in ["spot_range", "spot_attenuation", "spot_angle", "spot_angle_attenuation"]:
+				return "float"
+	return ""
+
+
+func _physics_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D"]:
+		if prop == "collision_layer" or prop == "collision_mask":
+			return "int"
+	if cls_name == "StaticBody2D":
+		if prop == "constant_linear_velocity":
+			return "vector2"
+		if prop == "constant_angular_velocity":
+			return "float"
+	if cls_name == "RigidBody2D":
+		if prop in ["linear_velocity", "constant_force"]:
+			return "vector2"
+		if prop in ["lock_rotation", "freeze", "contact_monitor"]:
+			return "bool"
+		if prop in ["linear_damp_mode", "angular_damp_mode", "freeze_mode", "max_contacts_reported"]:
+			return "int"
+		if prop in ["mass", "gravity_scale", "linear_damp", "angular_velocity", "angular_damp", "constant_torque"]:
+			return "float"
+	if cls_name == "CharacterBody2D":
+		if prop in ["up_direction", "velocity"]:
+			return "vector2"
+		if prop in ["slide_on_ceiling", "floor_stop_on_slope", "floor_constant_speed", "floor_block_on_wall"]:
+			return "bool"
+		if prop in ["motion_mode", "max_slides", "platform_on_leave", "platform_floor_layers", "platform_wall_layers"]:
+			return "int"
+		if prop in ["wall_min_slide_angle", "floor_max_angle", "floor_snap_length", "safe_margin"]:
+			return "float"
+	if cls_name == "Area2D":
+		if prop in ["gravity_direction", "gravity_point_center"]:
+			return "vector2"
+		if prop in ["monitoring", "monitorable", "gravity_point"]:
+			return "bool"
+		if prop in ["priority", "gravity_space_override"]:
+			return "int"
+		if prop in ["gravity", "gravity_point_unit_distance"]:
+			return "float"
+	if cls_name == "CollisionShape2D":
+		if prop == "shape":
+			return "object"
+		if prop == "disabled":
+			return "bool"
+	if cls_name in ["CollisionObject3D", "StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D"]:
+		if prop == "collision_layer" or prop == "collision_mask":
+			return "int"
+	if cls_name == "StaticBody3D":
+		if prop in ["constant_linear_velocity", "constant_angular_velocity"]:
+			return "vector3"
+	if cls_name == "RigidBody3D":
+		if prop in ["linear_velocity", "angular_velocity", "constant_force", "constant_torque"]:
+			return "vector3"
+		if prop in ["lock_rotation", "freeze", "contact_monitor"]:
+			return "bool"
+		if prop in ["linear_damp_mode", "angular_damp_mode", "freeze_mode", "max_contacts_reported"]:
+			return "int"
+		if prop in ["mass", "gravity_scale", "linear_damp", "angular_damp"]:
+			return "float"
+	if cls_name == "CharacterBody3D":
+		if prop in ["up_direction", "velocity"]:
+			return "vector3"
+		if prop in ["slide_on_ceiling", "floor_stop_on_slope", "floor_constant_speed", "floor_block_on_wall"]:
+			return "bool"
+		if prop in ["motion_mode", "max_slides", "platform_on_leave", "platform_floor_layers", "platform_wall_layers"]:
+			return "int"
+		if prop in ["wall_min_slide_angle", "floor_max_angle", "floor_snap_length", "safe_margin"]:
+			return "float"
+	if cls_name == "Area3D":
+		if prop in ["gravity_direction", "gravity_point_center"]:
+			return "vector3"
+		if prop in ["monitoring", "monitorable", "gravity_point"]:
+			return "bool"
+		if prop in ["priority", "gravity_space_override"]:
+			return "int"
+		if prop in ["gravity", "gravity_point_unit_distance"]:
+			return "float"
+	if cls_name == "CollisionShape3D":
+		if prop == "shape":
+			return "object"
+		if prop == "disabled":
+			return "bool"
+	if cls_name in ["Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]:
+		if prop in ["node_a", "node_b"]:
+			return "node_path"
+		if prop in ["solver_priority"]:
+			return "int"
+		if prop in ["exclude_nodes_from_collision"]:
+			return "bool"
+	if cls_name == "ConeTwistJoint3D":
+		if prop in ["swing_span", "twist_span", "bias", "softness", "relaxation"]:
+			return "float"
+	return ""
 
 
 func _camera2d_property_kind(prop: String) -> String:
@@ -1487,7 +2858,25 @@ func _audio_player_property_kind(prop: String) -> String:
 	return ""
 
 
+func _node_script_property_names(node) -> Array:
+	var names := []
+	var script = node.get_script()
+	if script == null:
+		return names
+	for entry in script.get_script_property_list():
+		var prop_name := str(entry.get("name", ""))
+		if prop_name != "":
+			names.append(prop_name)
+	return names
+
+
+func _script_property_allowed(target, prop: String) -> bool:
+	return prop in _node_script_property_names(target)
+
+
 func _node_property_read(node, prop: String):
+	if prop == "script" or prop in _node_script_property_names(node):
+		return {"value": node.get(prop)}
 	if prop == "name" or prop == "unique_name_in_owner" or prop == "scene_file_path":
 		return {"value": node.get(prop)}
 	if prop == "owner":
@@ -1499,7 +2888,13 @@ func _node_property_read(node, prop: String):
 			return {"error": _err("scenario.property_unsupported", "metadata property name must not be empty")}
 		return {"value": node.get(prop)}
 	var cls_name := str(node.get_class())
+	if _is_control_cls(cls_name):
+		var control_kind := _control_property_kind(cls_name, prop)
+		if control_kind != "":
+			return {"value": node.get(prop)}
 	if _is_node2d_cls(cls_name) and _node2d_property_kind(prop) != "":
+		return {"value": node.get(prop)}
+	if _particle_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
 	if cls_name == "Sprite2D" and _sprite2d_property_kind(prop) != "":
 		return {"value": node.get(prop)}
@@ -1513,10 +2908,29 @@ func _node_property_read(node, prop: String):
 		return {"value": node.get(prop)}
 	if cls_name == "SubViewport" and _viewport_property_kind(cls_name, prop) != "":
 		return {"value": node.get(prop)}
+	if cls_name == "AnimationTree" and (prop in ["tree_root", "advance_expression_base_node", "anim_player"] or prop.begins_with("parameters/")):
+		return {"value": node.get(prop)}
+	if cls_name == "TileMapLayer" and _tilemap_layer_property_kind(prop) != "":
+		return {"value": node.get(prop)}
+	if _helper_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
+	if cls_name == "WorldEnvironment" and prop == "environment":
+		return {"value": node.get(prop)}
+	if _nav_node_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
+	if _is_node3d_cls(cls_name) and _node3d_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
+	if _physics_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
+	if node is AnimationMixer and _animation_property_kind(cls_name, prop) != "":
+		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
 
 func _node_property_write(node, prop: String, raw):
+	if prop in _node_script_property_names(node):
+		node.set(prop, raw)
+		return {"value": node.get(prop)}
 	if prop == "name":
 		if typeof(raw) != TYPE_STRING:
 			return {"error": _err("scenario.argument_invalid", "property 'name' requires a string value")}
@@ -1549,7 +2963,9 @@ func _node_property_write(node, prop: String, raw):
 		return {"value": node.get_meta(key)}
 	var cls_name := str(node.get_class())
 	var kind := ""
-	if _is_node2d_cls(cls_name):
+	if _is_control_cls(cls_name):
+		kind = _control_property_kind(cls_name, prop)
+	if kind == "" and _is_node2d_cls(cls_name):
 		kind = _node2d_property_kind(prop)
 	if kind == "" and cls_name == "Sprite2D":
 		kind = _sprite2d_property_kind(prop)
@@ -1563,6 +2979,35 @@ func _node_property_write(node, prop: String, raw):
 		kind = _audio_player_property_kind(prop)
 	elif kind == "" and cls_name == "SubViewport":
 		kind = _viewport_property_kind(cls_name, prop)
+	elif kind == "" and _nav_node_property_kind(cls_name, prop) != "":
+		kind = _nav_node_property_kind(cls_name, prop)
+	elif kind == "" and _is_node3d_cls(cls_name):
+		kind = _node3d_property_kind(cls_name, prop)
+	elif kind == "" and cls_name == "TileMapLayer":
+		kind = _tilemap_layer_property_kind(prop)
+	elif kind == "" and cls_name == "WorldEnvironment" and prop == "environment":
+		kind = "object"
+	if kind == "":
+		kind = _helper_property_kind(cls_name, prop)
+	if kind == "":
+		kind = _particle_property_kind(cls_name, prop)
+	if kind == "":
+		kind = _physics_property_kind(cls_name, prop)
+	if kind == "" and node is AnimationMixer:
+		kind = _animation_property_kind(cls_name, prop)
+	if cls_name == "AnimationTree" and prop.begins_with("parameters/"):
+		var current = node.get(prop)
+		var converted = raw
+		if typeof(current) == TYPE_FLOAT:
+			converted = float(raw)
+		elif typeof(current) == TYPE_INT:
+			converted = int(raw)
+		elif typeof(current) == TYPE_BOOL:
+			converted = bool(raw)
+		elif typeof(current) == TYPE_STRING:
+			converted = str(raw)
+		node.set(prop, converted)
+		return {"value": node.get(prop)}
 	if kind != "":
 		if cls_name == "SubViewport" and prop == "size":
 			if typeof(raw) != TYPE_VECTOR2I:
@@ -1602,27 +3047,109 @@ func _node_property_write(node, prop: String, raw):
 			if typeof(raw) != TYPE_VECTOR2I:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
+		elif kind == "packed_byte_array":
+			if typeof(raw) != TYPE_PACKED_BYTE_ARRAY:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
 		elif kind == "rect2":
 			if typeof(raw) != TYPE_RECT2:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "packed_vector2":
+			if typeof(raw) != TYPE_PACKED_VECTOR2_ARRAY:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "packed_color":
+			if typeof(raw) != TYPE_PACKED_COLOR_ARRAY:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
 		elif kind == "transform2d":
 			if typeof(raw) != TYPE_TRANSFORM2D:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
+		elif kind == "vector3":
+			if typeof(raw) != TYPE_VECTOR3:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "transform3d":
+			if typeof(raw) != TYPE_TRANSFORM3D:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "basis":
+			if typeof(raw) != TYPE_BASIS:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "plane":
+			if typeof(raw) != TYPE_PLANE:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "quaternion":
+			if typeof(raw) != TYPE_QUATERNION:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
 		elif kind == "object":
 			var object_ok := raw == null
-			if raw is Texture2D and cls_name == "Sprite2D":
+			if raw is Texture2D and cls_name == "Sprite2D" and prop == "texture":
 				object_ok = true
-			if raw is AudioStream and cls_name == "AudioStreamPlayer":
+			if raw is AudioStream and cls_name == "AudioStreamPlayer" and prop == "stream":
+				object_ok = true
+			if raw is Material and prop == "material":
+				object_ok = true
+			if cls_name == "MeshInstance3D" and prop == "material_override" and raw is Material:
+				object_ok = true
+			if cls_name == "MeshInstance3D" and prop == "mesh" and raw is Mesh:
+				object_ok = true
+			if cls_name == "WorldEnvironment" and prop == "environment" and (raw == null or raw is Environment):
+				object_ok = true
+			if raw is Shape2D and cls_name == "CollisionShape2D":
+				object_ok = true
+			if raw is Texture2D and prop == "texture" and cls_name in ["CPUParticles2D", "GPUParticles2D"]:
+				object_ok = true
+			if raw is Material and prop == "process_material":
+				object_ok = true
+			if raw is Gradient and cls_name == "CPUParticles2D" and prop in ["color_ramp", "color_initial_ramp"]:
+				object_ok = true
+			if raw is Curve and cls_name == "CPUParticles2D" and (prop.ends_with("_curve") or prop in ["scale_curve_x", "scale_curve_y"]):
+				object_ok = true
+			if raw is Shape3D and cls_name == "CollisionShape3D":
+				object_ok = true
+			if raw is Curve2D and cls_name in ["Path2D", "Path3D"] and prop == "curve":
+				object_ok = true
+			if raw is Curve3D and cls_name == "Path3D" and prop == "curve":
+				object_ok = true
+			if raw is OccluderPolygon2D and cls_name == "LightOccluder2D" and prop == "occluder":
+				object_ok = true
+			if raw is Shape2D and cls_name == "ShapeCast2D" and prop == "shape":
+				object_ok = true
+			if raw is Shape3D and cls_name in ["ShapeCast3D", "SpringArm3D"] and prop == "shape":
+				object_ok = true
+			if raw is Texture2D and cls_name == "PointLight2D" and prop == "texture":
+				object_ok = true
+			if cls_name == "AnimationTree" and prop == "tree_root" and (raw is AnimationNodeStateMachine or raw is AnimationNodeBlendTree or raw is AnimationNode):
+				object_ok = true
+			if raw is Theme and prop == "theme":
+				object_ok = true
+			if raw is Font and prop.begins_with("theme_override_fonts/"):
+				object_ok = true
+			if raw is StyleBox and prop.begins_with("theme_override_styles/"):
 				object_ok = true
 			if not object_ok:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, raw)
+		elif kind == "string":
+			if typeof(raw) != TYPE_STRING:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, raw)
 		elif kind == "string_name":
 			if typeof(raw) != TYPE_STRING and typeof(raw) != TYPE_STRING_NAME:
 				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
 			node.set(prop, StringName(str(raw)))
+		elif kind == "node_path":
+			if typeof(raw) != TYPE_STRING and typeof(raw) != TYPE_STRING_NAME and typeof(raw) != TYPE_NODE_PATH:
+				return {"error": _err("scenario.argument_invalid", "property '" + prop + "' has an invalid value type")}
+			node.set(prop, NodePath(str(raw)))
+		elif kind == "any":
+			node.set(prop, raw)
 		return {"value": node.get(prop)}
 	return {"error": _err("scenario.property_unsupported", "property '" + prop + "' is not supported on " + cls_name)}
 
@@ -1738,12 +3265,12 @@ func _step_get_property(target: Dictionary, prop: String, into):
 			+ "}"
 		)
 		return null
-	if not (target_value is Resource):
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D or target_value is NavigationPathQueryParameters3D or target_value is NavigationPathQueryResult3D) and str(target_value.get_class()) != "TileData":
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
-	if not _resource_property_allowed(cls_name, prop):
+	if not _resource_property_allowed(cls_name, prop) and not _script_property_allowed(target_value, prop):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
 	var raw = target_value.get(prop)
 	if into != null:
@@ -1761,14 +3288,84 @@ func _step_get_property(target: Dictionary, prop: String, into):
 
 
 func _resource_property_allowed(cls_name: String, prop: String) -> bool:
+	if cls_name == "OccluderPolygon2D":
+		return prop == "closed" or prop == "cull_mode" or prop == "polygon"
 	if prop.begins_with("metadata/"):
 		return prop.length() > 9
 	if prop == "resource_local_to_scene" or prop == "resource_path" \
-			or prop == "resource_name" or prop == "resource_scene_unique_id":
+			or prop == "resource_name" or prop == "resource_scene_unique_id" \
+			or prop == "script":
+		return true
+	if (cls_name == "GDScript" or cls_name == "Script") and prop == "source_code":
 		return true
 	if cls_name == "Gradient":
 		return prop == "interpolation_mode" or prop == "interpolation_color_space" \
 			or prop == "offsets" or prop == "colors"
+	if cls_name == "Curve":
+		return prop == "min_domain" or prop == "max_domain" or prop == "min_value" \
+			or prop == "max_value" or prop == "bake_resolution" or prop == "point_count" \
+			or prop == "_data"
+	if cls_name == "Curve2D":
+		return prop == "bake_interval" or prop == "point_count" or prop == "_data"
+	if cls_name == "Curve3D":
+		return prop == "closed" or prop == "bake_interval" or prop == "point_count" \
+			or prop == "up_vector_enabled" or prop == "_data"
+	if cls_name == "CurveTexture":
+		return prop == "width" or prop == "texture_mode" or prop == "curve"
+	if cls_name == "CurveXYZTexture":
+		return prop == "width" or prop == "curve_x" or prop == "curve_y" or prop == "curve_z"
+	if cls_name == "GradientTexture1D":
+		return prop == "gradient" or prop == "width" or prop == "use_hdr"
+	if cls_name == "ParticleProcessMaterial":
+		return prop == "render_priority" or prop in [
+			"lifetime_randomness", "particle_flag_align_y",
+			"particle_flag_damping_as_friction",
+			"particle_flag_inherit_emitter_scale", "particle_flag_preserve_color",
+			"emission_shape_offset", "emission_shape_scale", "emission_shape",
+			"emission_sphere_radius", "emission_box_extents",
+			"emission_ring_radius", "emission_ring_inner_radius",
+			"angle", "angle_min", "angle_max", "angle_curve",
+			"direction", "spread", "flatness",
+			"initial_velocity", "initial_velocity_min", "initial_velocity_max",
+			"angular_velocity", "angular_velocity_min", "angular_velocity_max",
+			"angular_velocity_curve", "orbit_velocity",
+			"orbit_velocity_min", "orbit_velocity_max", "orbit_velocity_curve",
+			"gravity", "linear_accel", "linear_accel_min", "linear_accel_max",
+			"linear_accel_curve", "radial_accel", "radial_accel_min",
+			"radial_accel_max", "radial_accel_curve", "tangential_accel",
+			"tangential_accel_min", "tangential_accel_max",
+			"tangential_accel_curve", "damping", "damping_min", "damping_max",
+			"damping_curve", "scale", "scale_min", "scale_max", "scale_curve",
+			"color", "color_ramp", "color_initial_ramp", "alpha_curve",
+			"emission_curve", "hue_variation", "hue_variation_min",
+			"hue_variation_max", "hue_variation_curve",
+		]
+	if cls_name == "Material":
+		return prop == "render_priority"
+	if cls_name == "StandardMaterial3D" or cls_name == "BaseMaterial3D":
+		return prop in ["render_priority", "albedo_color", "albedo_texture", "transparency", "cull_mode", "shading_mode", "no_depth_test", "metallic", "roughness", "metallic_texture", "roughness_texture", "emission_enabled", "emission", "emission_energy_multiplier", "emission_texture"]
+	if cls_name == "Environment":
+		return prop in ["background_mode", "background_color", "background_energy_multiplier", "sky", "ambient_light_source", "ambient_light_color", "ambient_light_sky_contribution", "ambient_light_energy", "tonemap_mode", "tonemap_exposure", "tonemap_white", "fog_enabled", "fog_mode", "fog_light_color", "fog_light_energy", "fog_density", "fog_depth_curve", "fog_depth_begin", "fog_depth_end"]
+	if cls_name == "Sky":
+		return prop == "sky_material"
+	if cls_name == "ProceduralSkyMaterial":
+		return prop in ["render_priority", "sky_top_color", "sky_horizon_color", "sky_curve", "sky_energy_multiplier", "ground_bottom_color", "ground_horizon_color", "ground_curve", "ground_energy_multiplier", "energy_multiplier"]
+	if cls_name == "BoxMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "size", "subdivide_width", "subdivide_height", "subdivide_depth"]
+	if cls_name == "SphereMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "radius", "height", "radial_segments", "rings", "is_hemisphere"]
+	if cls_name == "PlaneMesh" or cls_name == "QuadMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "size", "subdivide_width", "subdivide_depth", "center_offset", "orientation"]
+	if cls_name == "CapsuleMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "radius", "height", "radial_segments", "rings"]
+	if cls_name == "CylinderMesh":
+		return prop in ["material", "custom_aabb", "flip_faces", "top_radius", "bottom_radius", "height", "radial_segments", "rings", "cap_top", "cap_bottom"]
+	if cls_name == "ArrayMesh":
+		return false
+	if cls_name == "Shader":
+		return prop == "code"
+	if cls_name == "ShaderMaterial":
+		return prop == "shader" or prop == "render_priority" or prop.begins_with("shader_parameter/")
 	if cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC":
 		return prop == "data" or prop == "format" or prop == "loop_begin" \
 			or prop == "loop_end" or prop == "loop_mode" \
@@ -1779,6 +3376,60 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 		return prop == "data"
 	if cls_name == "Texture2D" or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D":
 		return prop == "image"
+	if cls_name == "NavigationPolygon":
+		return prop == "vertices" or prop == "polygons" or prop == "agent_radius" \
+			or prop == "cell_size" or prop == "cell_height"
+	if cls_name == "TileSet":
+		return prop == "tile_shape" or prop == "tile_layout" or prop == "tile_offset_axis" \
+			or prop == "tile_size" or prop == "uv_clipping" or prop.begins_with("sources/") \
+			or prop.begins_with("physics_layer_") or prop.begins_with("navigation_layer_")
+	if cls_name == "TileSetAtlasSource":
+		return prop == "texture" or prop == "margins" or prop == "separation" \
+			or prop == "texture_region_size" or prop == "use_texture_padding" \
+			or prop.contains(":")
+	if cls_name == "TileData":
+		return prop in ["flip_h", "flip_v", "transpose", "texture_origin", "material", \
+			"modulate", "z_index", "y_sort_origin", "probability"] \
+			or prop.begins_with("physics_layer_") or prop.begins_with("navigation_layer_")
+	if cls_name == "NavigationMesh":
+		return prop == "vertices" or prop == "polygons" \
+			or prop == "cell_size" or prop == "agent_max_slope"
+	if cls_name == "NavigationMeshSourceGeometryData3D":
+		return prop == "vertices" or prop == "indices"
+	if cls_name == "NavigationPathQueryParameters3D":
+		return prop in ["map", "start_position", "target_position", "navigation_layers", \
+			"pathfinding_algorithm", "path_postprocessing", "metadata_flags", \
+			"simplify_path", "simplify_epsilon", "included_regions", \
+			"excluded_regions", "path_return_max_length", "path_return_max_radius", \
+			"path_search_max_polygons", "path_search_max_distance"]
+	if cls_name == "NavigationPathQueryResult3D":
+		return prop in ["path", "path_types", "path_rids", "path_owner_ids", "path_length"]
+	if cls_name == "NavigationPathQueryParameters2D":
+		return prop in ["map", "start_position", "target_position", "navigation_layers", \
+			"pathfinding_algorithm", "path_postprocessing", "metadata_flags", \
+			"simplify_path", "simplify_epsilon", "included_regions", \
+			"excluded_regions", "path_return_max_length", "path_return_max_radius", \
+			"path_search_max_polygons", "path_search_max_distance"]
+	if cls_name == "NavigationPathQueryResult2D":
+		return prop in ["path", "path_types", "path_rids", "path_owner_ids", "path_length"]
+	if cls_name == "CircleShape2D":
+		return prop == "radius"
+	if cls_name == "RectangleShape2D":
+		return prop == "size"
+	if cls_name == "CapsuleShape2D":
+		return prop == "radius" or prop == "height"
+	if cls_name == "SegmentShape2D":
+		return prop == "a" or prop == "b"
+	if cls_name == "WorldBoundaryShape2D":
+		return prop == "normal" or prop == "distance"
+	if cls_name == "BoxShape3D":
+		return prop == "size"
+	if cls_name == "SphereShape3D":
+		return prop == "radius"
+	if cls_name == "CapsuleShape3D" or cls_name == "CylinderShape3D":
+		return prop == "radius" or prop == "height"
+	if cls_name == "WorldBoundaryShape3D":
+		return prop == "plane"
 	if cls_name == "AudioBusLayout":
 		if not prop.begins_with("bus/"):
 			return false
@@ -1789,6 +3440,50 @@ func _resource_property_allowed(cls_name: String, prop: String) -> bool:
 			return false
 		return parts[2] == "name" or parts[2] == "solo" or parts[2] == "mute" \
 			or parts[2] == "bypass_fx" or parts[2] == "volume_db" or parts[2] == "send"
+	if cls_name == "Theme":
+		if prop in ["default_font", "default_font_size", "default_base_scale"]:
+			return true
+		var parts := prop.split("/")
+		if parts.size() == 2 and parts[0] != "" and parts[1] == "base_type":
+			return true
+		if parts.size() == 3 and parts[0] != "" and parts[2] != "" \
+				and parts[1] in ["colors", "constants", "fonts", "font_sizes", "styles"]:
+			return true
+		return false
+	if cls_name == "StyleBox":
+		return prop in ["content_margin_left", "content_margin_top", "content_margin_right", "content_margin_bottom"]
+	if cls_name == "StyleBoxFlat":
+		if _resource_property_allowed("StyleBox", prop):
+			return true
+		return prop in ["bg_color", "draw_center", "border_width_left", "border_width_top",
+			"border_width_right", "border_width_bottom", "border_color"]
+	if _animation_tree_resource_class(cls_name):
+		if cls_name == "AnimationNodeBlendTree":
+			return prop == "graph_offset" or prop == "node_connections" \
+				or (prop.begins_with("nodes/") and (prop.ends_with("/node") or prop.ends_with("/position")))
+		if cls_name == "AnimationNodeStateMachine":
+			return prop in ["state_machine_type", "allow_transition_to_self", "reset_ends", "transitions"] \
+				or (prop.begins_with("states/") and (prop.ends_with("/node") or prop.ends_with("/position")))
+		if cls_name == "AnimationNodeSync":
+			return prop == "sync"
+		if cls_name == "AnimationNodeAnimation":
+			return prop in ["animation", "play_mode", "advance_on_start", "use_custom_timeline",
+				"timeline_length", "stretch_time_scale", "start_offset", "loop_mode"]
+		if cls_name == "AnimationNodeOneShot":
+			return prop in ["mix_mode", "fadein_time", "fadein_curve", "fadeout_time",
+				"fadeout_curve", "break_loop_at_end", "abort_on_reset", "autorestart",
+				"autorestart_delay", "autorestart_random_delay"]
+		if cls_name == "AnimationNodeTimeSeek":
+			return prop == "explicit_elapse"
+		if cls_name == "AnimationNodeTransition":
+			return prop in ["xfade_time", "xfade_curve", "allow_transition_to_self", "input_count"] \
+				or prop.begins_with("input_")
+		if cls_name == "AnimationNodeStateMachineTransition":
+			return prop in ["xfade_time", "xfade_curve", "break_loop_at_end", "reset",
+				"priority", "switch_mode", "advance_mode", "advance_condition", "advance_expression"]
+		if cls_name == "AnimationNode":
+			return prop == "filter_enabled"
+		return false
 	return false
 
 
@@ -1798,7 +3493,36 @@ func _resource_class_supported(cls_name: String) -> bool:
 		or cls_name == "AudioStreamWAV" or cls_name == "AudioStreamFLAC" \
 		or cls_name == "AudioBusLayout" or cls_name == "ViewportTexture" \
 		or cls_name == "Image" or cls_name == "Texture" or cls_name == "Texture2D" \
-		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D"
+		or cls_name == "ImageTexture" or cls_name == "CompressedTexture2D" \
+		or cls_name == "GDScript" or cls_name == "Script" \
+		or cls_name == "NavigationPolygon" or cls_name == "NavigationMesh" \
+		or cls_name == "NavigationMeshSourceGeometryData3D" \
+		or cls_name == "NavigationPathQueryParameters2D" \
+		or cls_name == "NavigationPathQueryResult2D" \
+		or cls_name == "NavigationPathQueryParameters3D" \
+		or cls_name == "NavigationPathQueryResult3D" \
+		or cls_name == "Curve" or cls_name == "Curve2D" or cls_name == "Curve3D" \
+		or cls_name == "CurveTexture" or cls_name == "CurveXYZTexture" \
+		or cls_name == "GradientTexture1D" or cls_name == "ParticleProcessMaterial" \
+		or cls_name == "CircleShape2D" or cls_name == "RectangleShape2D" \
+		or cls_name == "CapsuleShape2D" or cls_name == "SegmentShape2D" \
+		or cls_name == "WorldBoundaryShape2D" \
+		or cls_name == "BoxShape3D" or cls_name == "SphereShape3D" \
+		or cls_name == "CapsuleShape3D" or cls_name == "CylinderShape3D" \
+		or cls_name == "WorldBoundaryShape3D" \
+		or cls_name == "Material" or cls_name == "Shader" or cls_name == "ShaderMaterial" \
+		or cls_name == "Theme" or cls_name == "StyleBox" or cls_name == "StyleBoxFlat" \
+		or cls_name == "StyleBoxEmpty" \
+		or cls_name == "Mesh" or cls_name == "PrimitiveMesh" or cls_name == "BaseMaterial3D" \
+		or cls_name == "StandardMaterial3D" or cls_name == "BoxMesh" \
+		or cls_name == "SphereMesh" or cls_name == "PlaneMesh" or cls_name == "QuadMesh" \
+		or cls_name == "CapsuleMesh" or cls_name == "CylinderMesh" or cls_name == "ArrayMesh" \
+		or cls_name == "Environment" or cls_name == "Sky" \
+		or cls_name == "ProceduralSkyMaterial" \
+		or cls_name == "TileSet" or cls_name == "TileSetAtlasSource" \
+		or cls_name == "TileSetSource" or cls_name == "TileData" \
+		or cls_name == "OccluderPolygon2D" \
+		or _animation_tree_resource_class(cls_name)
 
 
 func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
@@ -1943,15 +3667,15 @@ func _step_set_property(target: Dictionary, prop: String, expr: Dictionary):
 			+ _js(prop)
 			+ ',"value":'
 			+ _js(_norm(target_value.get(prop)))
-			+ "}"
+				+ "}"
 		)
 		return null
-	if not (target_value is Resource):
+	if not (target_value is Resource) and not (target_value is NavigationPathQueryParameters2D or target_value is NavigationPathQueryResult2D or target_value is NavigationPathQueryParameters3D or target_value is NavigationPathQueryResult3D) and str(target_value.get_class()) != "TileData":
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
 	var cls_name := str(target_value.get_class())
 	if not _resource_class_supported(cls_name):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on a scenario variable")
-	if not _resource_property_allowed(cls_name, prop):
+	if not _resource_property_allowed(cls_name, prop) and not _script_property_allowed(target_value, prop):
 		return _err("scenario.property_unsupported", "property '" + prop + "' is not supported on resource '" + cls_name + "'")
 	var evaluated = _eval_expr(expr)
 	if evaluated == null:
@@ -2008,14 +3732,432 @@ func _step_call(target: Dictionary, method: String, exprs: Array, into):
 	return null
 
 
+func _particle_node_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name != "CPUParticles2D" and cls_name != "GPUParticles2D":
+		return false
+	var cpu := cls_name == "CPUParticles2D"
+	var gpu := cls_name == "GPUParticles2D"
+	var common := [
+		"is_emitting", "set_emitting", "get_amount", "set_amount",
+		"get_lifetime", "set_lifetime", "get_one_shot", "set_one_shot",
+		"get_pre_process_time", "set_pre_process_time",
+		"get_explosiveness_ratio", "set_explosiveness_ratio",
+		"get_randomness_ratio", "set_randomness_ratio",
+		"get_use_local_coordinates", "set_use_local_coordinates",
+		"get_fixed_fps", "set_fixed_fps", "get_fractional_delta",
+		"set_fractional_delta", "get_speed_scale", "set_speed_scale",
+		"get_use_fixed_seed", "set_use_fixed_seed", "get_seed", "set_seed",
+		"get_draw_order", "set_draw_order", "get_texture", "set_texture",
+		"restart",
+	]
+	if method in common:
+		return true
+	if cpu and method in [
+		"get_lifetime_randomness", "set_lifetime_randomness",
+		"get_direction", "set_direction", "get_spread", "set_spread",
+		"get_param_min", "set_param_min", "get_param_max", "set_param_max",
+		"get_param_curve", "set_param_curve", "get_color", "set_color",
+		"get_color_ramp", "set_color_ramp", "get_color_initial_ramp",
+		"set_color_initial_ramp", "get_particle_flag", "set_particle_flag",
+		"get_emission_shape", "set_emission_shape",
+		"get_emission_sphere_radius", "set_emission_sphere_radius",
+		"get_emission_rect_extents", "set_emission_rect_extents",
+		"get_emission_points", "set_emission_points",
+		"get_emission_normals", "set_emission_normals",
+		"get_emission_colors", "set_emission_colors",
+		"get_emission_ring_inner_radius", "set_emission_ring_inner_radius",
+		"get_emission_ring_radius", "set_emission_ring_radius",
+		"get_gravity", "set_gravity", "get_split_scale", "set_split_scale",
+		"get_scale_curve_x", "set_scale_curve_x", "get_scale_curve_y",
+		"set_scale_curve_y",
+	]:
+		return true
+	if gpu and method in [
+		"get_amount_ratio", "set_amount_ratio", "get_visibility_rect",
+		"set_visibility_rect", "get_interpolate", "set_interpolate",
+		"get_process_material", "set_process_material",
+	]:
+		return true
+	return false
+
+
+func _particle_node_method_error(cls_name: String, method: String, args: Array):
+	var no_args := [
+		"is_emitting", "get_amount", "get_lifetime", "get_one_shot",
+		"get_pre_process_time", "get_explosiveness_ratio", "get_randomness_ratio",
+		"get_lifetime_randomness", "get_use_local_coordinates", "get_fixed_fps",
+		"get_fractional_delta", "get_speed_scale", "get_use_fixed_seed",
+		"get_seed", "get_draw_order", "get_texture", "get_direction",
+		"get_spread", "get_color", "get_color_ramp", "get_color_initial_ramp",
+		"get_emission_shape", "get_emission_sphere_radius",
+		"get_emission_rect_extents", "get_emission_points",
+		"get_emission_normals", "get_emission_colors",
+		"get_emission_ring_inner_radius", "get_emission_ring_radius",
+		"get_gravity", "get_split_scale", "get_scale_curve_x",
+		"get_scale_curve_y", "get_amount_ratio", "get_visibility_rect",
+		"get_interpolate", "get_process_material",
+	]
+	if method in no_args:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "restart":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "restart requires one bool argument")
+		return null
+	if method in ["set_emitting", "set_one_shot", "set_use_fixed_seed",
+			"set_fractional_delta", "set_use_local_coordinates", "set_interpolate",
+			"set_split_scale"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method in ["set_amount", "set_fixed_fps", "set_seed", "set_draw_order",
+			"set_emission_shape"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_lifetime", "set_pre_process_time",
+			"set_explosiveness_ratio", "set_randomness_ratio",
+			"set_lifetime_randomness", "set_speed_scale", "set_spread",
+			"set_emission_sphere_radius", "set_emission_ring_inner_radius",
+			"set_emission_ring_radius", "set_amount_ratio"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_direction", "set_gravity", "set_emission_rect_extents"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector2 argument")
+		return null
+	if method == "set_color":
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", "set_color requires one Color argument")
+		return null
+	if method == "set_visibility_rect":
+		if args.size() != 1 or typeof(args[0]) != TYPE_RECT2:
+			return _err("scenario.argument_invalid", "set_visibility_rect requires one Rect2 argument")
+		return null
+	if method in ["set_texture", "set_process_material", "set_color_ramp",
+			"set_color_initial_ramp", "set_scale_curve_x", "set_scale_curve_y"]:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if method == "set_texture" and args[0] != null and not (args[0] is Texture2D):
+			return _err("scenario.argument_invalid", "set_texture requires a Texture2D or null")
+		if method == "set_process_material" and args[0] != null and not (args[0] is Material):
+			return _err("scenario.argument_invalid", "set_process_material requires a Material or null")
+		if method in ["set_color_ramp", "set_color_initial_ramp"] and args[0] != null and not (args[0] is Gradient):
+			return _err("scenario.argument_invalid", method + " requires a Gradient or null")
+		if method in ["set_scale_curve_x", "set_scale_curve_y"] and args[0] != null and not (args[0] is Curve):
+			return _err("scenario.argument_invalid", method + " requires a Curve or null")
+		return null
+	if method in ["set_emission_points", "set_emission_normals"]:
+		if args.size() != 1 or (args[0] != null and typeof(args[0]) != TYPE_PACKED_VECTOR2_ARRAY):
+			return _err("scenario.argument_invalid", method + " requires a PackedVector2Array or null")
+		return null
+	if method == "set_emission_colors":
+		if args.size() != 1 or (args[0] != null and typeof(args[0]) != TYPE_PACKED_COLOR_ARRAY):
+			return _err("scenario.argument_invalid", "set_emission_colors requires a PackedColorArray or null")
+		return null
+	if method in ["get_param_min", "get_param_max", "get_param_curve",
+			"get_particle_flag"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_param_min", "set_param_max"]:
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires an integer parameter and a number")
+		return null
+	if method == "set_param_curve":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_param_curve requires an integer parameter and a Curve")
+		if args[1] != null and not (args[1] is Curve):
+			return _err("scenario.argument_invalid", "set_param_curve argument 1 must be a Curve or null")
+		return null
+	if method == "set_particle_flag":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_particle_flag requires an integer flag and a bool")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on " + cls_name)
+
+
+func _particle_node_call_args(cls_name: String, method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method == "restart" and call_args.size() == 1:
+		call_args[0] = bool(args[0])
+	elif method in ["set_emitting", "set_one_shot", "set_use_fixed_seed",
+			"set_fractional_delta", "set_use_local_coordinates", "set_interpolate",
+			"set_split_scale"] and call_args.size() == 1:
+		call_args[0] = bool(args[0])
+	elif method in ["set_amount", "set_fixed_fps", "set_seed", "set_draw_order",
+			"set_emission_shape", "get_param_min", "get_param_max",
+			"get_param_curve", "get_particle_flag"] and call_args.size() == 1:
+		call_args[0] = int(args[0])
+	elif method in ["set_lifetime", "set_pre_process_time",
+			"set_explosiveness_ratio", "set_randomness_ratio",
+			"set_lifetime_randomness", "set_speed_scale", "set_spread",
+			"set_emission_sphere_radius", "set_emission_ring_inner_radius",
+			"set_emission_ring_radius", "set_amount_ratio"] and call_args.size() == 1:
+		call_args[0] = float(args[0])
+	elif method in ["set_param_min", "set_param_max"] and call_args.size() == 2:
+		call_args[0] = int(args[0])
+		call_args[1] = float(args[1])
+	elif method == "set_param_curve" and call_args.size() == 2:
+		call_args[0] = int(args[0])
+	elif method == "set_particle_flag" and call_args.size() == 2:
+		call_args[0] = int(args[0])
+		call_args[1] = bool(args[1])
+	return call_args
+
+
+func _animation_tree_resource_class(cls_name: String) -> bool:
+	return cls_name == "AnimationNode" or cls_name == "AnimationRootNode" or cls_name == "AnimationNodeSync" \
+		or cls_name.begins_with("AnimationNode")
+
+
+func _animation_tree_resource_call_args(target, method: String, args: Array) -> Array:
+	var a := args.duplicate()
+	var cls := str(target.get_class())
+	if cls == "AnimationNodeBlendTree":
+		if method in ["get_node", "remove_node", "has_node", "get_node_position"] and a.size() == 1:
+			a[0] = StringName(str(a[0]))
+		elif method == "add_node" and a.size() >= 2:
+			a[0] = StringName(str(a[0]))
+			if a.size() == 2:
+				a.append(Vector2(0, 0))
+		elif method == "rename_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method == "connect_node" and a.size() == 3:
+			a[0] = StringName(str(a[0]))
+			a[1] = int(a[1])
+			a[2] = StringName(str(a[2]))
+		elif method == "disconnect_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = int(a[1])
+		elif method == "set_node_position" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+		elif method == "set_graph_offset" and a.size() == 1:
+			a[0] = Vector2(a[0][0], a[0][1]) if typeof(a[0]) == TYPE_ARRAY else a[0]
+	elif cls == "AnimationNodeAnimation":
+		if method == "set_animation" and a.size() == 1:
+			a[0] = StringName(str(a[0]))
+		elif method in ["set_play_mode", "set_loop_mode"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_advance_on_start", "set_use_custom_timeline", "set_stretch_time_scale"] and a.size() == 1:
+			a[0] = bool(a[0])
+		elif method in ["set_timeline_length", "set_start_offset"] and a.size() == 1:
+			a[0] = float(a[0])
+	elif cls == "AnimationNodeStateMachine":
+		if method in ["get_node", "remove_node", "has_node", "get_node_name", "get_node_position", "remove_transition"] and a.size() == 1:
+			if method != "get_node_name":
+				a[0] = StringName(str(a[0]))
+		elif method == "add_node" and a.size() >= 2:
+			a[0] = StringName(str(a[0]))
+			if a.size() == 2:
+				a.append(Vector2(0, 0))
+		elif method == "replace_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+		elif method == "rename_node" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method == "set_node_position" and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+		elif method in ["has_transition", "remove_transition"] and a.size() == 2:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method == "add_transition" and a.size() == 3:
+			a[0] = StringName(str(a[0]))
+			a[1] = StringName(str(a[1]))
+		elif method in ["get_transition", "get_transition_from", "get_transition_to", "remove_transition_by_index"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method == "set_graph_offset" and a.size() == 1:
+			a[0] = Vector2(a[0][0], a[0][1]) if typeof(a[0]) == TYPE_ARRAY else a[0]
+		elif method in ["set_state_machine_type"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_allow_transition_to_self", "set_reset_ends"] and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeStateMachineTransition":
+		if method in ["set_switch_mode", "set_advance_mode", "set_priority"] and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_advance_condition", "set_advance_expression"] and a.size() == 1:
+			a[0] = str(a[0])
+		elif method == "set_xfade_time" and a.size() == 1:
+			a[0] = float(a[0])
+		elif method in ["set_break_loop_at_end", "set_reset"] and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeStateMachinePlayback":
+		if method in ["travel", "start"] and a.size() >= 1:
+			a[0] = StringName(str(a[0]))
+			if a.size() == 2:
+				a[1] = bool(a[1])
+	elif cls == "AnimationNodeSync":
+		if method == "set_use_sync" and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeTimeSeek":
+		if method == "set_explicit_elapse" and a.size() == 1:
+			a[0] = bool(a[0])
+	elif cls == "AnimationNodeOneShot":
+		if method in ["set_fadein_time", "set_fadeout_time", "set_autorestart_delay", "set_autorestart_random_delay"] and a.size() == 1:
+			a[0] = float(a[0])
+		elif method in ["set_break_loop_at_end", "set_abort_on_reset", "set_autorestart"] and a.size() == 1:
+			a[0] = bool(a[0])
+		elif method == "set_mix_mode" and a.size() == 1:
+			a[0] = int(a[0])
+	elif cls == "AnimationNodeTransition":
+		if method == "set_input_count" and a.size() == 1:
+			a[0] = int(a[0])
+		elif method in ["set_input_as_auto_advance", "set_input_break_loop_at_end", "set_input_reset"] and a.size() == 2:
+			a[0] = int(a[0])
+			a[1] = bool(a[1])
+		elif method == "set_xfade_time" and a.size() == 1:
+			a[0] = float(a[0])
+		elif method == "set_allow_transition_to_self" and a.size() == 1:
+			a[0] = bool(a[0])
+	return a
+
+
+func _animation_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "AnimationTree":
+		if prop == "tree_root":
+			return "object"
+		if prop in ["advance_expression_base_node", "anim_player"]:
+			return "node_path"
+	if cls_name == "AnimationPlayer":
+		if prop in ["current_animation", "assigned_animation", "autoplay"]:
+			return "string_name"
+		if prop in [
+			"current_animation_length", "current_animation_position",
+			"playback_auto_capture_duration", "playback_default_blend_time",
+			"speed_scale",
+		]:
+			return "float"
+		if prop in ["playback_auto_capture", "movie_quit_on_finish", "clear_cache_on_stop"]:
+			return "bool"
+		if prop in ["playback_auto_capture_transition_type", "playback_auto_capture_ease_type"]:
+			return "int"
+	if prop in ["root_node", "root_motion_track"]:
+		return "node_path"
+	if prop in ["root_motion_local", "active", "deterministic", "reset_on_save"]:
+		return "bool"
+	if prop in [
+		"audio_max_polyphony", "callback_mode_process", "callback_mode_method",
+		"callback_mode_discrete",
+	]:
+		return "int"
+	return ""
+
+
+func _animation_method_supported(method: String) -> bool:
+	return method in [
+		"play", "play_backwards", "pause", "stop", "is_playing",
+		"is_animation_active", "advance", "seek", "queue", "get_queue",
+		"clear_queue", "set_current_animation", "get_current_animation",
+		"set_assigned_animation", "get_assigned_animation",
+		"get_current_animation_position", "get_current_animation_length",
+		"set_speed_scale", "get_speed_scale", "get_playing_speed",
+		"set_autoplay", "get_autoplay", "set_callback_mode_process",
+		"get_callback_mode_process", "set_callback_mode_method",
+		"get_callback_mode_method", "set_callback_mode_discrete",
+		"get_callback_mode_discrete", "set_root_node", "get_root_node",
+		"set_root", "get_root", "set_active", "is_active",
+		"set_deterministic", "is_deterministic",
+		"set_root_motion_track", "get_root_motion_track",
+		"set_root_motion_local", "is_root_motion_local",
+		"set_audio_max_polyphony", "get_audio_max_polyphony",
+		"set_default_blend_time", "get_default_blend_time",
+		"set_blend_time", "get_blend_time", "animation_set_next",
+		"animation_get_next", "clear_caches", "has_animation",
+		"get_animation", "get_animation_list", "has_animation_library",
+		"get_animation_library", "get_animation_library_list",
+		"add_animation_library", "remove_animation_library",
+		"rename_animation_library", "find_animation", "find_animation_library",
+	]
+
+
+func _animation_node_call(node, method: String, args: Array):
+	var call_args := args.duplicate()
+	if method == "play" or method == "play_backwards":
+		if call_args.size() >= 1:
+			call_args[0] = StringName(str(call_args[0]))
+		if call_args.size() >= 2:
+			call_args[1] = float(call_args[1])
+		if call_args.size() >= 3:
+			call_args[2] = float(call_args[2])
+		if call_args.size() >= 4:
+			call_args[3] = bool(call_args[3])
+	elif method == "seek":
+		call_args[0] = float(call_args[0])
+		if call_args.size() >= 2:
+			call_args[1] = bool(call_args[1])
+		if call_args.size() >= 3:
+			call_args[2] = bool(call_args[2])
+	elif method == "advance":
+		if call_args.size() == 1:
+			call_args[0] = float(call_args[0])
+	elif method in [
+		"queue", "set_current_animation", "set_assigned_animation",
+		"set_autoplay", "animation_get_next", "get_animation", "has_animation",
+		"get_animation_library", "has_animation_library",
+	]:
+		if call_args.size() >= 1:
+			call_args[0] = StringName(str(call_args[0]))
+	elif method == "animation_set_next":
+		call_args[0] = StringName(str(call_args[0]))
+		call_args[1] = StringName(str(call_args[1]))
+	elif method in [
+		"set_callback_mode_method", "set_callback_mode_process",
+		"set_callback_mode_discrete", "set_audio_max_polyphony",
+	]:
+		if call_args.size() == 1:
+			call_args[0] = int(call_args[0])
+	elif method in ["set_speed_scale", "set_default_blend_time"]:
+		if call_args.size() == 1:
+			call_args[0] = float(call_args[0])
+	elif method == "set_blend_time":
+		call_args[0] = StringName(str(call_args[0]))
+		call_args[1] = StringName(str(call_args[1]))
+		call_args[2] = float(call_args[2])
+	elif method in ["get_blend_time"]:
+		call_args[0] = StringName(str(call_args[0]))
+		call_args[1] = StringName(str(call_args[1]))
+	elif method in ["set_active", "set_deterministic", "set_root_motion_local"]:
+		if call_args.size() == 1:
+			call_args[0] = bool(call_args[0])
+	elif method in ["set_root_node", "set_root", "set_root_motion_track"]:
+		if call_args.size() == 1:
+			call_args[0] = NodePath(str(call_args[0]))
+	elif method in ["set_advance_expression_base_node", "set_animation_player"]:
+		if call_args.size() == 1:
+			call_args[0] = NodePath(str(call_args[0]))
+	elif method == "stop":
+		if call_args.size() == 1:
+			call_args[0] = bool(call_args[0])
+	return {"value": node.callv(method, call_args)}
+
+
 func _node_class_method_error(cls_name: String, method: String, args: Array):
+	if _is_control_cls(cls_name) or cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return null
+	if _is_node3d_cls(cls_name):
+		return _node3d_method_error(cls_name, method, args)
+	if cls_name == "WorldEnvironment":
+		if method == "get_environment":
+			if args.size() != 0:
+				return _err("scenario.argument_invalid", "get_environment takes no arguments")
+			return null
+		if args.size() != 1 or (args[0] != null and not (args[0] is Environment)):
+			return _err("scenario.argument_invalid", "set_environment requires an Environment or null")
+		return null
+	if _particle_node_method_supported(cls_name, method):
+		return _particle_node_method_error(cls_name, method, args)
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer" or cls_name == "AnimationTree":
+		return null
 	var no_args := [
 		"show", "hide", "is_visible", "is_visible_in_tree",
 		"get_modulate", "get_self_modulate", "is_draw_behind_parent_enabled",
 		"is_set_as_top_level", "get_clip_children_mode", "get_oversampling_with_scale",
 		"get_light_mask", "get_visibility_layer", "get_z_index", "is_z_relative",
 		"is_y_sort_enabled", "get_texture_filter", "get_texture_repeat",
-		"get_use_parent_material", "get_position", "get_rotation",
+		"get_use_parent_material", "get_material", "get_position", "get_rotation",
 		"get_rotation_degrees", "get_scale", "get_skew", "get_global_position",
 		"get_global_rotation", "get_global_rotation_degrees", "get_global_scale",
 		"get_global_skew", "stop", "get_wait_time", "is_one_shot", "has_autostart",
@@ -2029,6 +4171,7 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		"get_layer", "get_transform", "get_final_transform",
 		"get_follow_viewport_scale", "get_size", "get_update_mode",
 		"get_texture", "has_transparent_background",
+		"gui_release_focus", "gui_get_focus_owner", "gui_get_hovered_control",
 	]
 	var one_bool := [
 		"set_visible", "set_draw_behind_parent", "set_as_top_level",
@@ -2102,6 +4245,12 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be an integer")
 		if typeof(args[1]) != TYPE_BOOL:
 			return _err("scenario.argument_invalid", "method '" + method + "' argument 1 must be a bool")
+		return null
+	if method == "set_material":
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if args[0] != null and not (args[0] is Material):
+			return _err("scenario.argument_invalid", "method '" + method + "' argument 0 must be a Material or null")
 		return null
 	if method == "set_region_rect":
 		if args.size() != 1:
@@ -2195,6 +4344,100 @@ func _node_class_method_error(cls_name: String, method: String, args: Array):
 		if int(args[0]) < 0 or int(args[0]) > 4:
 			return _err("scenario.argument_invalid", "SubViewport.set_update_mode must be between 0 and 4")
 		return null
+	if method in [
+		"get_collision_layer", "get_collision_mask", "get_gravity", "get_world_2d",
+		"get_constant_linear_velocity", "get_constant_angular_velocity",
+		"get_mass", "get_gravity_scale", "get_linear_velocity", "get_linear_damp",
+		"get_linear_damp_mode", "get_angular_velocity", "get_angular_damp",
+		"get_angular_damp_mode", "is_lock_rotation_enabled", "is_freeze_enabled",
+		"get_freeze_mode", "is_contact_monitor_enabled", "get_max_contacts_reported",
+		"get_constant_force", "get_constant_torque", "get_contact_count",
+		"get_colliding_bodies", "move_and_slide", "apply_floor_snap",
+		"is_on_floor", "is_on_floor_only", "is_on_wall", "is_on_wall_only",
+		"is_on_ceiling", "is_on_ceiling_only", "get_floor_normal",
+		"get_wall_normal", "get_last_motion", "get_position_delta",
+		"get_real_velocity", "get_platform_velocity", "get_slide_collision_count",
+		"get_last_slide_collision", "get_velocity", "get_safe_margin",
+		"get_max_slides", "get_floor_max_angle", "get_floor_snap_length",
+		"get_wall_min_slide_angle", "get_up_direction", "get_motion_mode",
+		"get_platform_on_leave", "get_platform_floor_layers",
+		"get_platform_wall_layers", "is_floor_stop_on_slope_enabled",
+		"is_floor_constant_speed_enabled", "is_floor_block_on_wall_enabled",
+		"is_slide_on_ceiling_enabled", "is_monitoring", "is_monitorable",
+		"get_priority", "is_gravity_a_point", "get_gravity_point_unit_distance",
+		"get_gravity_point_center", "get_gravity_direction",
+		"get_gravity_space_override_mode", "get_overlapping_bodies",
+		"get_overlapping_areas", "has_overlapping_bodies",
+		"has_overlapping_areas", "get_shape", "is_disabled",
+	]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method in [
+		"set_collision_layer", "set_collision_mask", "get_collision_layer_value",
+		"get_collision_mask_value", "set_linear_damp_mode",
+		"set_angular_damp_mode", "set_max_contacts_reported", "set_freeze_mode",
+		"set_max_slides", "set_motion_mode", "set_platform_on_leave",
+		"set_platform_floor_layers", "set_platform_wall_layers", "set_priority",
+		"set_gravity_space_override_mode", "get_slide_collision",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in [
+		"set_mass", "set_gravity_scale", "set_linear_damp", "set_angular_damp",
+		"set_angular_velocity", "set_constant_angular_velocity",
+		"set_constant_torque", "set_floor_max_angle", "set_floor_snap_length",
+		"set_wall_min_slide_angle", "set_safe_margin", "set_gravity",
+		"set_gravity_point_unit_distance",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in [
+		"set_contact_monitor", "set_lock_rotation_enabled", "set_freeze_enabled",
+		"set_monitoring", "set_monitorable", "set_gravity_is_point",
+		"set_disabled", "set_slide_on_ceiling_enabled",
+		"set_floor_stop_on_slope_enabled", "set_floor_constant_speed_enabled",
+		"set_floor_block_on_wall_enabled",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method in [
+		"set_linear_velocity", "set_constant_force",
+		"set_constant_linear_velocity", "set_up_direction", "set_velocity",
+		"set_gravity_direction", "set_gravity_point_center",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector2 argument")
+		return null
+	if method == "set_collision_layer_value" or method == "set_collision_mask_value":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires an integer and a bool")
+		return null
+	if method == "set_shape":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Shape2D)):
+			return _err("scenario.argument_invalid", "method 'set_shape' requires one Shape2D or null")
+		return null
+	if method == "move_and_collide":
+		if args.size() < 1 or args.size() > 3:
+			return _err("scenario.argument_invalid", "move_and_collide requires motion and optional test_only and safe_margin")
+		if typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "move_and_collide argument 0 must be a Vector2")
+		if args.size() >= 2 and typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "move_and_collide argument 1 must be a bool")
+		if args.size() >= 3 and typeof(args[2]) != TYPE_INT and typeof(args[2]) != TYPE_FLOAT:
+			return _err("scenario.argument_invalid", "move_and_collide argument 2 must be a number")
+		return null
+	if method == "get_floor_angle":
+		if args.size() > 1 or (args.size() == 1 and typeof(args[0]) != TYPE_VECTOR2):
+			return _err("scenario.argument_invalid", "get_floor_angle accepts at most one Vector2")
+		return null
+	if method == "overlaps_body" or method == "overlaps_area":
+		if args.size() != 1 or typeof(args[0]) != TYPE_OBJECT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one object argument")
+		return null
 	if _is_node2d_cls(cls_name) or cls_name == "Timer" or cls_name == "CanvasLayer":
 		return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")
 	if cls_name == "SubViewport":
@@ -2226,7 +4469,423 @@ func _audio_stream_method_supported(method: String) -> bool:
 		or method == "set_stereo"
 
 
+func _physics_node_method_supported(cls_name: String, method: String) -> bool:
+	if method in [
+		"get_collision_layer", "set_collision_layer", "get_collision_mask",
+		"set_collision_mask", "get_collision_layer_value",
+		"set_collision_layer_value", "get_collision_mask_value",
+		"set_collision_mask_value",
+	]:
+		return cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D"]
+	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D"] \
+			and method in ["move_and_collide", "get_gravity"]:
+		return true
+	if cls_name == "StaticBody2D" and method in [
+		"get_constant_linear_velocity", "set_constant_linear_velocity",
+		"get_constant_angular_velocity", "set_constant_angular_velocity",
+	]:
+		return true
+	if cls_name == "RigidBody2D":
+		return method in [
+			"get_mass", "set_mass", "get_gravity_scale", "set_gravity_scale",
+			"get_linear_velocity", "set_linear_velocity", "get_linear_damp",
+			"set_linear_damp", "get_linear_damp_mode", "set_linear_damp_mode",
+			"get_angular_velocity", "set_angular_velocity", "get_angular_damp",
+			"set_angular_damp", "get_angular_damp_mode", "set_angular_damp_mode",
+			"is_lock_rotation_enabled", "set_lock_rotation_enabled",
+			"is_freeze_enabled", "set_freeze_enabled", "get_freeze_mode",
+			"set_freeze_mode", "is_contact_monitor_enabled",
+			"set_contact_monitor", "get_max_contacts_reported",
+			"set_max_contacts_reported", "get_constant_force",
+			"set_constant_force", "get_constant_torque", "set_constant_torque",
+			"get_contact_count", "get_colliding_bodies",
+		]
+	if cls_name == "CharacterBody2D":
+		return method in [
+			"move_and_slide", "apply_floor_snap", "is_on_floor", "is_on_floor_only",
+			"is_on_wall", "is_on_wall_only", "is_on_ceiling",
+			"is_on_ceiling_only", "get_floor_normal", "get_wall_normal",
+			"get_last_motion", "get_position_delta", "get_real_velocity",
+			"get_platform_velocity", "get_floor_angle", "get_slide_collision_count",
+			"get_slide_collision", "get_last_slide_collision", "get_velocity",
+			"set_velocity", "get_safe_margin", "set_safe_margin",
+			"get_max_slides", "set_max_slides", "get_floor_max_angle",
+			"set_floor_max_angle", "get_floor_snap_length",
+			"set_floor_snap_length", "get_wall_min_slide_angle",
+			"set_wall_min_slide_angle", "get_up_direction", "set_up_direction",
+			"get_motion_mode", "set_motion_mode", "get_platform_on_leave",
+			"set_platform_on_leave", "get_platform_floor_layers",
+			"set_platform_floor_layers", "get_platform_wall_layers",
+			"set_platform_wall_layers", "is_floor_stop_on_slope_enabled",
+			"set_floor_stop_on_slope_enabled",
+			"is_floor_constant_speed_enabled",
+			"set_floor_constant_speed_enabled", "is_floor_block_on_wall_enabled",
+			"set_floor_block_on_wall_enabled", "is_slide_on_ceiling_enabled",
+			"set_slide_on_ceiling_enabled",
+		]
+	if cls_name == "Area2D":
+		return method in [
+			"is_monitoring", "set_monitoring", "is_monitorable",
+			"set_monitorable", "get_priority", "set_priority", "get_gravity",
+			"set_gravity", "is_gravity_a_point", "set_gravity_is_point",
+			"get_gravity_point_unit_distance",
+			"set_gravity_point_unit_distance", "get_gravity_point_center",
+			"set_gravity_point_center", "get_gravity_direction",
+			"set_gravity_direction", "get_gravity_space_override_mode",
+			"set_gravity_space_override_mode", "get_overlapping_bodies",
+			"get_overlapping_areas", "has_overlapping_bodies",
+			"has_overlapping_areas", "overlaps_body", "overlaps_area",
+		]
+	if cls_name == "CollisionShape2D":
+		return method in ["get_shape", "set_shape", "is_disabled", "set_disabled"]
+	return false
+
+
+func _control_core_method_supported(method: String) -> bool:
+	return method in [
+		"get_rect", "get_global_rect", "get_position", "set_position", "get_size",
+		"set_size", "get_global_position", "get_custom_minimum_size",
+		"set_custom_minimum_size", "get_minimum_size", "get_combined_minimum_size",
+		"get_parent_area_size", "get_theme", "set_theme", "get_theme_type_variation",
+		"set_theme_type_variation", "add_theme_stylebox_override",
+		"add_theme_font_override", "add_theme_font_size_override",
+		"add_theme_color_override", "add_theme_constant_override",
+		"remove_theme_stylebox_override", "remove_theme_font_override",
+		"remove_theme_font_size_override", "remove_theme_color_override",
+		"remove_theme_constant_override", "has_theme_stylebox_override",
+		"has_theme_font_override", "has_theme_font_size_override",
+		"has_theme_color_override", "has_theme_constant_override",
+		"get_theme_stylebox", "get_theme_font", "get_theme_font_size",
+		"get_theme_color", "get_theme_constant", "get_theme_default_font_size",
+		"get_parent_control", "accept_event", "set_focus_mode", "get_focus_mode",
+		"has_focus", "grab_focus", "release_focus", "find_prev_valid_focus",
+		"find_next_valid_focus", "set_focus_neighbor", "get_focus_neighbor",
+		"set_focus_next", "get_focus_next", "set_focus_previous",
+		"get_focus_previous", "set_mouse_filter", "get_mouse_filter",
+	]
+
+
+func _canvas_item_method_supported(method: String) -> bool:
+	return method in [
+		"show", "hide", "is_visible", "is_visible_in_tree", "set_visible",
+		"get_modulate", "set_modulate", "get_self_modulate", "set_self_modulate",
+		"is_draw_behind_parent_enabled", "set_draw_behind_parent",
+		"is_set_as_top_level", "set_as_top_level", "get_clip_children_mode",
+		"set_clip_children_mode", "get_oversampling_with_scale",
+		"set_oversampling_with_scale", "get_light_mask", "set_light_mask",
+		"get_visibility_layer", "set_visibility_layer", "get_visibility_layer_bit",
+		"set_visibility_layer_bit", "get_z_index", "set_z_index", "is_z_relative",
+		"set_z_as_relative", "is_y_sort_enabled", "set_y_sort_enabled",
+		"get_texture_filter", "set_texture_filter", "get_texture_repeat",
+		"set_texture_repeat", "get_use_parent_material", "set_use_parent_material",
+		"get_material", "set_material",
+	]
+
+
+func _ui_class_method_supported(cls_name: String, method: String) -> bool:
+	if not _is_control_cls(cls_name):
+		if cls_name == "Theme":
+			return method in [
+				"set_stylebox", "get_stylebox", "has_stylebox", "clear_stylebox",
+				"set_font", "get_font", "has_font", "clear_font",
+				"set_font_size", "get_font_size", "has_font_size", "clear_font_size",
+				"set_color", "get_color", "has_color", "clear_color",
+				"set_constant", "get_constant", "has_constant", "clear_constant",
+				"set_default_font", "get_default_font", "has_default_font",
+				"set_default_font_size", "get_default_font_size", "has_default_font_size",
+				"set_type_variation", "is_type_variation", "clear_type_variation",
+				"get_type_variation_base",
+			]
+		if cls_name == "StyleBox":
+			return method in ["get_minimum_size", "set_content_margin",
+				"set_content_margin_all", "get_content_margin", "get_margin"]
+		if cls_name == "StyleBoxFlat":
+			return _ui_class_method_supported("StyleBox", method) or method in [
+				"set_bg_color", "get_bg_color", "set_border_color", "get_border_color",
+				"set_border_width_all", "get_border_width_min", "set_border_width",
+				"get_border_width", "set_draw_center", "is_draw_center_enabled",
+			]
+		return false
+	if _control_core_method_supported(method) or _canvas_item_method_supported(method):
+		return true
+	if cls_name in ["BoxContainer", "HBoxContainer", "VBoxContainer"]:
+		return method in ["get_alignment", "set_alignment"]
+	if cls_name == "GridContainer":
+		return method in ["get_columns", "set_columns"]
+	if cls_name == "Label":
+		return method in [
+			"get_text", "set_text", "get_horizontal_alignment", "set_horizontal_alignment",
+			"get_vertical_alignment", "set_vertical_alignment", "get_autowrap_mode",
+			"set_autowrap_mode", "is_clipping_text", "set_clip_text",
+			"get_text_overrun_behavior", "set_text_overrun_behavior",
+		]
+	if cls_name in ["BaseButton", "Button"]:
+		if method in ["is_disabled", "set_disabled", "is_toggle_mode",
+				"set_toggle_mode", "is_pressed", "set_pressed", "set_pressed_no_signal",
+				"is_hovered", "set_action_mode", "get_action_mode", "press"]:
+			return true
+	if cls_name == "Button":
+		return method in ["get_text", "set_text", "get_text_alignment",
+			"set_text_alignment", "get_clip_text", "set_clip_text"]
+	if cls_name == "LineEdit":
+		return method in [
+			"get_text", "set_text", "clear", "insert_text_at_caret",
+			"delete_char_at_caret", "delete_text", "get_caret_column",
+			"set_caret_column", "get_placeholder", "set_placeholder",
+			"is_editable", "set_editable", "get_max_length", "set_max_length",
+			"get_horizontal_alignment", "set_horizontal_alignment",
+			"edit", "unedit", "is_editing",
+		]
+	return false
+
+
+func _node3d_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Node3D":
+		return method in [
+			"set_transform", "get_transform", "set_position", "get_position",
+			"set_rotation", "get_rotation", "set_rotation_degrees",
+			"get_rotation_degrees", "set_rotation_order", "get_rotation_order",
+			"set_scale", "get_scale", "set_quaternion", "get_quaternion",
+			"set_basis", "get_basis", "set_global_transform",
+			"get_global_transform", "set_global_position", "get_global_position",
+			"set_global_basis", "get_global_basis", "set_global_rotation",
+			"get_global_rotation", "set_global_rotation_degrees",
+			"get_global_rotation_degrees", "set_as_top_level", "is_set_as_top_level",
+			"translate", "global_translate", "rotate", "rotate_object_local",
+			"to_local", "to_global", "get_world_3d", "get_parent_node_3d",
+			"show", "hide", "is_visible", "is_visible_in_tree",
+		]
+	if cls_name == "Camera3D":
+		return _node3d_method_supported("Node3D", method) or method in [
+			"project_ray_normal", "project_ray_origin", "unproject_position",
+			"is_position_behind", "project_position", "set_perspective",
+			"set_orthogonal", "make_current", "clear_current", "set_current",
+			"is_current", "get_camera_transform", "get_camera_projection",
+			"get_fov", "get_frustum_offset", "get_size", "get_far", "get_near",
+			"set_fov", "set_frustum_offset", "set_size", "set_far", "set_near",
+			"get_projection", "set_projection", "set_h_offset", "get_h_offset",
+			"set_v_offset", "get_v_offset", "set_cull_mask", "get_cull_mask",
+			"set_keep_aspect_mode", "get_keep_aspect_mode",
+		]
+	if cls_name == "MeshInstance3D":
+		return _node3d_method_supported("Node3D", method) or method in [
+			"set_layer_mask", "get_layer_mask", "set_layer_mask_value",
+			"get_layer_mask_value", "set_material_override",
+			"get_material_override", "set_mesh", "get_mesh",
+		]
+	if cls_name in ["DirectionalLight3D", "OmniLight3D", "SpotLight3D"]:
+		return _node3d_method_supported("Node3D", method) or method in [
+			"set_color", "get_color", "set_shadow", "has_shadow",
+			"set_cull_mask", "get_cull_mask", "set_param", "get_param",
+		]
+	if cls_name in ["StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D", "Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]:
+		if _node3d_method_supported("Node3D", method):
+			return true
+	if method in [
+		"get_collision_layer", "set_collision_layer", "get_collision_mask",
+		"set_collision_mask", "get_collision_layer_value",
+		"set_collision_layer_value", "get_collision_mask_value",
+		"set_collision_mask_value",
+	]:
+		return cls_name in ["StaticBody3D", "RigidBody3D", "CharacterBody3D", "Area3D", "CollisionShape3D"]
+	if cls_name in ["StaticBody3D", "RigidBody3D", "CharacterBody3D"] \
+			and method in ["move_and_collide", "get_gravity"]:
+		return true
+	if cls_name == "StaticBody3D":
+		return method in [
+			"get_constant_linear_velocity", "set_constant_linear_velocity",
+			"get_constant_angular_velocity", "set_constant_angular_velocity",
+		]
+	if cls_name == "RigidBody3D":
+		return method in [
+			"get_mass", "set_mass", "get_gravity_scale", "set_gravity_scale",
+			"get_linear_velocity", "set_linear_velocity", "get_linear_damp",
+			"set_linear_damp", "get_linear_damp_mode", "set_linear_damp_mode",
+			"get_angular_velocity", "set_angular_velocity", "get_angular_damp",
+			"set_angular_damp", "get_angular_damp_mode", "set_angular_damp_mode",
+			"is_lock_rotation_enabled", "set_lock_rotation_enabled",
+			"is_freeze_enabled", "set_freeze_enabled", "get_freeze_mode",
+			"set_freeze_mode", "is_contact_monitor_enabled",
+			"set_contact_monitor", "get_max_contacts_reported",
+			"set_max_contacts_reported", "get_constant_force",
+			"set_constant_force", "get_constant_torque", "set_constant_torque",
+			"get_contact_count", "get_colliding_bodies",
+		]
+	if cls_name == "CharacterBody3D":
+		return method in [
+			"move_and_slide", "apply_floor_snap", "is_on_floor", "is_on_wall",
+			"is_on_ceiling", "get_floor_normal", "get_wall_normal",
+			"get_ceiling_normal", "get_last_motion", "get_position_delta",
+			"get_real_velocity", "get_platform_velocity",
+			"get_slide_collision_count", "get_slide_collision",
+			"get_last_slide_collision", "get_velocity", "set_velocity",
+			"get_safe_margin", "set_safe_margin", "get_max_slides",
+			"set_max_slides", "get_floor_max_angle", "set_floor_max_angle",
+			"get_floor_snap_length", "set_floor_snap_length",
+			"get_wall_min_slide_angle", "set_wall_min_slide_angle",
+			"get_up_direction", "set_up_direction", "get_motion_mode",
+			"set_motion_mode", "get_platform_on_leave", "set_platform_on_leave",
+			"get_platform_floor_layers", "set_platform_floor_layers",
+			"get_platform_wall_layers", "set_platform_wall_layers",
+			"is_floor_stop_on_slope_enabled", "set_floor_stop_on_slope_enabled",
+			"is_floor_constant_speed_enabled",
+			"set_floor_constant_speed_enabled", "is_floor_block_on_wall_enabled",
+			"set_floor_block_on_wall_enabled", "is_slide_on_ceiling_enabled",
+			"set_slide_on_ceiling_enabled",
+		]
+	if cls_name == "Area3D":
+		return method in [
+			"is_monitoring", "set_monitoring", "is_monitorable",
+			"set_monitorable", "get_priority", "set_priority", "get_gravity",
+			"set_gravity", "is_gravity_a_point", "set_gravity_is_point",
+			"get_gravity_point_unit_distance",
+			"set_gravity_point_unit_distance", "get_gravity_point_center",
+			"set_gravity_point_center", "get_gravity_direction",
+			"set_gravity_direction", "get_gravity_space_override_mode",
+			"set_gravity_space_override_mode", "get_overlapping_bodies",
+			"get_overlapping_areas", "has_overlapping_bodies",
+			"has_overlapping_areas", "overlaps_body", "overlaps_area",
+		]
+	if cls_name == "CollisionShape3D":
+		return method in ["get_shape", "set_shape", "is_disabled", "set_disabled"]
+	if cls_name in ["Joint3D", "PinJoint3D", "HingeJoint3D", "SliderJoint3D", "ConeTwistJoint3D"]:
+		return method in [
+			"get_node_a", "set_node_a", "get_node_b", "set_node_b",
+			"get_solver_priority", "set_solver_priority",
+			"get_exclude_nodes_from_collision", "set_exclude_nodes_from_collision",
+			"set_param", "get_param", "set_flag", "get_flag",
+			"get_applied_force", "get_applied_torque",
+		]
+	return false
+
+func _node3d_method_error(cls_name: String, method: String, args: Array):
+	var zero_args := [
+		"get_transform", "get_position", "get_rotation", "get_rotation_degrees",
+		"get_rotation_order", "get_quaternion", "get_basis", "get_scale",
+		"get_global_transform", "get_global_position", "get_global_basis",
+		"get_global_rotation", "get_global_rotation_degrees",
+		"is_set_as_top_level",
+		"make_current", "clear_current", "is_current", "get_camera_transform",
+		"get_camera_projection", "get_fov", "get_frustum_offset", "get_size",
+		"get_far", "get_near", "get_projection", "get_h_offset", "get_v_offset",
+		"get_cull_mask", "get_keep_aspect_mode",
+		"get_layer_mask", "get_material_override", "get_mesh",
+		"get_color", "has_shadow", "get_cull_mask",
+	]
+	if method in zero_args:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "set_as_top_level" or method == "set_current":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method == "set_shadow":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method 'set_shadow' requires one bool argument")
+		return null
+	if method == "set_color":
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", "method 'set_color' requires one Color argument")
+		return null
+	if method == "get_param":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method 'get_param' requires one integer argument")
+		return null
+	if method == "set_param":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method 'set_param' requires an integer parameter and a number")
+		return null
+	if method in ["set_rotation_order", "set_projection", "set_cull_mask", "set_keep_aspect_mode", "set_layer_mask", "get_layer_mask_value"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_fov", "set_far", "set_near", "set_size", "set_h_offset", "set_v_offset"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_transform", "set_global_transform"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_TRANSFORM3D:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Transform3D argument")
+		return null
+	if method in ["set_basis", "set_global_basis"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BASIS:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Basis argument")
+		return null
+	if method == "set_quaternion":
+		if args.size() != 1 or typeof(args[0]) != TYPE_QUATERNION:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Quaternion argument")
+		return null
+	if method in [
+		"set_position", "set_rotation", "set_rotation_degrees", "set_scale",
+		"set_global_position", "set_global_rotation", "set_global_rotation_degrees",
+		"translate", "global_translate", "to_local", "to_global",
+		"unproject_position", "is_position_behind",
+	]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector3 argument")
+		return null
+	if method in ["set_frustum_offset", "project_ray_normal", "project_ray_origin"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector2 argument")
+		return null
+	if method == "rotate" or method == "rotate_object_local":
+		if args.size() != 2 or typeof(args[0]) != TYPE_VECTOR3 or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires a Vector3 axis and a number angle")
+		return null
+	if method == "project_position":
+		if args.size() != 2 or typeof(args[0]) != TYPE_VECTOR2 or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "Camera3D.project_position requires a Vector2 and a number")
+		return null
+	if method == "set_perspective" or method == "set_orthogonal":
+		if args.size() != 3 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT) \
+				or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT) \
+				or (typeof(args[2]) != TYPE_INT and typeof(args[2]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires three number arguments")
+		return null
+	if method == "set_layer_mask_value":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_layer_mask_value requires an integer layer and a bool value")
+		return null
+	if method == "set_mesh":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Mesh)):
+			return _err("scenario.argument_invalid", "MeshInstance3D.set_mesh requires a Mesh or null")
+		return null
+	if method == "set_material_override":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Material)):
+			return _err("scenario.argument_invalid", "set_material_override requires a Material or null")
+		return null
+	return null
+
+
 func _node_class_method_supported(cls_name: String, method: String) -> bool:
+	if _helper_node_class(cls_name):
+		if _helper_node_method_supported(cls_name, method):
+			return true
+		if _is_node3d_cls(cls_name):
+			return _node3d_method_supported("Node3D", method)
+		return _node_class_method_supported("Node2D", method)
+	if _is_node3d_cls(cls_name):
+		return _node3d_method_supported(cls_name, method)
+	if _particle_node_method_supported(cls_name, method):
+		return true
+	if _ui_class_method_supported(cls_name, method):
+		return true
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer":
+		return _animation_method_supported(method)
+	if cls_name == "AnimationTree":
+		return _animation_method_supported(method) or method in [
+			"set_tree_root", "get_tree_root", "set_advance_expression_base_node",
+			"get_advance_expression_base_node", "set_animation_player", "get_animation_player",
+		]
+	if _nav_class_method_supported(cls_name, method):
+		return true
+	if cls_name in ["StaticBody2D", "RigidBody2D", "CharacterBody2D", "Area2D", "CollisionShape2D"]:
+		return _node_class_method_supported("Node2D", method) \
+			or _physics_node_method_supported(cls_name, method)
+	if cls_name in ["Window", "Viewport", "SubViewport"]:
+		if method in ["gui_release_focus", "gui_get_focus_owner", "gui_get_hovered_control"]:
+			return true
 	if cls_name == "SubViewport":
 		return method in [
 			"get_texture", "has_transparent_background", "set_transparent_background",
@@ -2273,6 +4932,7 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 			"set_z_as_relative", "is_y_sort_enabled", "set_y_sort_enabled",
 			"get_texture_filter", "set_texture_filter", "get_texture_repeat",
 			"set_texture_repeat", "get_use_parent_material", "set_use_parent_material",
+			"get_material", "set_material",
 			"set_position", "get_position", "set_rotation", "get_rotation",
 			"set_rotation_degrees", "get_rotation_degrees", "set_scale", "get_scale",
 			"set_skew", "get_skew", "set_global_position", "get_global_position",
@@ -2280,7 +4940,7 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 			"get_global_rotation_degrees", "set_global_scale", "get_global_scale",
 			"set_global_skew", "get_global_skew", "translate", "global_translate",
 			"rotate", "apply_scale", "move_local_x", "move_local_y", "to_local",
-			"to_global",
+			"to_global", "get_world_2d",
 		]
 	if cls_name == "Timer":
 		return method in [
@@ -2290,6 +4950,8 @@ func _node_class_method_supported(cls_name: String, method: String) -> bool:
 			"is_stopped", "get_time_left", "get_timer_process_callback",
 			"set_timer_process_callback",
 		]
+	if cls_name == "WorldEnvironment":
+		return method in ["get_environment", "set_environment"]
 	return false
 
 
@@ -2297,10 +4959,34 @@ func _node_class_call(node, method: String, args: Array):
 	var cls_name := str(node.get_class())
 	if not _node_class_method_supported(cls_name, method):
 		return null
+	if _helper_node_class(cls_name) and _helper_node_method_supported(cls_name, method):
+		return _helper_node_call(node, method, args)
 	var arg_error = _node_class_method_error(cls_name, method, args)
 	if arg_error != null:
 		return {"error": arg_error}
+	if _particle_node_method_supported(cls_name, method):
+		var particle_args := _particle_node_call_args(cls_name, method, args)
+		return {"value": node.callv(method, particle_args)}
+	if cls_name == "AnimationPlayer" or cls_name == "AnimationMixer" or cls_name == "AnimationTree":
+		return _animation_node_call(node, method, args)
 	var call_args := args.duplicate()
+	if _is_node3d_cls(cls_name):
+		if cls_name == "Camera3D" and method in ["set_fov", "set_far", "set_near", "set_size", "set_h_offset", "set_v_offset"]:
+			call_args[0] = float(args[0])
+		elif cls_name == "Camera3D" and (method == "set_perspective" or method == "set_orthogonal"):
+			call_args[0] = float(args[0])
+			call_args[1] = float(args[1])
+			call_args[2] = float(args[2])
+		elif method == "project_position" or method == "rotate" or method == "rotate_object_local":
+			call_args[1] = float(args[1])
+		elif method == "set_shadow":
+			call_args[0] = bool(args[0])
+		elif method == "set_cull_mask" or method == "get_param":
+			call_args[0] = int(args[0])
+		elif method == "set_param":
+			call_args[0] = int(args[0])
+			call_args[1] = float(args[1])
+		return {"value": node.callv(method, call_args)}
 	if method in [
 		"set_rotation", "set_rotation_degrees", "set_skew", "set_global_rotation",
 		"set_global_rotation_degrees", "set_global_skew", "rotate", "set_wait_time",
@@ -2315,6 +5001,57 @@ func _node_class_call(node, method: String, args: Array):
 		call_args[0] = float(args[0])
 	elif method == "set_bus" and call_args.size() == 1:
 		call_args[0] = StringName(str(args[0]))
+	elif method == "set_theme_type_variation" and call_args.size() == 1:
+		call_args[0] = StringName(str(args[0]))
+	elif method == "set_focus_neighbor" and call_args.size() == 2:
+		call_args[0] = int(args[0])
+		call_args[1] = NodePath(str(args[1]))
+	elif method in ["set_focus_next", "set_focus_previous"] and call_args.size() == 1:
+		call_args[0] = NodePath(str(args[0]))
+	elif method in ["add_theme_stylebox_override", "add_theme_font_override",
+			"add_theme_font_size_override", "add_theme_color_override",
+			"add_theme_constant_override", "remove_theme_stylebox_override",
+			"remove_theme_font_override", "remove_theme_font_size_override",
+			"remove_theme_color_override", "remove_theme_constant_override",
+			"has_theme_stylebox_override", "has_theme_font_override",
+			"has_theme_font_size_override", "has_theme_color_override",
+			"has_theme_constant_override", "get_theme_stylebox", "get_theme_font",
+			"get_theme_font_size", "get_theme_color", "get_theme_constant"]:
+		if call_args.size() >= 1:
+			call_args[0] = StringName(str(args[0]))
+		if call_args.size() >= 2 and method.begins_with("get_theme_"):
+			call_args[1] = StringName(str(args[1]))
+	elif method in [
+		"set_mass", "set_gravity_scale", "set_linear_damp", "set_angular_damp",
+		"set_angular_velocity", "set_constant_angular_velocity",
+		"set_constant_torque", "set_floor_max_angle", "set_floor_snap_length",
+		"set_wall_min_slide_angle", "set_safe_margin", "set_gravity",
+		"set_gravity_point_unit_distance",
+	]:
+		call_args[0] = float(args[0])
+	elif method in [
+		"set_linear_damp_mode", "set_angular_damp_mode",
+		"set_max_contacts_reported", "set_freeze_mode", "set_collision_layer",
+		"set_collision_mask", "set_max_slides", "set_motion_mode",
+		"set_platform_on_leave", "set_platform_floor_layers",
+		"set_platform_wall_layers", "set_priority",
+		"set_gravity_space_override_mode", "get_collision_layer_value",
+		"get_collision_mask_value", "get_slide_collision",
+	]:
+		call_args[0] = int(args[0])
+	elif method in [
+		"set_contact_monitor", "set_lock_rotation_enabled", "set_freeze_enabled",
+		"set_monitoring", "set_monitorable", "set_gravity_is_point",
+		"set_disabled", "set_slide_on_ceiling_enabled",
+		"set_floor_stop_on_slope_enabled", "set_floor_constant_speed_enabled",
+		"set_floor_block_on_wall_enabled",
+	]:
+		call_args[0] = bool(args[0])
+	elif method == "set_collision_layer_value" or method == "set_collision_mask_value":
+		call_args[0] = int(args[0])
+		call_args[1] = bool(args[1])
+	elif method == "move_and_collide" and call_args.size() >= 3:
+		call_args[2] = float(args[2])
 	return {"value": node.callv(method, call_args)}
 
 
@@ -2455,6 +5192,21 @@ func _node_call(node, method: String, args: Array):
 		if args.size() != 0:
 			return {"error": _err("scenario.argument_invalid", "Node.get_tree takes no arguments")}
 		return {"value": node.get_tree()}
+	if method == "get_viewport":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node.get_viewport takes no arguments")}
+		return {"value": node.get_viewport()}
+	if method in ["is_processing_input", "is_processing_shortcut_input",
+			"is_processing_unhandled_input", "is_processing_unhandled_key_input"]:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Node." + method + " takes no arguments")}
+		return {"value": node.call(method)}
+	if method in ["set_process_input", "set_process_shortcut_input",
+			"set_process_unhandled_input", "set_process_unhandled_key_input"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "Node." + method + " requires one bool argument")}
+		node.call(method, bool(args[0]))
+		return {"value": null}
 	if method == "is_inside_tree":
 		if args.size() != 0:
 			return {"error": _err("scenario.argument_invalid", "Node.is_inside_tree takes no arguments")}
@@ -2658,6 +5410,9 @@ func _node_call(node, method: String, args: Array):
 	var class_call = _node_class_call(node, method, args)
 	if class_call != null:
 		return class_call
+	var tilemap_call = _tilemap_node_call(node, method, args)
+	if tilemap_call != null:
+		return tilemap_call
 	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on Node")}
 
 
@@ -2715,6 +5470,10 @@ func _object_var_call(name: String, method: String, args: Array):
 		var node_call = _node_call(target, method, args)
 		_vars[name] = target
 		return node_call
+	var tilemap_object_call = _tilemap_object_call(target, method, args)
+	if tilemap_object_call != null:
+		_vars[name] = target
+		return tilemap_object_call
 	var arg_error = _object_method_args_ok(target, method, args)
 	if arg_error != null:
 		_vars[name] = target
@@ -2733,6 +5492,16 @@ func _object_var_call(name: String, method: String, args: Array):
 		return {"error": _err("scenario.method_unsupported", "deep duplicate is not supported in this stage")}
 	if method == "duplicate" and args.size() == 0:
 		result = target.call("duplicate")
+	elif target is ParticleProcessMaterial or target is GradientTexture1D:
+		result = target.callv(method, _particle_resource_call_args(target, method, args))
+	elif _animation_tree_resource_class(str(target.get_class())):
+		result = target.callv(method, _animation_tree_resource_call_args(target, method, args))
+	elif target is BaseMaterial3D:
+		result = target.callv(method, _material3d_call_args(method, args))
+	elif target is Environment:
+		result = target.callv(method, _environment_call_args(method, args))
+	elif target is ProceduralSkyMaterial:
+		result = target.callv(method, _procedural_sky_call_args(method, args))
 	else:
 		result = target.callv(method, args)
 	_vars[name] = target
@@ -2771,7 +5540,9 @@ func _window_method_allowed(method: String) -> bool:
 		or method == "show" or method == "hide" \
 		or method == "has_focus" or method == "grab_focus" \
 		or method == "move_to_center" or method == "request_attention" \
-		or method == "get_window_id" or method == "get_mouse_position"
+		or method == "get_window_id" or method == "get_mouse_position" \
+		or method == "gui_release_focus" or method == "gui_get_focus_owner" \
+		or method == "gui_get_hovered_control"
 
 
 func _input_method_allowed(method: String) -> bool:
@@ -2961,12 +5732,14 @@ func _reflection_property_allowed(target, prop: String) -> bool:
 		return prop == "bus_count"
 	if str(target.get_class()) == "Input":
 		return prop == "mouse_mode"
+	if target is Node:
+		return prop == "script" or _script_property_allowed(target, prop)
 	if not (target is Resource):
 		return false
 	var cls_name := str(target.get_class())
 	if not _resource_class_supported(cls_name):
 		return false
-	return _resource_property_allowed(cls_name, prop)
+	return _resource_property_allowed(cls_name, prop) or _script_property_allowed(target, prop)
 
 
 func _gradient_only_method(method: String) -> bool:
@@ -2976,10 +5749,517 @@ func _gradient_only_method(method: String) -> bool:
 		or method == "get_interpolation_color_space" or method == "set_interpolation_color_space"
 
 
+func _particle_material_method_supported(method: String) -> bool:
+	return method in [
+		"get_direction", "set_direction", "get_spread", "set_spread",
+		"get_flatness", "set_flatness", "get_param_min", "set_param_min",
+		"get_param_max", "set_param_max", "get_param_texture",
+		"set_param_texture", "get_color", "set_color", "get_color_ramp",
+		"set_color_ramp", "get_color_initial_ramp", "set_color_initial_ramp",
+		"get_alpha_curve", "set_alpha_curve", "get_emission_curve",
+		"set_emission_curve", "get_particle_flag", "set_particle_flag",
+		"get_lifetime_randomness", "set_lifetime_randomness", "get_gravity",
+		"set_gravity", "get_emission_shape", "set_emission_shape",
+		"get_emission_sphere_radius", "set_emission_sphere_radius",
+		"get_emission_box_extents", "set_emission_box_extents",
+		"get_emission_shape_offset", "set_emission_shape_offset",
+		"get_emission_shape_scale", "set_emission_shape_scale",
+		"get_emission_ring_radius", "set_emission_ring_radius",
+		"get_emission_ring_inner_radius", "set_emission_ring_inner_radius",
+	]
+
+
+func _particle_material_method_error(method: String, args: Array):
+	var no_args := [
+		"get_direction", "get_spread", "get_flatness", "get_color",
+		"get_color_ramp", "get_color_initial_ramp", "get_alpha_curve",
+		"get_emission_curve", "get_lifetime_randomness", "get_gravity",
+		"get_emission_shape", "get_emission_sphere_radius",
+		"get_emission_box_extents", "get_emission_shape_offset",
+		"get_emission_shape_scale", "get_emission_ring_radius",
+		"get_emission_ring_inner_radius",
+	]
+	if method in no_args:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method in ["get_param_min", "get_param_max", "get_param_texture",
+			"get_particle_flag"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_direction", "set_gravity", "set_emission_box_extents",
+			"set_emission_shape_offset", "set_emission_shape_scale"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one Vector3 argument")
+		return null
+	if method in ["set_spread", "set_flatness", "set_lifetime_randomness",
+			"set_emission_sphere_radius", "set_emission_ring_radius",
+			"set_emission_ring_inner_radius"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_param_min", "set_param_max"]:
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (typeof(args[1]) != TYPE_INT and typeof(args[1]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires an integer parameter and a number")
+		return null
+	if method == "set_param_texture":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_param_texture requires an integer parameter and a Texture2D")
+		if args[1] != null and not (args[1] is Texture2D):
+			return _err("scenario.argument_invalid", "set_param_texture argument 1 must be a Texture2D or null")
+		return null
+	if method == "set_color":
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", "set_color requires one Color argument")
+		return null
+	if method in ["set_color_ramp", "set_color_initial_ramp", "set_alpha_curve",
+			"set_emission_curve"]:
+		if args.size() != 1:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one argument")
+		if args[0] != null and not (args[0] is Texture2D):
+			return _err("scenario.argument_invalid", method + " requires a Texture2D or null")
+		return null
+	if method == "set_emission_shape":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_emission_shape requires one integer argument")
+		return null
+	if method == "set_particle_flag":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_particle_flag requires an integer flag and a bool")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on ParticleProcessMaterial")
+
+
+func _gradient_texture_method_supported(method: String) -> bool:
+	return method in ["get_gradient", "set_gradient", "set_width", "set_use_hdr", "is_using_hdr"]
+
+
+func _gradient_texture_method_error(method: String, args: Array):
+	if method == "get_gradient" or method == "is_using_hdr":
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "set_gradient":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Gradient)):
+			return _err("scenario.argument_invalid", "set_gradient requires a Gradient or null")
+		return null
+	if method == "set_width":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "set_width requires one integer argument")
+		return null
+	if method == "set_use_hdr":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_use_hdr requires one bool argument")
+		return null
+	return null
+
+
+func _particle_resource_call_args(target, method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if target is ParticleProcessMaterial:
+		if method in ["get_param_min", "get_param_max", "get_param_texture",
+				"get_particle_flag", "set_emission_shape"] and call_args.size() >= 1:
+			call_args[0] = int(args[0])
+		elif method in ["set_param_min", "set_param_max"] and call_args.size() == 2:
+			call_args[0] = int(args[0])
+			call_args[1] = float(args[1])
+		elif method == "set_param_texture" and call_args.size() == 2:
+			call_args[0] = int(args[0])
+		elif method in ["set_spread", "set_flatness", "set_lifetime_randomness",
+				"set_emission_sphere_radius", "set_emission_ring_radius",
+				"set_emission_ring_inner_radius"] and call_args.size() == 1:
+			call_args[0] = float(args[0])
+		elif method == "set_particle_flag" and call_args.size() == 2:
+			call_args[0] = int(args[0])
+			call_args[1] = bool(args[1])
+	elif target is GradientTexture1D and method == "set_width" and call_args.size() == 1:
+		call_args[0] = int(args[0])
+	return call_args
+
+
+func _curve_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Curve":
+		return method == "add_point" or method == "remove_point" or method == "clear_points" \
+			or method == "get_point_count" or method == "set_point_count" \
+			or method == "get_point_position" or method == "set_point_value" \
+			or method == "set_point_offset" or method == "sample" or method == "sample_baked" \
+			or method == "get_point_left_tangent" or method == "get_point_right_tangent" \
+			or method == "get_point_left_mode" or method == "get_point_right_mode" \
+			or method == "set_point_left_tangent" or method == "set_point_right_tangent" \
+			or method == "set_point_left_mode" or method == "set_point_right_mode" \
+			or method == "get_min_value" or method == "set_min_value" \
+			or method == "get_max_value" or method == "set_max_value" \
+			or method == "get_value_range" or method == "get_min_domain" \
+			or method == "set_min_domain" or method == "get_max_domain" \
+			or method == "set_max_domain" or method == "get_domain_range" \
+			or method == "clean_dupes" or method == "bake" \
+			or method == "get_bake_resolution" or method == "set_bake_resolution" \
+			or method == "_get_data" or method == "_set_data"
+	if cls_name == "Curve2D":
+		return method == "add_point" or method == "remove_point" or method == "clear_points" \
+			or method == "get_point_count" or method == "set_point_count" \
+			or method == "get_point_position" or method == "set_point_position" \
+			or method == "get_point_in" or method == "set_point_in" \
+			or method == "get_point_out" or method == "set_point_out" \
+			or method == "sample" or method == "samplef" or method == "sample_baked" \
+			or method == "sample_baked_with_rotation" or method == "get_baked_length" \
+			or method == "get_baked_points" or method == "get_closest_point" \
+			or method == "get_closest_offset" or method == "tessellate" \
+			or method == "tessellate_even_length" or method == "get_bake_interval" \
+			or method == "set_bake_interval" or method == "_get_data" or method == "_set_data"
+	if cls_name == "Curve3D":
+		return method == "add_point" or method == "remove_point" or method == "clear_points" \
+			or method == "get_point_count" or method == "set_point_count" \
+			or method == "get_point_position" or method == "set_point_position" \
+			or method == "get_point_in" or method == "set_point_in" \
+			or method == "get_point_out" or method == "set_point_out" \
+			or method == "get_point_tilt" or method == "set_point_tilt" \
+			or method == "sample" or method == "samplef" or method == "sample_baked" \
+			or method == "sample_baked_with_rotation" or method == "get_baked_length" \
+			or method == "get_baked_points" or method == "get_baked_tilts" \
+			or method == "get_baked_up_vectors" or method == "get_closest_point" \
+			or method == "get_closest_offset" or method == "tessellate" \
+			or method == "tessellate_even_length" or method == "get_bake_interval" \
+			or method == "set_bake_interval" or method == "set_closed" or method == "is_closed" \
+			or method == "set_up_vector_enabled" or method == "is_up_vector_enabled" \
+			or method == "_get_data" or method == "_set_data"
+	if cls_name == "CurveTexture":
+		return method == "set_width" or method == "set_texture_mode" or method == "get_texture_mode" \
+			or method == "set_curve" or method == "get_curve"
+	if cls_name == "CurveXYZTexture":
+		return method == "set_width" or method == "set_curve_x" or method == "get_curve_x" \
+			or method == "set_curve_y" or method == "get_curve_y" \
+			or method == "set_curve_z" or method == "get_curve_z"
+	return false
+
+
 func _scene_tree_only_method(method: String) -> bool:
 	return method == "set_pause" or method == "is_paused" \
 		or method == "get_frame" or method == "get_node_count" \
 		or method == "get_root"
+
+
+func _nav_node_property_kind(cls_name: String, prop: String) -> String:
+	if cls_name == "Node3D":
+		if prop in ["position", "rotation", "rotation_degrees", "scale", "transform", "global_position", "global_transform", "rotation_order"]:
+			return "any"
+	elif cls_name == "NavigationRegion3D":
+		if prop in ["enabled", "use_edge_connections", "navigation_layers", "enter_cost", "travel_cost", "navigation_mesh"]:
+			return "any"
+	elif cls_name == "NavigationAgent3D":
+		if prop in ["target_position", "path_desired_distance", "target_desired_distance", "path_height_offset", "path_max_distance", "navigation_layers", "pathfinding_algorithm", "path_postprocessing", "path_metadata_flags", "simplify_path", "simplify_epsilon", "path_return_max_length", "path_return_max_radius", "path_search_max_polygons", "path_search_max_distance", "avoidance_enabled", "velocity", "height", "radius", "neighbor_distance", "max_neighbors", "time_horizon_agents", "time_horizon_obstacles", "max_speed", "use_3d_avoidance", "keep_y_velocity", "avoidance_layers", "avoidance_mask", "avoidance_priority"]:
+			return "any"
+	elif cls_name == "NavigationObstacle3D":
+		if prop in ["radius", "height", "vertices", "affect_navigation_mesh", "carve_navigation_mesh", "avoidance_enabled", "velocity", "avoidance_layers", "use_3d_avoidance"]:
+			return "any"
+	elif cls_name == "NavigationLink3D":
+		if prop in ["enabled", "bidirectional", "navigation_layers", "start_position", "end_position", "enter_cost", "travel_cost"]:
+			return "any"
+	elif cls_name == "NavigationRegion2D":
+		if prop in ["enabled", "use_edge_connections", "navigation_layers", "enter_cost", "travel_cost", "navigation_polygon"]:
+			return "any"
+	elif cls_name == "NavigationAgent2D":
+		if prop in ["target_position", "path_desired_distance", "target_desired_distance", "path_max_distance", "navigation_layers", "pathfinding_algorithm", "path_postprocessing", "path_metadata_flags", "simplify_path", "simplify_epsilon", "path_return_max_length", "path_return_max_radius", "path_search_max_polygons", "path_search_max_distance", "avoidance_enabled", "velocity", "radius", "neighbor_distance", "max_neighbors", "time_horizon_agents", "time_horizon_obstacles", "max_speed", "avoidance_layers", "avoidance_mask", "avoidance_priority"]:
+			return "any"
+	elif cls_name == "NavigationObstacle2D":
+		if prop in ["radius", "vertices", "affect_navigation_mesh", "carve_navigation_mesh", "avoidance_enabled", "velocity", "avoidance_layers"]:
+			return "any"
+	elif cls_name == "NavigationLink2D":
+		if prop in ["enabled", "bidirectional", "navigation_layers", "start_position", "end_position", "enter_cost", "travel_cost"]:
+			return "any"
+	return ""
+
+
+func _nav_class_method_supported(cls_name: String, method: String) -> bool:
+	if cls_name == "Node3D":
+		return method in ["get_position", "set_position", "get_rotation", "set_rotation", "get_rotation_degrees", "set_rotation_degrees", "get_scale", "set_scale", "get_transform", "set_transform", "get_global_position", "set_global_position", "get_global_transform", "set_global_transform", "get_rotation_order", "to_global", "to_local"]
+	if cls_name == "NavigationRegion3D":
+		return method in ["get_rid", "get_region_rid", "get_navigation_mesh", "is_enabled", "get_use_edge_connections", "get_navigation_layers", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_enabled", "set_use_edge_connections", "set_navigation_layers", "set_navigation_layer_value", "set_enter_cost", "set_travel_cost", "set_navigation_map", "set_navigation_mesh", "get_bounds", "is_baking"]
+	if cls_name == "NavigationAgent3D":
+		return method in ["get_rid", "get_target_position", "get_path_desired_distance", "get_target_desired_distance", "get_path_height_offset", "get_path_max_distance", "get_navigation_layers", "get_pathfinding_algorithm", "get_path_postprocessing", "get_path_metadata_flags", "get_simplify_path", "get_simplify_epsilon", "get_path_return_max_length", "get_path_return_max_radius", "get_path_search_max_polygons", "get_path_search_max_distance", "get_avoidance_enabled", "get_velocity", "get_height", "get_radius", "get_neighbor_distance", "get_max_neighbors", "get_time_horizon_agents", "get_time_horizon_obstacles", "get_max_speed", "get_use_3d_avoidance", "get_keep_y_velocity", "get_avoidance_layers", "get_avoidance_mask", "get_avoidance_priority", "get_navigation_map", "get_navigation_layer_value", "get_avoidance_layer_value", "get_avoidance_mask_value", "get_current_navigation_path", "get_current_navigation_path_index", "get_current_navigation_result", "get_final_position", "get_next_path_position", "distance_to_target", "is_target_reached", "get_path_length", "set_avoidance_enabled", "set_path_desired_distance", "set_target_desired_distance", "set_height", "set_path_height_offset", "set_use_3d_avoidance", "set_keep_y_velocity", "set_neighbor_distance", "set_max_neighbors", "set_time_horizon_agents", "set_time_horizon_obstacles", "set_max_speed", "set_path_max_distance", "set_navigation_layers", "set_navigation_layer_value", "set_target_position", "set_avoidance_layers", "set_avoidance_layer_value", "set_avoidance_mask", "set_avoidance_mask_value", "set_avoidance_priority", "set_navigation_map", "set_pathfinding_algorithm", "set_path_postprocessing", "set_path_metadata_flags", "set_simplify_path", "set_simplify_epsilon", "set_path_return_max_length", "set_path_return_max_radius", "set_path_search_max_polygons", "set_path_search_max_distance"]
+	if cls_name == "NavigationObstacle3D":
+		return method in ["get_rid", "get_radius", "get_height", "get_vertices", "get_affect_navigation_mesh", "get_carve_navigation_mesh", "get_avoidance_enabled", "get_velocity", "get_avoidance_layers", "get_use_3d_avoidance", "get_navigation_map", "get_avoidance_layer_value", "set_navigation_map", "set_radius", "set_height", "set_vertices", "set_affect_navigation_mesh", "set_carve_navigation_mesh", "set_avoidance_enabled", "set_velocity", "set_avoidance_layers", "set_avoidance_layer_value", "set_use_3d_avoidance"]
+	if cls_name == "NavigationLink3D":
+		return method in ["get_rid", "is_enabled", "is_bidirectional", "get_navigation_layers", "get_start_position", "get_end_position", "get_global_start_position", "get_global_end_position", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_navigation_map", "set_enabled", "set_bidirectional", "set_navigation_layers", "set_navigation_layer_value", "set_start_position", "set_end_position", "set_global_start_position", "set_global_end_position", "set_enter_cost", "set_travel_cost"]
+	if cls_name == "NavigationRegion2D":
+		return method in ["get_rid", "get_region_rid", "get_navigation_polygon", "is_enabled", "get_use_edge_connections", "get_navigation_layers", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_enabled", "set_use_edge_connections", "set_navigation_layers", "set_navigation_layer_value", "set_enter_cost", "set_travel_cost", "set_navigation_map", "set_navigation_polygon"]
+	if cls_name == "NavigationAgent2D":
+		return method in ["get_rid", "get_target_position", "get_path_desired_distance", "get_target_desired_distance", "get_path_max_distance", "get_navigation_layers", "get_pathfinding_algorithm", "get_path_postprocessing", "get_path_metadata_flags", "get_simplify_path", "get_simplify_epsilon", "get_path_return_max_length", "get_path_return_max_radius", "get_path_search_max_polygons", "get_path_search_max_distance", "get_avoidance_enabled", "get_velocity", "get_radius", "get_neighbor_distance", "get_max_neighbors", "get_time_horizon_agents", "get_time_horizon_obstacles", "get_max_speed", "get_avoidance_layers", "get_avoidance_mask", "get_avoidance_priority", "get_navigation_map", "get_navigation_layer_value", "get_avoidance_layer_value", "get_avoidance_mask_value", "set_target_position", "set_navigation_map"]
+	if cls_name == "NavigationObstacle2D":
+		return method in ["get_rid", "get_radius", "get_vertices", "get_affect_navigation_mesh", "get_carve_navigation_mesh", "get_avoidance_enabled", "get_velocity", "get_avoidance_layers", "get_navigation_map", "get_avoidance_layer_value", "set_navigation_map"]
+	if cls_name == "NavigationLink2D":
+		return method in ["get_rid", "is_enabled", "is_bidirectional", "get_navigation_layers", "get_start_position", "get_end_position", "get_global_start_position", "get_global_end_position", "get_enter_cost", "get_travel_cost", "get_navigation_map", "get_navigation_layer_value", "set_navigation_map"]
+	return false
+
+
+func _nav_object_method_supported(target, method: String) -> bool:
+	var cls_name := str(target.get_class())
+	if cls_name == "NavigationServer3D" or target == NavigationServer3D:
+		return method in ["get_maps", "map_create", "free_rid", "map_set_active", "map_is_active", "map_set_up", "map_get_up", "map_set_cell_size", "map_get_cell_size", "map_set_cell_height", "map_get_cell_height", "map_set_use_edge_connections", "map_get_use_edge_connections", "map_set_edge_connection_margin", "map_get_edge_connection_margin", "map_set_link_connection_radius", "map_get_link_connection_radius", "map_set_use_async_iterations", "map_get_use_async_iterations", "map_force_update", "map_get_iteration_id", "map_get_path", "map_get_closest_point", "map_get_closest_point_normal", "map_get_closest_point_owner", "map_get_closest_point_to_segment", "map_get_regions", "map_get_links", "map_get_agents", "map_get_obstacles", "query_path", "bake_from_source_geometry_data"]
+	if cls_name == "NavigationMesh":
+		return method in ["get_vertices", "set_vertices", "get_polygons", "set_polygons", "get_polygon_count", "get_polygon", "add_polygon", "clear_polygons", "clear", "_get_polygons", "_set_polygons", "get_cell_size", "set_cell_size", "get_agent_max_slope", "set_agent_max_slope"]
+	if cls_name == "NavigationMeshSourceGeometryData3D":
+		return method in ["get_vertices", "set_vertices", "get_indices", "set_indices", "append_arrays", "clear", "has_data", "add_faces", "merge", "get_bounds"]
+	if cls_name == "NavigationPathQueryParameters3D":
+		return method.begins_with("get_") or method.begins_with("set_")
+	if cls_name == "NavigationPathQueryResult3D":
+		return method in ["get_path", "set_path", "get_path_types", "set_path_types", "get_path_rids", "set_path_rids", "get_path_owner_ids", "set_path_owner_ids", "get_path_length", "set_path_length", "reset"]
+	if cls_name == "NavigationServer2D" or target == NavigationServer2D:
+		return method in ["get_maps", "map_create", "free_rid", "map_set_active", "map_is_active", "map_set_cell_size", "map_get_cell_size", "map_set_use_edge_connections", "map_get_use_edge_connections", "map_set_edge_connection_margin", "map_get_edge_connection_margin", "map_set_link_connection_radius", "map_get_link_connection_radius", "map_set_use_async_iterations", "map_get_use_async_iterations", "map_force_update", "map_get_iteration_id", "map_get_path", "map_get_closest_point", "map_get_closest_point_owner", "map_get_regions", "map_get_links", "map_get_agents", "map_get_obstacles", "query_path"]
+	if cls_name == "NavigationPolygon":
+		return method in ["get_vertices", "set_vertices", "get_polygon_count", "get_polygon", "add_polygon", "clear_polygons", "clear", "_get_polygons", "_set_polygons"]
+	if cls_name == "NavigationPathQueryParameters2D":
+		return method.begins_with("get_") or method.begins_with("set_")
+	if cls_name == "NavigationPathQueryResult2D":
+		return method in ["get_path", "set_path", "get_path_types", "set_path_types", "get_path_rids", "set_path_rids", "get_path_owner_ids", "set_path_owner_ids", "get_path_length", "set_path_length", "reset"]
+	return false
+
+
+func _physics3d_object_method_allowed(target, method: String) -> bool:
+	if target is World3D:
+		return method == "get_direct_space_state"
+	if target is PhysicsDirectSpaceState3D:
+		return method in ["intersect_ray", "intersect_point", "intersect_shape", "collide_shape", "get_rest_info"]
+	if target is PhysicsRayQueryParameters3D:
+		return method in ["set_from", "get_from", "set_to", "get_to", "set_collision_mask", "get_collision_mask", "set_exclude", "get_exclude", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_collide_with_areas", "is_collide_with_areas_enabled", "set_hit_from_inside", "is_hit_from_inside_enabled", "set_hit_back_faces", "is_hit_back_faces_enabled"]
+	if target is PhysicsShapeQueryParameters3D:
+		return method in ["set_shape", "get_shape", "set_transform", "get_transform", "set_motion", "get_motion", "set_margin", "get_margin", "set_collision_mask", "get_collision_mask", "set_exclude", "get_exclude", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_collide_with_areas", "is_collide_with_areas_enabled"]
+	if target is PhysicsPointQueryParameters3D:
+		return method in ["set_position", "get_position", "set_collision_mask", "get_collision_mask", "set_exclude", "get_exclude", "set_collide_with_bodies", "is_collide_with_bodies_enabled", "set_collide_with_areas", "is_collide_with_areas_enabled"]
+	if target is KinematicCollision3D:
+		return method in ["get_travel", "get_remainder", "get_depth", "get_collision_count", "get_position", "get_normal", "get_angle", "get_local_shape", "get_collider", "get_collider_id", "get_collider_shape", "get_collider_shape_index", "get_collider_velocity"]
+	return false
+
+
+
+
+func _mesh3d_method_supported(cls_name: String, method: String) -> bool:
+	if method in ["get_surface_count", "get_aabb", "surface_get_arrays", "surface_set_material", "surface_get_material"]:
+		return true
+	if cls_name == "ArrayMesh":
+		return method in ["add_surface_from_arrays", "clear_surfaces", "surface_get_array_len", "surface_get_array_index_len", "surface_get_primitive_type"]
+	if cls_name == "BoxMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_size", "get_size", "set_subdivide_width", "get_subdivide_width", "set_subdivide_height", "get_subdivide_height", "set_subdivide_depth", "get_subdivide_depth"]
+	if cls_name == "SphereMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_radius", "get_radius", "set_height", "get_height", "set_radial_segments", "get_radial_segments", "set_rings", "get_rings", "set_is_hemisphere", "get_is_hemisphere"]
+	if cls_name == "PlaneMesh" or cls_name == "QuadMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_size", "get_size", "set_subdivide_width", "get_subdivide_width", "set_subdivide_depth", "get_subdivide_depth", "set_center_offset", "get_center_offset", "set_orientation", "get_orientation"]
+	if cls_name == "CapsuleMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_radius", "get_radius", "set_height", "get_height", "set_radial_segments", "get_radial_segments", "set_rings", "get_rings"]
+	if cls_name == "CylinderMesh":
+		return method in ["set_material", "get_material", "get_mesh_arrays", "set_custom_aabb", "get_custom_aabb", "set_flip_faces", "get_flip_faces", "set_top_radius", "get_top_radius", "set_bottom_radius", "get_bottom_radius", "set_height", "get_height", "set_radial_segments", "get_radial_segments", "set_rings", "get_rings", "set_cap_top", "is_cap_top", "set_cap_bottom", "is_cap_bottom"]
+	return false
+
+
+func _mesh3d_method_args_error(cls_name: String, method: String, args: Array):
+	if method in ["get_surface_count", "get_aabb", "clear_surfaces", "get_material", "get_mesh_arrays", "get_custom_aabb", "get_flip_faces", "get_size", "get_subdivide_width", "get_subdivide_height", "get_subdivide_depth", "get_radius", "get_height", "get_radial_segments", "get_rings", "get_is_hemisphere", "get_center_offset", "get_orientation", "get_top_radius", "get_bottom_radius", "is_cap_top", "is_cap_bottom"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "method '" + method + "' takes no arguments")
+		return null
+	if method == "set_size":
+		if cls_name == "BoxMesh":
+			if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+				return _err("scenario.argument_invalid", "BoxMesh.set_size requires one Vector3 argument")
+			return null
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return _err("scenario.argument_invalid", "PlaneMesh.set_size requires one Vector2 argument")
+		return null
+	if method in ["set_subdivide_width", "set_subdivide_height", "set_subdivide_depth", "set_radial_segments", "set_rings", "set_orientation"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer argument")
+		return null
+	if method in ["set_radius", "set_height", "set_top_radius", "set_bottom_radius"]:
+		if args.size() != 1 or (typeof(args[0]) != TYPE_INT and typeof(args[0]) != TYPE_FLOAT):
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one number argument")
+		return null
+	if method in ["set_is_hemisphere", "set_cap_top", "set_cap_bottom"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one bool argument")
+		return null
+	if method == "set_center_offset":
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR3:
+			return _err("scenario.argument_invalid", "set_center_offset requires one Vector3 argument")
+		return null
+	if method in ["surface_get_arrays", "surface_get_material", "surface_get_array_len", "surface_get_array_index_len", "surface_get_primitive_type"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", "method '" + method + "' requires one integer surface argument")
+		return null
+	if method == "surface_set_material":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (args[1] != null and not (args[1] is Material)):
+			return _err("scenario.argument_invalid", "surface_set_material requires an integer surface and a Material or null")
+		return null
+	if method == "set_material":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Material)):
+			return _err("scenario.argument_invalid", "set_material requires a Material or null")
+		return null
+	if method == "set_flip_faces":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_flip_faces requires one bool argument")
+		return null
+	if method == "set_custom_aabb":
+		if args.size() != 1 or typeof(args[0]) != TYPE_AABB:
+			return _err("scenario.argument_invalid", "set_custom_aabb requires one AABB argument")
+		return null
+	if method == "add_surface_from_arrays":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_ARRAY:
+			return _err("scenario.argument_invalid", "add_surface_from_arrays requires a primitive integer and an arrays Array")
+		return null
+	return null
+
+
+func _material3d_method_allowed(method: String) -> bool:
+	return method in [
+		"get_albedo", "set_albedo", "get_transparency", "set_transparency",
+		"get_shading_mode", "set_shading_mode", "get_cull_mode", "set_cull_mode",
+		"get_metallic", "set_metallic", "get_roughness", "set_roughness",
+		"get_emission", "set_emission", "get_emission_energy_multiplier",
+		"set_emission_energy_multiplier", "get_emission_intensity",
+		"set_emission_intensity", "get_texture", "set_texture",
+		"get_feature", "set_feature",
+	]
+
+
+func _is_number_arg(value) -> bool:
+	return typeof(value) == TYPE_INT or typeof(value) == TYPE_FLOAT
+
+
+func _material3d_method_args_error(method: String, args: Array):
+	if method in ["get_albedo", "get_transparency", "get_shading_mode", "get_cull_mode", "get_metallic", "get_roughness", "get_emission", "get_emission_energy_multiplier", "get_emission_intensity"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", method + " takes no arguments")
+		return null
+	if method in ["get_texture", "get_feature"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", method + " requires one integer argument")
+		return null
+	if method == "set_texture":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or (args[1] != null and not (args[1] is Texture2D)):
+			return _err("scenario.argument_invalid", "set_texture requires an integer parameter and a Texture2D or null")
+		return null
+	if method == "set_feature":
+		if args.size() != 2 or typeof(args[0]) != TYPE_INT or typeof(args[1]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_feature requires an integer feature and a bool")
+		return null
+	if method in ["set_albedo", "set_emission"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", method + " requires one Color argument")
+		return null
+	if method in ["set_transparency", "set_shading_mode", "set_cull_mode"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", method + " requires one integer argument")
+		return null
+	if method in ["set_metallic", "set_roughness", "set_emission_energy_multiplier", "set_emission_intensity"]:
+		if args.size() != 1 or not _is_number_arg(args[0]):
+			return _err("scenario.argument_invalid", method + " requires one number argument")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on BaseMaterial3D")
+
+
+func _material3d_call_args(method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method in ["set_metallic", "set_roughness", "set_emission_energy_multiplier", "set_emission_intensity"]:
+		call_args[0] = float(args[0])
+	elif method in ["set_transparency", "set_shading_mode", "set_cull_mode", "get_texture", "get_feature"]:
+		call_args[0] = int(args[0])
+	elif method == "set_texture":
+		call_args[0] = int(args[0])
+	elif method == "set_feature":
+		call_args[0] = int(args[0])
+		call_args[1] = bool(args[1])
+	return call_args
+
+
+func _environment_method_allowed(method: String) -> bool:
+	return method in [
+		"set_background", "get_background", "set_sky", "get_sky",
+		"set_bg_color", "get_bg_color", "set_bg_energy_multiplier",
+		"get_bg_energy_multiplier", "set_ambient_light_color",
+		"get_ambient_light_color", "set_ambient_source", "get_ambient_source",
+		"set_ambient_light_energy", "get_ambient_light_energy",
+		"set_ambient_light_sky_contribution",
+		"get_ambient_light_sky_contribution", "set_tonemapper",
+		"get_tonemapper", "set_tonemap_exposure", "get_tonemap_exposure",
+		"set_tonemap_white", "get_tonemap_white", "set_fog_enabled",
+		"is_fog_enabled", "set_fog_mode", "get_fog_mode",
+		"set_fog_light_color", "get_fog_light_color", "set_fog_light_energy",
+		"get_fog_light_energy", "set_fog_density", "get_fog_density",
+		"set_fog_depth_curve", "get_fog_depth_curve", "set_fog_depth_begin",
+		"get_fog_depth_begin", "set_fog_depth_end", "get_fog_depth_end",
+	]
+
+
+func _environment_method_args_error(method: String, args: Array):
+	if method in ["get_background", "get_sky", "get_bg_color", "get_bg_energy_multiplier", "get_ambient_light_color", "get_ambient_source", "get_ambient_light_energy", "get_ambient_light_sky_contribution", "get_tonemapper", "get_tonemap_exposure", "get_tonemap_white", "is_fog_enabled", "get_fog_mode", "get_fog_light_color", "get_fog_light_energy", "get_fog_density", "get_fog_depth_curve", "get_fog_depth_begin", "get_fog_depth_end"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", method + " takes no arguments")
+		return null
+	if method == "set_sky":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Sky)):
+			return _err("scenario.argument_invalid", "set_sky requires a Sky or null")
+		return null
+	if method in ["set_bg_color", "set_ambient_light_color", "set_fog_light_color"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", method + " requires one Color argument")
+		return null
+	if method in ["set_background", "set_ambient_source", "set_tonemapper", "set_fog_mode"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return _err("scenario.argument_invalid", method + " requires one integer argument")
+		return null
+	if method == "set_fog_enabled":
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return _err("scenario.argument_invalid", "set_fog_enabled requires one bool argument")
+		return null
+	if method in ["set_bg_energy_multiplier", "set_ambient_light_energy", "set_ambient_light_sky_contribution", "set_tonemap_exposure", "set_tonemap_white", "set_fog_light_energy", "set_fog_density", "set_fog_depth_curve", "set_fog_depth_begin", "set_fog_depth_end"]:
+		if args.size() != 1 or not _is_number_arg(args[0]):
+			return _err("scenario.argument_invalid", method + " requires one number argument")
+		return null
+	return _err("scenario.method_unsupported", "method '" + method + "' is not supported on Environment")
+
+
+func _environment_call_args(method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method in ["set_background", "set_ambient_source", "set_tonemapper", "set_fog_mode"]:
+		call_args[0] = int(args[0])
+	elif method == "set_fog_enabled":
+		call_args[0] = bool(args[0])
+	elif method in ["set_bg_energy_multiplier", "set_ambient_light_energy", "set_ambient_light_sky_contribution", "set_tonemap_exposure", "set_tonemap_white", "set_fog_light_energy", "set_fog_density", "set_fog_depth_curve", "set_fog_depth_begin", "set_fog_depth_end"]:
+		call_args[0] = float(args[0])
+	return call_args
+
+
+func _procedural_sky_method_allowed(method: String) -> bool:
+	return method in [
+		"get_sky_top_color", "set_sky_top_color", "get_sky_horizon_color",
+		"set_sky_horizon_color", "get_sky_curve", "set_sky_curve",
+		"get_sky_energy_multiplier", "set_sky_energy_multiplier",
+		"get_ground_bottom_color", "set_ground_bottom_color",
+		"get_ground_horizon_color", "set_ground_horizon_color",
+		"get_ground_curve", "set_ground_curve",
+		"get_ground_energy_multiplier", "set_ground_energy_multiplier",
+		"get_energy_multiplier", "set_energy_multiplier",
+	]
+
+
+func _procedural_sky_method_args_error(method: String, args: Array):
+	if method in ["get_sky_top_color", "get_sky_horizon_color", "get_sky_curve", "get_sky_energy_multiplier", "get_ground_bottom_color", "get_ground_horizon_color", "get_ground_curve", "get_ground_energy_multiplier", "get_energy_multiplier"]:
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", method + " takes no arguments")
+		return null
+	if method in ["set_sky_top_color", "set_sky_horizon_color", "set_ground_bottom_color", "set_ground_horizon_color"]:
+		if args.size() != 1 or typeof(args[0]) != TYPE_COLOR:
+			return _err("scenario.argument_invalid", method + " requires one Color argument")
+		return null
+	if args.size() != 1 or not _is_number_arg(args[0]):
+		return _err("scenario.argument_invalid", method + " requires one number argument")
+	return null
+
+
+func _procedural_sky_call_args(method: String, args: Array) -> Array:
+	var call_args := args.duplicate()
+	if method in ["set_sky_curve", "set_sky_energy_multiplier", "set_ground_curve", "set_ground_energy_multiplier", "set_energy_multiplier"]:
+		call_args[0] = float(args[0])
+	return call_args
 
 
 func _object_method_args_ok(target, method: String, args: Array):
@@ -2993,6 +6273,10 @@ func _object_method_args_ok(target, method: String, args: Array):
 	var weak_only := method == "get_ref"
 	if generic:
 		pass
+	elif _animation_tree_resource_class(str(target.get_class())):
+		if not target.has_method(method):
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
+		return null
 	elif target is SceneTree and _scene_tree_only_method(method):
 		pass
 	elif gradient_only:
@@ -3031,9 +6315,102 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is ViewportTexture and method == "set_viewport_path_in_scene":
 		if args.size() != 1 or (typeof(args[0]) != TYPE_NODE_PATH and typeof(args[0]) != TYPE_STRING):
 			return {"error": _err("scenario.argument_invalid", "ViewportTexture.set_viewport_path_in_scene requires a NodePath argument")}
+	elif _physics3d_object_method_allowed(target, method):
+		pass
 	elif target is Resource and resource_only:
 		pass
+	elif (target is Curve or target is Curve2D or target is Curve3D) \
+			and _curve_method_supported(str(target.get_class()), method):
+		pass
+	elif (target is CurveTexture or target is CurveXYZTexture) \
+			and _curve_method_supported(str(target.get_class()), method):
+		pass
+	elif target is Shader and method in ["get_mode", "get_code", "get_shader_uniform_list"]:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Shader." + method + " takes no arguments")}
+	elif target is Shader and method == "set_code":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "Shader.set_code requires one string argument")}
+	elif target is Shader and method == "set_default_texture_parameter":
+		if args.size() < 2 or args.size() > 3:
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter requires 2 or 3 arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter name must be a string")}
+		if args[1] != null and not (args[1] is Texture2D):
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter requires a Texture2D or null")}
+		if args.size() == 3 and typeof(args[2]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "Shader.set_default_texture_parameter index must be an integer")}
+	elif target is Shader and method == "get_default_texture_parameter":
+		if args.size() < 1 or args.size() > 2:
+			return {"error": _err("scenario.argument_invalid", "Shader.get_default_texture_parameter requires 1 or 2 arguments")}
+		if typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME:
+			return {"error": _err("scenario.argument_invalid", "Shader.get_default_texture_parameter name must be a string")}
+	elif target is ShaderMaterial and method == "get_shader":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.get_shader takes no arguments")}
+	elif target is ShaderMaterial and method == "set_shader":
+		if args.size() != 1 or (args[0] != null and not (args[0] is Shader)):
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.set_shader requires a Shader or null")}
+	elif target is ShaderMaterial and method == "set_shader_parameter":
+		if args.size() != 2 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.set_shader_parameter requires a name and a value")}
+	elif target is ShaderMaterial and method == "get_shader_parameter":
+		if args.size() != 1 or (typeof(args[0]) != TYPE_STRING and typeof(args[0]) != TYPE_STRING_NAME):
+			return {"error": _err("scenario.argument_invalid", "ShaderMaterial.get_shader_parameter requires one name argument")}
+	elif target is OccluderPolygon2D:
+		if method in ["get_polygon", "is_closed", "get_cull_mode"]:
+			if args.size() != 0:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D." + method + " takes no arguments")}
+		elif method == "set_closed":
+			if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D.set_closed requires one bool argument")}
+		elif method == "set_cull_mode":
+			if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D.set_cull_mode requires one int argument")}
+		elif method == "set_polygon":
+			if args.size() != 1 or typeof(args[0]) != TYPE_PACKED_VECTOR2_ARRAY:
+				return {"error": _err("scenario.argument_invalid", "OccluderPolygon2D.set_polygon requires one PackedVector2Array argument")}
+		else:
+			return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on OccluderPolygon2D")}
+	elif target is ParticleProcessMaterial and _particle_material_method_supported(method):
+		var particle_error = _particle_material_method_error(method, args)
+		if particle_error != null:
+			return {"error": particle_error}
+	elif target is GradientTexture1D and _gradient_texture_method_supported(method):
+		var gradient_error = _gradient_texture_method_error(method, args)
+		if gradient_error != null:
+			return {"error": gradient_error}
+	elif target is BaseMaterial3D and _material3d_method_allowed(method):
+		var material_error = _material3d_method_args_error(method, args)
+		if material_error != null:
+			return {"error": material_error}
+	elif target is Environment and _environment_method_allowed(method):
+		var environment_error = _environment_method_args_error(method, args)
+		if environment_error != null:
+			return {"error": environment_error}
+	elif target is Sky and method in ["get_material", "set_material"]:
+		if method == "get_material":
+			if args.size() != 0:
+				return {"error": _err("scenario.argument_invalid", "Sky.get_material takes no arguments")}
+		elif args.size() != 1 or (args[0] != null and not (args[0] is Material)):
+			return {"error": _err("scenario.argument_invalid", "Sky.set_material requires a Material or null")}
+	elif target is ProceduralSkyMaterial and _procedural_sky_method_allowed(method):
+		var sky_error = _procedural_sky_method_args_error(method, args)
+		if sky_error != null:
+			return {"error": sky_error}
+	elif target is Material and method == "get_render_priority":
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "Material.get_render_priority takes no arguments")}
+	elif target is Material and method == "set_render_priority":
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "Material.set_render_priority requires one integer argument")}
+	elif target is Mesh and _mesh3d_method_supported(str(target.get_class()), method):
+		var mesh_error = _mesh3d_method_args_error(str(target.get_class()), method, args)
+		if mesh_error != null:
+			return {"error": mesh_error}
 	elif target is AudioStream and _audio_stream_method_supported(method):
+		pass
+	elif _nav_object_method_supported(target, method):
 		pass
 	elif target is Image and method in [
 			"get_width", "get_height", "get_size", "get_format", "get_data",
@@ -3052,6 +6429,10 @@ func _object_method_args_ok(target, method: String, args: Array):
 	elif target is ImageTexture and method in ["create_from_image", "set_image", "update"]:
 		if args.size() != 1:
 			return {"error": _err("scenario.argument_invalid", "ImageTexture." + method + " requires one image argument")}
+	elif target is Theme and _ui_class_method_supported("Theme", method):
+		pass
+	elif target is StyleBox and _ui_class_method_supported(str(target.get_class()), method):
+		pass
 	else:
 		return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this object")}
 	if generic and method == "get":
@@ -3243,6 +6624,8 @@ func _invoke_callable(target: Callable, args: Array):
 		return arg_error
 	if underlying == "emit_signal":
 		return _emit_signal_dynamic(obj, combined)
+	if obj is ParticleProcessMaterial or obj is GradientTexture1D:
+		return {"value": target.callv(_particle_resource_call_args(obj, underlying, combined))}
 	return {"value": target.callv(combined)}
 
 
@@ -3264,6 +6647,26 @@ func _step_load_resource(path: String, into):
 			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
 		if into != null:
 			_vars[str(into)] = stream
+		return null
+	if path.ends_with(".fnt"):
+		if not FileAccess.file_exists(path):
+			return _err("resource.file_missing", "resource '" + path + "' was not found or could not be read")
+		var font := FontFile.new()
+		var font_error: int = font.load_bitmap_font(path)
+		if font_error != OK:
+			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
+		font.resource_path = path
+		if into != null:
+			_vars[str(into)] = font
+		return null
+	if path.ends_with(".gd"):
+		if not FileAccess.file_exists(path):
+			return _err("script.file_missing", "script '" + path + "' was not found or could not be read")
+		var script_resource = load(path)
+		if script_resource == null or not (script_resource is Script):
+			return _err("resource.malformed", "resource '" + path + "' could not be loaded")
+		if into != null:
+			_vars[str(into)] = script_resource
 		return null
 	if not path.ends_with(".tres") and not path.ends_with(".tscn") and not path.ends_with(".res") and not path.ends_with(".scn"):
 		return _err("resource.type_unsupported", "resource '" + path + "' does not name a supported resource file")
@@ -3302,6 +6705,94 @@ func _container_call(target_value, method: String, args: Array):
 			or target_type == TYPE_PACKED_VECTOR2_ARRAY or target_type == TYPE_PACKED_VECTOR3_ARRAY \
 			or target_type == TYPE_PACKED_VECTOR4_ARRAY or target_type == TYPE_PACKED_COLOR_ARRAY:
 		return _call_packed(target_value, target_type, method, args)
+	if target_type == TYPE_BASIS or target_type == TYPE_QUATERNION \
+			or target_type == TYPE_PROJECTION or target_type == TYPE_TRANSFORM3D \
+			or target_type == TYPE_PLANE or target_type == TYPE_AABB \
+			or target_type == TYPE_VECTOR3:
+		return _call_math_value(target_value, method, args)
+	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this scenario value")}
+
+
+func _call_math_value(target_value, method: String, args: Array):
+	var t := typeof(target_value)
+	if t == TYPE_BASIS:
+		if method == "get_euler" and (args.size() == 0 or args.size() == 1):
+			return {"value": target_value.get_euler() if args.size() == 0 else target_value.get_euler(int(args[0]))}
+		if method == "scaled" and args.size() == 1:
+			return {"value": target_value.scaled(args[0])}
+		if method == "scaled_local" and args.size() == 1:
+			return {"value": target_value.scaled_local(args[0])}
+		if method == "get_rotation_quaternion" and args.size() == 0:
+			return {"value": target_value.get_rotation_quaternion()}
+		if method == "xform" and args.size() == 1:
+			return {"value": target_value.xform(args[0])}
+		if method == "determinant" and args.size() == 0:
+			return {"value": target_value.determinant()}
+		if method == "inverse" and args.size() == 0:
+			return {"value": target_value.inverse()}
+		if method == "transposed" and args.size() == 0:
+			return {"value": target_value.transposed()}
+		if method == "orthonormalized" and args.size() == 0:
+			return {"value": target_value.orthonormalized()}
+	if t == TYPE_QUATERNION:
+		if method == "get_euler" and (args.size() == 0 or args.size() == 1):
+			return {"value": target_value.get_euler() if args.size() == 0 else target_value.get_euler(int(args[0]))}
+		if method == "get_axis" and args.size() == 0:
+			return {"value": target_value.get_axis()}
+		if method == "get_angle" and args.size() == 0:
+			return {"value": target_value.get_angle()}
+		if method == "slerp" and args.size() == 2:
+			return {"value": target_value.slerp(args[0], float(args[1]))}
+		if method == "slerpni" and args.size() == 2:
+			return {"value": target_value.slerpni(args[0], float(args[1]))}
+		if method == "angle_to" and args.size() == 1:
+			return {"value": target_value.angle_to(args[0])}
+		if method == "normalized" and args.size() == 0:
+			return {"value": target_value.normalized()}
+		if method == "inverse" and args.size() == 0:
+			return {"value": target_value.inverse()}
+		if method == "dot" and args.size() == 1:
+			return {"value": target_value.dot(args[0])}
+	if t == TYPE_PROJECTION:
+		if method == "get_viewport_half_extents" and args.size() == 0:
+			return {"value": target_value.get_viewport_half_extents()}
+		if method == "get_far_plane_half_extents" and args.size() == 0:
+			return {"value": target_value.get_far_plane_half_extents()}
+		if method == "get_aspect" and args.size() == 0:
+			return {"value": target_value.get_aspect()}
+		if method == "get_z_near" and args.size() == 0:
+			return {"value": target_value.get_z_near()}
+		if method == "get_z_far" and args.size() == 0:
+			return {"value": target_value.get_z_far()}
+		if method == "get_fovy" and args.size() == 2:
+			return {"value": target_value.get_fovy(float(args[0]), float(args[1]))}
+		if method == "determinant" and args.size() == 0:
+			return {"value": target_value.determinant()}
+		if method == "inverse" and args.size() == 0:
+			return {"value": target_value.inverse()}
+	if t == TYPE_AABB:
+		if method == "intersects_plane" and args.size() == 1:
+			return {"value": target_value.intersects_plane(args[0])}
+		if method == "get_center" and args.size() == 0:
+			return {"value": target_value.get_center()}
+		if method == "has_point" and args.size() == 1:
+			return {"value": target_value.has_point(args[0])}
+	if t == TYPE_PLANE:
+		if method == "distance_to" and args.size() == 1:
+			return {"value": target_value.distance_to(args[0])}
+		if method == "project" and args.size() == 1:
+			return {"value": target_value.project(args[0])}
+		if method == "get_center" and args.size() == 0:
+			return {"value": target_value.get_center()}
+	if t == TYPE_VECTOR3:
+		if method == "dot" and args.size() == 1:
+			return {"value": target_value.dot(args[0])}
+		if method == "cross" and args.size() == 1:
+			return {"value": target_value.cross(args[0])}
+		if method == "normalized" and args.size() == 0:
+			return {"value": target_value.normalized()}
+		if method == "length" and args.size() == 0:
+			return {"value": target_value.length()}
 	return {"error": _err("scenario.method_unsupported", "method '" + method + "' is not supported on this scenario value")}
 
 
@@ -3793,6 +7284,11 @@ func _step_inject_input(step: Dictionary):
 			return location["error"]
 		if int(location["value"]) < 0 or int(location["value"]) > 2:
 			return _err("scenario.argument_invalid", "inject_input field 'location' must be between 0 and 2")
+		var unicode = _inject_read_int(step, "unicode", false, 0)
+		if unicode.has("error"):
+			return unicode["error"]
+		if int(unicode["value"]) < 0 or int(unicode["value"]) > 1114111:
+			return _err("scenario.argument_invalid", "inject_input field 'unicode' must be a Unicode code point between 0 and 1114111")
 		var device = _inject_read_device(step, 16)
 		if device.has("error"):
 			return device["error"]
@@ -3809,6 +7305,7 @@ func _step_inject_input(step: Dictionary):
 			"pressed": bool(pressed["value"]),
 			"echo": bool(echo["value"]),
 			"modifiers": int(modifiers["value"]),
+			"unicode": int(unicode["value"]),
 		})
 		return null
 	if kind == "mouse_button":
@@ -3918,6 +7415,7 @@ func _flush_pending_inputs() -> void:
 			ev.location = int(item["location"])
 			ev.pressed = bool(item["pressed"])
 			ev.echo = bool(item["echo"])
+			ev.unicode = int(item["unicode"])
 			_apply_event_modifiers(ev, int(item["modifiers"]))
 			Input.parse_input_event(ev)
 			Input.flush_buffered_events()
@@ -3986,6 +7484,24 @@ func _flush_pending_inputs() -> void:
 				+ ',"focused":' + _js(focused)
 				+ "}"
 			)
+
+
+func _step_ui_state(name: String):
+	var focus_path := ""
+	var hover_path := ""
+	var focus_control = root.gui_get_focus_owner()
+	if focus_control != null:
+		focus_path = str(focus_control.get_path())
+	var hover_control = root.gui_get_hovered_control()
+	if hover_control != null:
+		hover_path = str(hover_control.get_path())
+	_trace_lines.append(
+		'{"v":1,"event":"ui_state","name":' + _js(name)
+		+ ',"focus":' + _js(focus_path)
+		+ ',"hover":' + _js(hover_path)
+		+ "}"
+	)
+	return null
 
 
 func _step_snapshot(name: String, step: Dictionary):
@@ -4159,6 +7675,13 @@ func _norm(value):
 		return {"string_name": str(value)}
 	if t == TYPE_NODE_PATH:
 		return {"node_path": str(value)}
+	if t == TYPE_RID:
+		if not value.is_valid():
+			return {"rid": 0}
+		var rid_key := str(value)
+		if not _rid_ids.has(rid_key):
+			_rid_ids[rid_key] = _rid_ids.size() + 1
+		return {"rid": int(_rid_ids[rid_key])}
 	if t == TYPE_ARRAY:
 		if value.is_typed():
 			var items := []
@@ -4240,6 +7763,35 @@ func _norm(value):
 		return {"vector4": [_norm_float(value.x), _norm_float(value.y), _norm_float(value.z), _norm_float(value.w)]}
 	if t == TYPE_VECTOR4I:
 		return {"vector4i": [value.x, value.y, value.z, value.w]}
+	if t == TYPE_PLANE:
+		return {"plane": [_norm_float(value.normal.x), _norm_float(value.normal.y), _norm_float(value.normal.z), _norm_float(value.d)]}
+	if t == TYPE_QUATERNION:
+		return {"quaternion": [_norm_float(value.x), _norm_float(value.y), _norm_float(value.z), _norm_float(value.w)]}
+	if t == TYPE_AABB:
+		return {"aabb": [
+			_norm_float(value.position.x), _norm_float(value.position.y), _norm_float(value.position.z),
+			_norm_float(value.size.x), _norm_float(value.size.y), _norm_float(value.size.z),
+		]}
+	if t == TYPE_BASIS:
+		return {"basis": [
+			_norm_float(value.x.x), _norm_float(value.x.y), _norm_float(value.x.z),
+			_norm_float(value.y.x), _norm_float(value.y.y), _norm_float(value.y.z),
+			_norm_float(value.z.x), _norm_float(value.z.y), _norm_float(value.z.z),
+		]}
+	if t == TYPE_TRANSFORM3D:
+		return {"transform3d": [
+			_norm_float(value.basis.x.x), _norm_float(value.basis.x.y), _norm_float(value.basis.x.z),
+			_norm_float(value.basis.y.x), _norm_float(value.basis.y.y), _norm_float(value.basis.y.z),
+			_norm_float(value.basis.z.x), _norm_float(value.basis.z.y), _norm_float(value.basis.z.z),
+			_norm_float(value.origin.x), _norm_float(value.origin.y), _norm_float(value.origin.z),
+		]}
+	if t == TYPE_PROJECTION:
+		return {"projection": [
+			_norm_float(value.x.x), _norm_float(value.x.y), _norm_float(value.x.z), _norm_float(value.x.w),
+			_norm_float(value.y.x), _norm_float(value.y.y), _norm_float(value.y.z), _norm_float(value.y.w),
+			_norm_float(value.z.x), _norm_float(value.z.y), _norm_float(value.z.z), _norm_float(value.z.w),
+			_norm_float(value.w.x), _norm_float(value.w.y), _norm_float(value.w.z), _norm_float(value.w.w),
+		]}
 	if t == TYPE_COLOR:
 		return {"color": [_norm_float(value.r), _norm_float(value.g), _norm_float(value.b), _norm_float(value.a)]}
 	if t == TYPE_OBJECT:
@@ -4254,6 +7806,10 @@ func _norm(value):
 		return {"object": str(value.get_class())}
 	if t == TYPE_CALLABLE:
 		return {"callable": {"method": str(value.get_method()), "valid": value.is_valid()}}
+	if t == TYPE_SIGNAL:
+		var signal_object = value.get_object()
+		var signal_valid = signal_object != null and is_instance_valid(signal_object) and str(value.get_name()) != ""
+		return {"signal": {"name": str(value.get_name()), "valid": signal_valid}}
 	return value
 
 
@@ -4591,12 +8147,14 @@ func _exit_code_for(code: String) -> int:
 
 
 func _startup_fail(code: String, message: String, exit_code: int) -> void:
+	_detach_logger()
 	printerr("bloodot-oracle: " + code + ": " + message)
 	_finished = true
 	quit(exit_code)
 
 
 func _fatal(code: String, message: String, exit_code: int) -> void:
+	_detach_logger()
 	printerr("bloodot-oracle: " + code + ": " + message)
 	_finished = true
 	quit(exit_code)
@@ -4605,6 +8163,7 @@ func _fatal(code: String, message: String, exit_code: int) -> void:
 func _finish_run() -> void:
 	if _finished:
 		return
+	_detach_logger()
 	_trace_lines.append('{"v":1,"event":"run_finished","frames":' + str(_frames) + "}")
 	var file := FileAccess.open(_out_path, FileAccess.WRITE)
 	if file == null:
@@ -4616,3 +8175,159 @@ func _finish_run() -> void:
 	file.close()
 	_finished = true
 	quit(0)
+
+
+func _tilemap_layer_property_kind(prop: String) -> String:
+	if prop == "tile_map_data":
+		return "packed_byte_array"
+	if prop == "tile_set":
+		return "object"
+	if prop in [
+		"enabled", "occlusion_enabled", "x_draw_order_reversed",
+		"collision_enabled", "use_kinematic_bodies", "navigation_enabled",
+	]:
+		return "bool"
+	if prop in [
+		"y_sort_origin", "rendering_quadrant_size", "physics_quadrant_size",
+		"collision_visibility_mode", "navigation_visibility_mode",
+	]:
+		return "int"
+	return ""
+
+
+func _tilemap_node_call(node, method: String, args: Array):
+	if str(node.get_class()) != "TileMapLayer":
+		return null
+	var no_args := [
+		"fix_invalid_tiles", "clear", "get_used_cells", "get_tile_map_data_as_array",
+		"update_internals", "notify_runtime_tile_data_update",
+		"is_enabled", "get_tile_set", "is_occlusion_enabled", "is_navigation_enabled",
+		"is_collision_enabled", "is_using_kinematic_bodies", "is_x_draw_order_reversed",
+		"get_y_sort_origin", "get_rendering_quadrant_size", "get_physics_quadrant_size",
+		"get_collision_visibility_mode", "get_navigation_visibility_mode",
+		"get_navigation_map",
+	]
+	var one_vec := [
+		"get_cell_source_id", "get_cell_atlas_coords", "get_cell_alternative_tile",
+		"get_cell_tile_data", "is_cell_flipped_h", "is_cell_flipped_v", "is_cell_transposed",
+		"erase_cell", "map_to_local", "get_surrounding_cells",
+	]
+	var one_bool := [
+		"set_enabled", "set_occlusion_enabled", "set_navigation_enabled",
+		"set_collision_enabled", "set_use_kinematic_bodies", "set_x_draw_order_reversed",
+	]
+	var one_int := [
+		"set_y_sort_origin", "set_rendering_quadrant_size", "set_physics_quadrant_size",
+		"set_collision_visibility_mode", "set_navigation_visibility_mode",
+	]
+	if method in no_args:
+		if args.size() != 0:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " takes no arguments")}
+	elif method == "local_to_map":
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.local_to_map requires one Vector2 argument")}
+	elif method in one_vec:
+		if args.size() != 1 or typeof(args[0]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " requires one Vector2i argument")}
+	elif method == "get_used_cells_by_id":
+		if args.size() > 3:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id accepts at most three arguments")}
+		if args.size() >= 1 and typeof(args[0]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id source id must be an integer")}
+		if args.size() >= 2 and typeof(args[1]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id atlas coords must be a Vector2i")}
+		if args.size() >= 3 and typeof(args[2]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_used_cells_by_id alternative must be an integer")}
+	elif method == "get_neighbor_cell":
+		if args.size() != 2 or typeof(args[0]) != TYPE_VECTOR2I or typeof(args[1]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.get_neighbor_cell requires Vector2i and integer arguments")}
+	elif method == "set_cell":
+		if args.size() < 1 or args.size() > 4 or typeof(args[0]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell requires a Vector2i coordinate")}
+		if args.size() >= 2 and typeof(args[1]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell source id must be an integer")}
+		if args.size() >= 3 and typeof(args[2]) != TYPE_VECTOR2I:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell atlas coords must be a Vector2i")}
+		if args.size() >= 4 and typeof(args[3]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_cell alternative must be an integer")}
+	elif method == "set_tile_map_data_from_array":
+		if args.size() != 1 or typeof(args[0]) != TYPE_PACKED_BYTE_ARRAY:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_tile_map_data_from_array requires a PackedByteArray")}
+	elif method == "set_tile_set":
+		if args.size() != 1 or (args[0] != null and not (args[0] is TileSet)):
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_tile_set requires a TileSet or null")}
+	elif method == "set_navigation_map":
+		if args.size() != 1 or typeof(args[0]) != TYPE_RID:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer.set_navigation_map requires a RID")}
+	elif method in one_bool:
+		if args.size() != 1 or typeof(args[0]) != TYPE_BOOL:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " requires a boolean")}
+	elif method in one_int:
+		if args.size() != 1 or typeof(args[0]) != TYPE_INT:
+			return {"error": _err("scenario.argument_invalid", "TileMapLayer." + method + " requires an integer")}
+	else:
+		return null
+	return {"value": node.callv(method, args)}
+
+
+func _tilemap_object_call(target, method: String, args: Array):
+	var cls_name := str(target.get_class())
+	if cls_name == "TileSet":
+		var methods := [
+			"get_next_source_id", "add_source", "remove_source", "set_source_id",
+			"get_source_count", "get_source_id", "has_source", "get_source",
+			"set_tile_shape", "get_tile_shape", "set_tile_layout", "get_tile_layout",
+			"set_tile_offset_axis", "get_tile_offset_axis", "set_tile_size", "get_tile_size",
+			"set_uv_clipping", "is_uv_clipping",
+			"get_physics_layers_count", "add_physics_layer", "remove_physics_layer",
+			"set_physics_layer_collision_layer", "get_physics_layer_collision_layer",
+			"set_physics_layer_collision_mask", "get_physics_layer_collision_mask",
+			"set_physics_layer_collision_priority", "get_physics_layer_collision_priority",
+			"get_navigation_layers_count", "add_navigation_layer", "remove_navigation_layer",
+			"set_navigation_layer_layers", "get_navigation_layer_layers",
+			"set_navigation_layer_layer_value", "get_navigation_layer_layer_value",
+		]
+		if not (method in methods):
+			return null
+		return {"value": target.callv(method, args)}
+	if cls_name == "TileSetAtlasSource":
+		var methods := [
+			"set_texture", "get_texture", "set_margins", "get_margins",
+			"set_separation", "get_separation", "set_texture_region_size",
+			"get_texture_region_size", "set_use_texture_padding", "get_use_texture_padding",
+			"create_tile", "remove_tile", "get_tile_size_in_atlas", "get_tile_at_coords",
+			"get_tiles_count", "get_tile_id", "has_tile", "get_alternative_tiles_count",
+			"get_alternative_tile_id", "has_alternative_tile", "create_alternative_tile",
+			"remove_alternative_tile", "get_next_alternative_tile_id", "get_tile_data",
+			"get_atlas_grid_size",
+		]
+		if not (method in methods):
+			return null
+		return {"value": target.callv(method, args)}
+	if cls_name == "TileData":
+		var methods := [
+			"set_flip_h", "get_flip_h", "set_flip_v", "get_flip_v",
+			"set_transpose", "get_transpose", "set_texture_origin", "get_texture_origin",
+			"set_material", "get_material", "set_modulate", "get_modulate",
+			"set_z_index", "get_z_index", "set_y_sort_origin", "get_y_sort_origin",
+			"set_probability", "get_probability",
+			"get_collision_polygons_count", "set_collision_polygons_count",
+			"add_collision_polygon", "remove_collision_polygon",
+			"set_collision_polygon_points", "get_collision_polygon_points",
+			"set_collision_polygon_one_way", "is_collision_polygon_one_way",
+			"set_collision_polygon_one_way_margin", "get_collision_polygon_one_way_margin",
+			"set_constant_linear_velocity", "get_constant_linear_velocity",
+			"set_constant_angular_velocity", "get_constant_angular_velocity",
+			"set_navigation_polygon", "get_navigation_polygon",
+		]
+		if not (method in methods):
+			return null
+		var call_args := args.duplicate()
+		if method == "set_collision_polygon_one_way_margin" and call_args.size() == 3:
+			call_args[2] = float(args[2])
+		elif method == "set_constant_angular_velocity" and call_args.size() == 2:
+			call_args[1] = float(args[1])
+		elif method == "set_probability" and call_args.size() == 1:
+			call_args[0] = float(args[0])
+		return {"value": target.callv(method, call_args)}
+	return null

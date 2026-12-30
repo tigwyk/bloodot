@@ -1,0 +1,365 @@
+namespace bloodot.runtime
+
+/// One validated project autoload ready to be installed under the synthetic `/root` window.
+pub struct PreparedAutoload {
+    pub name: str,
+    pub path: str,
+    pub is_scene: bool,
+    pub singleton: bool,
+    pub base_class: str,
+    pub node: bloodot.scene.Node,
+}
+
+/// Validated project autoload declarations in Godot startup order.
+pub struct PreparedAutoloads {
+    pub items: Vec<PreparedAutoload>,
+}
+
+priv fn autoload_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn reserved_autoload_name(name: str) -> bool {
+    if bloodot.core.classdb_exists(name)
+        || bloodot.core.surface_script_class_supported(name)
+        || bloodot.core.extension_api_builtin_exists(name)
+        || bloodot.core.extension_api_utility_exists(name)
+    {
+        return true
+    }
+    if bloodot.core.extension_api_find_global_constant(name) is .Some(_) {
+        return true
+    }
+    bloodot.core.extension_api_global_enum(name) is .Some(_)
+}
+
+priv fn load_autoload_script_module(
+    mut store: bloodot.core.ValueStore,
+    mut loader: ResourceLoaderState,
+    project_path: str,
+    path: str,
+    autoload_name: str,
+) -> (bloodot.scripting.ScriptModule, str) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let _handle: u64 = loader.load_resource(mut store, project_path, path)?
+    let module_opt: Option<(bloodot.scripting.ScriptModule, str)> =
+        loader.compiled_script_module(store, path)
+    let .Some((module, source_hash)) = module_opt else {
+        fail bloodot.core.Fault.new(
+            "autoload.base_invalid",
+            "autoload '${autoload_name}' script '${path}' did not produce a compiled script module",
+            .Project,
+        )
+    }
+    let base_class: str = module.base_class_name()
+    if !bloodot.core.surface_node_class_supported(base_class) {
+        fail bloodot.core.Fault.new(
+            "autoload.base_invalid",
+            "autoload '${autoload_name}' script '${path}' must extend a supported Node class (found '${base_class}')",
+            .Project,
+        )
+    }
+    (module, source_hash)
+}
+
+priv fn validate_scene_child_scripts(
+    mut store: bloodot.core.ValueStore,
+    mut loader: ResourceLoaderState,
+    project_path: str,
+    node: view bloodot.scene.Node,
+    autoload_name: str,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    for child in node.children {
+        match child.script_path.clone() {
+            .Some(path) => {
+                let _loaded: (bloodot.scripting.ScriptModule, str) =
+                    load_autoload_script_module(
+                        mut store,
+                        mut loader,
+                        project_path,
+                        path,
+                        autoload_name,
+                    )?
+            },
+            .None => (),
+        }
+        validate_scene_child_scripts(
+            mut store,
+            mut loader,
+            project_path,
+            child,
+            autoload_name,
+        )?
+    }
+}
+
+/// Validates and loads every project autoload transactionally before the main scene or any
+/// autoload node/global is installed.
+pub fn prepare_autoloads(
+    mut store: bloodot.core.ValueStore,
+    mut loader: ResourceLoaderState,
+    project_path: str,
+    move autoloads: Vec<bloodot.formats.ProjectAutoload>,
+) -> PreparedAutoloads needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if autoloads.len() == 0u64 {
+        return PreparedAutoloads { items: Vec.new() }
+    }
+    let bindings: Vec<bloodot.scripting.AutoloadBinding> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < autoloads.len() {
+        let decl: bloodot.formats.ProjectAutoload = autoloads[i].clone()
+        if names.contains(decl.name.clone()) {
+            fail bloodot.core.Fault.new(
+                "project.autoload_duplicate",
+                "autoload '${decl.name}' is declared more than once",
+                .Project,
+            )
+        }
+        names.push(decl.name.clone())
+        if loader.has_global_class_name(project_path, decl.name) {
+            fail bloodot.core.Fault.new(
+                "project.autoload_duplicate",
+                "autoload '${decl.name}' conflicts with global class '${decl.name}'",
+                .Project,
+            )
+        }
+        if reserved_autoload_name(decl.name) {
+            fail bloodot.core.Fault.new(
+                "project.autoload_name_invalid",
+                "autoload '${decl.name}' conflicts with a native class or built-in global",
+                .Project,
+            )
+        }
+        let is_scene: bool = decl.kind is .Scene
+        bindings.push(bloodot.scripting.AutoloadBinding {
+            name: decl.name.clone(),
+            path: decl.path.clone(),
+            is_scene,
+            singleton: decl.singleton,
+            base_class: "",
+            module: .None,
+            source_hash: "",
+        })
+        i += 1u64
+    }
+    loader.set_autoloads(move bindings)
+
+    let items: Vec<PreparedAutoload> = Vec.new()
+    let j: u64 = 0u64
+    while j < autoloads.len() {
+        let decl: bloodot.formats.ProjectAutoload = autoloads[j].clone()
+        let .Some(full_path) = bloodot.runtime.contained_project_path(
+            project_path,
+            decl.relative_path,
+        ) else {
+            fail bloodot.core.Fault.new(
+                "path.invalid",
+                "autoload '${decl.name}' target '${decl.path}' resolves outside the project directory",
+                .Project,
+            )
+        }
+        if !autoload_file_exists(full_path) {
+            fail bloodot.core.Fault.new(
+                "autoload.file_missing",
+                "autoload '${decl.name}' target '${decl.path}' not found",
+                .Project,
+            )
+        }
+        match decl.kind {
+            .Script => {
+                let loaded: (bloodot.scripting.ScriptModule, str) = load_autoload_script_module(
+                    mut store,
+                    mut loader,
+                    project_path,
+                    decl.path,
+                    decl.name,
+                )?
+                let module: bloodot.scripting.ScriptModule = loaded.0
+                let source_hash: str = loaded.1
+                let base_class: str = module.base_class_name()
+                loader.update_autoload_binding(
+                    decl.name,
+                    base_class,
+                    .Some(module),
+                    source_hash,
+                )
+                let node: bloodot.scene.Node = bloodot.scene.Node.new(
+                    decl.name,
+                    base_class,
+                )
+                node.script_path = .Some(decl.path.clone())
+                items.push(PreparedAutoload {
+                    name: decl.name.clone(),
+                    path: decl.path.clone(),
+                    is_scene: false,
+                    singleton: decl.singleton,
+                    base_class,
+                    node,
+                })
+            },
+            .Scene => {
+                let node: bloodot.scene.Node = loader.load_scene_node(
+                    mut store,
+                    project_path,
+                    decl.path,
+                )?
+                node.name = decl.name.clone()
+                if !bloodot.core.surface_node_class_supported(node.class) {
+                    fail bloodot.core.Fault.new(
+                        "autoload.base_invalid",
+                        "autoload '${decl.name}' scene root '${decl.path}' must be a supported Node class (found '${node.class}')",
+                        .Project,
+                    )
+                }
+                let base_class: str = node.class.clone()
+                let module_opt: Option<bloodot.scripting.ScriptModule> = .None
+                let source_hash: str = ""
+                if node.script_path is .Some(_) {
+                    let .Some(script_path) = node.script_path.clone() else {
+                        fail bloodot.core.Fault.new(
+                            "autoload.base_invalid",
+                            "autoload '${decl.name}' scene root script is missing",
+                            .Project,
+                        )
+                    }
+                    let loaded: (bloodot.scripting.ScriptModule, str) = load_autoload_script_module(
+                        mut store,
+                        mut loader,
+                        project_path,
+                        script_path,
+                        decl.name,
+                    )?
+                    let module: bloodot.scripting.ScriptModule = loaded.0
+                    source_hash = loaded.1
+                    module_opt = .Some(module.clone())
+                    base_class = module.base_class_name()
+                }
+                validate_scene_child_scripts(
+                    mut store,
+                    mut loader,
+                    project_path,
+                    node,
+                    decl.name,
+                )?
+                loader.update_autoload_binding(
+                    decl.name,
+                    base_class,
+                    module_opt,
+                    source_hash,
+                )
+                items.push(PreparedAutoload {
+                    name: decl.name.clone(),
+                    path: decl.path.clone(),
+                    is_scene: true,
+                    singleton: decl.singleton,
+                    base_class,
+                    node,
+                })
+            },
+        }
+        j += 1u64
+    }
+    PreparedAutoloads { items }
+}
+
+/// Installs all autoload nodes under the synthetic `/root` window and fires their suppressed
+/// pre-trace initialization/parented notifications.
+pub fn startup_autoloads_pre_trace(
+    mut state: Execution,
+    move prepared: PreparedAutoloads,
+    load_miss: (mut Execution, str, str) -> u64,
+) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if prepared.items.len() == 0u64 {
+        return
+    }
+    // Validate every attached scene script/property/connection before mutating live state.
+    for item in prepared.items.clone() {
+        if item.is_scene {
+            compile_scene_scripts(mut state, item.node)?
+        } else {
+            let module_index: u64 = ensure_script_compiled(mut state, item.path)?
+            let module: bloodot.scripting.ScriptModule =
+                state.scripts.modules[module_index].module.clone()
+            let base_class: str = module.base_class_name()
+            if !bloodot.core.surface_node_class_supported(base_class) {
+                fail bloodot.core.Fault.new(
+                    "autoload.base_invalid",
+                    "autoload '${item.name}' script '${item.path}' must extend a supported Node class (found '${base_class}')",
+                    .Project,
+                )
+            }
+        }
+    }
+    state.native.tree = bloodot.scene.SceneTree.new_project_root()
+    state.native.loaded = true
+    state.native.current_scene = .None
+    state.native.trace = ""
+    let root_ids: Vec<u64> = Vec.new()
+    let entries: Vec<PreparedAutoload> = prepared.items
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let attached_node: bloodot.scene.Node = renumber_scene_for_tree(mut state, entries[i].node)
+        let .Some(added) = state.native.tree.add_child_node(1u64, attached_node) else {
+            fail bloodot.core.Fault.new(
+                "autoload.base_invalid",
+                "autoload '${entries[i].name}' could not be attached to /root",
+                .Project,
+            )
+        }
+        root_ids.push(added.id)
+        i += 1u64
+    }
+    let ids: Vec<u64> = state.native.tree.node_ids_preorder()
+    for node_id in ids {
+        let _ = bloodot.binding.ensure_node_state(mut state.native, node_id)
+    }
+    let k: u64 = 0u64
+    while k < root_ids.len() {
+        instantiate_scene_subtree_scripts(mut state, root_ids[k], load_miss)?
+        k += 1u64
+    }
+    let h: u64 = 0u64
+    while h < entries.len() {
+        if entries[h].singleton {
+            let path: str = "/root/${entries[h].name}"
+            let handle: u64 = bloodot.binding.ensure_node_handle(mut state.native, path)?
+            let _ = state.scripts.autoload_handles.insert(entries[h].name.clone(), handle)
+        }
+        h += 1u64
+    }
+    let n: u64 = 0u64
+    while n < entries.len() {
+        let root_id: u64 = root_ids[n]
+        if entries[n].is_scene {
+            script_node_notification(mut state, root_id, 20i64, load_miss)?
+        }
+        script_node_notification(mut state, root_id, 18i64, load_miss)?
+        let subtree: Vec<u64> = state.native.tree.subtree_node_ids_preorder(root_id)
+        for node_id in subtree {
+            if node_id != root_id {
+                script_node_notification(mut state, node_id, 18i64, load_miss)?
+                if state.native.tree.parent_id_by_id(node_id) is .Some(parent_id) {
+                    script_node_notification(mut state, parent_id, 24i64, load_miss)?
+                }
+            }
+        }
+        n += 1u64
+    }
+    state.native.trace = ""
+}
+
+/// Starts traced enter/ready lifecycle for installed autoloads under the synthetic `/root`.
+pub fn start_autoloads_traced(
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    if !state.native.tree.is_project_root() {
+        return
+    }
+    let _started: str = state.native.tree.start()
+    start_autoload_lifecycle(mut state, load_miss)?
+}

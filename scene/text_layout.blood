@@ -1,0 +1,884 @@
+namespace bloodot.scene
+
+/// Godot HorizontalAlignment values supported by deterministic horizontal layout.
+pub const TEXT_ALIGN_LEFT: i64 = 0
+pub const TEXT_ALIGN_CENTER: i64 = 1
+pub const TEXT_ALIGN_RIGHT: i64 = 2
+
+/// Godot TextServer.AutowrapMode values supported by deterministic layout.
+pub const TEXT_AUTOWRAP_OFF: i64 = 0
+pub const TEXT_AUTOWRAP_ARBITRARY: i64 = 1
+pub const TEXT_AUTOWRAP_WORD: i64 = 2
+
+/// Godot TextServer.OverrunBehavior values supported by deterministic layout.
+pub const TEXT_OVERRUN_NO_TRIMMING: i64 = 0
+pub const TEXT_OVERRUN_TRIM_CHAR: i64 = 1
+pub const TEXT_OVERRUN_TRIM_WORD: i64 = 2
+pub const TEXT_OVERRUN_TRIM_ELLIPSIS: i64 = 3
+pub const TEXT_OVERRUN_TRIM_WORD_ELLIPSIS: i64 = 4
+
+/// Maximum font size accepted by deterministic text layout.
+pub const TEXT_MAX_FONT_SIZE: i64 = 512
+/// Maximum number of scalar values accepted in one layout request.
+pub const TEXT_MAX_CHARS: u64 = 4096
+/// Maximum number of lines produced by one layout request.
+pub const TEXT_MAX_LINES: u64 = 1024
+
+/// Configuration for one deterministic horizontal text layout request.
+pub struct TextLayoutConfig {
+    pub font_size: i64,
+    /// Layout width in pixels. Negative values disable width constraints.
+    pub width: f64,
+    pub alignment: i64,
+    pub autowrap: i64,
+    pub overrun: i64,
+    pub line_spacing: f64,
+    /// Maximum visible lines; -1 keeps every line.
+    pub max_lines: i64,
+    /// Ellipsis string; only the first scalar value is used, matching Godot TextLine.
+    pub ellipsis: str,
+    /// When true, layout keeps newlines inside a single line as zero-width separators.
+    pub single_line: bool,
+    pub clip: bool,
+}
+
+pub fn TextLayoutConfig.default() -> TextLayoutConfig {
+    TextLayoutConfig {
+        font_size: 16i64,
+        width: -1.0f64,
+        alignment: TEXT_ALIGN_LEFT,
+        autowrap: TEXT_AUTOWRAP_OFF,
+        overrun: TEXT_OVERRUN_NO_TRIMMING,
+        line_spacing: 0.0f64,
+        max_lines: -1i64,
+        ellipsis: "…",
+        single_line: false,
+        clip: false,
+    }
+}
+
+/// One positioned glyph ready for canonical rasterization.
+pub struct TextGlyphPlacement {
+    pub face_index: u64,
+    pub object_id: u64,
+    pub codepoint: u32,
+    pub texture_idx: i64,
+    pub uv_x: f64,
+    pub uv_y: f64,
+    pub uv_w: f64,
+    pub uv_h: f64,
+    /// Pen x relative to the aligned line start.
+    pub pen_x: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub advance: f64,
+    pub scale: f64,
+}
+
+/// One laid out text line with deterministic metrics and glyph placements.
+pub struct TextLineResult {
+    pub start_unit: u64,
+    pub end_unit: u64,
+    pub width: f64,
+    pub ascent: f64,
+    pub descent: f64,
+    pub baseline_y: f64,
+    pub align_x: f64,
+    pub trimmed: bool,
+    pub ellipsis: bool,
+    pub glyphs: Vec<TextGlyphPlacement>,
+}
+
+/// Complete result of one deterministic horizontal layout request.
+pub struct TextLayoutResult {
+    pub width: f64,
+    pub height: f64,
+    pub line_count: u64,
+    pub visible_line_count: u64,
+    pub glyph_count: u64,
+    pub truncated: bool,
+    pub lines: Vec<TextLineResult>,
+}
+
+priv struct ShapedGlyph {
+    unit_start: u64,
+    unit_end: u64,
+    codepoint: u32,
+    face_index: u64,
+    object_id: u64,
+    glyph: FontGlyphData,
+    scale: f64,
+    advance: f64,
+    kern_before: f64,
+}
+
+priv struct RawLine {
+    glyphs: Vec<ShapedGlyph>,
+    start_unit: u64,
+    end_unit: u64,
+    ascent: f64,
+    descent: f64,
+}
+
+priv fn text_invalid_parameter(why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("text.invalid_parameter", why, .Cli)
+}
+
+priv fn text_limit_exceeded(why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("text.limit_exceeded", why, .Project)
+}
+
+priv fn text_feature_unsupported(why: str) -> bloodot.core.Fault {
+    bloodot.core.Fault.new("text.feature_unsupported", why, .Unsupported)
+}
+
+priv fn text_missing_glyph(codepoint: u32) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(
+        "text.missing_glyph",
+        "character U+${codepoint} is not present in the font stack",
+        .Unsupported,
+    )
+}
+
+priv fn text_code_in_range(code: u32, lo: u32, hi: u32) -> bool {
+    code >= lo && code <= hi
+}
+
+priv fn text_is_bidi_control(code: u32) -> bool {
+    code == 0x061Cu32 || code == 0x200Eu32 || code == 0x200Fu32
+        || text_code_in_range(code, 0x202Au32, 0x202Eu32)
+        || text_code_in_range(code, 0x2066u32, 0x2069u32)
+}
+
+priv fn text_is_rtl_script(code: u32) -> bool {
+    text_code_in_range(code, 0x0590u32, 0x08FFu32)
+        || text_code_in_range(code, 0xFB1Du32, 0xFDFFu32)
+        || text_code_in_range(code, 0xFE70u32, 0xFEFFu32)
+        || text_code_in_range(code, 0x10800u32, 0x10FFFu32)
+}
+
+priv fn text_is_emoji_code(code: u32) -> bool {
+    text_code_in_range(code, 0x2600u32, 0x27BFu32)
+        || text_code_in_range(code, 0x1F000u32, 0x1FFFFu32)
+        || code == 0x200Du32
+        || code == 0xFE0Fu32
+        || text_code_in_range(code, 0x1F1E6u32, 0x1F1FFu32)
+}
+
+priv fn text_is_combining_code(code: u32) -> bool {
+    text_code_in_range(code, 0x0300u32, 0x036Fu32)
+        || text_code_in_range(code, 0x0483u32, 0x0489u32)
+        || text_code_in_range(code, 0x1AB0u32, 0x1AFFu32)
+        || text_code_in_range(code, 0x1DC0u32, 0x1DFFu32)
+        || text_code_in_range(code, 0x20D0u32, 0x20FFu32)
+        || text_code_in_range(code, 0xFE20u32, 0xFE2Fu32)
+}
+
+priv fn text_is_complex_script_code(code: u32) -> bool {
+    text_code_in_range(code, 0x0900u32, 0x0DFFu32)
+        || text_code_in_range(code, 0x0E00u32, 0x0EFFu32)
+        || text_code_in_range(code, 0x0F00u32, 0x0FFFu32)
+        || text_code_in_range(code, 0x1000u32, 0x109Fu32)
+        || text_code_in_range(code, 0x1780u32, 0x17FFu32)
+        || text_code_in_range(code, 0x1800u32, 0x18AFu32)
+}
+
+priv fn text_validate_units(
+    text: view bloodot.core.GodotString,
+) fails { bloodot.core.Fault } {
+    let len: u64 = bloodot.core.GodotString.length(text)
+    let i: u64 = 0u64
+    while i < len {
+        let .Some(code) = bloodot.core.GodotString.code_at(text, i) else {
+            i += 1u64
+            continue
+        }
+        if code == 13u32 || code == 10u32 {
+            i += 1u64
+            continue
+        }
+        if code == 9u32 {
+            fail text_feature_unsupported("tab characters are not supported by deterministic layout")
+        }
+        if code < 0x20u32 || code == 0x7Fu32 {
+            fail text_feature_unsupported(
+                "control characters other than newlines are not supported by deterministic layout",
+            )
+        }
+        if code >= 0xD800u32 && code <= 0xDFFFu32 || code > 0x10FFFFu32 {
+            fail text_feature_unsupported("invalid Unicode scalar values are not supported")
+        }
+        if text_is_bidi_control(code) || text_is_rtl_script(code) {
+            fail text_feature_unsupported(
+                "bidirectional and right-to-left text layout is not supported",
+            )
+        }
+        if text_is_emoji_code(code) {
+            fail text_feature_unsupported("color emoji and ZWJ sequences are not supported")
+        }
+        if text_is_combining_code(code) {
+            fail text_feature_unsupported("combining marks and contextual shaping are not supported")
+        }
+        if text_is_complex_script_code(code) {
+            fail text_feature_unsupported("complex-script shaping is not supported")
+        }
+        i += 1u64
+    }
+}
+
+priv fn text_validate_config(config: view TextLayoutConfig) fails { bloodot.core.Fault } {
+    if config.font_size <= 0i64 {
+        fail text_invalid_parameter("font_size must be positive")
+    }
+    if config.font_size > TEXT_MAX_FONT_SIZE {
+        fail text_limit_exceeded(
+            "font_size ${config.font_size} exceeds ${TEXT_MAX_FONT_SIZE}",
+        )
+    }
+    if !config.width.is_finite() {
+        fail text_invalid_parameter("layout width must be finite")
+    }
+    if config.alignment < TEXT_ALIGN_LEFT || config.alignment > TEXT_ALIGN_RIGHT {
+        if config.alignment == 3i64 {
+            fail text_feature_unsupported("filled text justification is not supported")
+        }
+        fail text_invalid_parameter("alignment must be 0 (left), 1 (center), or 2 (right)")
+    }
+    if config.autowrap < TEXT_AUTOWRAP_OFF || config.autowrap > TEXT_AUTOWRAP_WORD {
+        if config.autowrap == 3i64 {
+            fail text_feature_unsupported("AUTOWRAP_WORD_SMART is not supported")
+        }
+        fail text_invalid_parameter("autowrap must be 0 (off), 1 (arbitrary), or 2 (word)")
+    }
+    if config.overrun < TEXT_OVERRUN_NO_TRIMMING || config.overrun > TEXT_OVERRUN_TRIM_WORD_ELLIPSIS {
+        if config.overrun == 5i64 || config.overrun == 6i64 {
+            fail text_feature_unsupported("forced ellipsis overrun modes are not supported")
+        }
+        fail text_invalid_parameter("overrun behavior must be between 0 and 4")
+    }
+    if !config.line_spacing.is_finite() {
+        fail text_invalid_parameter("line_spacing must be finite")
+    }
+    if config.max_lines < -1i64 {
+        fail text_invalid_parameter("max_lines must be -1 or non-negative")
+    }
+    if config.max_lines.to_u64() > TEXT_MAX_LINES && config.max_lines > 0i64 {
+        fail text_limit_exceeded(
+            "max_lines ${config.max_lines} exceeds ${TEXT_MAX_LINES}",
+        )
+    }
+}
+
+priv fn text_shaped_from_resolution(
+    resolution: view FontGlyphResolution,
+    codepoint: u32,
+    unit_start: u64,
+    unit_end: u64,
+    kern_before: f64,
+) -> ShapedGlyph {
+    ShapedGlyph {
+        unit_start,
+        unit_end,
+        codepoint,
+        face_index: resolution.face_index,
+        object_id: resolution.object_id,
+        glyph: resolution.glyph.clone(),
+        scale: resolution.scale,
+        advance: resolution.glyph.advance_x.to_f64() * resolution.scale,
+        kern_before,
+    }
+}
+
+priv fn text_shape_range(
+    stack: view FontStack,
+    text: view bloodot.core.GodotString,
+    start: u64,
+    end: u64,
+    font_size: i64,
+) -> Vec<ShapedGlyph> fails { bloodot.core.Fault } {
+    let out: Vec<ShapedGlyph> = Vec.new()
+    let has_prev: bool = false
+    let prev_face: u64 = 0u64
+    let prev_code: u32 = 0u32
+    let i: u64 = start
+    while i < end {
+        let .Some(code) = bloodot.core.GodotString.code_at(text, i) else {
+            i += 1u64
+            continue
+        }
+        if code == 13u32 || code == 10u32 {
+            has_prev = false
+            i += 1u64
+            continue
+        }
+        let .Some(resolution) = font_stack_lookup(stack, code, font_size) else {
+            fail text_missing_glyph(code)
+        }
+        let kern: f64 = if has_prev && prev_face == resolution.face_index {
+            match font_face_kerning(stack.faces[resolution.face_index], prev_code, code) {
+                .Some(amount) => amount.to_f64() * resolution.scale,
+                .None => 0.0f64,
+            }
+        } else {
+            0.0f64
+        }
+        out.push(text_shaped_from_resolution(resolution, code, i, i + 1u64, kern))
+        has_prev = true
+        prev_face = resolution.face_index
+        prev_code = code
+        i += 1u64
+    }
+    out
+}
+
+priv fn text_segment_width(
+    glyphs: view Vec<ShapedGlyph>,
+    start: u64,
+    end: u64,
+) -> f64 {
+    let width: f64 = 0.0f64
+    let i: u64 = start
+    while i < end {
+        if i > start {
+            width += glyphs[i].kern_before
+        }
+        width += glyphs[i].advance
+        i += 1u64
+    }
+    width
+}
+
+priv fn text_copy_glyphs(
+    glyphs: view Vec<ShapedGlyph>,
+    start: u64,
+    end: u64,
+) -> Vec<ShapedGlyph> {
+    let out: Vec<ShapedGlyph> = Vec.new()
+    let i: u64 = start
+    while i < end {
+        out.push(glyphs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn text_wrap_ranges(
+    glyphs: view Vec<ShapedGlyph>,
+    autowrap: i64,
+    width_limit: f64,
+) -> Vec<(u64, u64)> {
+    let ranges: Vec<(u64, u64)> = Vec.new()
+    let n: u64 = glyphs.len()
+    if n == 0u64 {
+        return ranges
+    }
+    let line_start: u64 = 0u64
+    let last_safe: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if glyphs[i].codepoint == 32u32 {
+            last_safe = i + 1u64
+        }
+        let width: f64 = text_segment_width(glyphs, line_start, i + 1u64)
+        if width > width_limit && i > line_start {
+            if autowrap == TEXT_AUTOWRAP_ARBITRARY {
+                ranges.push((line_start, i))
+                line_start = i
+                last_safe = i
+                continue
+            }
+            if autowrap == TEXT_AUTOWRAP_WORD && last_safe > line_start {
+                ranges.push((line_start, last_safe))
+                line_start = last_safe
+                last_safe = line_start
+                i = line_start
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if line_start < n {
+        ranges.push((line_start, n))
+    }
+    ranges
+}
+
+priv fn text_metrics_for_glyphs(
+    stack: view FontStack,
+    glyphs: view Vec<ShapedGlyph>,
+) -> (f64, f64) {
+    let ascent: f64 = 0.0f64
+    let descent: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < glyphs.len() {
+        let glyph: view ShapedGlyph = glyphs[i]
+        let face: view FontFaceData = stack.faces[glyph.face_index]
+        let a: f64 = face.ascent.to_f64() * glyph.scale
+        let d: f64 = face.descent.to_f64() * glyph.scale
+        if a > ascent {
+            ascent = a
+        }
+        if d > descent {
+            descent = d
+        }
+        i += 1u64
+    }
+    (ascent, descent)
+}
+
+priv fn text_ellipsis_glyphs(
+    stack: view FontStack,
+    ellipsis: str,
+    font_size: i64,
+) -> Vec<ShapedGlyph> fails { bloodot.core.Fault } {
+    let ellipsis_code: u32 = 0x2026u32
+    for code: u32 in ellipsis.chars() {
+        ellipsis_code = code
+        break
+    }
+    match font_stack_lookup(stack, ellipsis_code, font_size) {
+        .Some(resolution) => {
+            let out: Vec<ShapedGlyph> = Vec.new()
+            out.push(text_shaped_from_resolution(resolution, ellipsis_code, 0u64, 1u64, 0.0f64))
+            return out
+        },
+        .None => (),
+    }
+    match font_stack_lookup(stack, 46u32, font_size) {
+        .Some(resolution) => {
+            let out: Vec<ShapedGlyph> = Vec.new()
+            out.push(text_shaped_from_resolution(resolution, 46u32, 0u64, 1u64, 0.0f64))
+            out.push(text_shaped_from_resolution(resolution, 46u32, 0u64, 1u64, 0.0f64))
+            out.push(text_shaped_from_resolution(resolution, 46u32, 0u64, 1u64, 0.0f64))
+            out
+        },
+        .None => fail text_missing_glyph(ellipsis_code),
+    }
+}
+
+priv fn text_trim_line(
+    stack: view FontStack,
+    raw: view RawLine,
+    width_limit: f64,
+    overrun: i64,
+    ellipsis: str,
+    font_size: i64,
+) -> (Vec<ShapedGlyph>, bool, bool) fails { bloodot.core.Fault } {
+    let n: u64 = raw.glyphs.len()
+    let unchanged: Vec<ShapedGlyph> = text_copy_glyphs(raw.glyphs, 0u64, n)
+    if overrun == TEXT_OVERRUN_NO_TRIMMING || width_limit < 0.0f64 || n == 0u64 {
+        return (unchanged, false, false)
+    }
+    let natural: f64 = text_segment_width(raw.glyphs, 0u64, n)
+    if natural <= width_limit {
+        return (unchanged, false, false)
+    }
+    let ellipsis_mode: bool = overrun == TEXT_OVERRUN_TRIM_ELLIPSIS
+        || overrun == TEXT_OVERRUN_TRIM_WORD_ELLIPSIS
+    let word_mode: bool = overrun == TEXT_OVERRUN_TRIM_WORD
+        || overrun == TEXT_OVERRUN_TRIM_WORD_ELLIPSIS
+    let ellipsis_glyphs: Vec<ShapedGlyph> = if ellipsis_mode {
+        text_ellipsis_glyphs(stack, ellipsis, font_size)?
+    } else {
+        Vec.new()
+    }
+    let ellipsis_width: f64 = text_segment_width(ellipsis_glyphs, 0u64, ellipsis_glyphs.len())
+    let use_ellipsis: bool = ellipsis_mode && ellipsis_width <= width_limit
+    let reserve: f64 = if use_ellipsis { ellipsis_width } else { 0.0f64 }
+    let prefix_max: u64 = 0u64
+    let cumulative: f64 = 0.0f64
+    let k: u64 = 0u64
+    while k < n {
+        if k > 0u64 {
+            cumulative += raw.glyphs[k].kern_before
+        }
+        cumulative += raw.glyphs[k].advance
+        if cumulative + reserve <= width_limit {
+            prefix_max = k + 1u64
+        }
+        k += 1u64
+    }
+    let prefix_len: u64 = if word_mode && prefix_max > 0u64 {
+        let last_space: i64 = -1i64
+        let j: u64 = 0u64
+        while j < prefix_max {
+            if raw.glyphs[j].codepoint == 32u32 {
+                last_space = j.to_i64()
+            }
+            j += 1u64
+        }
+        if last_space >= 0i64 {
+            last_space.to_u64()
+        } else {
+            prefix_max
+        }
+    } else {
+        prefix_max
+    }
+    let out: Vec<ShapedGlyph> = text_copy_glyphs(raw.glyphs, 0u64, prefix_len)
+    if use_ellipsis {
+        for glyph in ellipsis_glyphs {
+            out.push(glyph.clone())
+        }
+    }
+    (out, true, use_ellipsis)
+}
+
+priv fn text_place_glyphs(
+    glyphs: view Vec<ShapedGlyph>,
+) -> (Vec<TextGlyphPlacement>, f64) {
+    let out: Vec<TextGlyphPlacement> = Vec.new()
+    let pen: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < glyphs.len() {
+        let glyph: view ShapedGlyph = glyphs[i]
+        if i > 0u64 {
+            pen += glyph.kern_before
+        }
+        out.push(TextGlyphPlacement {
+            face_index: glyph.face_index,
+            object_id: glyph.object_id,
+            codepoint: glyph.codepoint,
+            texture_idx: glyph.glyph.texture_idx,
+            uv_x: glyph.glyph.uv_x.to_f64(),
+            uv_y: glyph.glyph.uv_y.to_f64(),
+            uv_w: glyph.glyph.uv_w.to_f64(),
+            uv_h: glyph.glyph.uv_h.to_f64(),
+            pen_x: pen,
+            offset_x: glyph.glyph.offset_x.to_f64() * glyph.scale,
+            offset_y: glyph.glyph.offset_y.to_f64() * glyph.scale,
+            width: glyph.glyph.size_w.to_f64() * glyph.scale,
+            height: glyph.glyph.size_h.to_f64() * glyph.scale,
+            advance: glyph.advance,
+            scale: glyph.scale,
+        })
+        pen += glyph.advance
+        i += 1u64
+    }
+    (out, pen)
+}
+
+/// Lays out horizontal text deterministically for supported left-to-right fonts and features.
+pub fn layout_text(
+    stack: view FontStack,
+    text: view bloodot.core.GodotString,
+    config: view TextLayoutConfig,
+) -> TextLayoutResult fails { bloodot.core.Fault } {
+    text_validate_config(config)?
+    let text_len: u64 = bloodot.core.GodotString.length(text)
+    if text_len > TEXT_MAX_CHARS {
+        fail text_limit_exceeded(
+            "text length ${text_len} exceeds ${TEXT_MAX_CHARS} scalar values",
+        )
+    }
+    text_validate_units(text)?
+    if text_len == 0u64 {
+        return TextLayoutResult {
+            width: 0.0f64,
+            height: 0.0f64,
+            line_count: 0u64,
+            visible_line_count: 0u64,
+            glyph_count: 0u64,
+            truncated: false,
+            lines: Vec.new(),
+        }
+    }
+    let raw_lines: Vec<RawLine> = Vec.new()
+    if config.single_line {
+        let glyphs: Vec<ShapedGlyph> = text_shape_range(stack, text, 0u64, text_len, config.font_size)?
+        let (ascent, descent) = if glyphs.len() > 0u64 {
+            text_metrics_for_glyphs(stack, glyphs)
+        } else {
+            let metrics: FontMetrics = font_stack_metrics(stack, config.font_size)
+            (metrics.ascent, metrics.descent)
+        }
+        raw_lines.push(RawLine {
+            glyphs,
+            start_unit: 0u64,
+            end_unit: text_len,
+            ascent,
+            descent,
+        })
+    } else {
+        let para_start: u64 = 0u64
+        let i: u64 = 0u64
+        let ended_with_break: bool = false
+        let leftover_break: bool = false
+        while i < text_len {
+            let .Some(code) = bloodot.core.GodotString.code_at(text, i) else {
+                i += 1u64
+                continue
+            }
+            if code == 13u32 || code == 10u32 {
+                let glyphs: Vec<ShapedGlyph> = text_shape_range(
+                    stack,
+                    text,
+                    para_start,
+                    i,
+                    config.font_size,
+                )?
+                let line_start: u64 = para_start
+                let line_end: u64 = i
+                let (ascent, descent) = if glyphs.len() > 0u64 {
+                    text_metrics_for_glyphs(stack, glyphs)
+                } else {
+                    let metrics: FontMetrics = font_stack_metrics(stack, config.font_size)
+                    (metrics.ascent, metrics.descent)
+                }
+                if glyphs.len() == 0u64 {
+                    raw_lines.push(RawLine {
+                        glyphs,
+                        start_unit: line_start,
+                        end_unit: line_end,
+                        ascent,
+                        descent,
+                    })
+                } else if config.autowrap != TEXT_AUTOWRAP_OFF && config.width > 0.0f64 {
+                    let ranges: Vec<(u64, u64)> = text_wrap_ranges(
+                        glyphs,
+                        config.autowrap,
+                        config.width,
+                    )
+                    for range in ranges {
+                        let sub: Vec<ShapedGlyph> = text_copy_glyphs(glyphs, range.0, range.1)
+                        let su: u64 = if range.0 < range.1 {
+                            glyphs[range.0].unit_start
+                        } else {
+                            line_start
+                        }
+                        let eu: u64 = if range.0 < range.1 {
+                            glyphs[range.1 - 1u64].unit_end
+                        } else {
+                            line_start
+                        }
+                        let (suba, subd) = text_metrics_for_glyphs(stack, sub)
+                        raw_lines.push(RawLine {
+                            glyphs: sub,
+                            start_unit: su,
+                            end_unit: eu,
+                            ascent: suba,
+                            descent: subd,
+                        })
+                    }
+                } else {
+                    raw_lines.push(RawLine {
+                        glyphs,
+                        start_unit: line_start,
+                        end_unit: line_end,
+                        ascent,
+                        descent,
+                    })
+                }
+                if code == 13u32 && i + 1u64 < text_len {
+                    if bloodot.core.GodotString.code_at(text, i + 1u64) is .Some(10u32) {
+                        i += 1u64
+                    }
+                }
+                i += 1u64
+                para_start = i
+                ended_with_break = true
+                leftover_break = true
+            } else {
+                ended_with_break = false
+                i += 1u64
+            }
+        }
+        let _ = leftover_break
+        if !ended_with_break {
+            let glyphs: Vec<ShapedGlyph> = text_shape_range(
+                stack,
+                text,
+                para_start,
+                text_len,
+                config.font_size,
+            )?
+            let (ascent, descent) = if glyphs.len() > 0u64 {
+                text_metrics_for_glyphs(stack, glyphs)
+            } else {
+                let metrics: FontMetrics = font_stack_metrics(stack, config.font_size)
+                (metrics.ascent, metrics.descent)
+            }
+            if glyphs.len() == 0u64 {
+                raw_lines.push(RawLine {
+                    glyphs,
+                    start_unit: para_start,
+                    end_unit: text_len,
+                    ascent,
+                    descent,
+                })
+            } else if config.autowrap != TEXT_AUTOWRAP_OFF && config.width > 0.0f64 {
+                let ranges: Vec<(u64, u64)> = text_wrap_ranges(
+                    glyphs,
+                    config.autowrap,
+                    config.width,
+                )
+                for range in ranges {
+                    let sub: Vec<ShapedGlyph> = text_copy_glyphs(glyphs, range.0, range.1)
+                    let su: u64 = if range.0 < range.1 {
+                        glyphs[range.0].unit_start
+                    } else {
+                        para_start
+                    }
+                    let eu: u64 = if range.0 < range.1 {
+                        glyphs[range.1 - 1u64].unit_end
+                    } else {
+                        para_start
+                    }
+                    let (suba, subd) = text_metrics_for_glyphs(stack, sub)
+                    raw_lines.push(RawLine {
+                        glyphs: sub,
+                        start_unit: su,
+                        end_unit: eu,
+                        ascent: suba,
+                        descent: subd,
+                    })
+                }
+            } else {
+                raw_lines.push(RawLine {
+                    glyphs,
+                    start_unit: para_start,
+                    end_unit: text_len,
+                    ascent,
+                    descent,
+                })
+            }
+        }
+    }
+    let total_lines: u64 = raw_lines.len()
+    if total_lines == 0u64 {
+        return TextLayoutResult {
+            width: 0.0f64,
+            height: 0.0f64,
+            line_count: 0u64,
+            visible_line_count: 0u64,
+            glyph_count: 0u64,
+            truncated: false,
+            lines: Vec.new(),
+        }
+    }
+    if total_lines > TEXT_MAX_LINES {
+        fail text_limit_exceeded(
+            "layout produced ${total_lines} lines, exceeding ${TEXT_MAX_LINES}",
+        )
+    }
+    let hidden: bool = config.max_lines >= 0i64 && total_lines > config.max_lines.to_u64()
+    let visible_lines: u64 = if hidden { config.max_lines.to_u64() } else { total_lines }
+    let wrap_enabled: bool = !config.single_line
+        && config.autowrap != TEXT_AUTOWRAP_OFF
+        && config.width > 0.0f64
+    let lines: Vec<TextLineResult> = Vec.new()
+    let any_trimmed: bool = false
+    let idx: u64 = 0u64
+    while idx < visible_lines {
+        let raw: view RawLine = raw_lines[idx]
+        let trim_this: bool = if config.width < 0.0f64
+            || config.overrun == TEXT_OVERRUN_NO_TRIMMING
+        {
+            false
+        } else if wrap_enabled {
+            hidden && idx + 1u64 == visible_lines
+        } else {
+            true
+        }
+        let final_glyphs: Vec<ShapedGlyph> = Vec.new()
+        let trimmed_flag: bool = false
+        let ellipsis_flag: bool = false
+        if trim_this {
+            let (glyphs, trimmed, ellipsis_used) = text_trim_line(
+                stack,
+                raw,
+                config.width,
+                config.overrun,
+                config.ellipsis,
+                config.font_size,
+            )?
+            for glyph in glyphs {
+                final_glyphs.push(glyph.clone())
+            }
+            trimmed_flag = trimmed
+            ellipsis_flag = ellipsis_used
+            if trimmed {
+                any_trimmed = true
+            }
+        } else {
+            let glyphs: Vec<ShapedGlyph> = text_copy_glyphs(raw.glyphs, 0u64, raw.glyphs.len())
+            for glyph in glyphs {
+                final_glyphs.push(glyph.clone())
+            }
+        }
+        let (placements, width) = text_place_glyphs(final_glyphs)
+        lines.push(TextLineResult {
+            start_unit: raw.start_unit,
+            end_unit: raw.end_unit,
+            width,
+            ascent: raw.ascent,
+            descent: raw.descent,
+            baseline_y: 0.0f64,
+            align_x: 0.0f64,
+            trimmed: trimmed_flag,
+            ellipsis: ellipsis_flag,
+            glyphs: placements,
+        })
+        idx += 1u64
+    }
+    let overall_width: f64 = 0.0f64
+    for line in lines {
+        if line.width > overall_width {
+            overall_width = line.width
+        }
+    }
+    let align_box: f64 = if config.width > 0.0f64 { config.width } else { overall_width }
+    let out_lines: Vec<TextLineResult> = Vec.new()
+    let glyph_count: u64 = 0u64
+    let final_cursor: f64 = 0.0f64
+    let visible_count: u64 = lines.len()
+    let line_index: u64 = 0u64
+    while line_index < visible_count {
+        let line: view TextLineResult = lines[line_index]
+        let baseline: f64 = final_cursor + line.ascent
+        let align_x: f64 = if config.alignment == TEXT_ALIGN_CENTER {
+            if line.width <= align_box {
+                std.f64.floor((align_box - line.width) / 2.0f64)
+            } else {
+                0.0f64
+            }
+        } else if config.alignment == TEXT_ALIGN_RIGHT {
+            align_box - line.width
+        } else {
+            0.0f64
+        }
+        let placed: Vec<TextGlyphPlacement> = Vec.new()
+        for glyph in line.glyphs {
+            placed.push(glyph.clone())
+        }
+        glyph_count += placed.len()
+        out_lines.push(TextLineResult {
+            start_unit: line.start_unit,
+            end_unit: line.end_unit,
+            width: line.width,
+            ascent: line.ascent,
+            descent: line.descent,
+            baseline_y: baseline,
+            align_x,
+            trimmed: line.trimmed,
+            ellipsis: line.ellipsis,
+            glyphs: placed,
+        })
+        final_cursor += line.ascent + line.descent
+        if line_index + 1u64 < visible_count {
+            final_cursor += config.line_spacing
+        }
+        line_index += 1u64
+    }
+    TextLayoutResult {
+        width: overall_width,
+        height: final_cursor,
+        line_count: total_lines,
+        visible_line_count: visible_count,
+        glyph_count,
+        truncated: hidden || any_trimmed,
+        lines: out_lines,
+    }
+}

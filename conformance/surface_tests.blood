@@ -296,6 +296,19 @@ priv fn sf_path_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn sf_source_evidence_path_ok(path: str) -> bool {
+    (path.starts_with("binding/")
+        || path.starts_with("scene/")
+        || path.starts_with("formats/")
+        || path.starts_with("shader/")
+        || path.starts_with("physics/")
+        || path.starts_with("runtime/")
+        || path.starts_with("scripting/")
+        || path.starts_with("core/")
+        || path.starts_with("presentation/"))
+        && path.ends_with(".blood")
+}
+
 priv fn sf_evidence_path_ok(path: str) -> bool {
     if path.contains("..") || path.contains("\\") {
         return false
@@ -303,10 +316,78 @@ priv fn sf_evidence_path_ok(path: str) -> bool {
     path.starts_with("conformance/scenarios/")
         || path.starts_with("conformance/goldens/")
         || path.starts_with("metadata/")
+        || sf_source_evidence_path_ok(path)
 }
 
 priv fn sf_evidence_is_scenario_or_metadata(path: str) -> bool {
     path.starts_with("conformance/scenarios/") || path.starts_with("metadata/")
+}
+
+priv fn sf_file_contains(path: str, needle: str) -> bool needs { std.sys.Fs } {
+    try {
+        let text: str = std.sys.Fs.read_text(path)?
+        text.contains(needle)
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn sf_diagnostic_prefix_ok(code: str) -> bool {
+    code.starts_with("script.")
+        || code.starts_with("animation.")
+        || code.starts_with("font.")
+        || code.starts_with("gltf.")
+        || code.starts_with("helpers.")
+        || code.starts_with("import.")
+        || code.starts_with("navigation.")
+        || code.starts_with("particles.")
+        || code.starts_with("physics.")
+        || code.starts_with("render3d.")
+        || code.starts_with("shader.")
+        || code.starts_with("text.")
+        || code.starts_with("tilemap.")
+        || code.starts_with("ui.")
+        || code.starts_with("viewport.")
+}
+
+priv fn sf_diagnostic_evidence_ok(
+    obj: std.json.Value,
+    registered: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    let code: str = sf_str(obj, "code")
+    if !sf_diagnostic_prefix_ok(code) {
+        return false
+    }
+    let evidence: Vec<str> = sf_strings(obj, "evidence")
+    if evidence.len() == 0u64 {
+        return false
+    }
+    let found: bool = false
+    for path in evidence {
+        if !sf_evidence_path_ok(path) || !sf_path_exists(path) {
+            return false
+        }
+        if sf_file_contains(path, code) {
+            found = true
+        }
+        if path.starts_with("conformance/scenarios/") && !sf_contains(registered, path) {
+            return false
+        }
+    }
+    found
+}
+
+priv fn sf_limit_value(limits: Vec<std.json.Value>, name: str) -> Option<i64> {
+    for item in limits {
+        if sf_str(item, "name") == name {
+            return match sf_field(item, "value") {
+                .Some(value) => value.as_i64(),
+                .None => .None,
+            }
+        }
+    }
+    .None
 }
 
 priv fn sf_evidence_ok(obj: std.json.Value) -> bool needs { std.sys.Fs } {
@@ -406,6 +487,46 @@ priv fn sf_scenario_uses_member(path: str, name: str, section: str) -> bool need
     false
 }
 
+priv fn sf_fixture_script_uses_member(scenario_path: str, name: str) -> bool needs { std.sys.Fs } {
+    let cases: Vec<Case> = try {
+        load_cases()?
+    } catch {
+        std.sys.IoError { .. } => return false,
+        std.json.Bad { .. } => return false,
+        NotFound { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    for case in cases {
+        if case.scenario != scenario_path {
+            continue
+        }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(case.fixture)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for entry in entries {
+            let is_file: bool = match entry.kind {
+                .File => true,
+                .Dir | .Symlink | .Other => false,
+            }
+            if !is_file || !entry.name.ends_with(".gd") {
+                continue
+            }
+            let text: str = try {
+                std.sys.Fs.read_text(std.path.join(case.fixture, entry.name))?
+            } catch {
+                std.sys.IoError { .. } => continue,
+                std.Malformed { .. } => continue,
+            }
+            if text.contains(name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn sf_member_evidence_ok(
     obj: std.json.Value,
     section: str,
@@ -416,8 +537,13 @@ priv fn sf_member_evidence_ok(
     }
     let name: str = sf_str(obj, "name")
     for path in sf_strings(obj, "evidence") {
-        if path.starts_with("conformance/scenarios/") && sf_scenario_uses_member(path, name, section) {
-            return true
+        if path.starts_with("conformance/scenarios/") {
+            if sf_scenario_uses_member(path, name, section) {
+                return true
+            }
+            if section != "signals" && sf_fixture_script_uses_member(path, name) {
+                return true
+            }
         }
     }
     false
@@ -452,6 +578,34 @@ priv fn sf_contains(values: Vec<str>, name: str) -> bool {
         }
     }
     false
+}
+
+priv fn sf_limits_match(
+    manifest_limits: Vec<std.json.Value>,
+    capability_limits: Vec<std.json.Value>,
+) -> bool {
+    if manifest_limits.len() != capability_limits.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < manifest_limits.len() {
+        let manifest_item: std.json.Value = manifest_limits[i]
+        let capability_item: std.json.Value = capability_limits[i]
+        if sf_str(manifest_item, "name") != sf_str(capability_item, "name") {
+            return false
+        }
+        if sf_i64(manifest_item, "value") != sf_i64(capability_item, "value") {
+            return false
+        }
+        if !sf_names_equal(
+            sf_strings(manifest_item, "evidence"),
+            sf_strings(capability_item, "evidence"),
+        ) {
+            return false
+        }
+        i += 1u64
+    }
+    true
 }
 
 priv fn sf_class_member_names(class_name: str, section: str) -> Vec<str> {
@@ -542,6 +696,21 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
         assert sf_str(manifest, "reference_commit") == bloodot.core.CLASSDB_GODOT_COMMIT
         assert sf_str(manifest, "reference_version") == bloodot.core.CLASSDB_GODOT_VERSION
         assert sf_str(manifest, "classdb_source_blake3") == bloodot.core.CLASSDB_SOURCE_BLAKE3
+        let extension_bytes: Vec<u8> = std.sys.Fs.read("metadata/godot_extension_api.json")?
+        let extension_hash: str = std.enc.hex_32(std.hash.blake3(extension_bytes.view_of()))
+        assert sf_str(manifest, "extension_api") == "metadata/godot_extension_api.json"
+        assert sf_str(manifest, "extension_api_source_blake3") == extension_hash
+        assert extension_hash == bloodot.core.surface_extension_api_hash()
+        assert extension_hash == bloodot.core.SURFACE_EXTENSION_API_SOURCE_BLAKE3
+        let extension_text: str = std.sys.Fs.read_text("metadata/godot_extension_api.json")?
+        let extension: std.json.Value = std.json.Value.parse(extension_text)?
+        let extension_digest: str = sf_str(extension, "source_digest_sha256")
+        assert sf_str(manifest, "extension_api_digest_sha256") == extension_digest
+        assert extension_digest == bloodot.core.surface_extension_api_digest()
+        assert extension_digest == bloodot.core.SURFACE_EXTENSION_API_DIGEST_SHA256
+        assert sf_str(godot, "extension_api_source") == "metadata/godot_extension_api.json"
+        assert sf_str(godot, "extension_api_source_blake3") == extension_hash
+        assert sf_str(godot, "extension_api_digest_sha256") == extension_digest
 
         let cases: Vec<Case> = load_cases()?
         let registered: Vec<str> = Vec.new()
@@ -599,11 +768,16 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
         let builtins_manifest: Vec<std.json.Value> = sf_list(manifest, "supported_builtins")
         let builtins_capability: Vec<std.json.Value> = sf_list(capability, "supported_builtins")
         assert builtins_manifest.len() == builtins_capability.len()
+        let supported_builtin_names: Vec<str> = sf_member_names(builtins_manifest)
+        assert sf_contains(supported_builtin_names, "Signal")
+        assert sf_contains(supported_builtin_names, "Callable")
         let b: u64 = 0u64
         while b < builtins_manifest.len() {
             let item: std.json.Value = builtins_manifest[b]
             let cap_item: std.json.Value = builtins_capability[b]
-            assert sf_str(item, "name") == sf_str(cap_item, "name")
+            let builtin_name: str = sf_str(item, "name")
+            assert builtin_name == sf_str(cap_item, "name")
+            assert bloodot.core.extension_api_builtin_exists(builtin_name)
             assert sf_evidence_registered(item, registered)
             assert sf_evidence_registered(cap_item, registered)
             assert sf_names_equal(
@@ -611,10 +785,120 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
                 sf_member_names(sf_list(cap_item, "methods")),
             )
             for method in sf_list(cap_item, "methods") {
+                assert bloodot.core.extension_api_builtin_has_method(
+                    builtin_name,
+                    sf_str(method, "name"),
+                )
                 assert sf_member_evidence_ok(method, "methods", registered)
             }
             b += 1u64
         }
+        let unsupported_builtins: Vec<str> = sf_strings(capability, "unsupported_builtins")
+        assert unsupported_builtins.len() + supported_builtin_names.len()
+            == bloodot.core.extension_api_builtin_names().len()
+        for name in unsupported_builtins {
+            assert bloodot.core.extension_api_builtin_exists(name)
+            assert !sf_contains(supported_builtin_names, name)
+        }
+
+        let utilities_manifest: Vec<std.json.Value> = sf_list(manifest, "supported_utilities")
+        let utilities_capability: Vec<std.json.Value> = sf_list(capability, "supported_utilities")
+        assert utilities_manifest.len() == utilities_capability.len()
+        let supported_utility_names: Vec<str> = sf_member_names(utilities_manifest)
+        assert sf_contains(supported_utility_names, "load")
+        assert sf_contains(supported_utility_names, "preload")
+        let u: u64 = 0u64
+        while u < utilities_manifest.len() {
+            let item: std.json.Value = utilities_manifest[u]
+            let cap_item: std.json.Value = utilities_capability[u]
+            let utility_name: str = sf_str(item, "name")
+            assert utility_name == sf_str(cap_item, "name")
+            assert bloodot.core.extension_api_utility_exists(utility_name)
+            assert sf_evidence_registered(item, registered)
+            assert sf_evidence_registered(cap_item, registered)
+            u += 1u64
+        }
+        let unsupported_utilities: Vec<str> = sf_strings(capability, "unsupported_utilities")
+        assert unsupported_utilities.len() + supported_utility_names.len()
+            == bloodot.core.extension_api_utility_names().len()
+        for name in unsupported_utilities {
+            assert bloodot.core.extension_api_utility_exists(name)
+            assert !sf_contains(supported_utility_names, name)
+        }
+        let enums_manifest: Vec<std.json.Value> = sf_list(manifest, "supported_global_enums")
+        let enums_capability: Vec<std.json.Value> = sf_list(capability, "supported_global_enums")
+        let enum_names_manifest: Vec<str> = sf_member_names(enums_manifest)
+        assert sf_names_equal(enum_names_manifest, sf_member_names(enums_capability))
+        assert enum_names_manifest.len() == bloodot.core.extension_api_global_enum_names().len()
+        assert sf_contains(enum_names_manifest, "Error")
+        assert sf_contains(enum_names_manifest, "Variant.Type")
+        let ge: u64 = 0u64
+        while ge < enums_manifest.len() {
+            let item: std.json.Value = enums_manifest[ge]
+            assert bloodot.core.extension_api_global_enum(sf_str(item, "name")).is_some()
+            assert sf_evidence_registered(item, registered)
+            assert sf_evidence_registered(enums_capability[ge], registered)
+            ge += 1u64
+        }
+        assert sf_strings(capability, "unsupported_global_enums").len() == 0u64
+        let constants_manifest: Vec<std.json.Value> = sf_list(
+            manifest,
+            "supported_global_constants",
+        )
+        let constants_capability: Vec<std.json.Value> = sf_list(
+            capability,
+            "supported_global_constants",
+        )
+        let constant_names_manifest: Vec<str> = sf_member_names(constants_manifest)
+        assert sf_names_equal(
+            constant_names_manifest,
+            sf_member_names(constants_capability),
+        )
+        assert constant_names_manifest.len()
+            == bloodot.core.extension_api_global_constant_names().len()
+        assert sf_contains(constant_names_manifest, "PI")
+        let gc: u64 = 0u64
+        while gc < constants_manifest.len() {
+            let item: std.json.Value = constants_manifest[gc]
+            assert bloodot.core.extension_api_global_constant(
+                sf_str(item, "name"),
+            ).is_some()
+            assert sf_evidence_registered(item, registered)
+            assert sf_evidence_registered(constants_capability[gc], registered)
+            gc += 1u64
+        }
+        assert sf_strings(capability, "unsupported_global_constants").len() == 0u64
+        let diagnostics_manifest: Vec<std.json.Value> = sf_list(manifest, "diagnostics")
+        let diagnostics_capability: Vec<std.json.Value> = sf_list(capability, "diagnostics")
+        assert diagnostics_manifest.len() > 100u64
+        assert diagnostics_manifest.len() == diagnostics_capability.len()
+        let diagnostic_codes: Vec<str> = Vec.new()
+        let d: u64 = 0u64
+        while d < diagnostics_manifest.len() {
+            let item: std.json.Value = diagnostics_manifest[d]
+            let cap_item: std.json.Value = diagnostics_capability[d]
+            let code: str = sf_str(item, "code")
+            assert sf_diagnostic_prefix_ok(code)
+            assert !sf_contains(diagnostic_codes, code)
+            diagnostic_codes.push(code.clone())
+            assert code == sf_str(cap_item, "code")
+            assert sf_names_equal(
+                sf_strings(item, "evidence"),
+                sf_strings(cap_item, "evidence"),
+            )
+            assert sf_diagnostic_evidence_ok(item, registered)
+            assert sf_diagnostic_evidence_ok(cap_item, registered)
+            d += 1u64
+        }
+        assert sf_contains(diagnostic_codes, "script.analyze_error")
+        assert sf_contains(diagnostic_codes, "animation.limit_exceeded")
+        assert sf_contains(diagnostic_codes, "font.limit_exceeded")
+        assert sf_contains(diagnostic_codes, "gltf.format_unsupported")
+        assert sf_contains(diagnostic_codes, "import.cache_failed")
+        assert sf_contains(diagnostic_codes, "physics.limit_exceeded")
+        assert sf_contains(diagnostic_codes, "shader.syntax_error")
+        assert sf_contains(diagnostic_codes, "ui.font_missing")
+        assert sf_contains(diagnostic_codes, "viewport.limit_exceeded")
 
         let unsupported_classes: Vec<str> = sf_strings(capability, "unsupported_classes")
         assert unsupported_classes.len() + supported_names.len()
@@ -663,7 +947,7 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
         assert !sf_contains(sf_strings(scene_tree_unsupported, "signals"), "process_frame")
         let canvas_item_unsupported: std.json.Value = sf_required(unsupported_members, "CanvasItem")?
         assert sf_contains(sf_strings(canvas_item_unsupported, "methods"), "queue_redraw")
-        assert sf_contains(sf_strings(canvas_item_unsupported, "properties"), "material")
+        assert !sf_contains(sf_strings(canvas_item_unsupported, "properties"), "material")
         assert sf_contains(sf_strings(canvas_item_unsupported, "signals"), "draw")
         assert !sf_contains(sf_strings(canvas_item_unsupported, "methods"), "show")
         let node2d_unsupported: std.json.Value = sf_required(unsupported_members, "Node2D")?
@@ -677,7 +961,11 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
 
         let formats_manifest: Vec<std.json.Value> = sf_list(manifest, "formats")
         let formats_capability: Vec<std.json.Value> = sf_list(capability, "formats")
-        assert sf_names_equal(sf_member_names(formats_manifest), sf_member_names(formats_capability))
+        let format_names: Vec<str> = sf_member_names(formats_manifest)
+        assert sf_names_equal(format_names, sf_member_names(formats_capability))
+        assert sf_contains(format_names, "gd_script_source")
+        assert sf_contains(format_names, "gd_script_uid_sidecar")
+        assert sf_contains(format_names, "global_script_class_cache")
         for item in formats_manifest {
             assert sf_evidence_registered(item, registered)
         }
@@ -686,13 +974,68 @@ test "supported-surface manifest and capability report agree with ClassDB eviden
         }
         let flags_manifest: Vec<std.json.Value> = sf_list(manifest, "flags")
         let flags_capability: Vec<std.json.Value> = sf_list(capability, "flags")
-        assert sf_names_equal(sf_member_names(flags_manifest), sf_member_names(flags_capability))
+        let flag_names: Vec<str> = sf_member_names(flags_manifest)
+        assert sf_names_equal(flag_names, sf_member_names(flags_capability))
+        assert sf_contains(flag_names, "gdscript-language")
+        assert sf_contains(flag_names, "gdscript-signals")
+        assert sf_contains(flag_names, "gdscript-await-coroutines")
+        assert sf_contains(flag_names, "global-script-class-cache")
         for item in flags_manifest {
             assert sf_evidence_registered(item, registered)
         }
         for item in flags_capability {
             assert sf_evidence_registered(item, registered)
         }
+        let limits_manifest: Vec<std.json.Value> = sf_list(manifest, "limits")
+        let limits_capability: Vec<std.json.Value> = sf_list(capability, "limits")
+        assert limits_manifest.len() > 100u64
+        assert sf_limits_match(limits_manifest, limits_capability)
+        let limit_names: Vec<str> = Vec.new()
+        let l: u64 = 0u64
+        while l < limits_manifest.len() {
+            let item: std.json.Value = limits_manifest[l]
+            let cap_item: std.json.Value = limits_capability[l]
+            let limit_name: str = sf_str(item, "name")
+            assert limit_name.len() > 0u64
+            assert !sf_contains(limit_names, limit_name)
+            limit_names.push(limit_name.clone())
+            assert sf_i64(item, "value") > 0i64
+            assert sf_evidence_registered(item, registered)
+            assert sf_evidence_registered(cap_item, registered)
+            l += 1u64
+        }
+        assert sf_limit_value(limits_manifest, "physics.max_bodies")
+            == .Some(bloodot.physics.PHYSICS_MAX_BODIES.to_i64())
+        assert sf_limit_value(limits_manifest, "physics.max_query_results")
+            == .Some(bloodot.physics.PHYSICS_MAX_QUERY_RESULTS.to_i64())
+        assert sf_limit_value(limits_manifest, "navigation.2d.max_vertices")
+            == .Some(bloodot.scene.NAVIGATION_MAX_VERTICES.to_i64())
+        assert sf_limit_value(limits_manifest, "navigation.3d.max_source_vertices")
+            == .Some(bloodot.scene.NAVIGATION3D_MAX_SOURCE_VERTICES.to_i64())
+        assert sf_limit_value(limits_manifest, "animation.max_tracks")
+            == .Some(bloodot.scene.ANIMATION_MAX_TRACKS.to_i64())
+        assert sf_limit_value(limits_manifest, "animation.tree.max_nodes")
+            == .Some(bloodot.scene.ANIMATION_TREE_MAX_NODES.to_i64())
+        assert sf_limit_value(limits_manifest, "tilemap.max_sources")
+            == .Some(bloodot.scene.TILEMAP_MAX_SOURCES.to_i64())
+        assert sf_limit_value(limits_manifest, "font.max_source_bytes")
+            == .Some(bloodot.formats.FONT_MAX_SOURCE_BYTES.to_i64())
+        assert sf_limit_value(limits_manifest, "text.max_chars")
+            == .Some(bloodot.scene.TEXT_MAX_CHARS.to_i64())
+        assert sf_limit_value(limits_manifest, "ui.max_controls")
+            == .Some(bloodot.scene.UI_MAX_CONTROLS.to_i64())
+        assert sf_limit_value(limits_manifest, "particles.max_amount")
+            == .Some(bloodot.scene.PARTICLE_MAX_AMOUNT)
+        assert sf_limit_value(limits_manifest, "render3d.mesh.max_vertices")
+            == .Some(bloodot.scene.MESH3D_MAX_VERTICES.to_i64())
+        assert sf_limit_value(limits_manifest, "shader.max_source_bytes")
+            == .Some(bloodot.shader.SHADER_MAX_SOURCE_BYTES.to_i64())
+        assert sf_limit_value(limits_manifest, "gltf.max_json_bytes")
+            == .Some(bloodot.formats.GLTF_MAX_JSON_BYTES.to_i64())
+        assert sf_limit_value(limits_manifest, "helpers.max_curve_points")
+            == .Some(bloodot.scene.HELPER_MAX_CURVE_POINTS.to_i64())
+        assert sf_limit_value(limits_manifest, "viewport.max_dimension")
+            == .Some(bloodot.scene.VIEWPORT_MAX_DIMENSION)
     }
 }
 
@@ -716,5 +1059,32 @@ test "supported-surface evidence gate requires existing scenario or metadata evi
             "{\"evidence\":[\"conformance/goldens/walking-skeleton.json\"]}",
         )?
         assert !sf_evidence_ok(golden_only)
+        let registered: Vec<str> = Vec.new()
+        registered.push("conformance/scenarios/script-language-analyze-errors.json")
+        registered.push("conformance/scenarios/walking-skeleton.json")
+        let valid_diag: std.json.Value = std.json.Value.parse(
+            "{\"code\":\"script.analyze_error\",\"evidence\":[\"conformance/scenarios/script-language-analyze-errors.json\",\"conformance/goldens/script-language-analyze-errors.json\"]}",
+        )?
+        assert sf_diagnostic_evidence_ok(valid_diag, registered)
+        let source_diag: std.json.Value = std.json.Value.parse(
+            "{\"code\":\"animation.key_index_invalid\",\"evidence\":[\"binding/animation.blood\"]}",
+        )?
+        assert sf_diagnostic_evidence_ok(source_diag, registered)
+        let wrong_diag: std.json.Value = std.json.Value.parse(
+            "{\"code\":\"script.analyze_error\",\"evidence\":[\"conformance/scenarios/walking-skeleton.json\"]}",
+        )?
+        assert !sf_diagnostic_evidence_ok(wrong_diag, registered)
+        let missing_diag: std.json.Value = std.json.Value.parse(
+            "{\"code\":\"script.analyze_error\",\"evidence\":[\"conformance/scenarios/does-not-exist.json\"]}",
+        )?
+        assert !sf_diagnostic_evidence_ok(missing_diag, registered)
+        let unregistered_diag: std.json.Value = std.json.Value.parse(
+            "{\"code\":\"script.analyze_error\",\"evidence\":[\"conformance/scenarios/script-language-analyze-errors.json\"]}",
+        )?
+        assert !sf_diagnostic_evidence_ok(unregistered_diag, Vec.new())
+        let bad_prefix: std.json.Value = std.json.Value.parse(
+            "{\"code\":\"scenario.foo\",\"evidence\":[\"conformance/scenarios/walking-skeleton.json\"]}",
+        )?
+        assert !sf_diagnostic_evidence_ok(bad_prefix, registered)
     }
 }

@@ -1,0 +1,592 @@
+namespace bloodot.shader
+
+/// Supported Godot Shading Language value types for the `canvas_item` subset.
+@derive(Copy, Eq)
+pub enum ShaderType {
+    Void,
+    Bool,
+    Int,
+    Float,
+    Vec2,
+    Vec3,
+    Vec4,
+    Sampler2D,
+}
+
+/// Parses a supported shader type name. Returns none for non-shader identifiers.
+pub fn ShaderType.parse(name: str) -> Option<ShaderType> {
+    if name == "void" {
+        .Some(.Void)
+    } else if name == "bool" {
+        .Some(.Bool)
+    } else if name == "int" {
+        .Some(.Int)
+    } else if name == "float" {
+        .Some(.Float)
+    } else if name == "vec2" {
+        .Some(.Vec2)
+    } else if name == "vec3" {
+        .Some(.Vec3)
+    } else if name == "vec4" || name == "color" {
+        .Some(.Vec4)
+    } else if name == "sampler2D" {
+        .Some(.Sampler2D)
+    } else {
+        .None
+    }
+}
+
+/// Whether a type name is a known Godot shader type outside the supported subset.
+pub fn shader_type_is_unsupported_known(name: str) -> bool {
+    name == "uint" || name == "mat2" || name == "mat3" || name == "mat4"
+        || name == "mat2x2" || name == "mat2x3" || name == "mat2x4"
+        || name == "mat3x2" || name == "mat3x3" || name == "mat3x4"
+        || name == "mat4x2" || name == "mat4x3" || name == "mat4x4"
+        || name == "bvec2" || name == "bvec3" || name == "bvec4"
+        || name == "ivec2" || name == "ivec3" || name == "ivec4"
+        || name == "uvec2" || name == "uvec3" || name == "uvec4"
+        || name == "sampler2DArray" || name == "sampler3D" || name == "samplerCube"
+        || name == "isampler2D" || name == "usampler2D" || name == "samplerExternalOES"
+}
+
+/// Human-readable type name used in diagnostics and uniform reflection.
+pub fn ShaderType.name(t: ShaderType) -> str {
+    match t {
+        .Void => "void",
+        .Bool => "bool",
+        .Int => "int",
+        .Float => "float",
+        .Vec2 => "vec2",
+        .Vec3 => "vec3",
+        .Vec4 => "vec4",
+        .Sampler2D => "sampler2D",
+    }
+}
+
+/// Whether a value of `from` can be assigned to a slot of type `to`.
+pub fn shader_type_compatible(to: ShaderType, from: ShaderType) -> bool {
+    if to == from {
+        return true
+    }
+    to is .Float && from is .Int
+}
+
+/// Number of float components in a vector/scalar type.
+pub fn shader_type_components(t: ShaderType) -> u64 {
+    match t {
+        .Float | .Int | .Bool => 1u64,
+        .Vec2 => 2u64,
+        .Vec3 => 3u64,
+        .Vec4 => 4u64,
+        .Void | .Sampler2D => 0u64,
+    }
+}
+
+/// Runtime shader value. Vector components are always stored as `f64`; integer scalars stay
+/// exact so integer control flow and bit-free arithmetic match shader semantics.
+@derive(Copy)
+pub enum ShaderValue {
+    Float { v: f64 },
+    Int { v: i64 },
+    Bool { value: bool },
+    Vec2 { x: f64, y: f64 },
+    Vec3 { x: f64, y: f64, z: f64 },
+    Vec4 { x: f64, y: f64, z: f64, w: f64 },
+    /// `slot` 0 is the CanvasItem TEXTURE, 1 is an unbound white sampler, and 2+ index the
+    /// material's uniform textures.
+    Sampler { slot: u64 },
+}
+
+pub fn ShaderValue.type_of(v: ShaderValue) -> ShaderType {
+    match v {
+        .Float { .. } => .Float,
+        .Int { .. } => .Int,
+        .Bool { .. } => .Bool,
+        .Vec2 { .. } => .Vec2,
+        .Vec3 { .. } => .Vec3,
+        .Vec4 { .. } => .Vec4,
+        .Sampler { .. } => .Sampler2D,
+    }
+}
+
+/// Deterministic default value for an uninitialized shader variable or uniform.
+pub fn ShaderValue.zero(t: ShaderType) -> ShaderValue {
+    match t {
+        .Float => ShaderValue.Float { v: 0.0 },
+        .Int => ShaderValue.Int { v: 0i64 },
+        .Bool => ShaderValue.Bool { value: false },
+        .Vec2 => ShaderValue.Vec2 { x: 0.0, y: 0.0 },
+        .Vec3 => ShaderValue.Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        .Vec4 => ShaderValue.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        .Sampler2D => ShaderValue.Sampler { slot: 1u64 },
+        .Void => ShaderValue.Float { v: 0.0 },
+    }
+}
+
+pub fn ShaderValue.as_f64(v: ShaderValue) -> f64 {
+    match v {
+        .Float { v: number } => number,
+        .Int { v: number } => number.to_f64(),
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Vec2 { x, .. } => x,
+        .Vec3 { x, .. } => x,
+        .Vec4 { x, .. } => x,
+        .Sampler { .. } => 0.0,
+    }
+}
+
+pub fn ShaderValue.as_i64(v: ShaderValue) -> i64 {
+    match v {
+        .Int { v: number } => number,
+        .Float { v: number } => shader_trunc_i64(number),
+        .Bool { value } => if value { 1i64 } else { 0i64 },
+        .Vec2 | .Vec3 | .Vec4 | .Sampler { .. } => 0i64,
+    }
+}
+
+pub fn ShaderValue.as_bool(v: ShaderValue) -> bool {
+    match v {
+        .Bool { value } => value,
+        .Int { v: number } => number != 0i64,
+        .Float { v: number } => number != 0.0,
+        .Vec2 { x, y } => x != 0.0 || y != 0.0,
+        .Vec3 { x, y, z } => x != 0.0 || y != 0.0 || z != 0.0,
+        .Vec4 { x, y, z, w } => x != 0.0 || y != 0.0 || z != 0.0 || w != 0.0,
+        .Sampler { .. } => false,
+    }
+}
+
+priv fn shader_trunc_i64(value: f64) -> i64 {
+    if value.is_nan() {
+        return 0i64
+    }
+    if value >= 9.0e18 {
+        return 9_223_372_036_854_775_807i64
+    }
+    if value <= -9.0e18 {
+        return -9_223_372_036_854_775_808i64
+    }
+    std.f64.trunc(value).to_i64()
+}
+
+/// Extracts the scalar components of a numeric value, or none for samplers/bools.
+pub fn ShaderValue.components(v: ShaderValue) -> Option<Vec<f64>> {
+    let out: Vec<f64> = Vec.new()
+    match v {
+        .Float { v: number } => out.push(number),
+        .Int { v: number } => out.push(number.to_f64()),
+        .Vec2 { x, y } => {
+            out.push(x)
+            out.push(y)
+        },
+        .Vec3 { x, y, z } => {
+            out.push(x)
+            out.push(y)
+            out.push(z)
+        },
+        .Vec4 { x, y, z, w } => {
+            out.push(x)
+            out.push(y)
+            out.push(z)
+            out.push(w)
+        },
+        .Bool { .. } | .Sampler { .. } => return .None,
+    }
+    .Some(out)
+}
+
+priv fn shader_part(parts: [f64], index: u64) -> f64 {
+    if index >= parts.len() {
+        return 0.0
+    }
+    parts[index]
+}
+
+pub fn shader_value_from_components(type_name: ShaderType, parts: [f64]) -> ShaderValue {
+    match type_name {
+        .Float => ShaderValue.Float { v: shader_part(parts, 0u64) },
+        .Vec2 => ShaderValue.Vec2 {
+            x: shader_part(parts, 0u64),
+            y: shader_part(parts, 1u64),
+        },
+        .Vec3 => ShaderValue.Vec3 {
+            x: shader_part(parts, 0u64),
+            y: shader_part(parts, 1u64),
+            z: shader_part(parts, 2u64),
+        },
+        .Vec4 => ShaderValue.Vec4 {
+            x: shader_part(parts, 0u64),
+            y: shader_part(parts, 1u64),
+            z: shader_part(parts, 2u64),
+            w: shader_part(parts, 3u64),
+        },
+        .Int => ShaderValue.Int { v: shader_trunc_i64(shader_part(parts, 0u64)) },
+        .Bool => ShaderValue.Bool { value: (shader_part(parts, 0u64)) != 0.0 },
+        .Sampler2D | .Void => ShaderValue.Sampler { slot: 1u64 },
+    }
+}
+
+/// Converts a value to the requested type, returning none when no valid conversion exists.
+pub fn shader_value_convert(v: ShaderValue, to: ShaderType) -> Option<ShaderValue> {
+    let from: ShaderType = v.type_of()
+    if from == to {
+        return .Some(v)
+    }
+    if to is .Float && from is .Int {
+        return .Some(ShaderValue.Float { v: v.as_f64() })
+    }
+    if to is .Int && from is .Float {
+        return .Some(ShaderValue.Int { v: shader_trunc_i64(v.as_f64()) })
+    }
+    if to is .Bool && from is .Int {
+        return .Some(ShaderValue.Bool { value: v.as_i64() != 0i64 })
+    }
+    if to is .Bool && from is .Float {
+        return .Some(ShaderValue.Bool { value: v.as_f64() != 0.0 })
+    }
+    if to is .Int && from is .Bool {
+        return .Some(ShaderValue.Int { v: v.as_i64() })
+    }
+    if to is .Float && from is .Bool {
+        return .Some(ShaderValue.Float { v: v.as_f64() })
+    }
+    .None
+}
+
+/// Applies a unary operator to a shader value.
+pub fn shader_value_unary(op: str, v: ShaderValue) -> ShaderValue {
+    if op == "!" {
+        return ShaderValue.Bool { value: !v.as_bool() }
+    }
+    let sign: f64 = if op == "-" { -1.0 } else { 1.0 }
+    if op == "-" && v is .Int {
+        match v {
+            .Int { v: number } => return ShaderValue.Int { v: -number },
+            _ => (),
+        }
+    }
+    if op == "-" || op == "+" {
+        match v {
+            .Float { v: number } => return ShaderValue.Float { v: number * sign },
+            .Int { v: number } => return ShaderValue.Int { v: number * sign.to_i64() },
+            .Vec2 { x, y } => return ShaderValue.Vec2 { x: x * sign, y: y * sign },
+            .Vec3 { x, y, z } => return ShaderValue.Vec3 { x: x * sign, y: y * sign, z: z * sign },
+            .Vec4 { x, y, z, w } => return ShaderValue.Vec4 {
+                x: x * sign,
+                y: y * sign,
+                z: z * sign,
+                w: w * sign,
+            },
+            .Bool { .. } | .Sampler { .. } => (),
+        }
+    }
+    v
+}
+
+priv fn shader_float_op(op: str, a: f64, b: f64) -> f64 {
+    if op == "+" {
+        return a + b
+    }
+    if op == "-" {
+        return a - b
+    }
+    if op == "*" {
+        return a * b
+    }
+    if op == "/" {
+        if b == 0.0 {
+            return 0.0
+        }
+        return a / b
+    }
+    // `%` uses truncating remainder, matching GLSL's integer/float remainder operator.
+    if b == 0.0 {
+        return 0.0
+    }
+    a - std.f64.trunc(a / b) * b
+}
+
+priv fn shader_int_op(op: str, a: i64, b: i64) -> i64 {
+    if op == "+" {
+        return a + b
+    }
+    if op == "-" {
+        return a - b
+    }
+    if op == "*" {
+        return a * b
+    }
+    if op == "/" {
+        if b == 0i64 {
+            return 0i64
+        }
+        return a / b
+    }
+    if b == 0i64 {
+        return 0i64
+    }
+    a % b
+}
+
+priv fn shader_vector_dim(t: ShaderType) -> u64 {
+    match t {
+        .Vec2 => 2u64,
+        .Vec3 => 3u64,
+        .Vec4 => 4u64,
+        .Float | .Int | .Bool => 1u64,
+        .Void | .Sampler2D => 0u64,
+    }
+}
+
+priv fn shader_vector_type(dim: u64) -> ShaderType {
+    if dim == 2u64 {
+        .Vec2
+    } else if dim == 3u64 {
+        .Vec3
+    } else {
+        .Vec4
+    }
+}
+
+priv fn shader_value_at_component(v: ShaderValue, index: u64) -> f64 {
+    match v {
+        .Float { v: number } => number,
+        .Int { v: number } => number.to_f64(),
+        .Bool { value } => if value { 1.0 } else { 0.0 },
+        .Vec2 { x, y } => if index == 0u64 { x } else { y },
+        .Vec3 { x, y, z } => if index == 0u64 {
+            x
+        } else if index == 1u64 {
+            y
+        } else {
+            z
+        },
+        .Vec4 { x, y, z, w } => if index == 0u64 {
+            x
+        } else if index == 1u64 {
+            y
+        } else if index == 2u64 {
+            z
+        } else {
+            w
+        },
+        .Sampler { .. } => 0.0,
+    }
+}
+
+/// Compares two shader values for equality using type-compatible numeric comparison.
+pub fn shader_value_equals(left: ShaderValue, right: ShaderValue) -> bool {
+    let lt: ShaderType = left.type_of()
+    let rt: ShaderType = right.type_of()
+    if lt is .Bool || rt is .Bool {
+        return left.as_bool() == right.as_bool()
+    }
+    if lt is .Sampler2D || rt is .Sampler2D {
+        return false
+    }
+    let ld: u64 = shader_vector_dim(lt)
+    let rd: u64 = shader_vector_dim(rt)
+    if ld == 1u64 && rd == 1u64 {
+        return left.as_f64() == right.as_f64()
+    }
+    if ld != rd {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < ld {
+        if shader_value_at_component(left, i) != shader_value_at_component(right, i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Applies a binary operator to two shader values. Types are assumed validated by the compiler.
+pub fn shader_value_binary(op: str, left: ShaderValue, right: ShaderValue) -> ShaderValue {
+    if op == "&&" || op == "||" {
+        let a: bool = left.as_bool()
+        let b: bool = right.as_bool()
+        if op == "&&" {
+            return ShaderValue.Bool { value: a && b }
+        }
+        return ShaderValue.Bool { value: a || b }
+    }
+    if op == "==" {
+        return ShaderValue.Bool { value: shader_value_equals(left, right) }
+    }
+    if op == "!=" {
+        return ShaderValue.Bool { value: !shader_value_equals(left, right) }
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        let a: f64 = left.as_f64()
+        let b: f64 = right.as_f64()
+        if op == "<" {
+            return ShaderValue.Bool { value: a < b }
+        }
+        if op == "<=" {
+            return ShaderValue.Bool { value: a <= b }
+        }
+        if op == ">" {
+            return ShaderValue.Bool { value: a > b }
+        }
+        return ShaderValue.Bool { value: a >= b }
+    }
+    let lt: ShaderType = left.type_of()
+    let rt: ShaderType = right.type_of()
+    let ld: u64 = shader_vector_dim(lt)
+    let rd: u64 = shader_vector_dim(rt)
+    let use_int: bool = lt is .Int && rt is .Int && op != "/"
+    let dim: u64 = if ld > rd { ld } else { rd }
+    if dim <= 1u64 {
+        if lt is .Int && rt is .Int {
+            return ShaderValue.Int { v: shader_int_op(op, left.as_i64(), right.as_i64()) }
+        }
+        return ShaderValue.Float {
+            v: shader_float_op(op, left.as_f64(), right.as_f64()),
+        }
+    }
+    let result_type: ShaderType = shader_vector_type(dim)
+    let parts: Vec<f64> = Vec.new()
+    let i: u64 = 0u64
+    while i < dim {
+        let a: f64 = if ld <= 1u64 {
+            left.as_f64()
+        } else {
+            shader_value_at_component(left, i)
+        }
+        let b: f64 = if rd <= 1u64 {
+            right.as_f64()
+        } else {
+            shader_value_at_component(right, i)
+        }
+        parts.push(shader_float_op(op, a, b))
+        i += 1u64
+    }
+    let _ = use_int
+    shader_value_from_components(result_type, parts.view_of())
+}
+
+/// Maps one swizzle character to a vector component index.
+pub fn shader_swizzle_component(ch: u8) -> Option<u64> {
+    if ch == 120u8 || ch == 114u8 || ch == 115u8 {
+        .Some(0u64)
+    } else if ch == 121u8 || ch == 103u8 || ch == 116u8 {
+        .Some(1u64)
+    } else if ch == 122u8 || ch == 98u8 || ch == 112u8 {
+        .Some(2u64)
+    } else if ch == 119u8 || ch == 97u8 || ch == 113u8 {
+        .Some(3u64)
+    } else {
+        .None
+    }
+}
+
+/// Reads a swizzle from a vector value. The compiler validates component bounds and sets.
+pub fn shader_value_swizzle(v: ShaderValue, swizzle: str) -> Option<ShaderValue> {
+    let parts: Vec<f64> = Vec.new()
+    let i: u64 = 0u64
+    while i < swizzle.len() {
+        let .Some(index) = shader_swizzle_component(swizzle.byte(i)) else {
+            return .None
+        }
+        parts.push(shader_value_at_component(v, index))
+        i += 1u64
+    }
+    if parts.len() == 1u64 {
+        return .Some(ShaderValue.Float { v: parts[0u64] })
+    }
+    if parts.len() == 2u64 {
+        return .Some(shader_value_from_components(.Vec2, parts.view_of()))
+    }
+    if parts.len() == 3u64 {
+        return .Some(shader_value_from_components(.Vec3, parts.view_of()))
+    }
+    if parts.len() == 4u64 {
+        return .Some(shader_value_from_components(.Vec4, parts.view_of()))
+    }
+    .None
+}
+
+/// Evaluates a constructor call (`vec2`, `vec3`, `vec4`, `float`, `int`, `bool`).
+pub fn shader_value_constructor(name: str, args: Vec<ShaderValue>) -> ShaderValue {
+    if name == "float" {
+        if args.len() == 0u64 {
+            return ShaderValue.Float { v: 0.0 }
+        }
+        return ShaderValue.Float { v: args[0u64].as_f64() }
+    }
+    if name == "int" {
+        if args.len() == 0u64 {
+            return ShaderValue.Int { v: 0i64 }
+        }
+        return ShaderValue.Int { v: args[0u64].as_i64() }
+    }
+    if name == "bool" {
+        if args.len() == 0u64 {
+            return ShaderValue.Bool { value: false }
+        }
+        return ShaderValue.Bool { value: args[0u64].as_bool() }
+    }
+    let dim: u64 = if name == "vec2" {
+        2u64
+    } else if name == "vec3" {
+        3u64
+    } else if name == "vec4" || name == "color" {
+        4u64
+    } else {
+        0u64
+    }
+    if dim == 0u64 {
+        return ShaderValue.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    }
+    let parts: Vec<f64> = Vec.new()
+    if args.len() == 1u64 {
+        match args[0u64] {
+            .Float { .. } | .Int { .. } | .Bool { .. } => {
+                let scalar: f64 = args[0u64].as_f64()
+                let i: u64 = 0u64
+                while i < dim {
+                    parts.push(scalar)
+                    i += 1u64
+                }
+            },
+            .Vec2 { .. } | .Vec3 { .. } | .Vec4 { .. } => {
+                let .Some(components) = args[0u64].components() else {
+                    let i: u64 = 0u64
+                    while i < dim {
+                        parts.push(0.0)
+                        i += 1u64
+                    }
+                    return shader_value_from_components(shader_vector_type(dim), parts.view_of())
+                }
+                for item in components.view_of() {
+                    if parts.len() < dim {
+                        parts.push(item)
+                    }
+                }
+            },
+            .Sampler { .. } => (),
+        }
+    } else {
+        for arg in args {
+            match arg.components() {
+                .Some(components) => {
+                    for item in components.view_of() {
+                        if parts.len() < dim {
+                            parts.push(item)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if parts.len() < dim {
+        parts.reserve(dim - parts.len())
+        while parts.len() < dim {
+            parts.push(0.0)
+        }
+    }
+    shader_value_from_components(shader_vector_type(dim), parts.view_of())
+}

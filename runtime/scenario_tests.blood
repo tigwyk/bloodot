@@ -423,8 +423,8 @@ test "scenario validates canvas item enums, snaps Sprite2D rects, and rejects un
     {"action": "snapshot", "name": "repeat-mirror", "from_var": "repeat-mirror"},
     {"action": "call", "target": "/root/Main/Sprite", "method": "get_rect", "into": "rect0"},
     {"action": "snapshot", "name": "rect-snapped", "from_var": "rect0"},
-    {"action": "get_property", "target": "/root/Main/Sprite", "property": "material"},
-    {"action": "expect_diagnostic", "code": "scenario.property_unsupported"},
+    {"action": "get_property", "target": "/root/Main/Sprite", "property": "material", "into": "sprite_material"},
+    {"action": "snapshot", "name": "material-default", "from_var": "sprite_material"},
     {"action": "get_property", "target": "/root/Main/Sprite", "property": "shader_parameter/tint"},
     {"action": "expect_diagnostic", "code": "scenario.property_unsupported"},
     {"action": "call", "target": "/root/Main/Sprite", "method": "queue_redraw"},
@@ -457,6 +457,7 @@ test "scenario validates canvas item enums, snaps Sprite2D rects, and rejects un
         assert out.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"filter-linear\",\"value\":2}")
         assert out.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"repeat-mirror\",\"value\":3}")
         assert out.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"rect-snapped\",\"value\":{\"rect2\":[0,0,2,2]}}")
+        assert out.contains("{\"v\":1,\"event\":\"snapshot\",\"name\":\"material-default\",\"value\":null}")
         assert out.contains("\"event\":\"diagnostic\",\"code\":\"scenario.property_unsupported\"")
         assert out.contains("\"event\":\"diagnostic\",\"code\":\"scenario.method_unsupported\"")
     }
@@ -1085,4 +1086,247 @@ test "SubViewport composition cycles and freed capture targets fail with stable 
     assert free_result.0 == 1u8
     assert free_result.1 == ""
     assert free_result.2.contains("bloodot: capture.target_invalid:")
+}
+
+test "scenario runs physics queries, signals, and diagnostics" {
+    let scene: str = "[gd_scene format=3]\n\n[sub_resource type=\"CircleShape2D\" id=\"c\"]\nradius = 5.0\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"Sensor\" type=\"Area2D\" parent=\".\"]\ncollision_layer = 4\ncollision_mask = 1\n\n[node name=\"SensorShape\" type=\"CollisionShape2D\" parent=\"Sensor\"]\nshape = SubResource(\"c\")\n\n[node name=\"Body\" type=\"RigidBody2D\" parent=\".\"]\ncollision_layer = 1\ngravity_scale = 0.0\nfreeze = true\n\n[node name=\"BodyShape\" type=\"CollisionShape2D\" parent=\"Body\"]\nshape = SubResource(\"c\")\n"
+    let scenario: str = "{\"schema\":1,\"name\":\"physics\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"watch_physics_signal\",\"target\":\"/root/Main/Sensor\",\"signal\":\"body_entered\",\"name\":\"entered\"},{\"action\":\"physics_raycast\",\"label\":\"ray\",\"from_x\":-10,\"from_y\":0,\"to_x\":10,\"to_y\":0,\"mask\":4,\"areas\":true},{\"action\":\"physics_point_query\",\"label\":\"point\",\"x\":0,\"y\":0,\"mask\":1},{\"action\":\"advance_frames\",\"count\":2},{\"action\":\"set_property\",\"target\":\"/root/Main/Body\",\"property\":\"mass\",\"value\":0},{\"action\":\"expect_diagnostic\",\"code\":\"physics.property_invalid\"},{\"action\":\"physics_shape_query\",\"label\":\"bad\",\"shape_class\":\"ConvexPolygonShape2D\",\"x\":0,\"y\":0},{\"action\":\"expect_diagnostic\",\"code\":\"physics.unsupported_shape\"}]}"
+    let result = run_subviewport_scenario(scene, scenario)?
+    assert result.0 == 0u8
+    assert result.2 == ""
+    assert result.1.contains("\"event\":\"physics_query\",\"label\":\"ray\",\"kind\":\"ray\"")
+    assert result.1.contains("\"event\":\"physics_query\",\"label\":\"point\",\"kind\":\"point\"")
+    assert result.1.contains("\"event\":\"physics_signal\",\"name\":\"entered\",\"other\":\"/root/Main/Body\"")
+    assert result.1.contains("{\"v\":1,\"event\":\"diagnostic\",\"code\":\"physics.property_invalid\"}")
+    assert result.1.contains("{\"v\":1,\"event\":\"diagnostic\",\"code\":\"physics.unsupported_shape\"}")
+}
+
+priv fn viewport3d_frame_rgb_count(
+    frame: view bloodot.presentation.Frame,
+    red: u8,
+    green: u8,
+    blue: u8,
+) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < frame.pixels.len() {
+        if frame.pixels[i] == red
+            && frame.pixels[i + 1u64] == green
+            && frame.pixels[i + 2u64] == blue
+            && frame.pixels[i + 3u64] == 255u8
+        {
+            count = count + 1u64
+        }
+        i = i + 4u64
+    }
+    count
+}
+
+priv fn viewport3d_frame_transparent_count(frame: view bloodot.presentation.Frame) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 3u64
+    while i < frame.pixels.len() {
+        if frame.pixels[i] == 0u8 {
+            count = count + 1u64
+        }
+        i = i + 4u64
+    }
+    count
+}
+
+priv fn viewport3d_frames_equal(
+    a: view bloodot.presentation.Frame,
+    b: view bloodot.presentation.Frame,
+) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+test "3D SubViewports render independently with update modes, resizing, composition, and freed targets" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("bloodot-viewport3d")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let scenario_text: str = """
+{
+  "schema": 1,
+  "name": "viewport3d-runtime",
+  "steps": [
+    {"action": "load_scene", "scene": "res://main.tscn"},
+    {"action": "get_property", "target": "/root/Main/SubView", "property": "size"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "root-initial", "target": "/root"},
+    {"action": "capture_frame", "name": "sub-initial", "target": "SubView"},
+    {"action": "parse_variant", "text": "Vector3(1.1, 0.6, 4.4)", "into": "root_cam_pos"},
+    {"action": "set_property", "target": "/root/Main/RootCamera", "property": "position", "value_var": "root_cam_pos"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "root-after-root-cam", "target": "/root"},
+    {"action": "capture_frame", "name": "sub-after-root-cam", "target": "SubView"},
+    {"action": "parse_variant", "text": "Vector3(0.7, 0.4, 2.4)", "into": "sub_cam_pos"},
+    {"action": "set_property", "target": "/root/Main/SubView/SubCamera", "property": "position", "value_var": "sub_cam_pos"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "sub-after-sub-cam", "target": "SubView"},
+    {"action": "capture_frame", "name": "root-after-sub-cam", "target": "/root"},
+    {"action": "set_property", "target": "/root/Main/SubView", "property": "render_target_update_mode", "value": 0},
+    {"action": "parse_variant", "text": "Vector3(-0.4, -0.2, 0.2)", "into": "cube_a"},
+    {"action": "set_property", "target": "/root/Main/SubView/SubCube", "property": "position", "value_var": "cube_a"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "sub-disabled", "target": "SubView"},
+    {"action": "call", "target": "/root/Main/SubView", "method": "set_update_mode", "args": [1]},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "sub-once", "target": "SubView"},
+    {"action": "parse_variant", "text": "Vector3(0.4, 0.2, -0.2)", "into": "cube_b"},
+    {"action": "set_property", "target": "/root/Main/SubView/SubCube", "property": "position", "value_var": "cube_b"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "sub-once-stale", "target": "SubView"},
+    {"action": "call", "target": "/root/Main/SubView", "method": "set_update_mode", "args": [4]},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "sub-rearmed", "target": "SubView"},
+    {"action": "parse_variant", "text": "Vector2i(48, 24)", "into": "resized"},
+    {"action": "call", "target": "/root/Main/SubView", "method": "set_size", "args": [{"$$$$var": "resized"}]},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "sub-resized", "target": "SubView"},
+    {"action": "set_property", "target": "/root/Main/SubView", "property": "transparent_bg", "value": true},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "sub-transparent", "target": "SubView"},
+    {"action": "set_property", "target": "/root/Main/SubView", "property": "transparent_bg", "value": false},
+    {"action": "call", "target": "/root/Main/SubView", "method": "free"},
+    {"action": "advance_frames", "count": 1},
+    {"action": "capture_frame", "name": "root-after-free", "target": "/root"},
+    {"action": "capture_frame", "name": "freed-sub", "target": "SubView"},
+    {"action": "expect_diagnostic", "code": "capture.target_unsupported"}
+  ]
+}
+"""
+        let project_before: str = std.sys.Fs.read_text("fixtures/stage4-viewport3d/project.godot")?
+        let scene_before: str = std.sys.Fs.read_text("fixtures/stage4-viewport3d/main.tscn")?
+        let scenario_path: str = std.path.join(base, "scenario.json")
+        let capture_dir: str = std.path.join(base, "captures")
+        std.sys.Fs.write(scenario_path, std.bytes.of_str(scenario_text))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute([
+            "scenario",
+            "--headless",
+            "--path",
+            "fixtures/stage4-viewport3d",
+            "--scenario",
+            scenario_path,
+            "--capture-dir",
+            capture_dir.clone(),
+            "--fixed-fps",
+            "60",
+            "--seed",
+            "0",
+        ])
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert code == 0u8
+        assert err == ""
+        assert out.contains("\"event\":\"property_read\",\"target\":\"/root/Main/SubView\",\"property\":\"size\",\"value\":{\"vector2i\":[40,28]}}")
+        assert out.contains("\"event\":\"frame_captured\",\"name\":\"sub-initial\",\"frame\":1,\"target\":\"/root/Main/SubView\",\"width\":40,\"height\":28")
+        assert out.contains("\"event\":\"frame_captured\",\"name\":\"sub-resized\",\"frame\":8,\"target\":\"/root/Main/SubView\",\"width\":48,\"height\":24")
+        assert out.contains("\"event\":\"diagnostic\",\"code\":\"capture.target_unsupported\"")
+        let root_initial = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "root-initial.png"))?.view_of())?
+        let sub_initial = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-initial.png"))?.view_of())?
+        let root_after_root_cam = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "root-after-root-cam.png"))?.view_of())?
+        let sub_after_root_cam = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-after-root-cam.png"))?.view_of())?
+        let sub_after_sub_cam = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-after-sub-cam.png"))?.view_of())?
+        let root_after_sub_cam = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "root-after-sub-cam.png"))?.view_of())?
+        let sub_disabled = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-disabled.png"))?.view_of())?
+        let sub_once = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-once.png"))?.view_of())?
+        let sub_once_stale = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-once-stale.png"))?.view_of())?
+        let sub_rearmed = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-rearmed.png"))?.view_of())?
+        let sub_resized = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-resized.png"))?.view_of())?
+        let sub_transparent = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "sub-transparent.png"))?.view_of())?
+        let root_after_free = bloodot.presentation.decode_png(std.sys.Fs.read(std.path.join(capture_dir, "root-after-free.png"))?.view_of())?
+        assert root_initial.width == 64u32 && root_initial.height == 64u32
+        assert sub_initial.width == 40u32 && sub_initial.height == 28u32
+        assert viewport3d_frame_rgb_count(root_initial, 229u8, 38u8, 38u8) > 0u64
+        assert viewport3d_frame_rgb_count(root_initial, 38u8, 89u8, 229u8) > 0u64
+        assert viewport3d_frame_rgb_count(root_initial, 26u8, 217u8, 64u8) > 0u64
+        assert viewport3d_frame_rgb_count(sub_initial, 26u8, 217u8, 64u8) > 0u64
+        assert viewport3d_frame_rgb_count(sub_initial, 229u8, 38u8, 38u8) == 0u64
+        assert viewport3d_frame_rgb_count(sub_after_root_cam, 26u8, 217u8, 64u8) > 0u64
+        assert viewport3d_frames_equal(sub_initial, sub_after_root_cam)
+        assert !viewport3d_frames_equal(root_initial, root_after_root_cam)
+        assert !viewport3d_frames_equal(sub_initial, sub_after_sub_cam)
+        assert !viewport3d_frames_equal(root_after_root_cam, root_after_sub_cam)
+        assert viewport3d_frame_rgb_count(root_after_root_cam, 229u8, 38u8, 38u8)
+            == viewport3d_frame_rgb_count(root_after_sub_cam, 229u8, 38u8, 38u8)
+        assert viewport3d_frames_equal(sub_after_sub_cam, sub_disabled)
+        assert !viewport3d_frames_equal(sub_disabled, sub_once)
+        assert viewport3d_frames_equal(sub_once, sub_once_stale)
+        assert !viewport3d_frames_equal(sub_once_stale, sub_rearmed)
+        assert sub_resized.width == 48u32 && sub_resized.height == 24u32
+        assert !viewport3d_frames_equal(sub_rearmed, sub_resized)
+        assert viewport3d_frame_rgb_count(sub_resized, 26u8, 217u8, 64u8) > 0u64
+        assert viewport3d_frame_transparent_count(sub_resized) == 0u64
+        assert viewport3d_frame_transparent_count(sub_transparent) > 0u64
+        assert viewport3d_frame_rgb_count(sub_transparent, 26u8, 217u8, 64u8) > 0u64
+        assert root_after_free.width == 64u32 && root_after_free.height == 64u32
+        assert viewport3d_frame_rgb_count(root_after_free, 229u8, 38u8, 38u8) > 0u64
+        assert viewport3d_frame_rgb_count(root_after_free, 26u8, 217u8, 64u8) == 0u64
+        assert std.sys.Fs.read_text("fixtures/stage4-viewport3d/project.godot")? == project_before
+        assert std.sys.Fs.read_text("fixtures/stage4-viewport3d/main.tscn")? == scene_before
+    }
+}
+
+test "malformed SubViewport sizes, update modes, and render-target budgets fail explicitly" {
+    let load_scenario: str = "{\"schema\":1,\"name\":\"vp-load\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"}]}"
+    let bad_size: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"SubView\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(50000, 10)\nrender_target_update_mode = 0\n"
+    let size_result = run_subviewport_scenario(bad_size, load_scenario)?
+    assert size_result.0 == 1u8
+    assert size_result.1 == ""
+    assert size_result.2.contains("bloodot: scene.property_invalid:")
+    let zero_size: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"SubView\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(0, 0)\nrender_target_update_mode = 0\n"
+    let zero_result = run_subviewport_scenario(zero_size, load_scenario)?
+    assert zero_result.0 == 1u8
+    assert zero_result.1 == ""
+    assert zero_result.2.contains("bloodot: scene.property_invalid:")
+    let pixel_size: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"SubView\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(16384, 2000)\nrender_target_update_mode = 0\n"
+    let pixel_result = run_subviewport_scenario(pixel_size, load_scenario)?
+    assert pixel_result.0 == 1u8
+    assert pixel_result.1 == ""
+    assert pixel_result.2.contains("bloodot: scene.property_invalid:")
+    let bad_mode: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"SubView\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(32, 32)\nrender_target_update_mode = 9\n"
+    let mode_result = run_subviewport_scenario(bad_mode, load_scenario)?
+    assert mode_result.0 == 1u8
+    assert mode_result.1 == ""
+    assert mode_result.2.contains("bloodot: scene.property_invalid:")
+
+    let many_base: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n"
+    let many_ok: str = many_base.clone()
+    let many_bad: str = many_base.clone()
+    let index: u64 = 0u64
+    while index < 33u64 {
+        let node_text: str = "\n[node name=\"View${index}\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(8, 8)\nrender_target_update_mode = 0\n"
+        if index < 32u64 {
+            many_ok = "${many_ok}${node_text}"
+        }
+        many_bad = "${many_bad}${node_text}"
+        index = index + 1u64
+    }
+    let ok_result = run_subviewport_scenario(many_ok, load_scenario)?
+    assert ok_result.0 == 0u8
+    assert ok_result.2 == ""
+    let many_result = run_subviewport_scenario(many_bad, load_scenario)?
+    assert many_result.0 == 1u8
+    assert many_result.1 == ""
+    assert many_result.2.contains("bloodot: viewport.limit_exceeded:")
+
+    let total_scene: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node2D\"]\n\n[node name=\"ViewA\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(4096, 4096)\nrender_target_update_mode = 0\n\n[node name=\"ViewB\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(4096, 4096)\nrender_target_update_mode = 0\n\n[node name=\"ViewC\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(4096, 4096)\nrender_target_update_mode = 0\n\n[node name=\"ViewD\" type=\"SubViewport\" parent=\".\"]\nsize = Vector2i(4096, 4096)\nrender_target_update_mode = 0\n"
+    let total_result = run_subviewport_scenario(total_scene, load_scenario)?
+    assert total_result.0 == 1u8
+    assert total_result.1 == ""
+    assert total_result.2.contains("bloodot: viewport.limit_exceeded:")
 }

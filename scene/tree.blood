@@ -9,6 +9,8 @@ pub struct SceneTree {
     priv paused: bool = false,
     priv next_id: u64,
     priv name_counter: u64 = 1u64,
+    /// True when `root` is the synthetic `/root` project window hosting autoloads and the main scene.
+    priv project_root: bool = false,
 }
 
 priv fn max_node_id(n: view Node) -> u64 {
@@ -24,7 +26,32 @@ priv fn max_node_id(n: view Node) -> u64 {
 
 pub fn SceneTree.new(move root: Node) -> SceneTree {
     let next_id: u64 = max_node_id(root) + 1u64
-    SceneTree { root, next_id }
+    SceneTree { root, next_id, project_root: false }
+}
+
+/// Creates a tree whose root is the synthetic `/root` window that hosts project autoloads and
+/// the main scene as children, matching Godot's `/root/<Autoload>` and `/root/<Main>` paths.
+pub fn SceneTree.new_project_root() -> SceneTree {
+    let root: Node = Node.new("root", "Window")
+    root.id = 1u64
+    SceneTree {
+        root,
+        next_id: 2u64,
+        project_root: true,
+        started: false,
+        frames: 0u64,
+        destroyed: false,
+        paused: false,
+        name_counter: 1u64,
+    }
+}
+
+pub fn SceneTree.is_project_root(t: view SceneTree) -> bool {
+    t.project_root
+}
+
+priv fn project_root_node(root: view Node) -> bool {
+    root.class == "Window" && root.name == "root"
 }
 
 pub fn SceneTree.is_destroyed(t: view SceneTree) -> bool {
@@ -60,6 +87,9 @@ pub fn SceneTree.is_started(t: view SceneTree) -> bool {
 }
 
 pub fn SceneTree.root_path(t: view SceneTree) -> str {
+    if t.project_root {
+        return "/root"
+    }
     "/root/${t.root.name}"
 }
 
@@ -208,6 +238,14 @@ priv fn resolve_absolute_id(root: view Node, raw: str) -> Option<u64> {
         }
         return .Some(root.id)
     }
+    if project_root_node(root) {
+        if segments.len() < 1u64 || segments[0u64] != "root" {
+            return .None
+        }
+        let stack: Vec<u64> = Vec.new()
+        stack.push(root.id)
+        return lookup_from_stack(root, mut stack, segments, 1u64)
+    }
     if segments.len() < 2u64 {
         return .None
     }
@@ -224,6 +262,14 @@ priv fn resolve_id_from(root: view Node, base_path: str, raw: str) -> Option<u64
         return .None
     }
     if absolute {
+        if project_root_node(root) {
+            if segments.len() < 1u64 || segments[0u64] != "root" {
+                return .None
+            }
+            let stack: Vec<u64> = Vec.new()
+            stack.push(root.id)
+            return lookup_from_stack(root, mut stack, segments, 1u64)
+        }
         if segments.len() < 2u64 || segments[0u64] != "root" || segments[1u64] != root.name {
             return .None
         }
@@ -245,7 +291,7 @@ priv fn path_for_stack(root: view Node, stack: view Vec<u64>) -> Option<str> {
     if stack.len() == 0u64 || stack[0u64] != root.id {
         return .None
     }
-    let out: str = "/root/${root.name}"
+    let out: str = if project_root_node(root) { "/root" } else { "/root/${root.name}" }
     let i: u64 = 1u64
     while i < stack.len() {
         let current: Node = match find_by_id(root, stack[i]) {
@@ -435,6 +481,57 @@ priv fn unique_child_name(
     .None
 }
 
+priv fn attach_child_in_subtree(
+    mut n: Node,
+    parent_id: u64,
+    child: Node,
+    counter: u64,
+) -> Option<(Node, Node, u64)> {
+    if n.id == parent_id {
+        let .Some((unique_name, next_counter)) = unique_child_name(
+            n,
+            child.name,
+            child.class,
+            counter,
+        ) else {
+            return .None
+        }
+        let attached: Node = child.clone()
+        attached.name = unique_name
+        n.children.push(attached.clone())
+        return .Some((n.clone(), attached, next_counter))
+    }
+    let i: u64 = 0u64
+    while i < n.children.len() {
+        let existing: Node = n.children[i].clone()
+        match attach_child_in_subtree(mut existing, parent_id, child, counter) {
+            .Some(result) => {
+                let (updated_child, attached, next_counter) = result
+                n.children[i] = updated_child
+                return .Some((n.clone(), attached, next_counter))
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Attaches an orphan child below a detached node subtree, preserving unique child naming.
+pub fn SceneTree.attach_child_to_detached_root(
+    mut t: SceneTree,
+    mut root: Node,
+    parent_id: u64,
+    child: Node,
+) -> Option<(Node, Node)> {
+    let .Some(result) = attach_child_in_subtree(mut root, parent_id, child, t.name_counter) else {
+        return .None
+    }
+    let (updated_root, attached, next_counter) = result
+    t.name_counter = next_counter
+    .Some((updated_root, attached))
+}
+
 /// Returns node ids in depth-first pre-order (tie-break order for processing).
 pub fn SceneTree.node_ids_preorder(t: view SceneTree) -> Vec<u64> {
     let out: Vec<u64> = Vec.new()
@@ -450,6 +547,19 @@ priv fn collect_ids_preorder(n: view Node, mut out: Vec<u64>) {
     for child in n.children {
         collect_ids_preorder(child, mut out)
     }
+}
+
+/// Returns node ids of the subtree rooted at `node_id` in depth-first pre-order.
+pub fn SceneTree.subtree_node_ids_preorder(t: view SceneTree, node_id: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if t.destroyed {
+        return out
+    }
+    match find_by_id(t.root, node_id) {
+        .Some(node) => collect_ids_preorder(node, mut out),
+        .None => (),
+    }
+    out
 }
 
 /// Resolves `raw` relative to `base_path` (or as an absolute path when it starts with `/`),
@@ -574,6 +684,104 @@ pub fn SceneTree.node_index(t: view SceneTree, path: str) -> Option<u64> {
     .None
 }
 
+priv fn move_child_in_node(mut n: Node, parent_id: u64, child_id: u64, target: u64) -> bool {
+    if n.id == parent_id {
+        let .Some(from_index) = find_direct_child_index(n, child_id) else {
+            return false
+        }
+        if from_index == target || target >= n.children.len() {
+            return from_index == target
+        }
+        let moved: Node = n.children[from_index].clone()
+        let remaining: Vec<Node> = Vec.new()
+        let i: u64 = 0u64
+        while i < n.children.len() {
+            if i != from_index {
+                remaining.push(n.children[i].clone())
+            }
+            i += 1u64
+        }
+        let reordered: Vec<Node> = Vec.new()
+        let j: u64 = 0u64
+        while j < remaining.len() {
+            if j == target {
+                reordered.push(moved.clone())
+            }
+            reordered.push(remaining[j].clone())
+            j += 1u64
+        }
+        if target == remaining.len() {
+            reordered.push(moved)
+        }
+        n.children = reordered
+        return true
+    }
+    let i: u64 = 0u64
+    while i < n.children.len() {
+        let existing: Node = n.children[i].clone()
+        if move_child_in_node(mut existing, parent_id, child_id, target) {
+            n.children[i] = existing
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Moves a direct child of `parent_id` to `target_index`. Negative indexes count from the end.
+pub fn SceneTree.move_child_node(
+    mut t: SceneTree,
+    parent_id: u64,
+    child_id: u64,
+    target_index: i64,
+) -> bool {
+    if t.destroyed {
+        return false
+    }
+    let .Some(parent) = find_by_id(t.root, parent_id) else {
+        return false
+    }
+    if find_direct_child_index(parent, child_id) is .None {
+        return false
+    }
+    let count: i64 = parent.children.len().to_i64()
+    let resolved_index: i64 = if target_index < 0i64 {
+        count + target_index
+    } else {
+        target_index
+    }
+    if resolved_index < 0i64 || resolved_index >= count {
+        return false
+    }
+    move_child_in_node(mut t.root, parent_id, child_id, resolved_index.to_u64())
+}
+
+/// Returns the child index of `child_id` when it is a direct child of `parent_id`.
+pub fn SceneTree.child_index_by_id(
+    t: view SceneTree,
+    parent_id: u64,
+    child_id: u64,
+) -> Option<u64> {
+    if t.destroyed {
+        return .None
+    }
+    let .Some(parent) = find_by_id(t.root, parent_id) else {
+        return .None
+    }
+    find_direct_child_index(parent, child_id)
+}
+
+priv fn find_direct_child_index(parent: view Node, child_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < parent.children.len() {
+        if parent.children[i].id == child_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
 priv fn remove_node_by_id(mut n: Node, id: u64) -> Option<Node> {
     let kept: Vec<Node> = Vec.new()
     let removed: Option<Node> = .None
@@ -621,12 +829,39 @@ priv fn collect_preorder(node: view Node, path: str, mut out: Vec<(str, str)>) {
 }
 
 /// Returns `(path, class)` pairs in depth-first pre-order, matching node_added event order.
+/// The synthetic `/root` project window is omitted from summaries.
 pub fn SceneTree.node_summaries(t: view SceneTree) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = Vec.new()
     if t.destroyed {
         return out
     }
+    if t.project_root {
+        for child in t.root.children {
+            collect_preorder(child, "/root/${child.name}", mut out)
+        }
+        return out
+    }
     collect_preorder(t.root, t.root_path(), mut out)
+    out
+}
+
+/// Returns `(path, class)` pairs for the subtree rooted at `node_id` in pre-order.
+pub fn SceneTree.subtree_summaries(t: view SceneTree, node_id: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if t.destroyed {
+        return out
+    }
+    let .Some(node) = find_by_id(t.root, node_id) else {
+        return out
+    }
+    let empty: Vec<u64> = Vec.new()
+    let .Some(stack) = stack_to_id(t.root, node_id, empty) else {
+        return out
+    }
+    let .Some(path) = path_for_stack(t.root, stack) else {
+        return out
+    }
+    collect_preorder(node, path, mut out)
     out
 }
 

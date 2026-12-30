@@ -1,0 +1,1043 @@
+namespace bloodot.runtime
+
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn audio_server_property_value(
+    mut state: Execution,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.audio_server_property_value(mut state.native, property)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn audio_server_set_property_value(
+    mut state: Execution,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.audio_server_set_property_value(mut state.native, property, value)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn audio_stream_property_bool(
+    state: view Execution,
+    stream_id: u64,
+    property: str,
+    fallback: bool,
+) -> bool {
+    bloodot.binding.audio_stream_property_bool(state.native, stream_id, property, fallback)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn audio_stream_property_int(
+    state: view Execution,
+    stream_id: u64,
+    property: str,
+    fallback: i64,
+) -> i64 {
+    bloodot.binding.audio_stream_property_int(state.native, stream_id, property, fallback)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn bind_viewport_texture_by_path(
+    mut state: Execution,
+    texture_id: u64,
+) fails { bloodot.core.Fault } {
+    bloodot.binding.bind_viewport_texture_by_path(mut state.native, texture_id)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn contains_node_id(ids: view Vec<u64>, id: u64) -> bool {
+    bloodot.binding.contains_node_id(ids, id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn display_property_value(
+    state: view Execution,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.display_property_value(state.native, property)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn display_set_property_value(
+    mut state: Execution,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.display_set_property_value(mut state.native, property, value)?
+}
+
+
+/// Dispatches one signal to native and script callables plus suspended coroutine waiters.
+priv fn dispatch_runtime_signal(
+    mut state: Execution,
+    handle: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> i64 fails { bloodot.core.Fault } {
+    if !state.native.store.object_is_valid(handle) {
+        fail bloodot.core.Fault.new(
+            "scenario.target_invalid",
+            "scenario object is no longer valid",
+            .Project,
+        )
+    }
+    if !state.native.store.object_has_signal_slot(handle, signal) {
+        return 2i64
+    }
+    let snapshot: Vec<bloodot.core.ObjectConnection> = state.native.store.object_signal_connections(
+        handle,
+        signal,
+    )
+    let one_shot_scan: Vec<bloodot.core.ObjectConnection> = snapshot.clone()
+    for conn in one_shot_scan {
+        if (conn.flags & 4i64) != 0i64 {
+            let _ = state.native.store.object_disconnect(handle, signal, conn.callable)
+        }
+    }
+    for conn in snapshot {
+        if !state.native.store.callable_is_valid(conn.callable) {
+            continue
+        }
+        if (conn.flags & 1i64) != 0i64 {
+            queue_deferred_callable(mut state, conn.callable, args)
+        } else if state.native.store.callable_script_kind(conn.callable) == 3u8 {
+            let coroutine_id: u64 = state.native.store.callable_script_id(conn.callable)
+            resume_runtime_coroutine(mut state, coroutine_id, args, load_miss)?
+        } else {
+            let _ok: bool = try {
+                let _ = invoke_callable_now(mut state, conn.callable, args, load_miss)?
+                true
+            } catch {
+                bloodot.core.Fault { .. } => true,
+            }
+        }
+    }
+    0i64
+}
+
+/// Emits one signal on a native or scripted object through the runtime dispatcher.
+pub fn dispatch_runtime_emit_signal(
+    mut state: Execution,
+    target_id: u64,
+    method_args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method_args.len() < 1u64 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "Object.emit_signal requires a signal name",
+            .Cli,
+        )
+    }
+    let signal_name: str = match method_args[0u64].clone() {
+        .String { value } => bloodot.core.GodotString.to_str_lossy(value),
+        .StringName { value } => bloodot.core.GodotString.to_str_lossy(
+            state.native.store.string_name_text(value),
+        ),
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "Object.emit_signal signal name must be a String or StringName",
+            .Cli,
+        ),
+    }
+    let signal_args: Vec<bloodot.core.Variant> = Vec.new()
+    let i: u64 = 1u64
+    while i < method_args.len() {
+        signal_args.push(method_args[i].clone())
+        i += 1u64
+    }
+    let code: i64 = dispatch_runtime_signal(mut state, target_id, signal_name, signal_args, load_miss)?
+    bloodot.core.Variant.from_int(code)
+}
+
+/// Runs one deterministic navigation tick and dispatches navigation signals through scripts.
+priv fn runtime_navigation_tick(
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let events: Vec<bloodot.binding.NavigationSignal> = bloodot.binding.navigation_tick(
+        mut state.native,
+    )?
+    for event in events {
+        emit_node_signal_ensured(
+            mut state,
+            event.node_id,
+            event.signal,
+            event.args,
+            load_miss,
+        )?
+    }
+    let events3d: Vec<bloodot.binding.NavigationSignal> = bloodot.binding.navigation3d_tick(
+        mut state.native,
+    )?
+    for event in events3d {
+        emit_node_signal_ensured(
+            mut state,
+            event.node_id,
+            event.signal,
+            event.args,
+            load_miss,
+        )?
+    }
+}
+
+/// Runtime adapter that ensures a node signal handle and dispatches through the runtime host.
+priv fn emit_node_signal_ensured(
+    mut state: Execution,
+    node_id: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let .Some(handle) = bloodot.binding.ensure_node_signal_handle(mut state.native, node_id) else {
+        return
+    }
+    let _ = dispatch_runtime_signal(mut state, handle, signal, args, load_miss)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn emit_probe_phase(mut state: Execution, node_id: u64, phase: str) {
+    bloodot.binding.emit_probe_phase(mut state.native, node_id, phase)
+}
+
+
+/// Runtime adapter routing through the runtime signal dispatcher.
+priv fn emit_signal_on(
+    mut state: Execution,
+    handle: u64,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> i64 fails { bloodot.core.Fault } {
+    dispatch_runtime_signal(mut state, handle, signal, args, load_miss)?
+}
+
+/// Runtime adapter routing through the runtime signal dispatcher.
+priv fn emit_tree_signal(
+    mut state: Execution,
+    signal: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    let _ = dispatch_runtime_signal(mut state, state.native.tree_handle, signal, args, load_miss)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn ensure_no_args(args: Vec<bloodot.core.Variant>, what: str) fails { bloodot.core.Fault } {
+    bloodot.binding.ensure_no_args(args, what)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn ensure_node_handle(mut state: Execution, path: str) -> u64 fails { bloodot.core.Fault } {
+    bloodot.binding.ensure_node_handle(mut state.native, path)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn ensure_node_state(mut state: Execution, node_id: u64) -> u64 {
+    bloodot.binding.ensure_node_state(mut state.native, node_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn ensure_subviewport_targets(mut state: Execution) fails { bloodot.core.Fault } {
+    bloodot.binding.ensure_subviewport_targets(mut state.native)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn ensure_viewport_target(
+    mut state: Execution,
+    node: view bloodot.scene.Node,
+) -> u64 fails { bloodot.core.Fault } {
+    bloodot.binding.ensure_viewport_target(mut state.native, node)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn escape_json(s: str) -> str {
+    bloodot.binding.escape_json(s)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn find_node_anywhere(state: view Execution, node_id: u64) -> Option<bloodot.scene.Node> {
+    bloodot.binding.find_node_anywhere(state.native, node_id)
+}
+
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn input_property_value(
+    state: view Execution,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.input_property_value(state.native, property)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn input_set_property_value(
+    mut state: Execution,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.input_set_property_value(mut state.native, property, value)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn install_node_update(mut state: Execution, updated: view bloodot.scene.Node) -> bool {
+    bloodot.binding.install_node_update(mut state.native, updated)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn int_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> i64 fails { bloodot.core.Fault } {
+    bloodot.binding.int_arg(args, index, what)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn invoke_callable_now(
+    mut state: Execution,
+    callable_id: u64,
+    raw_args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let script_kind: u8 = state.native.store.callable_script_kind(callable_id)
+    let mut_target_scripted: bool = false
+    match state.native.store.callable_object(callable_id) {
+        .Some(target_id) => {
+            if target_id != 0u64
+                && script_entry_for_object(state, target_id) is .Some(_)
+            {
+                mut_target_scripted = true
+            }
+        },
+        .None => (),
+    }
+    if script_kind != 0u8 || mut_target_scripted {
+        return invoke_callable_runtime(mut state, callable_id, raw_args, load_miss)?
+    }
+    match state.native.store.callable_object(callable_id) {
+        .Some(target_id) => match state.native.store.callable_method(callable_id) {
+            .Some(method_name) => {
+                let method_text: str = bloodot.core.GodotString.to_str_lossy(
+                    state.native.store.string_name_text(method_name),
+                )
+                if method_text == "emit_signal" {
+                    match state.native.store.callable_apply_args(callable_id, raw_args) {
+                        .Some(final_args) => return dispatch_runtime_emit_signal(
+                            mut state,
+                            target_id,
+                            final_args,
+                            load_miss,
+                        )?,
+                        .None => (),
+                    }
+                }
+                if state.native.store.object_is_node(target_id) {
+                    match state.native.store.callable_apply_args(callable_id, raw_args) {
+                        .Some(final_args) => return invoke_object_method(
+                            mut state,
+                            target_id,
+                            method_text,
+                            final_args,
+                            load_miss,
+                        )?,
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    bloodot.binding.invoke_callable_now(mut state.native, callable_id, raw_args)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn invoke_object_method(
+    mut state: Execution,
+    target_id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "emit_signal" {
+        return dispatch_runtime_emit_signal(mut state, target_id, args, load_miss)?
+    }
+    if target_id == state.native.root_window && method == "add_child" {
+        let root_id: u64 = state.native.tree.root_id()
+        if !state.native.loaded || state.native.tree.find_node_by_id(root_id) is .None {
+            fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree")
+        }
+        let .Some(root) = state.native.tree.find_node_by_id(root_id) else {
+            fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree")
+        }
+        return node_method(.None, root, method, args, mut state, load_miss)?
+    }
+    if state.native.store.object_is_node(target_id) {
+        let .Some(node_id) = state.native.store.object_node_id(target_id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let .Some(node) = find_node_anywhere(state, node_id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        let path: Option<str> = node_handle_path(state, target_id)
+        return node_method(path, node, method, args, mut state, load_miss)?
+    }
+    if target_id == state.native.root_window {
+        match ui_viewport_method_override(mut state, method, args, load_miss)? {
+            .Some(value) => return value,
+            .None => (),
+        }
+    }
+    match script_object_method_dispatch(mut state, target_id, method, args, load_miss)? {
+        .Some(value) => return value,
+        .None => (),
+    }
+    match packed_scene_method(mut state, target_id, method, args, load_miss)? {
+        .Some(value) => return value,
+        .None => (),
+    }
+    bloodot.binding.invoke_object_method(mut state.native, target_id, method, args)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn lookup_node(state: view Execution, path: str) -> Option<bloodot.scene.Node> {
+    bloodot.binding.lookup_node(state.native, path)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_can_process(state: view Execution, node_id: u64) -> bool {
+    bloodot.binding.node_can_process(state.native, node_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_handle_for_id(state: view Execution, node_id: u64) -> Option<u64> {
+    bloodot.binding.node_handle_for_id(state.native, node_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_handle_path(state: view Execution, id: u64) -> Option<str> {
+    bloodot.binding.node_handle_path(state.native, id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_method(
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "emit_signal" {
+        let handle: u64 = match path {
+            .Some(tree_path) => bloodot.binding.ensure_node_handle(mut state.native, tree_path)?,
+            .None => match bloodot.binding.ensure_node_signal_handle(mut state.native, node.id) {
+                .Some(found) => found,
+                .None => return bloodot.core.Variant.nil(),
+            },
+        }
+        return dispatch_runtime_emit_signal(mut state, handle, args, load_miss)?
+    }
+    let handle_opt: Option<u64> = match path.clone() {
+        .Some(tree_path) => .Some(bloodot.binding.ensure_node_handle(mut state.native, tree_path)?),
+        .None => bloodot.binding.node_handle_for_id(state.native, node.id),
+    }
+    match handle_opt {
+        .Some(handle) => {
+            match script_object_method_dispatch(mut state, handle, method, args, load_miss)? {
+                .Some(value) => return value,
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    if bloodot.core.surface_class_inherits(node.class, "AnimationMixer") {
+        match runtime_animation_node_method(
+            mut state,
+            node,
+            method,
+            args,
+            load_miss,
+        )? {
+            .Some(value) => return value,
+            .None => (),
+        }
+    }
+    if method == "free" {
+        ensure_no_args(args, "Object.free")?
+        let _ = runtime_free_node_by_id(mut state, node.id, load_miss)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "queue_free" {
+        ensure_no_args(args, "Node.queue_free")?
+        let handle: u64 = match handle_opt {
+            .Some(found) => found,
+            .None => match bloodot.binding.ensure_node_signal_handle(mut state.native, node.id) {
+                .Some(found) => found,
+                .None => return bloodot.core.Variant.nil(),
+            },
+        }
+        let _ = runtime_queue_free_handle(mut state, handle)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "add_child" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.add_child requires one or two arguments",
+                .Cli,
+            )
+        }
+        let child_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args,
+            0u64,
+            "Node.add_child",
+        )?
+        if args.len() == 2u64 {
+            let _readable: bool = bloodot.binding.bool_argument(
+                args,
+                1u64,
+                "Node.add_child",
+            )?
+        }
+        let parent_in_tree: bool = state.native.loaded
+            && state.native.tree.find_node_by_id(node.id) is .Some(_)
+        if !parent_in_tree && find_node_anywhere(state, node.id) is .None {
+            fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree")
+        }
+        if child_id == node.id {
+            fail bloodot.binding.tree_invalid_fault("a node cannot be added as its own child")
+        }
+        if state.native.loaded && state.native.tree.find_node_by_id(child_id) is .Some(_) {
+            fail bloodot.binding.tree_invalid_fault("node already has a parent")
+        }
+        if bloodot.binding.node_parent_id_anywhere(state.native, child_id) is .Some(_) {
+            fail bloodot.binding.tree_invalid_fault("node already has a parent")
+        }
+        let .Some(child) = bloodot.binding.extract_detached_root(
+            mut state.native,
+            child_id,
+        ) else {
+            fail bloodot.binding.tree_invalid_fault("node is not an orphan")
+        }
+        if parent_in_tree {
+            match runtime_attach_node_with_lifecycle(mut state, node.id, child, load_miss)? {
+                .Some(_) => (),
+                .None => fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree"),
+            }
+        } else {
+            match runtime_attach_detached_child_with_lifecycle(
+                mut state,
+                node.id,
+                child,
+                load_miss,
+            )? {
+                .Some(_) => (),
+                .None => fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree"),
+            }
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "remove_child" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.remove_child requires one argument",
+                .Cli,
+            )
+        }
+        let child_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args,
+            0u64,
+            "Node.remove_child",
+        )?
+        if state.native.tree.parent_id_by_id(child_id) != .Some(node.id) {
+            fail bloodot.binding.tree_invalid_fault("node is not a child of this parent")
+        }
+        let _ = runtime_detach_node_with_lifecycle(mut state, child_id, load_miss)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "reparent" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.reparent requires one or two arguments",
+                .Cli,
+            )
+        }
+        let new_parent_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args,
+            0u64,
+            "Node.reparent",
+        )?
+        let keep_global_transform: bool = if args.len() == 2u64 {
+            bloodot.binding.bool_argument(args, 1u64, "Node.reparent")?
+        } else {
+            true
+        }
+        let .Some(fresh) = state.native.tree.find_node_by_id(node.id) else {
+            fail bloodot.binding.tree_invalid_fault("node is not in the scene tree")
+        }
+        if fresh.id == new_parent_id {
+            fail bloodot.binding.tree_invalid_fault("a node cannot be reparented to itself")
+        }
+        if fresh.id == state.native.tree.root_id() {
+            fail bloodot.binding.tree_invalid_fault("the scene tree root cannot be reparented")
+        }
+        if state.native.tree.find_node_by_id(new_parent_id) is .None {
+            fail bloodot.binding.tree_invalid_fault("new parent is not in the scene tree")
+        }
+        if state.native.tree.is_ancestor_id(fresh.id, new_parent_id) {
+            fail bloodot.binding.tree_invalid_fault(
+                "a node cannot be reparented below its own descendant",
+            )
+        }
+        if state.native.tree.parent_id_by_id(fresh.id) == .Some(new_parent_id) {
+            return bloodot.core.Variant.nil()
+        }
+        let saved_global: Option<bloodot.scene.Transform2DMat> =
+            if keep_global_transform
+                && bloodot.core.surface_class_inherits(fresh.class, "Node2D")
+            {
+                .Some(bloodot.binding.node2d_global_transform_for(state.native, fresh))
+            } else {
+                .None
+            }
+        let .Some(detached) = runtime_detach_node_with_lifecycle(
+            mut state,
+            fresh.id,
+            load_miss,
+        )? else {
+            fail bloodot.binding.tree_invalid_fault("node is not in the scene tree")
+        }
+        let _ = bloodot.binding.extract_detached_root(mut state.native, detached.id)
+        let .Some(attached) = runtime_attach_node_with_lifecycle(
+            mut state,
+            new_parent_id,
+            detached,
+            load_miss,
+        )? else {
+            fail bloodot.binding.tree_invalid_fault("new parent is not in the scene tree")
+        }
+        match saved_global {
+            .Some(global) => bloodot.binding.apply_reparent_global_transform(
+                mut state.native,
+                attached,
+                global,
+            ),
+            .None => (),
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "add_sibling" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.add_sibling requires one or two arguments",
+                .Cli,
+            )
+        }
+        let sibling_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args,
+            0u64,
+            "Node.add_sibling",
+        )?
+        if args.len() == 2u64 {
+            let _readable: bool = bloodot.binding.bool_argument(
+                args,
+                1u64,
+                "Node.add_sibling",
+            )?
+        }
+        if !state.native.loaded || state.native.tree.is_destroyed() {
+            fail bloodot.binding.tree_invalid_fault("node is not in the scene tree")
+        }
+        let .Some(parent_id) = state.native.tree.parent_id_by_id(node.id) else {
+            fail bloodot.binding.tree_invalid_fault("node is not in the scene tree")
+        }
+        if sibling_id == node.id {
+            fail bloodot.binding.tree_invalid_fault("a node cannot be added as its own sibling")
+        }
+        if state.native.tree.find_node_by_id(sibling_id) is .Some(_) {
+            fail bloodot.binding.tree_invalid_fault("node already has a parent")
+        }
+        let .Some(child) = bloodot.binding.extract_detached_root(
+            mut state.native,
+            sibling_id,
+        ) else {
+            fail bloodot.binding.tree_invalid_fault("node is not an orphan")
+        }
+        let .Some(attached) = runtime_attach_node_with_lifecycle(
+            mut state,
+            parent_id,
+            child,
+            load_miss,
+        )? else {
+            fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree")
+        }
+        let .Some(original_index) = state.native.tree.child_index_by_id(parent_id, node.id) else {
+            return bloodot.core.Variant.nil()
+        }
+        let _ = state.native.tree.move_child_node(
+            parent_id,
+            attached.id,
+            (original_index + 1u64).to_i64(),
+        )
+        return bloodot.core.Variant.nil()
+    }
+    if method == "move_child" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.move_child requires two arguments",
+                .Cli,
+            )
+        }
+        let child_id: u64 = bloodot.binding.node_argument_id(
+            mut state.native,
+            args,
+            0u64,
+            "Node.move_child",
+        )?
+        let to_index: i64 = bloodot.binding.int_arg(args, 1u64, "Node.move_child")?
+        if !state.native.loaded || state.native.tree.find_node_by_id(node.id) is .None {
+            fail bloodot.binding.tree_invalid_fault("parent is not in the scene tree")
+        }
+        if state.native.tree.parent_id_by_id(child_id) != .Some(node.id) {
+            fail bloodot.binding.tree_invalid_fault("node is not a child of this parent")
+        }
+        if !state.native.tree.move_child_node(node.id, child_id, to_index) {
+            fail bloodot.binding.tree_invalid_fault("child index is out of range")
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "call" {
+        if args.len() < 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.call requires a method name",
+                .Cli,
+            )
+        }
+        let called_godot: bloodot.core.GodotString = string_arg(args, 0u64, "Node.call")?
+        let called: str = bloodot.core.GodotString.to_str_lossy(called_godot)
+        let rest: Vec<bloodot.core.Variant> = Vec.new()
+        let ai: u64 = 1u64
+        while ai < args.len() {
+            rest.push(args[ai].clone())
+            ai += 1u64
+        }
+        let .Some(fresh) = find_node_anywhere(state, node.id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        return node_method(path, fresh, called, rest, mut state, load_miss)?
+    }
+    if method == "callv" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.callv requires two arguments",
+                .Cli,
+            )
+        }
+        let called_godot: bloodot.core.GodotString = string_arg(args, 0u64, "Node.callv")?
+        let called: str = bloodot.core.GodotString.to_str_lossy(called_godot)
+        let iface: bloodot.core.Variant = variant_arg(args, 1u64, "Node.callv")?
+        let .Array { id: array_id } = iface else {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Node.callv requires an Array argument",
+                .Cli,
+            )
+        }
+        let items: Vec<bloodot.core.Variant> = state.native.store.array_items(array_id)
+        let .Some(fresh) = find_node_anywhere(state, node.id) else {
+            fail bloodot.core.Fault.new(
+                "scenario.target_invalid",
+                "scenario object is no longer valid",
+                .Project,
+            )
+        }
+        return node_method(path, fresh, called, items, mut state, load_miss)?
+    }
+    match ui_node_method_override(mut state, node, method, args, load_miss)? {
+        .Some(value) => return value,
+        .None => (),
+    }
+    bloodot.binding.node_method(path, node, method, args, mut state.native)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_object_variant_by_id(
+    mut state: Execution,
+    node_id: u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.node_object_variant_by_id(mut state.native, node_id)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_parent_id_anywhere(state: view Execution, node_id: u64) -> Option<u64> {
+    bloodot.binding.node_parent_id_anywhere(state.native, node_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_property_variant(
+    mut state: Execution,
+    path: str,
+    node: view bloodot.scene.Node,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    let handle_opt: Option<u64> = match bloodot.binding.node_handle_for_id(state.native, node.id) {
+        .Some(handle) => .Some(handle),
+        .None => if property == "script" || node.script_path is .Some(_) {
+            .Some(bloodot.binding.ensure_node_handle(mut state.native, path)?)
+        } else {
+            .None
+        },
+    }
+    match handle_opt {
+        .Some(handle) => match script_object_get_property(mut state, handle, property)? {
+            .Some(value) => return value,
+            .None => (),
+        },
+        .None => (),
+    }
+    bloodot.binding.node_property_variant(mut state.native, path, node, property)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_set_property_for_node(
+    mut state: Execution,
+    path: Option<str>,
+    node: bloodot.scene.Node,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.node_set_property_for_node(mut state.native, path, node, property, value)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_set_property_variant(
+    mut state: Execution,
+    path: str,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if state.native.tree.find_node(path) is .Some(node) {
+        let handle_opt: Option<u64> = match bloodot.binding.node_handle_for_id(state.native, node.id) {
+            .Some(handle) => .Some(handle),
+            .None => if property == "script" || node.script_path is .Some(_) {
+                .Some(bloodot.binding.ensure_node_handle(mut state.native, path)?)
+            } else {
+                .None
+            },
+        }
+        match handle_opt {
+            .Some(handle) => match script_object_set_property(
+                mut state,
+                handle,
+                property,
+                value,
+            )? {
+                .Some(written) => return written,
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    bloodot.binding.node_set_property_variant(mut state.native, path, property, value)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn node_state_index(state: view Execution, node_id: u64) -> Option<u64> {
+    bloodot.binding.node_state_index(state.native, node_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn numeric_f64_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> f64 fails { bloodot.core.Fault } {
+    bloodot.binding.numeric_f64_arg(args, index, what)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn numeric_i64_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> i64 fails { bloodot.core.Fault } {
+    bloodot.binding.numeric_i64_arg(args, index, what)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn queue_deferred_callable(
+    mut state: Execution,
+    callable_id: u64,
+    args: Vec<bloodot.core.Variant>,
+) {
+    bloodot.binding.queue_deferred_callable(mut state.native, callable_id, args)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn read_resource_property(
+    mut store: bloodot.core.ValueStore,
+    id: u64,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.read_resource_property(mut store, id, property)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn release_node_values(
+    mut store: bloodot.core.ValueStore,
+    node: view bloodot.scene.Node,
+) {
+    bloodot.binding.release_node_values(mut store, node)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn resolve_viewport_texture_bindings(mut state: Execution) fails { bloodot.core.Fault } {
+    bloodot.binding.resolve_viewport_texture_bindings(mut state.native)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn scene_render_draws(mut state: Execution) -> Vec<bloodot.presentation.SceneQuadDraw> {
+    bloodot.binding.scene_render_draws(mut state.native)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn scene_render_draws_for(
+    mut state: Execution,
+    viewport_id: u64,
+    width: u32,
+    height: u32,
+    content_width: f32,
+    content_height: f32,
+    stretch: bloodot.scene.Transform2DMat,
+) -> Vec<bloodot.presentation.SceneQuadDraw> {
+    bloodot.binding.scene_render_draws_for(mut state.native, viewport_id, width, height, content_width, content_height, stretch)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn scene_tree_property_value(
+    mut state: Execution,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.scene_tree_property_value(mut state.native, property)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn scene_tree_set_property_value(
+    mut state: Execution,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.scene_tree_set_property_value(mut state.native, property, value)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn state_camera_transform_for(
+    state: view Execution,
+    key: u64,
+    width: f32,
+    height: f32,
+) -> bloodot.scene.Transform2DMat {
+    bloodot.binding.state_camera_transform_for(state.native, key, width, height)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn string_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> bloodot.core.GodotString fails { bloodot.core.Fault } {
+    bloodot.binding.string_arg(args, index, what)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn sync_bound_viewport_textures(mut state: Execution, viewport_node_id: u64) {
+    bloodot.binding.sync_bound_viewport_textures(mut state.native, viewport_node_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn sync_current_camera(mut state: Execution) {
+    bloodot.binding.sync_current_camera(mut state.native)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn sync_current_cameras(mut state: Execution) {
+    bloodot.binding.sync_current_cameras(mut state.native)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn tree_invalid_fault(message: str) -> bloodot.core.Fault {
+    bloodot.binding.tree_invalid_fault(message)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn unbind_viewport_texture(mut state: Execution, texture_id: u64) {
+    bloodot.binding.unbind_viewport_texture(mut state.native, texture_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn variant_arg(args: Vec<bloodot.core.Variant>, index: u64, what: str) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.variant_arg(args, index, what)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn variant_string_arg(value: bloodot.core.Variant, what: str) -> bloodot.core.GodotString fails { bloodot.core.Fault } {
+    bloodot.binding.variant_string_arg(value, what)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn viewport_dimensions(node: view bloodot.scene.Node) -> (u32, u32) {
+    bloodot.binding.viewport_dimensions(node)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn viewport_initial_frame(
+    width: u32,
+    height: u32,
+    transparent_bg: bool,
+) -> bloodot.presentation.Frame fails { bloodot.core.Fault } {
+    bloodot.binding.viewport_initial_frame(width, height, transparent_bg)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn viewport_target_index(state: view Execution, node_id: u64) -> Option<u64> {
+    bloodot.binding.viewport_target_index(state.native, node_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn viewport_texture_bound_node(state: view Execution, texture_id: u64) -> Option<u64> {
+    bloodot.binding.viewport_texture_bound_node(state.native, texture_id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn window_index(state: view Execution, id: u64) -> Option<u64> {
+    bloodot.binding.window_index(state.native, id)
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn window_property_value(
+    state: view Execution,
+    id: u64,
+    property: str,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.window_property_value(state.native, id, property)?
+}
+
+/// Runtime adapter forwarding to the shared native binding layer.
+priv fn window_set_property_value(
+    mut state: Execution,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    bloodot.binding.window_set_property_value(mut state.native, id, property, value)?
+}

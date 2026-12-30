@@ -1,0 +1,2497 @@
+namespace bloodot.physics
+
+/// Maximum number of 3D joints considered in one world snapshot.
+pub const PHYSICS_MAX_JOINTS: u64 = 256u64
+
+/// Supported 3D collision shape kinds.
+@derive(Copy, Eq)
+pub enum Shape3DKind {
+    Sphere,
+    Box,
+    Capsule,
+    Cylinder,
+    WorldBoundary,
+}
+
+/// Pure description of one 3D collision shape, independent of resource storage.
+@derive(Eq)
+pub struct Shape3DDef {
+    pub kind: Shape3DKind,
+    pub radius: f64,
+    pub height: f64,
+    pub size: bloodot.core.Vector3,
+    pub plane_normal: bloodot.core.Vector3,
+    pub plane_d: f64,
+}
+
+pub fn Shape3DDef.sphere(radius: f64) -> Shape3DDef {
+    Shape3DDef {
+        kind: Shape3DKind.Sphere,
+        radius,
+        height: 2.0,
+        size: bloodot.core.Vector3.new(1.0, 1.0, 1.0),
+        plane_normal: bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        plane_d: 0.0,
+    }
+}
+
+pub fn Shape3DDef.box(size: bloodot.core.Vector3) -> Shape3DDef {
+    Shape3DDef {
+        kind: Shape3DKind.Box,
+        radius: 0.5,
+        height: 2.0,
+        size,
+        plane_normal: bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        plane_d: 0.0,
+    }
+}
+
+pub fn Shape3DDef.capsule(radius: f64, height: f64) -> Shape3DDef {
+    Shape3DDef {
+        kind: Shape3DKind.Capsule,
+        radius,
+        height,
+        size: bloodot.core.Vector3.new(1.0, 1.0, 1.0),
+        plane_normal: bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        plane_d: 0.0,
+    }
+}
+
+pub fn Shape3DDef.cylinder(radius: f64, height: f64) -> Shape3DDef {
+    Shape3DDef {
+        kind: Shape3DKind.Cylinder,
+        radius,
+        height,
+        size: bloodot.core.Vector3.new(1.0, 1.0, 1.0),
+        plane_normal: bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        plane_d: 0.0,
+    }
+}
+
+pub fn Shape3DDef.world_boundary(
+    normal: bloodot.core.Vector3,
+    d: f64,
+) -> Shape3DDef {
+    Shape3DDef {
+        kind: Shape3DKind.WorldBoundary,
+        radius: 0.5,
+        height: 2.0,
+        size: bloodot.core.Vector3.new(1.0, 1.0, 1.0),
+        plane_normal: normal,
+        plane_d: d,
+    }
+}
+
+priv fn ph3_finite(value: f64) -> bool {
+    value.is_finite()
+}
+
+priv fn ph3_positive_dimension(value: f64) -> ShapeValidity {
+    if !ph3_finite(value) || value <= 0.0 {
+        return ShapeValidity.Invalid
+    }
+    if value > PHYSICS_MAX_DIMENSION {
+        return ShapeValidity.Limit
+    }
+    ShapeValidity.Ok
+}
+
+priv fn ph3_vector_valid(value: bloodot.core.Vector3, allow_zero: bool) -> ShapeValidity {
+    if !value.x.is_finite() || !value.y.is_finite() || !value.z.is_finite() {
+        return ShapeValidity.Invalid
+    }
+    if std.f64.abs(value.x) > PHYSICS_MAX_DIMENSION
+        || std.f64.abs(value.y) > PHYSICS_MAX_DIMENSION
+        || std.f64.abs(value.z) > PHYSICS_MAX_DIMENSION
+    {
+        return ShapeValidity.Limit
+    }
+    if !allow_zero && value.x == 0.0 && value.y == 0.0 && value.z == 0.0 {
+        return ShapeValidity.Invalid
+    }
+    ShapeValidity.Ok
+}
+
+/// Validates a 3D shape definition against finite positive bounds and deterministic limits.
+pub fn validate_shape3d(shape: view Shape3DDef) -> ShapeValidity {
+    match shape.kind {
+        .Sphere => ph3_positive_dimension(shape.radius),
+        .Box => {
+            let sx: ShapeValidity = ph3_positive_dimension(shape.size.x)
+            let sy: ShapeValidity = ph3_positive_dimension(shape.size.y)
+            let sz: ShapeValidity = ph3_positive_dimension(shape.size.z)
+            ph_combine(ph_combine(sx, sy), sz)
+        },
+        .Capsule => {
+            let radius_ok: ShapeValidity = ph3_positive_dimension(shape.radius)
+            let height_ok: ShapeValidity = ph3_positive_dimension(shape.height)
+            match ph_combine(radius_ok, height_ok) {
+                .Ok => if shape.height < shape.radius * 2.0 {
+                    ShapeValidity.Invalid
+                } else {
+                    ShapeValidity.Ok
+                },
+                other => other,
+            }
+        },
+        .Cylinder => {
+            let radius_ok: ShapeValidity = ph3_positive_dimension(shape.radius)
+            let height_ok: ShapeValidity = ph3_positive_dimension(shape.height)
+            ph_combine(radius_ok, height_ok)
+        },
+        .WorldBoundary => {
+            let normal_ok: ShapeValidity = ph3_vector_valid(shape.plane_normal, false)
+            if normal_ok != ShapeValidity.Ok {
+                return normal_ok
+            }
+            if !ph3_finite(shape.plane_d)
+                || std.f64.abs(shape.plane_d) > PHYSICS_MAX_DIMENSION
+            {
+                return ShapeValidity.Invalid
+            }
+            ShapeValidity.Ok
+        },
+    }
+}
+
+/// 3D affine transform matching Godot's `Transform3D` basis columns and origin.
+@derive(Eq)
+pub struct Xform3D {
+    pub xx: f64,
+    pub xy: f64,
+    pub xz: f64,
+    pub yx: f64,
+    pub yy: f64,
+    pub yz: f64,
+    pub zx: f64,
+    pub zy: f64,
+    pub zz: f64,
+    pub ox: f64,
+    pub oy: f64,
+    pub oz: f64,
+}
+
+pub fn Xform3D.identity() -> Xform3D {
+    Xform3D {
+        xx: 1.0,
+        xy: 0.0,
+        xz: 0.0,
+        yx: 0.0,
+        yy: 1.0,
+        yz: 0.0,
+        zx: 0.0,
+        zy: 0.0,
+        zz: 1.0,
+        ox: 0.0,
+        oy: 0.0,
+        oz: 0.0,
+    }
+}
+
+pub fn Xform3D.from_trs(
+    origin: bloodot.core.Vector3,
+    basis: bloodot.core.Basis,
+) -> Xform3D {
+    Xform3D {
+        xx: basis.x.x,
+        xy: basis.x.y,
+        xz: basis.x.z,
+        yx: basis.y.x,
+        yy: basis.y.y,
+        yz: basis.y.z,
+        zx: basis.z.x,
+        zy: basis.z.y,
+        zz: basis.z.z,
+        ox: origin.x,
+        oy: origin.y,
+        oz: origin.z,
+    }
+}
+
+pub fn Xform3D.from_transform(t: view bloodot.core.Transform3D) -> Xform3D {
+    Xform3D {
+        xx: t.basis.x.x,
+        xy: t.basis.x.y,
+        xz: t.basis.x.z,
+        yx: t.basis.y.x,
+        yy: t.basis.y.y,
+        yz: t.basis.y.z,
+        zx: t.basis.z.x,
+        zy: t.basis.z.y,
+        zz: t.basis.z.z,
+        ox: t.origin.x,
+        oy: t.origin.y,
+        oz: t.origin.z,
+    }
+}
+
+pub fn Xform3D.to_transform(t: Xform3D) -> bloodot.core.Transform3D {
+    bloodot.core.Transform3D.new(
+        bloodot.core.Basis.new(
+            bloodot.core.Vector3.new(t.xx, t.xy, t.xz),
+            bloodot.core.Vector3.new(t.yx, t.yy, t.yz),
+            bloodot.core.Vector3.new(t.zx, t.zy, t.zz),
+        ),
+        bloodot.core.Vector3.new(t.ox, t.oy, t.oz),
+    )
+}
+
+pub fn Xform3D.origin(t: Xform3D) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(t.ox, t.oy, t.oz)
+}
+
+pub fn Xform3D.translated(t: Xform3D, offset: bloodot.core.Vector3) -> Xform3D {
+    Xform3D {
+        xx: t.xx,
+        xy: t.xy,
+        xz: t.xz,
+        yx: t.yx,
+        yy: t.yy,
+        yz: t.yz,
+        zx: t.zx,
+        zy: t.zy,
+        zz: t.zz,
+        ox: t.ox + offset.x,
+        oy: t.oy + offset.y,
+        oz: t.oz + offset.z,
+    }
+}
+
+pub fn Xform3D.xform_point(t: Xform3D, p: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(
+        t.xx * p.x + t.yx * p.y + t.zx * p.z + t.ox,
+        t.xy * p.x + t.yy * p.y + t.zy * p.z + t.oy,
+        t.xz * p.x + t.yz * p.y + t.zz * p.z + t.oz,
+    )
+}
+
+pub fn Xform3D.xform_vector(t: Xform3D, v: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(
+        t.xx * v.x + t.yx * v.y + t.zx * v.z,
+        t.xy * v.x + t.yy * v.y + t.zy * v.z,
+        t.xz * v.x + t.yz * v.y + t.zz * v.z,
+    )
+}
+
+pub fn Xform3D.mul(a: Xform3D, b: Xform3D) -> Xform3D {
+    Xform3D {
+        xx: a.xx * b.xx + a.yx * b.xy + a.zx * b.xz,
+        xy: a.xy * b.xx + a.yy * b.xy + a.zy * b.xz,
+        xz: a.xz * b.xx + a.yz * b.xy + a.zz * b.xz,
+        yx: a.xx * b.yx + a.yx * b.yy + a.zx * b.yz,
+        yy: a.xy * b.yx + a.yy * b.yy + a.zy * b.yz,
+        yz: a.xz * b.yx + a.yz * b.yy + a.zz * b.yz,
+        zx: a.xx * b.zx + a.yx * b.zy + a.zx * b.zz,
+        zy: a.xy * b.zx + a.yy * b.zy + a.zy * b.zz,
+        zz: a.xz * b.zx + a.yz * b.zy + a.zz * b.zz,
+        ox: a.xx * b.ox + a.yx * b.oy + a.zx * b.oz + a.ox,
+        oy: a.xy * b.ox + a.yy * b.oy + a.zy * b.oz + a.oy,
+        oz: a.xz * b.ox + a.yz * b.oy + a.zz * b.oz + a.oz,
+    }
+}
+
+pub fn Xform3D.inverse(t: Xform3D) -> Xform3D {
+    let det: f64 = t.xx * (t.yy * t.zz - t.yz * t.zy)
+        - t.yx * (t.xy * t.zz - t.xz * t.zy)
+        + t.zx * (t.xy * t.yz - t.xz * t.yy)
+    if std.f64.abs(det) <= 0.0000000000000001 {
+        return Xform3D.identity()
+    }
+    let inv_det: f64 = 1.0 / det
+    let ix: f64 = (t.yy * t.zz - t.yz * t.zy) * inv_det
+    let iy: f64 = -(t.xy * t.zz - t.xz * t.zy) * inv_det
+    let iz: f64 = (t.xy * t.yz - t.xz * t.yy) * inv_det
+    let jx: f64 = -(t.yx * t.zz - t.yz * t.zx) * inv_det
+    let jy: f64 = (t.xx * t.zz - t.xz * t.zx) * inv_det
+    let jz: f64 = -(t.xx * t.yz - t.xz * t.yx) * inv_det
+    let kx: f64 = (t.yx * t.zy - t.yy * t.zx) * inv_det
+    let ky: f64 = -(t.xx * t.zy - t.xy * t.zx) * inv_det
+    let kz: f64 = (t.xx * t.yy - t.xy * t.yx) * inv_det
+    // Inverse columns are rows of the cofactor transpose.
+    Xform3D {
+        xx: ix,
+        xy: jx,
+        xz: kx,
+        yx: iy,
+        yy: jy,
+        yz: ky,
+        zx: iz,
+        zy: jz,
+        zz: kz,
+        ox: -(ix * t.ox + iy * t.oy + iz * t.oz),
+        oy: -(jx * t.ox + jy * t.oy + jz * t.oz),
+        oz: -(kx * t.ox + ky * t.oy + kz * t.oz),
+    }
+}
+
+priv fn ph3_vec3(x: f64, y: f64, z: f64) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(x, y, z)
+}
+
+priv fn ph3_add(a: bloodot.core.Vector3, b: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    bloodot.core.vec3_add(a, b)
+}
+
+priv fn ph3_sub(a: bloodot.core.Vector3, b: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    bloodot.core.vec3_sub(a, b)
+}
+
+priv fn ph3_scale(a: bloodot.core.Vector3, s: f64) -> bloodot.core.Vector3 {
+    bloodot.core.vec3_scale(a, s)
+}
+
+priv fn ph3_dot(a: bloodot.core.Vector3, b: bloodot.core.Vector3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn ph3_len(a: bloodot.core.Vector3) -> f64 {
+    std.f64.sqrt(ph3_dot(a, a))
+}
+
+priv fn ph3_norm(a: bloodot.core.Vector3, fallback: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    let length: f64 = ph3_len(a)
+    if length <= 0.000000000001 {
+        return fallback
+    }
+    ph3_scale(a, 1.0 / length)
+}
+
+pub fn xform3d_point(t: Xform3D, p: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    Xform3D.xform_point(t, p)
+}
+
+pub fn xform3d_vector(t: Xform3D, v: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    Xform3D.xform_vector(t, v)
+}
+
+pub fn xform3d_scale(t: Xform3D) -> bloodot.core.Vector3 {
+    let sx: f64 = std.f64.sqrt(t.xx * t.xx + t.xy * t.xy + t.xz * t.xz)
+    let sy: f64 = std.f64.sqrt(t.yx * t.yx + t.yy * t.yy + t.yz * t.yz)
+    let sz: f64 = std.f64.sqrt(t.zx * t.zx + t.zy * t.zy + t.zz * t.zz)
+    bloodot.core.Vector3.new(sx, sy, sz)
+}
+
+/// One 3D CollisionObject3D shape with its world-space transform.
+pub struct ColliderShape3D {
+    pub shape: Shape3DDef,
+    pub xform: Xform3D,
+}
+
+/// Snapshot record for one CollisionObject3D and its attached CollisionShape3D children.
+pub struct Collider3D {
+    pub node_id: u64,
+    pub kind: BodyKind,
+    pub layer: u32,
+    pub mask: u32,
+    pub xform: Xform3D,
+    pub shapes: Vec<ColliderShape3D>,
+    pub disabled: bool,
+    pub linear_velocity: bloodot.core.Vector3,
+    pub angular_velocity: bloodot.core.Vector3,
+}
+
+pub fn Collider3D.new(
+    node_id: u64,
+    kind: BodyKind,
+    layer: u32,
+    mask: u32,
+    xform: Xform3D,
+) -> Collider3D {
+    Collider3D {
+        node_id,
+        kind,
+        layer,
+        mask,
+        xform: xform.clone(),
+        shapes: Vec.new(),
+        disabled: false,
+        linear_velocity: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+        angular_velocity: bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+    }
+}
+
+pub fn Collider3D.add_shape(mut c: Collider3D, shape: Shape3DDef, xform: Xform3D) {
+    c.shapes.push(ColliderShape3D { shape: shape.clone(), xform: xform.clone() })
+}
+
+priv fn ph3_excluded(excluded: view Vec<u64>, node_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < excluded.len() {
+        if excluded[i] == node_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// One 3D contact result. `normal` points from collider B toward collider A so A separates
+/// by moving along `normal` by `depth`.
+@derive(Copy)
+pub struct Contact3D {
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+    pub depth: f64,
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+}
+
+pub fn Contact3D.new(
+    normal: bloodot.core.Vector3,
+    depth: f64,
+    point: bloodot.core.Vector3,
+) -> Contact3D {
+    Contact3D {
+        nx: normal.x,
+        ny: normal.y,
+        nz: normal.z,
+        depth,
+        px: point.x,
+        py: point.y,
+        pz: point.z,
+    }
+}
+
+pub fn Contact3D.normal(c: Contact3D) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(c.nx, c.ny, c.nz)
+}
+
+pub fn Contact3D.point(c: Contact3D) -> bloodot.core.Vector3 {
+    bloodot.core.Vector3.new(c.px, c.py, c.pz)
+}
+
+pub fn Contact3D.flipped(c: Contact3D) -> Contact3D {
+    Contact3D {
+        nx: -c.nx,
+        ny: -c.ny,
+        nz: -c.nz,
+        depth: c.depth,
+        px: c.px,
+        py: c.py,
+        pz: c.pz,
+    }
+}
+
+priv struct W3 {
+    pub kind: Shape3DKind,
+    pub center: bloodot.core.Vector3,
+    pub radius: f64,
+    pub axis: bloodot.core.Vector3,
+    pub seg_half: f64,
+    pub half_height: f64,
+    // Oriented box columns (normalized) and half extents including scale.
+    pub bx: bloodot.core.Vector3,
+    pub by: bloodot.core.Vector3,
+    pub bz: bloodot.core.Vector3,
+    pub hx: f64,
+    pub hy: f64,
+    pub hz: f64,
+    pub plane_n: bloodot.core.Vector3,
+    pub plane_d: f64,
+}
+
+priv fn ph3_world(shape: view Shape3DDef, xform: Xform3D) -> W3 {
+    let center: bloodot.core.Vector3 = Xform3D.xform_point(
+        xform,
+        bloodot.core.Vector3.new(0.0, 0.0, 0.0),
+    )
+    let col_x: bloodot.core.Vector3 = bloodot.core.Vector3.new(xform.xx, xform.xy, xform.xz)
+    let col_y: bloodot.core.Vector3 = bloodot.core.Vector3.new(xform.yx, xform.yy, xform.yz)
+    let col_z: bloodot.core.Vector3 = bloodot.core.Vector3.new(xform.zx, xform.zy, xform.zz)
+    let sx: f64 = ph3_len(col_x)
+    let sy: f64 = ph3_len(col_y)
+    let sz: f64 = ph3_len(col_z)
+    let axis: bloodot.core.Vector3 = ph3_norm(col_y, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    let max_scale: f64 = if sx > sy {
+        if sx > sz { sx } else { sz }
+    } else if sy > sz {
+        sy
+    } else {
+        sz
+    }
+    if shape.kind == .WorldBoundary {
+        let n_local: bloodot.core.Vector3 = ph3_norm(
+            shape.plane_normal,
+            bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        )
+        // n_w = normalize(B^{-T} n_local)
+        let inv: Xform3D = Xform3D.inverse(xform)
+        let n_raw: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+            inv.xx * n_local.x + inv.xy * n_local.y + inv.xz * n_local.z,
+            inv.yx * n_local.x + inv.yy * n_local.y + inv.yz * n_local.z,
+            inv.zx * n_local.x + inv.zy * n_local.y + inv.zz * n_local.z,
+        )
+        let n_len: f64 = ph3_len(n_raw)
+        let n_w: bloodot.core.Vector3 = if n_len > 0.000000000001 {
+            ph3_scale(n_raw, 1.0 / n_len)
+        } else {
+            n_local
+        }
+        let d_world: f64 = if n_len > 0.000000000001 {
+            shape.plane_d / n_len + ph3_dot(n_w, center)
+        } else {
+            shape.plane_d + ph3_dot(n_w, center)
+        }
+        return W3 {
+            kind: Shape3DKind.WorldBoundary,
+            center,
+            radius: 0.0,
+            axis,
+            seg_half: 0.0,
+            half_height: 0.0,
+            bx: col_x,
+            by: col_y,
+            bz: col_z,
+            hx: 0.0,
+            hy: 0.0,
+            hz: 0.0,
+            plane_n: n_w,
+            plane_d: d_world,
+        }
+    }
+    let radius: f64 = shape.radius * max_scale
+    let scaled_height: f64 = shape.height * sy
+    let seg_half: f64 = {
+        let raw: f64 = scaled_height * 0.5 - radius
+        if raw < 0.0 { 0.0 } else { raw }
+    }
+    W3 {
+        kind: shape.kind,
+        center,
+        radius,
+        axis,
+        seg_half,
+        half_height: scaled_height * 0.5,
+        bx: ph3_norm(col_x, bloodot.core.Vector3.new(1.0, 0.0, 0.0)),
+        by: ph3_norm(col_y, bloodot.core.Vector3.new(0.0, 1.0, 0.0)),
+        bz: ph3_norm(col_z, bloodot.core.Vector3.new(0.0, 0.0, 1.0)),
+        hx: shape.size.x * 0.5 * sx,
+        hy: shape.size.y * 0.5 * sy,
+        hz: shape.size.z * 0.5 * sz,
+        plane_n: bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        plane_d: 0.0,
+    }
+}
+
+priv fn ph3_seg_a(w: view W3) -> bloodot.core.Vector3 {
+    ph3_sub(w.center, ph3_scale(w.axis, w.seg_half))
+}
+
+priv fn ph3_seg_b(w: view W3) -> bloodot.core.Vector3 {
+    ph3_add(w.center, ph3_scale(w.axis, w.seg_half))
+}
+
+priv fn ph3_contact_sphere_sphere(a: view W3, b: view W3, tol: f64) -> Option<Contact3D> {
+    let delta: bloodot.core.Vector3 = ph3_sub(a.center, b.center)
+    let dist: f64 = ph3_len(delta)
+    let sum: f64 = a.radius + b.radius
+    let depth: f64 = sum - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: bloodot.core.Vector3 = ph3_norm(delta, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    .Some(Contact3D.new(
+        n,
+        depth,
+        ph3_add(b.center, ph3_scale(n, b.radius)),
+    ))
+}
+
+priv fn ph3_box_closest(box: view W3, point: bloodot.core.Vector3) -> bloodot.core.Vector3 {
+    let rel: bloodot.core.Vector3 = ph3_sub(point, box.center)
+    let lx: f64 = ph3_dot(rel, box.bx)
+    let ly: f64 = ph3_dot(rel, box.by)
+    let lz: f64 = ph3_dot(rel, box.bz)
+    let cx: f64 = if lx < -box.hx { -box.hx } else if lx > box.hx { box.hx } else { lx }
+    let cy: f64 = if ly < -box.hy { -box.hy } else if ly > box.hy { box.hy } else { ly }
+    let cz: f64 = if lz < -box.hz { -box.hz } else if lz > box.hz { box.hz } else { lz }
+    ph3_add(
+        box.center,
+        ph3_add(
+            ph3_add(ph3_scale(box.bx, cx), ph3_scale(box.by, cy)),
+            ph3_scale(box.bz, cz),
+        ),
+    )
+}
+
+priv fn ph3_box_inside(box: view W3, point: bloodot.core.Vector3) -> bool {
+    let rel: bloodot.core.Vector3 = ph3_sub(point, box.center)
+    let lx: f64 = ph3_dot(rel, box.bx)
+    let ly: f64 = ph3_dot(rel, box.by)
+    let lz: f64 = ph3_dot(rel, box.bz)
+    std.f64.abs(lx) <= box.hx && std.f64.abs(ly) <= box.hy && std.f64.abs(lz) <= box.hz
+}
+
+/// Returns the closest point on an oriented box and the outward face normal for an inside point.
+priv fn ph3_box_surface_inside(
+    box: view W3,
+    point: bloodot.core.Vector3,
+) -> (bloodot.core.Vector3, bloodot.core.Vector3, f64) {
+    let rel: bloodot.core.Vector3 = ph3_sub(point, box.center)
+    let lx: f64 = ph3_dot(rel, box.bx)
+    let ly: f64 = ph3_dot(rel, box.by)
+    let lz: f64 = ph3_dot(rel, box.bz)
+    let dx: f64 = box.hx - std.f64.abs(lx)
+    let dy: f64 = box.hy - std.f64.abs(ly)
+    let dz: f64 = box.hz - std.f64.abs(lz)
+    if dx <= dy && dx <= dz {
+        let sign: f64 = if lx >= 0.0 { 1.0 } else { -1.0 }
+        let n: bloodot.core.Vector3 = ph3_scale(box.bx, sign)
+        return (ph3_add(point, ph3_scale(n, dx)), n, dx)
+    } else if dy <= dz {
+        let sign: f64 = if ly >= 0.0 { 1.0 } else { -1.0 }
+        let n: bloodot.core.Vector3 = ph3_scale(box.by, sign)
+        return (ph3_add(point, ph3_scale(n, dy)), n, dy)
+    } else {
+        let sign: f64 = if lz >= 0.0 { 1.0 } else { -1.0 }
+        let n: bloodot.core.Vector3 = ph3_scale(box.bz, sign)
+        return (ph3_add(point, ph3_scale(n, dz)), n, dz)
+    }
+}
+
+priv fn ph3_contact_sphere_box(sphere: view W3, box: view W3, tol: f64) -> Option<Contact3D> {
+    if ph3_box_inside(box, sphere.center) {
+        let (surface, n, face_dist): (bloodot.core.Vector3, bloodot.core.Vector3, f64) =
+            ph3_box_surface_inside(box, sphere.center)
+        let _ = surface
+        return .Some(Contact3D.new(n, sphere.radius + face_dist, sphere.center))
+    }
+    let q: bloodot.core.Vector3 = ph3_box_closest(box, sphere.center)
+    let delta: bloodot.core.Vector3 = ph3_sub(sphere.center, q)
+    let dist: f64 = ph3_len(delta)
+    let depth: f64 = sphere.radius - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: bloodot.core.Vector3 = ph3_norm(delta, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    .Some(Contact3D.new(n, depth, q))
+}
+
+priv fn ph3_box_support(
+    box: view W3,
+    dir: bloodot.core.Vector3,
+    maximize: bool,
+) -> bloodot.core.Vector3 {
+    let sx: f64 = if ph3_dot(box.bx, dir) >= 0.0 { 1.0 } else { -1.0 }
+    let sy: f64 = if ph3_dot(box.by, dir) >= 0.0 { 1.0 } else { -1.0 }
+    let sz: f64 = if ph3_dot(box.bz, dir) >= 0.0 { 1.0 } else { -1.0 }
+    let sign: f64 = if maximize { 1.0 } else { -1.0 }
+    ph3_add(
+        box.center,
+        ph3_add(
+            ph3_add(
+                ph3_scale(box.bx, box.hx * sx * sign),
+                ph3_scale(box.by, box.hy * sy * sign),
+            ),
+            ph3_scale(box.bz, box.hz * sz * sign),
+        ),
+    )
+}
+
+priv fn ph3_sat_axis(
+    a: view W3,
+    b: view W3,
+    delta: bloodot.core.Vector3,
+    axis_in: bloodot.core.Vector3,
+) -> (bool, f64, bloodot.core.Vector3) {
+    let axis: bloodot.core.Vector3 = ph3_norm(axis_in, bloodot.core.Vector3.new(0.0, 0.0, 0.0))
+    if ph3_dot(axis, axis) <= 0.0 {
+        return (true, -1.0, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    }
+    let ra: f64 = a.hx * std.f64.abs(ph3_dot(a.bx, axis))
+        + a.hy * std.f64.abs(ph3_dot(a.by, axis))
+        + a.hz * std.f64.abs(ph3_dot(a.bz, axis))
+    let rb: f64 = b.hx * std.f64.abs(ph3_dot(b.bx, axis))
+        + b.hy * std.f64.abs(ph3_dot(b.by, axis))
+        + b.hz * std.f64.abs(ph3_dot(b.bz, axis))
+    let center_dist: f64 = ph3_dot(delta, axis)
+    let overlap: f64 = ra + rb - std.f64.abs(center_dist)
+    let oriented: bloodot.core.Vector3 = if center_dist < 0.0 {
+        ph3_scale(axis, -1.0)
+    } else {
+        axis
+    }
+    (true, overlap, oriented)
+}
+
+priv fn ph3_contact_box_box(a: view W3, b: view W3, tol: f64) -> Option<Contact3D> {
+    let delta: bloodot.core.Vector3 = ph3_sub(a.center, b.center)
+    let best_overlap: f64 = 1000000000000.0
+    let best_n: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 1.0, 0.0)
+    let has_best: bool = false
+    // Face axes from A and B.
+    let axes: [bloodot.core.Vector3; 6] = [a.bx, a.by, a.bz, b.bx, b.by, b.bz]
+    let k: u64 = 0u64
+    while k < 6u64 {
+        let axis_v: bloodot.core.Vector3 = axes[k]
+        let axis: bloodot.core.Vector3 = ph3_norm(axis_v, bloodot.core.Vector3.new(0.0, 0.0, 0.0))
+        if ph3_dot(axis, axis) > 0.0 {
+            let ra: f64 = a.hx * std.f64.abs(ph3_dot(a.bx, axis))
+                + a.hy * std.f64.abs(ph3_dot(a.by, axis))
+                + a.hz * std.f64.abs(ph3_dot(a.bz, axis))
+            let rb: f64 = b.hx * std.f64.abs(ph3_dot(b.bx, axis))
+                + b.hy * std.f64.abs(ph3_dot(b.by, axis))
+                + b.hz * std.f64.abs(ph3_dot(b.bz, axis))
+            let center_dist: f64 = ph3_dot(delta, axis)
+            let overlap: f64 = ra + rb - std.f64.abs(center_dist)
+            if overlap < -tol {
+                return .None
+            }
+            if !has_best || overlap < best_overlap {
+                best_overlap = overlap
+                best_n = if center_dist < 0.0 {
+                    ph3_scale(axis, -1.0)
+                } else {
+                    axis
+                }
+                has_best = true
+            }
+        }
+        k += 1u64
+    }
+    // Edge cross axes.
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let ai: bloodot.core.Vector3 = axes[i]
+        let j: u64 = 0u64
+        while j < 3u64 {
+            let bj: bloodot.core.Vector3 = axes[3u64 + j]
+            let cross: bloodot.core.Vector3 = bloodot.core.vec3_cross(ai, bj)
+            let axis: bloodot.core.Vector3 = ph3_norm(cross, bloodot.core.Vector3.new(0.0, 0.0, 0.0))
+            if ph3_dot(axis, axis) > 0.0 {
+                let ra: f64 = a.hx * std.f64.abs(ph3_dot(a.bx, axis))
+                    + a.hy * std.f64.abs(ph3_dot(a.by, axis))
+                    + a.hz * std.f64.abs(ph3_dot(a.bz, axis))
+                let rb: f64 = b.hx * std.f64.abs(ph3_dot(b.bx, axis))
+                    + b.hy * std.f64.abs(ph3_dot(b.by, axis))
+                    + b.hz * std.f64.abs(ph3_dot(b.bz, axis))
+                let center_dist: f64 = ph3_dot(delta, axis)
+                let overlap: f64 = ra + rb - std.f64.abs(center_dist)
+                if overlap < -tol {
+                    return .None
+                }
+                if !has_best || overlap < best_overlap {
+                    best_overlap = overlap
+                    best_n = if center_dist < 0.0 {
+                        ph3_scale(axis, -1.0)
+                    } else {
+                        axis
+                    }
+                    has_best = true
+                }
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    if !has_best {
+        return .None
+    }
+    let pa: bloodot.core.Vector3 = ph3_box_support(a, best_n, false)
+    let pb: bloodot.core.Vector3 = ph3_box_support(b, best_n, true)
+    .Some(Contact3D.new(
+        best_n,
+        best_overlap,
+        ph3_scale(ph3_add(pa, pb), 0.5),
+    ))
+}
+
+priv fn ph3_closest_on_segment(
+    a: bloodot.core.Vector3,
+    b: bloodot.core.Vector3,
+    p: bloodot.core.Vector3,
+) -> bloodot.core.Vector3 {
+    let ab: bloodot.core.Vector3 = ph3_sub(b, a)
+    let denom: f64 = ph3_dot(ab, ab)
+    if denom <= 0.000000000001 {
+        return a
+    }
+    let t: f64 = ph3_dot(ph3_sub(p, a), ab) / denom
+    let clamped: f64 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    ph3_add(a, ph3_scale(ab, clamped))
+}
+
+priv fn ph3_closest_segment_segment(
+    p1: bloodot.core.Vector3,
+    q1: bloodot.core.Vector3,
+    p2: bloodot.core.Vector3,
+    q2: bloodot.core.Vector3,
+) -> (bloodot.core.Vector3, bloodot.core.Vector3) {
+    let d1: bloodot.core.Vector3 = ph3_sub(q1, p1)
+    let d2: bloodot.core.Vector3 = ph3_sub(q2, p2)
+    let r: bloodot.core.Vector3 = ph3_sub(p1, p2)
+    let a: f64 = ph3_dot(d1, d1)
+    let e: f64 = ph3_dot(d2, d2)
+    let f: f64 = ph3_dot(d2, r)
+    if a <= 0.000000000001 && e <= 0.000000000001 {
+        return (p1, p2)
+    }
+    if a <= 0.000000000001 {
+        let t: f64 = f / e
+        let tc: f64 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        return (p1, ph3_add(p2, ph3_scale(d2, tc)))
+    }
+    let c: f64 = ph3_dot(d1, r)
+    if e <= 0.000000000001 {
+        let t: f64 = -c / a
+        let tc: f64 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        return (ph3_add(p1, ph3_scale(d1, tc)), p2)
+    }
+    let b: f64 = ph3_dot(d1, d2)
+    let denom: f64 = a * e - b * b
+    let s_init: f64 = if denom > 0.000000000001 {
+        let raw: f64 = (b * f - c * e) / denom
+        if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    } else {
+        0.0
+    }
+    let t_nom: f64 = b * s_init + f
+    let t_clamped: f64 = if t_nom < 0.0 {
+        0.0
+    } else if t_nom > e {
+        1.0
+    } else {
+        t_nom / e
+    }
+    let s_nom: f64 = -c + b * t_clamped
+    let s_clamped: f64 = if s_nom < 0.0 {
+        0.0
+    } else if s_nom > a {
+        1.0
+    } else {
+        s_nom / a
+    }
+    let t_final_nom: f64 = b * s_clamped + f
+    let t_final: f64 = if t_final_nom < 0.0 {
+        0.0
+    } else if t_final_nom > e {
+        1.0
+    } else {
+        t_final_nom / e
+    }
+    (
+        ph3_add(p1, ph3_scale(d1, s_clamped)),
+        ph3_add(p2, ph3_scale(d2, t_final)),
+    )
+}
+
+priv fn ph3_contact_sphere_capsule(
+    sphere: view W3,
+    capsule: view W3,
+    tol: f64,
+) -> Option<Contact3D> {
+    let q: bloodot.core.Vector3 = ph3_closest_on_segment(
+        ph3_seg_a(capsule),
+        ph3_seg_b(capsule),
+        sphere.center,
+    )
+    let delta: bloodot.core.Vector3 = ph3_sub(sphere.center, q)
+    let dist: f64 = ph3_len(delta)
+    let depth: f64 = sphere.radius + capsule.radius - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: bloodot.core.Vector3 = ph3_norm(delta, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    .Some(Contact3D.new(n, depth, q))
+}
+
+priv fn ph3_contact_capsule_capsule(
+    a: view W3,
+    b: view W3,
+    tol: f64,
+) -> Option<Contact3D> {
+    let pair: (bloodot.core.Vector3, bloodot.core.Vector3) = ph3_closest_segment_segment(
+        ph3_seg_a(a),
+        ph3_seg_b(a),
+        ph3_seg_a(b),
+        ph3_seg_b(b),
+    )
+    let pa: bloodot.core.Vector3 = pair.0
+    let pb: bloodot.core.Vector3 = pair.1
+    let delta: bloodot.core.Vector3 = ph3_sub(pa, pb)
+    let dist: f64 = ph3_len(delta)
+    let depth: f64 = a.radius + b.radius - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: bloodot.core.Vector3 = ph3_norm(delta, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    .Some(Contact3D.new(n, depth, ph3_scale(ph3_add(pa, pb), 0.5)))
+}
+
+priv fn ph3_contact_box_capsule(
+    box: view W3,
+    capsule: view W3,
+    tol: f64,
+) -> Option<Contact3D> {
+    let a: bloodot.core.Vector3 = ph3_seg_a(capsule)
+    let b: bloodot.core.Vector3 = ph3_seg_b(capsule)
+    // Sampled + ternary refine closest point on the capsule segment to the box volume.
+    let best_t: f64 = 0.5
+    let best_dist: f64 = 1000000000000.0
+    let samples: u64 = 32u64
+    let i: u64 = 0u64
+    while i <= samples {
+        let t: f64 = i.to_f64() / samples.to_f64()
+        let p: bloodot.core.Vector3 = ph3_add(a, ph3_scale(ph3_sub(b, a), t))
+        let q: bloodot.core.Vector3 = ph3_box_closest(box, p)
+        let d: f64 = ph3_len(ph3_sub(p, q))
+        if d < best_dist {
+            best_dist = d
+            best_t = t
+        }
+        i += 1u64
+    }
+    let mut_lo: f64 = best_t - 1.0 / samples.to_f64()
+    let mut_hi: f64 = best_t + 1.0 / samples.to_f64()
+    if mut_lo < 0.0 { mut_lo = 0.0 }
+    if mut_hi > 1.0 { mut_hi = 1.0 }
+    let it: u64 = 0u64
+    while it < 24u64 {
+        let m1: f64 = mut_lo + (mut_hi - mut_lo) / 3.0
+        let m2: f64 = mut_hi - (mut_hi - mut_lo) / 3.0
+        let p1: bloodot.core.Vector3 = ph3_add(a, ph3_scale(ph3_sub(b, a), m1))
+        let p2: bloodot.core.Vector3 = ph3_add(a, ph3_scale(ph3_sub(b, a), m2))
+        let d1: f64 = ph3_len(ph3_sub(p1, ph3_box_closest(box, p1)))
+        let d2: f64 = ph3_len(ph3_sub(p2, ph3_box_closest(box, p2)))
+        if d1 <= d2 {
+            mut_hi = m2
+        } else {
+            mut_lo = m1
+        }
+        it += 1u64
+    }
+    let t_best: f64 = 0.5 * (mut_lo + mut_hi)
+    let p_best: bloodot.core.Vector3 = ph3_add(a, ph3_scale(ph3_sub(b, a), t_best))
+    if ph3_box_inside(box, p_best) {
+        let (_surface, n, face_dist): (bloodot.core.Vector3, bloodot.core.Vector3, f64) =
+            ph3_box_surface_inside(box, p_best)
+        let _ = _surface
+        return .Some(Contact3D.new(n, capsule.radius + face_dist, p_best))
+    }
+    let q: bloodot.core.Vector3 = ph3_box_closest(box, p_best)
+    let delta: bloodot.core.Vector3 = ph3_sub(p_best, q)
+    let dist: f64 = ph3_len(delta)
+    let depth: f64 = capsule.radius - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: bloodot.core.Vector3 = ph3_norm(delta, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    .Some(Contact3D.new(n, depth, q))
+}
+
+priv fn ph3_contact_cylinder_sphere(
+    cylinder: view W3,
+    sphere: view W3,
+    tol: f64,
+) -> Option<Contact3D> {
+    let seg_a: bloodot.core.Vector3 = ph3_seg_a_sphere_like(cylinder)
+    let seg_b: bloodot.core.Vector3 = ph3_seg_b_sphere_like(cylinder)
+    let q_axis: bloodot.core.Vector3 = ph3_closest_on_segment(seg_a, seg_b, sphere.center)
+    let axial_vec: bloodot.core.Vector3 = ph3_sub(sphere.center, q_axis)
+    let axial_dot: f64 = ph3_dot(axial_vec, cylinder.axis)
+    let axial_clamped: f64 = if axial_dot < -cylinder.half_height {
+        -cylinder.half_height
+    } else if axial_dot > cylinder.half_height {
+        cylinder.half_height
+    } else {
+        axial_dot
+    }
+    let base: bloodot.core.Vector3 = ph3_add(cylinder.center, ph3_scale(cylinder.axis, axial_clamped))
+    let radial_vec: bloodot.core.Vector3 = ph3_sub(sphere.center, base)
+    let radial: bloodot.core.Vector3 = ph3_sub(
+        radial_vec,
+        ph3_scale(cylinder.axis, ph3_dot(radial_vec, cylinder.axis)),
+    )
+    let radial_len: f64 = ph3_len(radial)
+    let inside_axial: bool = std.f64.abs(axial_dot) <= cylinder.half_height
+    if radial_len <= cylinder.radius && inside_axial {
+        // Closest exit: side or cap.
+        let side_dist: f64 = cylinder.radius - radial_len
+        let cap_dist: f64 = cylinder.half_height - std.f64.abs(axial_dot)
+        if side_dist <= cap_dist {
+            let n: bloodot.core.Vector3 = ph3_norm(radial, bloodot.core.Vector3.new(1.0, 0.0, 0.0))
+            let q: bloodot.core.Vector3 = ph3_add(base, ph3_scale(n, cylinder.radius))
+            return .Some(Contact3D.new(n, sphere.radius + side_dist, q))
+        }
+        let sign: f64 = if axial_dot >= 0.0 { 1.0 } else { -1.0 }
+        let n: bloodot.core.Vector3 = ph3_scale(cylinder.axis, sign)
+        let q: bloodot.core.Vector3 = ph3_add(cylinder.center, ph3_scale(cylinder.axis, sign * cylinder.half_height))
+        return .Some(Contact3D.new(n, sphere.radius + cap_dist, q))
+    }
+    let clamped_radial: bloodot.core.Vector3 = if radial_len > cylinder.radius {
+        ph3_scale(radial, cylinder.radius / radial_len)
+    } else {
+        radial
+    }
+    let q: bloodot.core.Vector3 = ph3_add(base, clamped_radial)
+    let delta: bloodot.core.Vector3 = ph3_sub(sphere.center, q)
+    let dist: f64 = ph3_len(delta)
+    let depth: f64 = sphere.radius - dist
+    if depth < -tol {
+        return .None
+    }
+    let n: bloodot.core.Vector3 = ph3_norm(delta, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    .Some(Contact3D.new(n, depth, q))
+}
+
+priv fn ph3_seg_a_sphere_like(w: view W3) -> bloodot.core.Vector3 {
+    ph3_sub(w.center, ph3_scale(w.axis, w.half_height))
+}
+
+priv fn ph3_seg_b_sphere_like(w: view W3) -> bloodot.core.Vector3 {
+    ph3_add(w.center, ph3_scale(w.axis, w.half_height))
+}
+
+priv fn ph3_contact_boundary_other(
+    boundary: view W3,
+    other: view W3,
+    tol: f64,
+) -> Option<Contact3D> {
+    let n: bloodot.core.Vector3 = boundary.plane_n
+    let clearance: f64 = 0.0
+    let deep: f64 = 0.0
+    let point: bloodot.core.Vector3 = other.center
+    match other.kind {
+        .Sphere => {
+            clearance = ph3_dot(n, other.center) - boundary.plane_d - other.radius
+            deep = -clearance
+            point = ph3_sub(other.center, ph3_scale(n, other.radius))
+        },
+        .Box => {
+            // Minimum signed distance over all box vertices.
+            let mut_min: f64 = 1000000000000.0
+            let mut_sx: f64 = 0.0
+            let ix: u64 = 0u64
+            while ix < 2u64 {
+                let sign_x: f64 = if ix == 0u64 { -1.0 } else { 1.0 }
+                let iy: u64 = 0u64
+                while iy < 2u64 {
+                    let sign_y: f64 = if iy == 0u64 { -1.0 } else { 1.0 }
+                    let iz: u64 = 0u64
+                    while iz < 2u64 {
+                        let sign_z: f64 = if iz == 0u64 { -1.0 } else { 1.0 }
+                        let corner: bloodot.core.Vector3 = ph3_add(
+                            other.center,
+                            ph3_add(
+                                ph3_add(
+                                    ph3_scale(other.bx, other.hx * sign_x),
+                                    ph3_scale(other.by, other.hy * sign_y),
+                                ),
+                                ph3_scale(other.bz, other.hz * sign_z),
+                            ),
+                        )
+                        let s: f64 = ph3_dot(n, corner) - boundary.plane_d
+                        if s < mut_min {
+                            mut_min = s
+                            point = corner
+                        }
+                        iz += 1u64
+                    }
+                    iy += 1u64
+                }
+                ix += 1u64
+            }
+            let _ = mut_sx
+            clearance = mut_min
+            deep = -mut_min
+        },
+        .Capsule => {
+            let a: bloodot.core.Vector3 = ph3_sub(other.center, ph3_scale(other.axis, other.seg_half))
+            let b: bloodot.core.Vector3 = ph3_add(other.center, ph3_scale(other.axis, other.seg_half))
+            let sa: f64 = ph3_dot(n, a) - boundary.plane_d - other.radius
+            let sb: f64 = ph3_dot(n, b) - boundary.plane_d - other.radius
+            if sa <= sb {
+                clearance = sa
+                point = ph3_sub(a, ph3_scale(n, other.radius))
+            } else {
+                clearance = sb
+                point = ph3_sub(b, ph3_scale(n, other.radius))
+            }
+            deep = -clearance
+        },
+        .Cylinder => {
+            let dot_axis: f64 = ph3_dot(n, other.axis)
+            let perp: bloodot.core.Vector3 = ph3_sub(n, ph3_scale(other.axis, dot_axis))
+            let perp_len: f64 = ph3_len(perp)
+            let support: f64 = other.half_height * std.f64.abs(dot_axis)
+                + other.radius * perp_len
+            clearance = ph3_dot(n, other.center) - boundary.plane_d - support
+            deep = -clearance
+            let axial_sign: f64 = if dot_axis >= 0.0 { 1.0 } else { -1.0 }
+            point = ph3_sub(
+                other.center,
+                ph3_scale(other.axis, other.half_height * axial_sign),
+            )
+            if perp_len > 0.000000000001 {
+                point = ph3_sub(point, ph3_scale(perp, other.radius / perp_len))
+            }
+        },
+        .WorldBoundary => return .None,
+    }
+    if clearance > tol {
+        return .None
+    }
+    .Some(Contact3D.new(n, deep, point))
+}
+
+priv fn ph3_shape_kind_name(kind: Shape3DKind) -> str {
+    match kind {
+        .Sphere => "SphereShape3D",
+        .Box => "BoxShape3D",
+        .Capsule => "CapsuleShape3D",
+        .Cylinder => "CylinderShape3D",
+        .WorldBoundary => "WorldBoundaryShape3D",
+    }
+}
+
+priv fn ph3_bounding_radius(w: view W3) -> f64 {
+    match w.kind {
+        .Sphere => w.radius,
+        .Box => ph3_len(bloodot.core.Vector3.new(w.hx, w.hy, w.hz)),
+        .Capsule => w.seg_half + w.radius,
+        .Cylinder => std.f64.sqrt(w.half_height * w.half_height + w.radius * w.radius),
+        .WorldBoundary => 0.0,
+    }
+}
+
+/// Fails explicitly for cylindrical pairs the deterministic solver does not model. Disjoint
+/// bounding spheres are still reported as no contact so unrelated bodies in a scene do not fail.
+priv fn ph3_require_supported_pair3d(
+    a: view W3,
+    b: view W3,
+    tol: f64,
+) fails { bloodot.core.Fault } {
+    if a.kind != .Cylinder && b.kind != .Cylinder {
+        return
+    }
+    if a.kind == .Sphere || b.kind == .Sphere
+        || a.kind == .WorldBoundary || b.kind == .WorldBoundary
+    {
+        return
+    }
+    let reach: f64 = ph3_bounding_radius(a) + ph3_bounding_radius(b)
+    if ph3_len(ph3_sub(a.center, b.center)) > reach + tol {
+        return
+    }
+    fail bloodot.core.Fault.new(
+        "physics.unsupported_shape_pair",
+        "3D collision between ${ph3_shape_kind_name(a.kind)} and ${ph3_shape_kind_name(b.kind)} is not supported by the deterministic solver",
+        .Unsupported,
+    )
+}
+
+/// Tests overlap between two 3D shapes in world space. The contact normal pushes shape A out of B.
+pub fn collide3d(
+    shape_a: view Shape3DDef,
+    xform_a: Xform3D,
+    shape_b: view Shape3DDef,
+    xform_b: Xform3D,
+    tol: f64,
+) -> Option<Contact3D> fails { bloodot.core.Fault } {
+    let a: W3 = ph3_world(shape_a, xform_a)
+    let b: W3 = ph3_world(shape_b, xform_b)
+    if a.kind == .WorldBoundary && b.kind == .WorldBoundary {
+        return .None
+    }
+    if b.kind == .WorldBoundary {
+        return ph3_contact_boundary_other(b, a, tol)
+    }
+    if a.kind == .WorldBoundary {
+        match ph3_contact_boundary_other(a, b, tol) {
+            .Some(c) => return .Some(Contact3D.flipped(c)),
+            .None => return .None,
+        }
+    }
+    if a.kind == .Sphere && b.kind == .Sphere {
+        return ph3_contact_sphere_sphere(a, b, tol)
+    }
+    if a.kind == .Sphere && b.kind == .Box {
+        return ph3_contact_sphere_box(a, b, tol)
+    }
+    if a.kind == .Box && b.kind == .Sphere {
+        match ph3_contact_sphere_box(b, a, tol) {
+            .Some(c) => return .Some(Contact3D.flipped(c)),
+            .None => return .None,
+        }
+    }
+    if a.kind == .Box && b.kind == .Box {
+        return ph3_contact_box_box(a, b, tol)
+    }
+    if a.kind == .Sphere && b.kind == .Capsule {
+        return ph3_contact_sphere_capsule(a, b, tol)
+    }
+    if a.kind == .Capsule && b.kind == .Sphere {
+        match ph3_contact_sphere_capsule(b, a, tol) {
+            .Some(c) => return .Some(Contact3D.flipped(c)),
+            .None => return .None,
+        }
+    }
+    if a.kind == .Sphere && b.kind == .Cylinder {
+        return ph3_contact_cylinder_sphere(b, a, tol)
+    }
+    if a.kind == .Cylinder && b.kind == .Sphere {
+        match ph3_contact_cylinder_sphere(a, b, tol) {
+            .Some(c) => return .Some(Contact3D.flipped(c)),
+            .None => return .None,
+        }
+    }
+    if a.kind == .Box && b.kind == .Capsule {
+        match ph3_contact_box_capsule(a, b, tol) {
+            .Some(c) => return .Some(Contact3D.flipped(c)),
+            .None => return .None,
+        }
+    }
+    if a.kind == .Capsule && b.kind == .Box {
+        return ph3_contact_box_capsule(b, a, tol)
+    }
+    if a.kind == .Capsule && b.kind == .Capsule {
+        return ph3_contact_capsule_capsule(a, b, tol)
+    }
+    if a.kind == .Cylinder || b.kind == .Cylinder {
+        ph3_require_supported_pair3d(a, b, tol)?
+    }
+    .None
+}
+
+/// Returns the first shape contact between collider A and collider B, or `.None`.
+pub fn collider_contact3d(
+    a: view Collider3D,
+    b: view Collider3D,
+    tol: f64,
+) -> Option<Contact3D> fails { bloodot.core.Fault } {
+    let i: u64 = 0u64
+    while i < a.shapes.len() {
+        let sa: view ColliderShape3D = a.shapes[i]
+        let j: u64 = 0u64
+        while j < b.shapes.len() {
+            let sb: view ColliderShape3D = b.shapes[j]
+            let c: Option<Contact3D> = collide3d(sa.shape, sa.xform, sb.shape, sb.xform, tol)?
+            match c {
+                .Some(value) => return .Some(value),
+                .None => (),
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Tests whether any shapes of two 3D colliders overlap.
+pub fn colliders_overlap3d(
+    a: view Collider3D,
+    b: view Collider3D,
+    tol: f64,
+) -> bool fails { bloodot.core.Fault } {
+    match collider_contact3d(a, b, tol)? {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Tests whether a world-space point lies inside or on a 3D shape.
+pub fn shape3d_contains_point(shape: view Shape3DDef, xform: Xform3D, point: bloodot.core.Vector3) -> bool {
+    let local: bloodot.core.Vector3 = Xform3D.xform_point(Xform3D.inverse(xform), point)
+    match shape.kind {
+        .Sphere => {
+            let d: f64 = ph3_len(local)
+            d <= shape.radius + PHYSICS_EPSILON
+        },
+        .Box => {
+            let hx: f64 = shape.size.x * 0.5
+            let hy: f64 = shape.size.y * 0.5
+            let hz: f64 = shape.size.z * 0.5
+            std.f64.abs(local.x) <= hx + PHYSICS_EPSILON
+                && std.f64.abs(local.y) <= hy + PHYSICS_EPSILON
+                && std.f64.abs(local.z) <= hz + PHYSICS_EPSILON
+        },
+        .Capsule => {
+            let seg: f64 = {
+                let raw: f64 = shape.height * 0.5 - shape.radius
+                if raw < 0.0 { 0.0 } else { raw }
+            }
+            let y: f64 = if local.y < -seg { -seg } else if local.y > seg { seg } else { local.y }
+            let dx: f64 = local.x
+            let dy: f64 = local.y - y
+            let dz: f64 = local.z
+            std.f64.sqrt(dx * dx + dy * dy + dz * dz) <= shape.radius + PHYSICS_EPSILON
+        },
+        .Cylinder => {
+            let h: f64 = shape.height * 0.5
+            let radial: f64 = std.f64.sqrt(local.x * local.x + local.z * local.z)
+            radial <= shape.radius + PHYSICS_EPSILON && std.f64.abs(local.y) <= h + PHYSICS_EPSILON
+        },
+        .WorldBoundary => {
+            let n: bloodot.core.Vector3 = ph3_norm(
+                shape.plane_normal,
+                bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+            )
+            ph3_dot(n, local) - shape.plane_d <= PHYSICS_EPSILON
+        },
+    }
+}
+
+/// One ray intersection result in world space for 3D queries.
+@derive(Copy)
+pub struct RayHit3D {
+    pub t: f64,
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+}
+
+@derive(Copy)
+priv struct LocalRayHit {
+    pub t: f64,
+    pub point: bloodot.core.Vector3,
+    pub normal: bloodot.core.Vector3,
+}
+
+priv fn ph3_ray_sphere_local(
+    o: bloodot.core.Vector3,
+    d: bloodot.core.Vector3,
+    radius: f64,
+    hit_from_inside: bool,
+) -> Option<LocalRayHit> {
+    let a: f64 = ph3_dot(d, d)
+    if a <= 0.0000000000000001 {
+        return .None
+    }
+    let b: f64 = 2.0 * ph3_dot(o, d)
+    let c: f64 = ph3_dot(o, o) - radius * radius
+    if c < 0.0 {
+        if !hit_from_inside {
+            return .None
+        }
+        let n: bloodot.core.Vector3 = ph3_norm(
+            ph3_scale(d, -1.0),
+            bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        )
+        return .Some(LocalRayHit { t: 0.0, point: o, normal: n })
+    }
+    let disc: f64 = b * b - 4.0 * a * c
+    if disc < 0.0 {
+        return .None
+    }
+    let t: f64 = (-b - std.f64.sqrt(disc)) / (2.0 * a)
+    if t < 0.0 || t > 1.0 {
+        return .None
+    }
+    let p: bloodot.core.Vector3 = ph3_add(o, ph3_scale(d, t))
+    let n: bloodot.core.Vector3 = ph3_norm(p, bloodot.core.Vector3.new(0.0, 1.0, 0.0))
+    .Some(LocalRayHit { t, point: p, normal: n })
+}
+
+priv fn ph3_ray_box_local(
+    o: bloodot.core.Vector3,
+    d: bloodot.core.Vector3,
+    half: bloodot.core.Vector3,
+    hit_from_inside: bool,
+) -> Option<LocalRayHit> {
+    let ox: [f64; 3] = [o.x, o.y, o.z]
+    let dx: [f64; 3] = [d.x, d.y, d.z]
+    let hx: [f64; 3] = [half.x, half.y, half.z]
+    let inside: bool = std.f64.abs(o.x) <= half.x
+        && std.f64.abs(o.y) <= half.y
+        && std.f64.abs(o.z) <= half.z
+    if inside {
+        if !hit_from_inside {
+            return .None
+        }
+        let n: bloodot.core.Vector3 = ph3_norm(
+            ph3_scale(d, -1.0),
+            bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        )
+        return .Some(LocalRayHit { t: 0.0, point: o, normal: n })
+    }
+    let mut_tmin: f64 = -1000000000000.0
+    let mut_tmax: f64 = 1000000000000.0
+    let mut_axis: i64 = -1i64
+    let mut_sign: f64 = 1.0
+    let i: u64 = 0u64
+    while i < 3u64 {
+        if std.f64.abs(dx[i]) <= 0.0000000000000001 {
+            if ox[i] < -hx[i] || ox[i] > hx[i] {
+                return .None
+            }
+        } else {
+            let t1: f64 = (-hx[i] - ox[i]) / dx[i]
+            let t2: f64 = (hx[i] - ox[i]) / dx[i]
+            let near: f64 = if t1 < t2 { t1 } else { t2 }
+            let far: f64 = if t1 < t2 { t2 } else { t1 }
+            let sign: f64 = if near == t1 { -1.0 } else { 1.0 }
+            if near > mut_tmin {
+                mut_tmin = near
+                mut_axis = i.to_i64()
+                mut_sign = sign
+            }
+            if far < mut_tmax {
+                mut_tmax = far
+            }
+            if mut_tmin > mut_tmax {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    if mut_tmin < 0.0 || mut_tmin > 1.0 || mut_axis < 0i64 {
+        return .None
+    }
+    let p: bloodot.core.Vector3 = ph3_add(o, ph3_scale(d, mut_tmin))
+    let n: bloodot.core.Vector3 = if mut_axis == 0i64 {
+        bloodot.core.Vector3.new(mut_sign, 0.0, 0.0)
+    } else if mut_axis == 1i64 {
+        bloodot.core.Vector3.new(0.0, mut_sign, 0.0)
+    } else {
+        bloodot.core.Vector3.new(0.0, 0.0, mut_sign)
+    }
+    let _ = dx
+    .Some(LocalRayHit { t: mut_tmin, point: p, normal: n })
+}
+
+priv fn ph3_ray_capsule_local(
+    o: bloodot.core.Vector3,
+    d: bloodot.core.Vector3,
+    radius: f64,
+    seg: f64,
+    hit_from_inside: bool,
+) -> Option<LocalRayHit> {
+    let inside: bool = {
+        let y: f64 = if o.y < -seg { -seg } else if o.y > seg { seg } else { o.y }
+        let dy: f64 = o.y - y
+        std.f64.sqrt(o.x * o.x + dy * dy + o.z * o.z) <= radius
+    }
+    if inside {
+        if !hit_from_inside {
+            return .None
+        }
+        let n: bloodot.core.Vector3 = ph3_norm(
+            ph3_scale(d, -1.0),
+            bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        )
+        return .Some(LocalRayHit { t: 0.0, point: o, normal: n })
+    }
+    let best: Option<LocalRayHit> = .None
+    // Side cylinder.
+    let a: f64 = d.x * d.x + d.z * d.z
+    if a > 0.0000000000000001 {
+        let b: f64 = 2.0 * (o.x * d.x + o.z * d.z)
+        let c: f64 = o.x * o.x + o.z * o.z - radius * radius
+        let disc: f64 = b * b - 4.0 * a * c
+        if disc >= 0.0 {
+            let sq: f64 = std.f64.sqrt(disc)
+            let t0: f64 = (-b - sq) / (2.0 * a)
+            let t1: f64 = (-b + sq) / (2.0 * a)
+            let candidates: [f64; 2] = [t0, t1]
+            let ci: u64 = 0u64
+            while ci < 2u64 {
+                let t: f64 = candidates[ci]
+                if t >= 0.0 && t <= 1.0 {
+                    let y: f64 = o.y + d.y * t
+                    if y >= -seg && y <= seg {
+                        let p: bloodot.core.Vector3 = ph3_add(o, ph3_scale(d, t))
+                        let n: bloodot.core.Vector3 = ph3_norm(
+                            bloodot.core.Vector3.new(p.x, 0.0, p.z),
+                            bloodot.core.Vector3.new(0.0, 0.0, 1.0),
+                        )
+                        let hit: LocalRayHit = LocalRayHit { t, point: p, normal: n }
+                        best = ph3_local_best(best, .Some(hit))
+                    }
+                }
+                ci += 1u64
+            }
+        }
+    }
+    // End cap spheres.
+    let cap_a: Option<LocalRayHit> = ph3_ray_sphere_local(
+        ph3_sub(o, bloodot.core.Vector3.new(0.0, -seg, 0.0)),
+        d,
+        radius,
+        false,
+    )
+    let cap_b: Option<LocalRayHit> = ph3_ray_sphere_local(
+        ph3_sub(o, bloodot.core.Vector3.new(0.0, seg, 0.0)),
+        d,
+        radius,
+        false,
+    )
+    match cap_a {
+        .Some(h) => best = ph3_local_best(best, .Some(LocalRayHit {
+            t: h.t,
+            point: h.point,
+            normal: h.normal,
+        })),
+        .None => (),
+    }
+    match cap_b {
+        .Some(h) => best = ph3_local_best(best, .Some(LocalRayHit {
+            t: h.t,
+            point: ph3_add(h.point, bloodot.core.Vector3.new(0.0, seg, 0.0)),
+            normal: h.normal,
+        })),
+        .None => (),
+    }
+    best
+}
+
+priv fn ph3_ray_cylinder_local(
+    o: bloodot.core.Vector3,
+    d: bloodot.core.Vector3,
+    radius: f64,
+    half_height: f64,
+    hit_from_inside: bool,
+) -> Option<LocalRayHit> {
+    let radial_inside: bool = std.f64.sqrt(o.x * o.x + o.z * o.z) <= radius
+    let inside: bool = radial_inside && std.f64.abs(o.y) <= half_height
+    if inside {
+        if !hit_from_inside {
+            return .None
+        }
+        let n: bloodot.core.Vector3 = ph3_norm(
+            ph3_scale(d, -1.0),
+            bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        )
+        return .Some(LocalRayHit { t: 0.0, point: o, normal: n })
+    }
+    let best: Option<LocalRayHit> = .None
+    // Side.
+    let a: f64 = d.x * d.x + d.z * d.z
+    if a > 0.0000000000000001 {
+        let b: f64 = 2.0 * (o.x * d.x + o.z * d.z)
+        let c: f64 = o.x * o.x + o.z * o.z - radius * radius
+        let disc: f64 = b * b - 4.0 * a * c
+        if disc >= 0.0 {
+            let sq: f64 = std.f64.sqrt(disc)
+            let t0: f64 = (-b - sq) / (2.0 * a)
+            let t1: f64 = (-b + sq) / (2.0 * a)
+            let candidates: [f64; 2] = [t0, t1]
+            let ci: u64 = 0u64
+            while ci < 2u64 {
+                let t: f64 = candidates[ci]
+                if t >= 0.0 && t <= 1.0 {
+                    let y: f64 = o.y + d.y * t
+                    if y >= -half_height && y <= half_height {
+                        let p: bloodot.core.Vector3 = ph3_add(o, ph3_scale(d, t))
+                        let n: bloodot.core.Vector3 = ph3_norm(
+                            bloodot.core.Vector3.new(p.x, 0.0, p.z),
+                            bloodot.core.Vector3.new(0.0, 0.0, 1.0),
+                        )
+                        let hit: LocalRayHit = LocalRayHit { t, point: p, normal: n }
+                        best = ph3_local_best(best, .Some(hit))
+                    }
+                }
+                ci += 1u64
+            }
+        }
+    }
+    // Caps.
+    if std.f64.abs(d.y) > 0.0000000000000001 {
+        let cap_y: [f64; 2] = [-half_height, half_height]
+        let signs: [f64; 2] = [-1.0, 1.0]
+        let ci: u64 = 0u64
+        while ci < 2u64 {
+            let t: f64 = (cap_y[ci] - o.y) / d.y
+            if t >= 0.0 && t <= 1.0 {
+                let p: bloodot.core.Vector3 = ph3_add(o, ph3_scale(d, t))
+                if std.f64.sqrt(p.x * p.x + p.z * p.z) <= radius {
+                    let hit: LocalRayHit = LocalRayHit {
+                        t,
+                        point: p,
+                        normal: bloodot.core.Vector3.new(0.0, signs[ci], 0.0),
+                    }
+                    best = ph3_local_best(best, .Some(hit))
+                }
+            }
+            ci += 1u64
+        }
+    }
+    best
+}
+
+priv fn ph3_local_best(a: Option<LocalRayHit>, b: Option<LocalRayHit>) -> Option<LocalRayHit> {
+    match (a, b) {
+        (.None, .None) => .None,
+        (.Some(hit), .None) | (.None, .Some(hit)) => .Some(hit),
+        (.Some(ha), .Some(hb)) => if ha.t <= hb.t { .Some(ha) } else { .Some(hb) },
+    }
+}
+
+/// Casts a ray against one 3D shape in world space.
+pub fn ray_shape_hit3d(
+    shape: view Shape3DDef,
+    xform: Xform3D,
+    from: bloodot.core.Vector3,
+    to: bloodot.core.Vector3,
+    hit_from_inside: bool,
+) -> Option<RayHit3D> {
+    let inv: Xform3D = Xform3D.inverse(xform)
+    let o: bloodot.core.Vector3 = Xform3D.xform_point(inv, from)
+    let to_local: bloodot.core.Vector3 = Xform3D.xform_point(inv, to)
+    let d: bloodot.core.Vector3 = ph3_sub(to_local, o)
+    let hit: Option<LocalRayHit> = match shape.kind {
+        .Sphere => ph3_ray_sphere_local(o, d, shape.radius, hit_from_inside),
+        .Box => ph3_ray_box_local(
+            o,
+            d,
+            bloodot.core.Vector3.new(
+                shape.size.x * 0.5,
+                shape.size.y * 0.5,
+                shape.size.z * 0.5,
+            ),
+            hit_from_inside,
+        ),
+        .Capsule => {
+            let seg: f64 = {
+                let raw: f64 = shape.height * 0.5 - shape.radius
+                if raw < 0.0 { 0.0 } else { raw }
+            }
+            ph3_ray_capsule_local(o, d, shape.radius, seg, hit_from_inside)
+        },
+        .Cylinder => ph3_ray_cylinder_local(
+            o,
+            d,
+            shape.radius,
+            shape.height * 0.5,
+            hit_from_inside,
+        ),
+        .WorldBoundary => {
+            let n_local: bloodot.core.Vector3 = ph3_norm(
+                shape.plane_normal,
+                bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+            )
+            let s0: f64 = ph3_dot(n_local, o) - shape.plane_d
+            let denom: f64 = ph3_dot(n_local, d)
+            if s0 <= 0.0 {
+                if hit_from_inside {
+                    .Some(LocalRayHit { t: 0.0, point: o, normal: n_local })
+                } else {
+                    .None
+                }
+            } else if denom < -0.000000000001 {
+                let t: f64 = -s0 / denom
+                if t >= 0.0 && t <= 1.0 {
+                    .Some(LocalRayHit {
+                        t,
+                        point: ph3_add(o, ph3_scale(d, t)),
+                        normal: n_local,
+                    })
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+    }
+    match hit {
+        .Some(h) => {
+            let world_point: bloodot.core.Vector3 = Xform3D.xform_point(xform, h.point)
+            // Normal transforms by inverse transpose so scaling stays consistent.
+            let inv_t: Xform3D = Xform3D.inverse(xform)
+            let n_raw: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+                inv_t.xx * h.normal.x + inv_t.xy * h.normal.y + inv_t.xz * h.normal.z,
+                inv_t.yx * h.normal.x + inv_t.yy * h.normal.y + inv_t.yz * h.normal.z,
+                inv_t.zx * h.normal.x + inv_t.zy * h.normal.y + inv_t.zz * h.normal.z,
+            )
+            let world_n: bloodot.core.Vector3 = ph3_norm(
+                n_raw,
+                h.normal,
+            )
+            .Some(RayHit3D {
+                t: h.t,
+                px: world_point.x,
+                py: world_point.y,
+                pz: world_point.z,
+                nx: world_n.x,
+                ny: world_n.y,
+                nz: world_n.z,
+            })
+        },
+        .None => .None,
+    }
+}
+
+/// One ray intersection against the 3D world snapshot.
+pub struct RaycastHit3D {
+    pub collider_index: u64,
+    pub shape_index: u64,
+    pub t: f64,
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+}
+
+pub fn raycast3d(
+    colliders: view Vec<Collider3D>,
+    from: bloodot.core.Vector3,
+    to: bloodot.core.Vector3,
+    collision_mask: u32,
+    filter: QueryFilter,
+    excluded: view Vec<u64>,
+) -> Option<RaycastHit3D> {
+    let best_t: f64 = 2.0
+    let best: Option<RaycastHit3D> = .None
+    let i: u64 = 0u64
+    while i < colliders.len() {
+        let c: view Collider3D = colliders[i]
+        let allowed: bool = !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph3_excluded(excluded, c.node_id)
+            && if c.kind == .Area { filter.areas } else { filter.bodies }
+        if allowed {
+            let j: u64 = 0u64
+            while j < c.shapes.len() {
+                let s: view ColliderShape3D = c.shapes[j]
+                let hit: Option<RayHit3D> = ray_shape_hit3d(
+                    s.shape,
+                    s.xform,
+                    from,
+                    to,
+                    filter.hit_from_inside,
+                )
+                match hit {
+                    .Some(h) => if h.t < best_t {
+                        best_t = h.t
+                        best = .Some(RaycastHit3D {
+                            collider_index: i,
+                            shape_index: j,
+                            t: h.t,
+                            px: h.px,
+                            py: h.py,
+                            pz: h.pz,
+                            nx: h.nx,
+                            ny: h.ny,
+                            nz: h.nz,
+                        })
+                    },
+                    .None => (),
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// One shape/point query hit against the 3D world snapshot.
+pub struct QueryHit3D {
+    pub collider_index: u64,
+    pub shape_index: u64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+    pub depth: f64,
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+}
+
+pub fn intersect_shape3d(
+    colliders: view Vec<Collider3D>,
+    query_shape: view Shape3DDef,
+    query_xform: Xform3D,
+    collision_mask: u32,
+    filter: QueryFilter,
+    excluded: view Vec<u64>,
+    max_results: u64,
+) -> Vec<QueryHit3D> fails { bloodot.core.Fault } {
+    let hits: Vec<QueryHit3D> = Vec.new()
+    let limit: u64 = if max_results == 0u64 || max_results > PHYSICS_MAX_QUERY_RESULTS {
+        PHYSICS_MAX_QUERY_RESULTS
+    } else {
+        max_results
+    }
+    if limit == 0u64 {
+        return hits
+    }
+    let i: u64 = 0u64
+    while i < colliders.len() && hits.len() < limit {
+        let c: view Collider3D = colliders[i]
+        let allowed: bool = !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph3_excluded(excluded, c.node_id)
+            && if c.kind == .Area { filter.areas } else { filter.bodies }
+        if allowed {
+            let j: u64 = 0u64
+            while j < c.shapes.len() && hits.len() < limit {
+                let s: view ColliderShape3D = c.shapes[j]
+                match collide3d(query_shape, query_xform, s.shape, s.xform, 0.0)? {
+                    .Some(contact) => hits.push(QueryHit3D {
+                        collider_index: i,
+                        shape_index: j,
+                        nx: contact.nx,
+                        ny: contact.ny,
+                        nz: contact.nz,
+                        depth: contact.depth,
+                        px: contact.px,
+                        py: contact.py,
+                        pz: contact.pz,
+                    }),
+                    .None => (),
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    hits
+}
+
+pub fn intersect_point3d(
+    colliders: view Vec<Collider3D>,
+    point: bloodot.core.Vector3,
+    collision_mask: u32,
+    filter: QueryFilter,
+    excluded: view Vec<u64>,
+    max_results: u64,
+) -> Vec<QueryHit3D> {
+    let hits: Vec<QueryHit3D> = Vec.new()
+    let limit: u64 = if max_results == 0u64 || max_results > PHYSICS_MAX_QUERY_RESULTS {
+        PHYSICS_MAX_QUERY_RESULTS
+    } else {
+        max_results
+    }
+    let i: u64 = 0u64
+    while i < colliders.len() && hits.len() < limit {
+        let c: view Collider3D = colliders[i]
+        let allowed: bool = !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph3_excluded(excluded, c.node_id)
+            && if c.kind == .Area { filter.areas } else { filter.bodies }
+        if allowed {
+            let j: u64 = 0u64
+            while j < c.shapes.len() {
+                let s: view ColliderShape3D = c.shapes[j]
+                if shape3d_contains_point(s.shape, s.xform, point) {
+                    hits.push(QueryHit3D {
+                        collider_index: i,
+                        shape_index: j,
+                        nx: 0.0,
+                        ny: 0.0,
+                        nz: 0.0,
+                        depth: 0.0,
+                        px: point.x,
+                        py: point.y,
+                        pz: point.z,
+                    })
+                    j = c.shapes.len()
+                } else {
+                    j += 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    hits
+}
+
+/// Characteristic 3D collision extent used for conservative sweep sampling.
+pub fn shape_extent3d(shape: view Shape3DDef) -> f64 {
+    let extent: f64 = match shape.kind {
+        .Sphere => shape.radius,
+        .Box => {
+            let a: f64 = shape.size.x * 0.5
+            let b: f64 = shape.size.y * 0.5
+            let c: f64 = shape.size.z * 0.5
+            if a < b { if a < c { a } else { c } } else if b < c { b } else { c }
+        },
+        .Capsule => {
+            let half: f64 = shape.height * 0.5
+            if shape.radius < half { shape.radius } else { half }
+        },
+        .Cylinder => {
+            let half: f64 = shape.height * 0.5
+            if shape.radius < half { shape.radius } else { half }
+        },
+        .WorldBoundary => 1.0,
+    }
+    if extent < 0.1 { 0.1 } else { extent }
+}
+
+/// One swept-motion hit from `sweep_shape3d`.
+pub struct SweepHit3D {
+    pub collider_index: u64,
+    pub shape_index: u64,
+    pub t: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64,
+    pub depth: f64,
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+}
+
+priv fn ph3_overlap_collider(
+    shape: view Shape3DDef,
+    xform: Xform3D,
+    collider: view Collider3D,
+    tol: f64,
+) -> Option<(u64, Contact3D)> fails { bloodot.core.Fault } {
+    let j: u64 = 0u64
+    while j < collider.shapes.len() {
+        let s: view ColliderShape3D = collider.shapes[j]
+        match collide3d(shape, xform, s.shape, s.xform, tol)? {
+            .Some(contact) => return .Some((j, contact)),
+            .None => (),
+        }
+        j += 1u64
+    }
+    .None
+}
+
+pub fn sweep_shape3d(
+    shape: view Shape3DDef,
+    start: Xform3D,
+    motion: bloodot.core.Vector3,
+    colliders: view Vec<Collider3D>,
+    collision_mask: u32,
+    excluded: view Vec<u64>,
+) -> Option<SweepHit3D> fails { bloodot.core.Fault } {
+    let best: Option<SweepHit3D> = .None
+    let motion_len: f64 = ph3_len(motion)
+    let mover_extent: f64 = shape_extent3d(shape)
+    let i: u64 = 0u64
+    while i < colliders.len() {
+        let c: view Collider3D = colliders[i]
+        let allowed: bool = c.kind != .Area && !c.disabled
+            && (c.layer & collision_mask) != 0u32
+            && !ph3_excluded(excluded, c.node_id)
+        if allowed {
+            let initial: Option<(u64, Contact3D)> = ph3_overlap_collider(shape, start, c, 0.0)?
+            let candidate: Option<SweepHit3D> = match initial {
+                .Some(pair) => .Some(SweepHit3D {
+                    collider_index: i,
+                    shape_index: pair.0,
+                    t: 0.0,
+                    nx: pair.1.nx,
+                    ny: pair.1.ny,
+                    nz: pair.1.nz,
+                    depth: pair.1.depth,
+                    px: pair.1.px,
+                    py: pair.1.py,
+                    pz: pair.1.pz,
+                }),
+                .None => if motion_len <= 0.0 {
+                    .None
+                } else {
+                    ph3_sweep_one(
+                        shape,
+                        start,
+                        motion,
+                        motion_len,
+                        mover_extent,
+                        c,
+                        i,
+                    )?
+                },
+            }
+            match candidate {
+                .Some(hit) => match best {
+                    .Some(current) => if hit.t < current.t {
+                        best = .Some(hit)
+                    },
+                    .None => best = .Some(hit),
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn ph3_sweep_one(
+    shape: view Shape3DDef,
+    start: Xform3D,
+    motion: bloodot.core.Vector3,
+    motion_len: f64,
+    mover_extent: f64,
+    collider: view Collider3D,
+    collider_index: u64,
+) -> Option<SweepHit3D> fails { bloodot.core.Fault } {
+    let other_extent: f64 = if collider.shapes.len() > 0u64 {
+        shape_extent3d(collider.shapes[0u64].shape)
+    } else {
+        0.5
+    }
+    let base: f64 = if other_extent < mover_extent { other_extent } else { mover_extent }
+    let step: f64 = if base * 0.5 < 0.25 { 0.25 } else { base * 0.5 }
+    let raw_samples: f64 = std.f64.ceil(motion_len / step)
+    let samples: u64 = if raw_samples < 1.0 {
+        1u64
+    } else if raw_samples > 64.0 {
+        64u64
+    } else {
+        raw_samples.to_u64()
+    }
+    let i: u64 = 1u64
+    while i <= samples {
+        let t: f64 = i.to_f64() / samples.to_f64()
+        let moved: Xform3D = Xform3D.translated(start, ph3_scale(motion, t))
+        match ph3_overlap_collider(shape, moved, collider, 0.0)? {
+            .Some(_) => {
+                let t_prev: f64 = (i - 1u64).to_f64() / samples.to_f64()
+                let mut_lo: f64 = t_prev
+                let mut_hi: f64 = t
+                let iteration: u64 = 0u64
+                while iteration < 30u64 {
+                    let mid: f64 = 0.5 * (mut_lo + mut_hi)
+                    let mid_x: Xform3D = Xform3D.translated(start, ph3_scale(motion, mid))
+                    match ph3_overlap_collider(shape, mid_x, collider, 0.0)? {
+                        .Some(_) => mut_hi = mid,
+                        .None => mut_lo = mid,
+                    }
+                    iteration += 1u64
+                }
+                let hi_xform: Xform3D = Xform3D.translated(start, ph3_scale(motion, mut_hi))
+                match ph3_overlap_collider(shape, hi_xform, collider, 0.0)? {
+                    .Some(pair) => return .Some(SweepHit3D {
+                        collider_index,
+                        shape_index: pair.0,
+                        t: mut_lo,
+                        nx: pair.1.nx,
+                        ny: pair.1.ny,
+                        nz: pair.1.nz,
+                        depth: pair.1.depth,
+                        px: pair.1.px,
+                        py: pair.1.py,
+                        pz: pair.1.pz,
+                    }),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// One result of a 3D rigid-body integration step (all values quantized to Godot `f32`).
+pub struct RigidStepResult3D {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub basis_x: bloodot.core.Vector3,
+    pub basis_y: bloodot.core.Vector3,
+    pub basis_z: bloodot.core.Vector3,
+    pub vx: f64,
+    pub vy: f64,
+    pub vz: f64,
+    pub ax: f64,
+    pub ay: f64,
+    pub az: f64,
+}
+
+/// Advances a RigidBody3D by one fixed physics tick using Godot's integration order.
+pub fn step_rigid3d(
+    x: f64,
+    y: f64,
+    z: f64,
+    basis_x: bloodot.core.Vector3,
+    basis_y: bloodot.core.Vector3,
+    basis_z: bloodot.core.Vector3,
+    vx: f64,
+    vy: f64,
+    vz: f64,
+    ax: f64,
+    ay: f64,
+    az: f64,
+    gravity: bloodot.core.Vector3,
+    gravity_scale: f64,
+    mass: f64,
+    linear_damp: f64,
+    angular_damp: f64,
+    force: bloodot.core.Vector3,
+    torque: bloodot.core.Vector3,
+    inertia: f64,
+    dt: f64,
+    flags: RigidFlags,
+) -> RigidStepResult3D {
+    if flags.freeze {
+        return RigidStepResult3D {
+            x,
+            y,
+            z,
+            basis_x,
+            basis_y,
+            basis_z,
+            vx,
+            vy,
+            vz,
+            ax,
+            ay,
+            az,
+        }
+    }
+    let lock_rotation: bool = flags.lock_rotation
+    let dt32: f32 = dt.to_f32()
+    let damp_lin: f32 = {
+        let raw: f32 = 1.0f32 - linear_damp.to_f32() * dt32
+        if raw < 0.0f32 { 0.0f32 } else { raw }
+    }
+    let damp_ang: f32 = {
+        let raw: f32 = 1.0f32 - angular_damp.to_f32() * dt32
+        if raw < 0.0f32 { 0.0f32 } else { raw }
+    }
+    let vx_damped: f32 = vx.to_f32() * damp_lin
+    let vy_damped: f32 = vy.to_f32() * damp_lin
+    let vz_damped: f32 = vz.to_f32() * damp_lin
+    let ax_damped: f32 = ax.to_f32() * damp_ang
+    let ay_damped: f32 = ay.to_f32() * damp_ang
+    let az_damped: f32 = az.to_f32() * damp_ang
+    let inv_mass: f64 = if mass > 0.0 { 1.0 / mass } else { 0.0 }
+    let accel_x: f64 = gravity.x * gravity_scale + force.x * inv_mass
+    let accel_y: f64 = gravity.y * gravity_scale + force.y * inv_mass
+    let accel_z: f64 = gravity.z * gravity_scale + force.z * inv_mass
+    let vx_new: f32 = vx_damped + accel_x.to_f32() * dt32
+    let vy_new: f32 = vy_damped + accel_y.to_f32() * dt32
+    let vz_new: f32 = vz_damped + accel_z.to_f32() * dt32
+    let inv_inertia: f64 = if inertia > 0.0 { 1.0 / inertia } else { 0.0 }
+    let ax_new: f32 = if lock_rotation {
+        0.0f32
+    } else {
+        ax_damped + torque.x.to_f32() * inv_inertia.to_f32() * dt32
+    }
+    let ay_new: f32 = if lock_rotation {
+        0.0f32
+    } else {
+        ay_damped + torque.y.to_f32() * inv_inertia.to_f32() * dt32
+    }
+    let az_new: f32 = if lock_rotation {
+        0.0f32
+    } else {
+        az_damped + torque.z.to_f32() * inv_inertia.to_f32() * dt32
+    }
+    let x_new: f32 = x.to_f32() + vx_new * dt32
+    let y_new: f32 = y.to_f32() + vy_new * dt32
+    let z_new: f32 = z.to_f32() + vz_new * dt32
+    let mut_bx: bloodot.core.Vector3 = basis_x
+    let mut_by: bloodot.core.Vector3 = basis_y
+    let mut_bz: bloodot.core.Vector3 = basis_z
+    if !lock_rotation && (ax_new != 0.0f32 || ay_new != 0.0f32 || az_new != 0.0f32) {
+        let axis_vec: bloodot.core.Vector3 = bloodot.core.Vector3.new(
+            ax_new.to_f64(),
+            ay_new.to_f64(),
+            az_new.to_f64(),
+        )
+        let angle_speed: f64 = ph3_len(axis_vec)
+        if angle_speed > 0.000000000001 {
+            let axis: bloodot.core.Vector3 = ph3_scale(axis_vec, 1.0 / angle_speed)
+            let q: bloodot.core.Quaternion = bloodot.core.Quaternion.from_axis_angle(
+                axis,
+                angle_speed * dt,
+            )
+            let rot: bloodot.core.Basis = bloodot.core.Basis.from_quaternion(q)
+            let b: bloodot.core.Basis = bloodot.core.Basis.new(
+                mut_bx,
+                mut_by,
+                mut_bz,
+            )
+            let nb: bloodot.core.Basis = bloodot.core.Basis.multiply(rot, b)
+            mut_bx = nb.x
+            mut_by = nb.y
+            mut_bz = nb.z
+        }
+    }
+    RigidStepResult3D {
+        x: x_new.to_f64(),
+        y: y_new.to_f64(),
+        z: z_new.to_f64(),
+        basis_x: mut_bx,
+        basis_y: mut_by,
+        basis_z: mut_bz,
+        vx: vx_new.to_f64(),
+        vy: vy_new.to_f64(),
+        vz: vz_new.to_f64(),
+        ax: ax_new.to_f64(),
+        ay: ay_new.to_f64(),
+        az: az_new.to_f64(),
+    }
+}
+
+/// Input configuration for `CharacterBody3D.move_and_slide`.
+pub struct CharacterConfig3D {
+    pub up: bloodot.core.Vector3,
+    pub floor_max_angle: f64,
+    pub max_slides: u64,
+    pub slide_on_ceiling: bool,
+    pub floor_stop_on_slope: bool,
+    pub floor_snap_length: f64,
+    pub motion_mode: i64,
+    pub safe_margin: f64,
+}
+
+pub fn CharacterConfig3D.default() -> CharacterConfig3D {
+    CharacterConfig3D {
+        up: bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+        floor_max_angle: 0.7853981852531433,
+        max_slides: 4u64,
+        slide_on_ceiling: true,
+        floor_stop_on_slope: true,
+        floor_snap_length: 0.1,
+        motion_mode: 0i64,
+        safe_margin: 0.001,
+    }
+}
+
+/// One 3D slide collision recorded by `move_and_slide`.
+pub struct SlideCollision3D {
+    pub collider_index: u64,
+    pub collider_node_id: u64,
+    pub collider_shape: u64,
+    pub normal: bloodot.core.Vector3,
+    pub position: bloodot.core.Vector3,
+    pub travel: bloodot.core.Vector3,
+    pub remainder: bloodot.core.Vector3,
+    pub depth: f64,
+    pub angle: f64,
+}
+
+/// Result of the deterministic 3D `move_and_slide` algorithm.
+pub struct CharacterMoveResult3D {
+    pub position: bloodot.core.Vector3,
+    pub velocity: bloodot.core.Vector3,
+    pub on_floor: bool,
+    pub on_wall: bool,
+    pub on_ceiling: bool,
+    pub floor_normal: bloodot.core.Vector3,
+    pub wall_normal: bloodot.core.Vector3,
+    pub ceiling_normal: bloodot.core.Vector3,
+    pub last_motion: bloodot.core.Vector3,
+    pub real_velocity: bloodot.core.Vector3,
+    pub platform_velocity: bloodot.core.Vector3,
+    pub collisions: Vec<SlideCollision3D>,
+}
+
+pub fn move_and_slide3d(
+    shape: view Shape3DDef,
+    start: Xform3D,
+    velocity: bloodot.core.Vector3,
+    delta: f64,
+    config: CharacterConfig3D,
+    colliders: view Vec<Collider3D>,
+    collision_mask: u32,
+    excluded: view Vec<u64>,
+    was_on_floor: bool,
+) -> CharacterMoveResult3D fails { bloodot.core.Fault } {
+    let up: bloodot.core.Vector3 = ph3_norm(
+        config.up,
+        bloodot.core.Vector3.new(0.0, 1.0, 0.0),
+    )
+    let cos_floor: f64 = std.f64.cos(config.floor_max_angle)
+    let mut_pos: bloodot.core.Vector3 = start.origin()
+    let mut_vel: bloodot.core.Vector3 = velocity
+    let mut_rem: bloodot.core.Vector3 = ph3_scale(velocity, delta)
+    let mut_actual: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let on_floor: bool = false
+    let on_wall: bool = false
+    let on_ceiling: bool = false
+    let mut_floor_n: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let mut_wall_n: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let mut_ceil_n: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let mut_platform_v: bloodot.core.Vector3 = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+    let platform_applied: bool = false
+    let collisions: Vec<SlideCollision3D> = Vec.new()
+    let slide: u64 = 0u64
+    let max_slides: u64 = if config.max_slides == 0u64 { 1u64 } else { config.max_slides }
+    let stopped: bool = false
+    while slide < max_slides && !stopped {
+        let at_x: Xform3D = Xform3D.translated(
+            start,
+            ph3_sub(mut_pos, start.origin()),
+        )
+        let hit: Option<SweepHit3D> = sweep_shape3d(
+            shape,
+            at_x,
+            mut_rem,
+            colliders,
+            collision_mask,
+            excluded,
+        )?
+        match hit {
+            .None => {
+                mut_pos = ph3_add(mut_pos, mut_rem)
+                mut_actual = ph3_add(mut_actual, mut_rem)
+                mut_rem = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+                stopped = true
+            },
+            .Some(h) => {
+                let t: f64 = h.t
+                let travel: bloodot.core.Vector3 = ph3_scale(mut_rem, t)
+                mut_pos = ph3_add(mut_pos, travel)
+                mut_actual = ph3_add(mut_actual, travel)
+                let n: bloodot.core.Vector3 = bloodot.core.Vector3.new(h.nx, h.ny, h.nz)
+                if t <= 0.0 && h.depth > 0.0 {
+                    let push: bloodot.core.Vector3 = ph3_scale(n, h.depth)
+                    mut_pos = ph3_add(mut_pos, push)
+                    mut_actual = ph3_add(mut_actual, push)
+                }
+                let leftover: bloodot.core.Vector3 = ph3_scale(mut_rem, 1.0 - t)
+                let col: view Collider3D = colliders[h.collider_index]
+                collisions.push(SlideCollision3D {
+                    collider_index: h.collider_index,
+                    collider_node_id: col.node_id,
+                    collider_shape: h.shape_index,
+                    normal: n,
+                    position: bloodot.core.Vector3.new(h.px, h.py, h.pz),
+                    travel,
+                    remainder: leftover,
+                    depth: h.depth,
+                    angle: std.f64.acos(ph3_clamp(ph3_dot(n, up), -1.0, 1.0)),
+                })
+                let dot_up: f64 = ph3_dot(n, up)
+                let is_floor: bool = dot_up >= cos_floor
+                let is_ceiling: bool = dot_up <= -cos_floor
+                if is_floor {
+                    on_floor = true
+                    mut_floor_n = n
+                    if col.linear_velocity.x != 0.0 || col.linear_velocity.y != 0.0
+                        || col.linear_velocity.z != 0.0
+                    {
+                        mut_platform_v = col.linear_velocity
+                    }
+                } else if is_ceiling {
+                    on_ceiling = true
+                    mut_ceil_n = n
+                } else {
+                    on_wall = true
+                    mut_wall_n = n
+                }
+                let vdot: f64 = ph3_dot(mut_vel, n)
+                if vdot < 0.0 {
+                    mut_vel = ph3_sub(mut_vel, ph3_scale(n, vdot))
+                }
+                let mut_next_rem: bloodot.core.Vector3 = leftover
+                let rdot: f64 = ph3_dot(mut_next_rem, n)
+                if rdot < 0.0 {
+                    mut_next_rem = ph3_sub(mut_next_rem, ph3_scale(n, rdot))
+                }
+                if is_ceiling && !config.slide_on_ceiling {
+                    mut_next_rem = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+                    mut_vel = bloodot.core.Vector3.new(0.0, 0.0, 0.0)
+                }
+                if is_floor && config.motion_mode == 0i64 {
+                    if config.floor_stop_on_slope {
+                        let vdot_up: f64 = ph3_dot(mut_vel, up)
+                        if vdot_up > 0.0 {
+                            mut_vel = ph3_sub(mut_vel, ph3_scale(up, vdot_up))
+                        }
+                    }
+                    if !platform_applied && (mut_platform_v.x != 0.0
+                        || mut_platform_v.y != 0.0 || mut_platform_v.z != 0.0)
+                    {
+                        mut_next_rem = ph3_add(mut_next_rem, ph3_scale(mut_platform_v, delta))
+                    }
+                }
+                mut_rem = mut_next_rem
+                if std.f64.abs(mut_rem.x) + std.f64.abs(mut_rem.y)
+                    + std.f64.abs(mut_rem.z) <= 0.000000000001
+                {
+                    stopped = true
+                }
+            },
+        }
+        slide += 1u64
+    }
+    if config.floor_snap_length > 0.0
+        && config.motion_mode == 0i64
+        && (was_on_floor || on_floor)
+        && ph3_dot(mut_vel, up) <= 0.0
+    {
+        let at_x: Xform3D = Xform3D.translated(start, ph3_sub(mut_pos, start.origin()))
+        let snap: bloodot.core.Vector3 = ph3_scale(up, -config.floor_snap_length)
+        match sweep_shape3d(shape, at_x, snap, colliders, collision_mask, excluded)? {
+            .Some(h) => {
+                let dot_up: f64 = h.nx * up.x + h.ny * up.y + h.nz * up.z
+                if dot_up >= cos_floor {
+                    let move_snap: bloodot.core.Vector3 = ph3_scale(snap, h.t)
+                    mut_pos = ph3_add(mut_pos, move_snap)
+                    mut_actual = ph3_add(mut_actual, move_snap)
+                    on_floor = true
+                    mut_floor_n = bloodot.core.Vector3.new(h.nx, h.ny, h.nz)
+                }
+            },
+            .None => (),
+        }
+    }
+    let inv_delta: f64 = if delta > 0.0 { 1.0 / delta } else { 0.0 }
+    CharacterMoveResult3D {
+        position: mut_pos,
+        velocity: mut_vel,
+        on_floor,
+        on_wall,
+        on_ceiling,
+        floor_normal: mut_floor_n,
+        wall_normal: mut_wall_n,
+        ceiling_normal: mut_ceil_n,
+        last_motion: mut_actual,
+        real_velocity: ph3_scale(mut_actual, inv_delta),
+        platform_velocity: mut_platform_v,
+        collisions,
+    }
+}
+
+priv fn ph3_clamp(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+/// One deterministic 3D joint anchor solve result.
+@derive(Copy)
+pub struct JointSolveResult3D {
+    pub position: bloodot.core.Vector3,
+    pub velocity: bloodot.core.Vector3,
+}
+
+/// Applies a deterministic point-anchor constraint correction for a 3D joint.
+pub fn joint_anchor_solve(
+    position: bloodot.core.Vector3,
+    velocity: bloodot.core.Vector3,
+    inv_mass: f64,
+    anchor: bloodot.core.Vector3,
+    stiffness: f64,
+    damping: f64,
+) -> JointSolveResult3D {
+    let delta: bloodot.core.Vector3 = ph3_sub(anchor, position)
+    let dist: f64 = ph3_len(delta)
+    if inv_mass <= 0.0 || dist <= 0.000000000001 {
+        return JointSolveResult3D {
+            position,
+            velocity: ph3_sub(
+                velocity,
+                ph3_scale(velocity, 0.0),
+            ),
+        }
+    }
+    let n: bloodot.core.Vector3 = ph3_scale(delta, 1.0 / dist)
+    let corrected_pos: bloodot.core.Vector3 = ph3_add(
+        position,
+        ph3_scale(delta, stiffness),
+    )
+    let vn: f64 = ph3_dot(velocity, n)
+    let corrected_vel: bloodot.core.Vector3 = if vn > 0.0 {
+        ph3_sub(velocity, ph3_scale(n, vn * (1.0 - damping * 0.0)))
+    } else {
+        velocity
+    }
+    JointSolveResult3D {
+        position: corrected_pos,
+        velocity: corrected_vel,
+    }
+}
