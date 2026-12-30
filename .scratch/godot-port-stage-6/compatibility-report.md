@@ -1,0 +1,121 @@
+# Stage 6 Compatibility Corpus Baseline
+
+Baseline executed on 2026-12-30 against the merged Stage 5 tip (`9b4db65`, Blood `0.0.23`) on macOS arm64 with `/tmp/bloodot-stage6` built from that source.
+
+## Corpus
+
+Nine official Godot demo projects from `godotengine/godot-demo-projects` at commit `64e8cd6dd1495acf1dfa1461d632b9b18abeab0e` (MIT, `corpus/LICENSE.md`; screenshots/VCS/editor caches excluded; see `corpus/manifest.json`):
+
+- P0 must-pass: `pong`, `dodge-the-creeps`, `kinematic-character-3d`, `input-mapping`, `autoload`, `serialization`
+- P1 clean-classification: `control-gallery`, `os-test`, `multiplayer-pong`
+
+Reproduce:
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood build bloodot.runtime.main -o /tmp/bloodot-stage6
+.scratch/godot-port-stage-6/run-corpus.sh --bloodot /tmp/bloodot-stage6 --out /tmp/stage6-corpus-report.json
+.scratch/godot-port-stage-6/surface-gaps.sh --bloodot /tmp/bloodot-stage6 --out /tmp/stage6-surface-gaps.json
+```
+
+`run-corpus.sh` runs two layers:
+
+- **Strict**: untouched project, `project validate` and `run --headless --quit-after 5 --fixed-fps 60 --seed 0`.
+- **Probe**: temp copy with only `project.setting_unsupported` keys repeatedly stripped, to expose the next blocker. Probe results are diagnostic only; the mutilated copy is not a compatibility claim.
+
+All nine corpus trees remained byte-identical after the baseline run (`immutable: true`).
+
+## Strict and probe results
+
+| Project | Tier | Strict failure (validate/run) | Settings probe (removed → next blocker) |
+| --- | --- | --- | --- |
+| `pong` | P0 | exit 3 `project.setting_unsupported` `display/window/stretch/scale_mode` | 3 settings → validate/run exit 3 `project.input_event_unsupported`: `InputEventJoypadButton` |
+| `dodge-the-creeps` | P0 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → `project.input_event_unsupported`: `InputEventJoypadButton` |
+| `kinematic-character-3d` | P0 | exit 3 `project.setting_unsupported` `rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality` | 4 settings → `project.setting_unsupported`: `physics/3d/physics_engine 'Jolt Physics'` |
+| `input-mapping` | P0 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → validate `project.document_unsupported`: `unique_id` (line 5); run exit 1 `script.parse_error`: `Expected 'in' after loop variable.` (line 32, `KeyPersistence.gd` typed `for` loop) |
+| `autoload` | P0 | exit 3 `project.setting_unsupported` `display/window/vsync/vsync_mode` | 3 settings → validate `project.document_unsupported`: `unique_id` (line 5); run `script.native_class_unsupported`: `ResourceLoader` (line 24) |
+| `serialization` | P0 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → `project.input_event_unsupported`: `InputEventJoypadMotion` |
+| `control-gallery` | P1 | exit 3 `project.setting_unsupported` `display/window/vsync/vsync_mode` | 3 settings → `project.document_unsupported`/`scene.unsupported`: `unique_id` (line 37) |
+| `os-test` | P1 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → `project.document_unsupported`/`scene.unsupported`: `unique_id` (line 8) |
+| `multiplayer-pong` | P1 | exit 3 `project.setting_unsupported` `display/window/stretch/scale_mode` | 3 settings → `project.input_event_unsupported`: `InputEventJoypadButton` |
+
+## Unsupported surface referenced by the corpus
+
+`surface-gaps.sh` reported 47 unsupported ClassDB classes and 46 unsupported member-token names referenced by copied scripts/scenes/project files (member tokens are a heuristic, not type-resolved; `bloodot capabilities` currently lists 223 supported classes, 778 unclaimed classes, and 4,366 unsupported direct-member entries).
+
+### Unsupported classes (top 20 by project reach)
+
+| Class | Projects | Occurrences | Notes |
+| --- | ---: | ---: | --- |
+| `InputEventJoypadButton` | 5 | 21 | project InputMap definitions in P0/P1 projects |
+| `InputEventJoypadMotion` | 5 | 18 | project InputMap definitions |
+| `ColorRect` | 4 | 4 | `pong`, `dodge-the-creeps`, `control-gallery`, `multiplayer-pong` |
+| `OS` | 3 | 73 | `os-test`, `serialization`, `multiplayer-pong` |
+| `RichTextLabel` | 3 | 10 | UI/control gallery and others |
+| `ProjectSettings` | 3 | 5 | `serialization`, `os-test`, `multiplayer-pong` |
+| `FileAccess` | 2 | 11 | `serialization`, `input-mapping` |
+| `ProgressBar` | 2 | 4 | `serialization`, `control-gallery` |
+| `LinkButton` | 2 | 3 | `control-gallery`, `multiplayer-pong` |
+| `ResourceLoader` | 2 | 2 | `autoload`, `os-test` |
+| `AnimatedSprite2D` | 1 | 11 | `dodge-the-creeps` |
+| `Time` | 1 | 8 | `os-test` |
+| `RenderingServer` | 1 | 5 | `os-test` |
+| `CheckBox` | 1 | 4 | `control-gallery` |
+| `TreeItem` | 1 | 4 | `control-gallery` |
+| `ENetMultiplayerPeer` | 1 | 3 | `multiplayer-pong` |
+| `JSON` | 1 | 3 | `serialization` |
+| `ENetConnection` | 1 | 2 | `multiplayer-pong` |
+| `Engine` | 1 | 2 | `os-test` |
+| `FoldableContainer` | 1 | 2 | `control-gallery` |
+
+Remaining classes: `SpriteFrames`, `HSeparator`, `HSplitContainer`, `Tree`, `ButtonGroup`, `CheckButton`, `CodeEdit`, `CodeHighlighter`, `ColorPickerButton`, `FoldableGroup`, `GraphEdit`, `GraphFrame`, `GraphNode`, `GridMap`, `HSlider`, `InputEventAction`, `ItemList`, `Marker2D`, `MenuButton`, `OptionButton`, `Shortcut`, `SpinBox`, `TabContainer`, `TextEdit`, `TextureProgressBar`, `VSplitContainer`, `VisibleOnScreenNotifier2D`.
+
+### Unsupported member tokens (top 20)
+
+| Member | Projects | Occurrences | Classes / notes |
+| --- | ---: | ---: | --- |
+| `get_viewport_rect` | 3 | 4 | `CanvasItem`; P0 `pong`/`dodge-the-creeps` |
+| `call_group` | 2 | 3 | `SceneTree`; P0 `dodge-the-creeps`/`serialization` |
+| `create_timer` | 2 | 3 | `SceneTree`; P0 `dodge-the-creeps` |
+| `global_menu_remove_item` | 1 | 8 | `DisplayServer`; P1 `os-test` |
+| `global_menu_add_item` | 1 | 4 | `DisplayServer`; P1 `os-test` |
+| `set_value` | 1 | 4 | `ConfigFile`; P0 `serialization` |
+| `action_get_events` | 1 | 3 | `InputMap`; P0 `input-mapping` |
+| `action_add_event` | 1 | 2 | `InputMap`; P0 `input-mapping` |
+| `action_erase_events` | 1 | 2 | `InputMap`; P0 `input-mapping` |
+| `as_text` | 1 | 2 | `InputEvent`; P0 `input-mapping` |
+| `get_window` | 1 | 2 | `Node`; P1 `multiplayer-pong` |
+| `get_actions` | 1 | 1 | `InputMap`; P0 `input-mapping` |
+| `look_at_from_position` | 1 | 1 | `Node3D`; P0 `kinematic-character-3d` |
+| `quit` | 1 | 1 | `SceneTree`; P0 `kinematic-character-3d` |
+| `reload_current_scene` | 1 | 1 | `SceneTree`; P0 `serialization` |
+| `reset_physics_interpolation` | 1 | 1 | `Node`; P0 `kinematic-character-3d` |
+| `save` | 1 | 1 | `ConfigFile`; P0 `serialization` |
+| `connected_to_server` | 1 | 1 | `MultiplayerAPI`; P1 `multiplayer-pong` |
+| `peer_connected` | 1 | 1 | Multiplayer lifecycle signal; P1 `multiplayer-pong` |
+| `set_deferred` | 1 | 1 | `Node`; P0 `dodge-the-creeps` |
+
+Full results (including `DisplayServer`/`Time`/`OS` host APIs, `ENet`/multiplayer lifecycle signals, and UI widget members) are produced by `surface-gaps.sh`.
+
+## Ranked issues
+
+| Rank | Issue | Priority | Status | Primary corpus/gate impact |
+| ---: | --- | --- | --- | --- |
+| 1 | [01 Standard project settings and InputMap](issues/01-project-settings-and-inputmap-compatibility.md) | P0 | ready-for-agent | Blocks startup of all 9 projects |
+| 2 | [02 `.tscn` `unique_id` attribute](issues/02-scene-unique-id-attribute-compatibility.md) | P0 | ready-for-agent | Blocks scenes in `input-mapping`, `autoload`, `control-gallery`, `os-test` |
+| 3 | [03 GDScript typed loop variables and corpus syntax](issues/03-gdscript-typed-loop-and-corpus-syntax.md) | P0 | ready-for-agent | Blocks `input-mapping` script compile/run |
+| 4 | [04 FileAccess, JSON, and ConfigFile host I/O](issues/04-script-host-io-fileaccess-json-configfile.md) | P0 | ready-for-agent | Blocks `serialization`, `input-mapping` |
+| 5 | [05 ResourceLoader, ProjectSettings, and safe OS subset](issues/05-script-core-globals-resourceloader-projectsettings-os.md) | P0 | ready-for-agent | Blocks `autoload`, `serialization` |
+| 6 | [06 InputMap and InputEvent runtime APIs](issues/06-inputmap-and-input-event-runtime-apis.md) | P0 | ready-for-agent | Blocks `input-mapping`, input remapping |
+| 7 | [07 P0 2D/3D node, UI, and SceneTree primitives](issues/07-p0-2d-ui-and-scenetree-runtime-primitives.md) | P0 | ready-for-agent | Blocks `pong`, `dodge-the-creeps`, `autoload`, `serialization`, `kinematic-character-3d` |
+| 8 | [08 P0 corpus release gate, provenance, and docs](issues/08-p0-corpus-release-gate-and-docs.md) | P0 | ready-for-agent | Release gate and support-matrix closure |
+| 9 | [09 Linux x86_64 tier-one execution](issues/09-linux-x64-tier-one-execution.md) | P0 | ready-for-human | Unverified release target; requires executed Linux gate |
+| 10 | [10 P1 clean unsupported classification](issues/10-p1-clean-unsupported-classification.md) | P1 | needs-triage | `control-gallery`, `os-test`, `multiplayer-pong` clean boundaries + post-1.0 inventory |
+| 11 | [11 Post-1.0 UI widget and host OS surface](issues/11-post-1.0-ui-and-host-os-surface.md) | Post-1.0 | needs-triage | Broad UI/OS/DisplayServer gap inventory |
+| 12 | [12 Post-1.0 real network transports](issues/12-post-1.0-real-network-transports.md) | Post-1.0 | needs-triage | ENet/WebSocket/live multiplayer gap inventory |
+
+## Conclusions
+
+1. **Project loading is the first wall, not gameplay.** All 9 demos fail before their main scene executes because of benign standard project settings; after scanning settings, InputMap joypad event types, `.tscn` `unique_id`, GDScript typed loop syntax, and script host classes are the next walls.
+2. **P0 scope is bounded and concrete.** Six projects can become release-gate proof by fixing project/InputMap parsing, `unique_id`, typed loops, host I/O/globals, and a small set of 2D/UI/SceneTree APIs; broad UI widgets, OS/DisplayServer APIs, and real ENet networking belong to P1/post-1.0.
+3. **Linux x86_64 is still an unexecuted release gate.** Nothing in the current baseline changes that; issue 09 must run on Linux before claiming release readiness.
