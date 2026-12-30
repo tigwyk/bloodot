@@ -1,0 +1,993 @@
+namespace bloodot.shader
+
+/// One sampler input to the shader evaluator. Slot 0 is the CanvasItem TEXTURE, slot 1 is an
+/// unbound white texture, and slots 2+ are ShaderMaterial uniform textures.
+pub struct ShaderTexture {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub linear_filter: bool,
+    pub repeat: i64,
+}
+
+/// A uniform value bound by a material or shader default.
+pub struct ShaderBoundUniform {
+    pub name: str,
+    pub value: ShaderValue,
+}
+
+/// One SpriteQuad corner supplied to the vertex stage.
+@derive(Copy)
+pub struct ShaderVertexInput {
+    pub local_x: f64,
+    pub local_y: f64,
+    pub u: f64,
+    pub v: f64,
+}
+
+pub struct ShaderVertexResult {
+    pub vertex: ShaderValue,
+    pub uv: ShaderValue,
+    pub color: ShaderValue,
+    pub varyings: Vec<ShaderValue>,
+}
+
+/// Vertex-stage outputs for all four quad corners plus resolved uniform values.
+pub struct ShaderPrepared {
+    pub uniform_values: Vec<ShaderValue>,
+    pub corners: Vec<ShaderVertexResult>,
+}
+
+/// Per-pixel inputs for the fragment stage.
+pub struct ShaderFragmentInput {
+    pub px: f64,
+    pub py: f64,
+    pub local_x: f64,
+    pub local_y: f64,
+    pub raw_u: f64,
+    pub raw_v: f64,
+    pub screen_width: f64,
+    pub screen_height: f64,
+    pub texture_width: u32,
+    pub texture_height: u32,
+    pub time: f64,
+}
+
+@derive(Copy)
+priv enum ShaderFlow {
+    Normal,
+    Break,
+    Continue,
+    Return { value: ShaderValue },
+}
+
+priv struct ShaderRuntimeVar {
+    name: str,
+    ty: ShaderType,
+    value: ShaderValue,
+}
+
+priv struct ShaderRuntime {
+    program: view ShaderProgram,
+    uniform_values: view Vec<ShaderValue>,
+    textures: view Vec<ShaderTexture>,
+    scopes: Vec<Vec<ShaderRuntimeVar>>,
+    varyings: Vec<ShaderValue>,
+    vertex: ShaderValue,
+    uv: ShaderValue,
+    color: ShaderValue,
+    texture_pixel_size: ShaderValue,
+    screen_uv: ShaderValue,
+    screen_pixel_size: ShaderValue,
+    fragcoord: ShaderValue,
+    time: f64,
+    steps: u64,
+    budget_exceeded: bool,
+    call_depth: u64,
+}
+
+priv fn shader_tick(mut rt: ShaderRuntime) -> bool {
+    rt.steps += 1u64
+    if rt.steps > SHADER_MAX_STEPS {
+        rt.budget_exceeded = true
+        return false
+    }
+    true
+}
+
+priv fn shader_rt_push_scope(mut rt: ShaderRuntime) {
+    rt.scopes.push(Vec.new())
+}
+
+priv fn shader_rt_pop_scope(mut rt: ShaderRuntime) {
+    let _: Option<Vec<ShaderRuntimeVar>> = try {
+        .Some(rt.scopes.pop()?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+priv fn shader_rt_declare(
+    mut rt: ShaderRuntime,
+    name: str,
+    ty: ShaderType,
+    value: ShaderValue,
+) {
+    if rt.scopes.len() == 0u64 {
+        return
+    }
+    let index: u64 = rt.scopes.len() - 1u64
+    rt.scopes[index].push(ShaderRuntimeVar { name: name.clone(), ty, value })
+}
+
+priv fn shader_rt_find_local(
+    rt: view ShaderRuntime,
+    name: str,
+) -> Option<ShaderRuntimeVar> {
+    let s: u64 = rt.scopes.len()
+    while s > 0u64 {
+        s -= 1u64
+        let scope: view Vec<ShaderRuntimeVar> = rt.scopes[s]
+        let i: u64 = 0u64
+        while i < scope.len() {
+            if scope[i].name == name {
+                return .Some(scope[i].clone())
+            }
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn shader_rt_set_local(mut rt: ShaderRuntime, name: str, value: ShaderValue) -> bool {
+    let s_count: u64 = rt.scopes.len()
+    let s: u64 = s_count
+    while s > 0u64 {
+        s -= 1u64
+        let scope: view Vec<ShaderRuntimeVar> = rt.scopes[s]
+        let i: u64 = 0u64
+        while i < scope.len() {
+            if scope[i].name == name {
+                let ty: ShaderType = scope[i].ty
+                let converted: ShaderValue = shader_value_convert(value, ty) ?? value
+                rt.scopes[s][i].value = converted
+                return true
+            }
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn shader_rt_varying_index(rt: view ShaderRuntime, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.program.varyings.len() {
+        if rt.program.varyings[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shader_rt_uniform_index(rt: view ShaderRuntime, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.program.uniforms.len() {
+        if rt.program.uniforms[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shader_rt_lookup_ident(rt: view ShaderRuntime, name: str) -> Option<ShaderValue> {
+    let local: Option<ShaderRuntimeVar> = shader_rt_find_local(rt, name)
+    match local {
+        .Some(entry) => return .Some(entry.value),
+        .None => (),
+    }
+    let varying_index: Option<u64> = shader_rt_varying_index(rt, name)
+    match varying_index {
+        .Some(index) => return .Some(rt.varyings[index]),
+        .None => (),
+    }
+    let uniform_index: Option<u64> = shader_rt_uniform_index(rt, name)
+    match uniform_index {
+        .Some(index) => return .Some(rt.uniform_values[index]),
+        .None => (),
+    }
+    let c: u64 = 0u64
+    while c < rt.program.consts.len() {
+        if rt.program.consts[c].name == name {
+            return .Some(rt.program.consts[c].value)
+        }
+        c += 1u64
+    }
+    if name == "VERTEX" {
+        .Some(rt.vertex)
+    } else if name == "UV" {
+        .Some(rt.uv)
+    } else if name == "COLOR" {
+        .Some(rt.color)
+    } else if name == "TEXTURE" {
+        .Some(ShaderValue.Sampler { slot: 0u64 })
+    } else if name == "TEXTURE_PIXEL_SIZE" {
+        .Some(rt.texture_pixel_size)
+    } else if name == "SCREEN_UV" {
+        .Some(rt.screen_uv)
+    } else if name == "SCREEN_PIXEL_SIZE" {
+        .Some(rt.screen_pixel_size)
+    } else if name == "FRAGCOORD" {
+        .Some(rt.fragcoord)
+    } else if name == "TIME" {
+        .Some(ShaderValue.Float { v: rt.time })
+    } else if name == "PI" {
+        .Some(ShaderValue.Float { v: std.f64.PI })
+    } else if name == "TAU" {
+        .Some(ShaderValue.Float { v: std.f64.TAU })
+    } else if name == "E" {
+        .Some(ShaderValue.Float { v: std.f64.E })
+    } else {
+        .None
+    }
+}
+
+priv fn shader_rt_ident_type(rt: view ShaderRuntime, name: str) -> Option<ShaderType> {
+    let local: Option<ShaderRuntimeVar> = shader_rt_find_local(rt, name)
+    match local {
+        .Some(entry) => return .Some(entry.ty),
+        .None => (),
+    }
+    let v: u64 = 0u64
+    while v < rt.program.varyings.len() {
+        if rt.program.varyings[v].name == name {
+            return .Some(rt.program.varyings[v].type_name)
+        }
+        v += 1u64
+    }
+    let u: u64 = 0u64
+    while u < rt.program.uniforms.len() {
+        if rt.program.uniforms[u].name == name {
+            return .Some(rt.program.uniforms[u].type_name)
+        }
+        u += 1u64
+    }
+    let c: u64 = 0u64
+    while c < rt.program.consts.len() {
+        if rt.program.consts[c].name == name {
+            return .Some(rt.program.consts[c].type_name)
+        }
+        c += 1u64
+    }
+    shader_builtin_var_type(name)
+}
+
+priv fn shader_rt_write_ident(mut rt: ShaderRuntime, name: str, value: ShaderValue) -> ShaderValue {
+    if shader_rt_set_local(mut rt, name, value) {
+        return value
+    }
+    let varying_index: Option<u64> = shader_rt_varying_index(rt, name)
+    match varying_index {
+        .Some(index) => {
+            let ty: ShaderType = rt.program.varyings[index].type_name
+            let converted: ShaderValue = shader_value_convert(value, ty) ?? value
+            rt.varyings[index] = converted
+            return converted
+        },
+        .None => (),
+    }
+    if name == "UV" {
+        rt.uv = shader_value_convert(value, .Vec2) ?? value
+        return rt.uv
+    }
+    if name == "COLOR" {
+        rt.color = shader_value_convert(value, .Vec4) ?? value
+        return rt.color
+    }
+    value
+}
+
+priv fn shader_eval_expr(
+    mut rt: ShaderRuntime,
+    program: view ShaderProgram,
+    expr: view ShaderExpr,
+) -> ShaderValue {
+    if rt.budget_exceeded || !shader_tick(mut rt) {
+        return ShaderValue.Float { v: 0.0 }
+    }
+    match expr {
+        .FloatLit { value, .. } => ShaderValue.Float { v: value },
+        .IntLit { value, .. } => ShaderValue.Int { v: value },
+        .BoolLit { value, .. } => ShaderValue.Bool { value: value },
+        .Ident { name, .. } => shader_rt_lookup_ident(rt, name) ?? ShaderValue.Float { v: 0.0 },
+        .Unary { op, operand, .. } => {
+            let inner: ShaderValue = shader_eval_expr(mut rt, program, operand.view())
+            shader_value_unary(op, inner)
+        },
+        .Binary { op, left, right, .. } => {
+            if op == "&&" || op == "||" {
+                let a: ShaderValue = shader_eval_expr(mut rt, program, left.view())
+                if op == "&&" && !a.as_bool() {
+                    return ShaderValue.Bool { value: false }
+                }
+                if op == "||" && a.as_bool() {
+                    return ShaderValue.Bool { value: true }
+                }
+                let b: ShaderValue = shader_eval_expr(mut rt, program, right.view())
+                return shader_value_binary(op, a, b)
+            }
+            let a: ShaderValue = shader_eval_expr(mut rt, program, left.view())
+            let b: ShaderValue = shader_eval_expr(mut rt, program, right.view())
+            shader_value_binary(op, a, b)
+        },
+        .Assign { op, target, value, .. } => {
+            let rhs: ShaderValue = shader_eval_expr(mut rt, program, value.view())
+            if op == "=" {
+                return shader_eval_write_target(mut rt, target.view(), rhs)
+            }
+            let current: ShaderValue = shader_eval_expr(mut rt, program, target.view())
+            let base_op: str = if op == "+=" {
+                "+"
+            } else if op == "-=" {
+                "-"
+            } else if op == "*=" {
+                "*"
+            } else {
+                "/"
+            }
+            let combined: ShaderValue = shader_value_binary(base_op, current, rhs)
+            shader_eval_write_target(mut rt, target.view(), combined)
+        },
+        .IncDec { op, target, .. } => {
+            let old_value: ShaderValue = shader_eval_expr(mut rt, program, target.view())
+            let delta: ShaderValue = if old_value is .Int {
+                ShaderValue.Int { v: if op == "++" { 1i64 } else { -1i64 } }
+            } else {
+                ShaderValue.Float { v: if op == "++" { 1.0 } else { -1.0 } }
+            }
+            let next: ShaderValue = shader_value_binary("+", old_value, delta)
+            let _ = shader_eval_write_target(mut rt, target.view(), next)
+            old_value
+        },
+        .Ternary { cond, then_value, else_value, .. } => {
+            let condition: ShaderValue = shader_eval_expr(mut rt, program, cond.view())
+            if condition.as_bool() {
+                shader_eval_expr(mut rt, program, then_value.view())
+            } else {
+                shader_eval_expr(mut rt, program, else_value.view())
+            }
+        },
+        .Call { name, args, .. } => shader_eval_call(mut rt, program, name, args),
+        .Member { object, name, .. } => {
+            let base: ShaderValue = shader_eval_expr(mut rt, program, object.view())
+            shader_value_swizzle(base, name) ?? ShaderValue.Float { v: 0.0 }
+        },
+        .Index { .. } => ShaderValue.Float { v: 0.0 },
+    }
+}
+
+priv fn shader_eval_write_target(
+    mut rt: ShaderRuntime,
+    target: view ShaderExpr,
+    value: ShaderValue,
+) -> ShaderValue {
+    match target {
+        .Ident { name, .. } => shader_rt_write_ident(mut rt, name, value),
+        .Member { object, name, .. } => {
+            let .Ident { name: base_name, .. } = object.view() else {
+                return value
+            }
+            let base: ShaderValue = shader_rt_lookup_ident(rt, base_name) ?? ShaderValue.Float { v: 0.0 }
+            let base_ty: ShaderType = shader_rt_ident_type(rt, base_name) ?? base.type_of()
+            let .Some(base_parts) = base.components() else {
+                return value
+            }
+            let .Some(value_parts) = value.components() else {
+                return value
+            }
+            let dim: u64 = shader_type_components(base_ty)
+            let out: Vec<f64> = Vec.new()
+            let i: u64 = 0u64
+            while i < dim {
+                out.push(base_parts[i])
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < name.len() && j < value_parts.len() {
+                let .Some(index) = shader_swizzle_component(name.byte(j)) else {
+                    return value
+                }
+                if index < out.len() {
+                    out[index] = value_parts[j]
+                }
+                j += 1u64
+            }
+            let updated: ShaderValue = shader_value_from_components(base_ty, out.view_of())
+            let _ = shader_rt_write_ident(mut rt, base_name, updated)
+            value
+        },
+        _ => value,
+    }
+}
+
+priv fn shader_eval_call(
+    mut rt: ShaderRuntime,
+    program: view ShaderProgram,
+    name: str,
+    args: Vec<ShaderExpr>,
+) -> ShaderValue {
+    if name == "texture" {
+        if args.len() != 2u64 {
+            return ShaderValue.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+        }
+        let sampler: ShaderValue = shader_eval_expr(mut rt, program, args[0u64])
+        let uv: ShaderValue = shader_eval_expr(mut rt, program, args[1u64])
+        let slot: u64 = match sampler {
+            .Sampler { slot } => slot,
+            _ => 1u64,
+        }
+        return shader_sample_slot(rt.textures, slot, uv)
+    }
+    let values: Vec<ShaderValue> = Vec.new()
+    for arg in args {
+        if rt.budget_exceeded {
+            values.push(ShaderValue.Float { v: 0.0 })
+        } else {
+            values.push(shader_eval_expr(mut rt, program, arg))
+        }
+    }
+    if shader_constructor_name(name) || shader_math_function_supported(name) {
+        return shader_builtin_math(name, values) ?? ShaderValue.Float { v: 0.0 }
+    }
+    shader_eval_user_call(mut rt, program, name, values)
+}
+
+priv fn shader_eval_user_call(
+    mut rt: ShaderRuntime,
+    program: view ShaderProgram,
+    name: str,
+    args: Vec<ShaderValue>,
+) -> ShaderValue {
+    if rt.call_depth >= SHADER_MAX_CALL_DEPTH || rt.budget_exceeded {
+        return ShaderValue.Float { v: 0.0 }
+    }
+    let decl_index: Option<u64> = shader_find_decl_index(program, name)
+    let .Some(index) = decl_index else {
+        return ShaderValue.Float { v: 0.0 }
+    }
+    let decl: view ShaderFunctionDecl = program.functions[index]
+    let return_type: ShaderType = shader_return_type_for(program, name)
+    rt.call_depth += 1u64
+    shader_rt_push_scope(mut rt)
+    let param_count: u64 = decl.params.len()
+    let i: u64 = 0u64
+    while i < param_count {
+        let param_ty: ShaderType = ShaderType.parse(decl.params[i].type_name) ?? .Float
+        let raw: ShaderValue = if i < args.len() {
+            args[i]
+        } else {
+            ShaderValue.zero(param_ty)
+        }
+        let converted: ShaderValue = shader_value_convert(raw, param_ty) ?? raw
+        shader_rt_declare(mut rt, decl.params[i].name.clone(), param_ty, converted)
+        i += 1u64
+    }
+    let flow: ShaderFlow = shader_eval_block(mut rt, program, decl.body)
+    shader_rt_pop_scope(mut rt)
+    rt.call_depth -= 1u64
+    match flow {
+        .Return { value } => if return_type is .Void {
+            ShaderValue.Float { v: 0.0 }
+        } else {
+            shader_value_convert(value, return_type) ?? value
+        },
+        _ => ShaderValue.zero(return_type),
+    }
+}
+
+priv fn shader_find_decl_index(program: view ShaderProgram, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < program.functions.len() {
+        if program.functions[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shader_return_type_for(program: view ShaderProgram, name: str) -> ShaderType {
+    let i: u64 = 0u64
+    while i < program.function_infos.len() {
+        if program.function_infos[i].name == name {
+            return program.function_infos[i].return_type
+        }
+        i += 1u64
+    }
+    .Float
+}
+
+priv fn shader_eval_block(
+    mut rt: ShaderRuntime,
+    program: view ShaderProgram,
+    stmts: Vec<ShaderStmt>,
+) -> ShaderFlow {
+    shader_rt_push_scope(mut rt)
+    let flow: ShaderFlow = shader_eval_stmt_list(mut rt, program, stmts)
+    shader_rt_pop_scope(mut rt)
+    flow
+}
+
+priv fn shader_eval_stmt_list(
+    mut rt: ShaderRuntime,
+    program: view ShaderProgram,
+    stmts: Vec<ShaderStmt>,
+) -> ShaderFlow {
+    for stmt in stmts {
+        let flow: ShaderFlow = shader_eval_stmt(mut rt, program, stmt)
+        if !(flow is .Normal) {
+            return flow
+        }
+        if rt.budget_exceeded {
+            return .Normal
+        }
+    }
+    .Normal
+}
+
+priv fn shader_eval_stmt(
+    mut rt: ShaderRuntime,
+    program: view ShaderProgram,
+    stmt: view ShaderStmt,
+) -> ShaderFlow {
+    if rt.budget_exceeded || !shader_tick(mut rt) {
+        return .Normal
+    }
+    match stmt {
+        .VarDecl { type_name, name, init, .. } => {
+            let ty: ShaderType = ShaderType.parse(type_name) ?? .Float
+            let raw: ShaderValue = if init is .Some(expr) {
+                shader_eval_expr(mut rt, program, expr)
+            } else {
+                ShaderValue.zero(ty)
+            }
+            let converted: ShaderValue = shader_value_convert(raw, ty) ?? raw
+            shader_rt_declare(mut rt, name.clone(), ty, converted)
+            .Normal
+        },
+        .Expr { expr, .. } => {
+            let _ = shader_eval_expr(mut rt, program, expr)
+            .Normal
+        },
+        .If { cond, then_body, else_body, .. } => {
+            let condition: ShaderValue = shader_eval_expr(mut rt, program, cond)
+            if condition.as_bool() {
+                shader_eval_block(mut rt, program, then_body)
+            } else if else_body is .Some(body) {
+                shader_eval_block(mut rt, program, body)
+            } else {
+                .Normal
+            }
+        },
+        .While { cond, body, .. } => {
+            let iterations: u64 = 0u64
+            while iterations < SHADER_MAX_LOOP_ITERATIONS && !rt.budget_exceeded {
+                let condition: ShaderValue = shader_eval_expr(mut rt, program, cond)
+                if !condition.as_bool() {
+                    break
+                }
+                let flow: ShaderFlow = shader_eval_block(mut rt, program, body)
+                match flow {
+                    .Return { value } => return .Return { value },
+                    .Break => break,
+                    .Continue | .Normal => (),
+                }
+                iterations += 1u64
+            }
+            .Normal
+        },
+        .For { init, cond, step, body, .. } => {
+            shader_rt_push_scope(mut rt)
+            if init is .Some(init_stmt) {
+                let _ = shader_eval_stmt(mut rt, program, init_stmt.view())
+            }
+            let iterations: u64 = 0u64
+            let result: ShaderFlow = .Normal
+            while iterations < SHADER_MAX_LOOP_ITERATIONS && !rt.budget_exceeded {
+                let mut_cond: bool = true
+                if cond is .Some(cond_expr) {
+                    let condition: ShaderValue = shader_eval_expr(mut rt, program, cond_expr)
+                    mut_cond = condition.as_bool()
+                }
+                if !mut_cond {
+                    break
+                }
+                let flow: ShaderFlow = shader_eval_block(mut rt, program, body)
+                match flow {
+                    .Return { value } => {
+                        result = .Return { value }
+                        break
+                    },
+                    .Break => break,
+                    .Continue | .Normal => (),
+                }
+                if step is .Some(step_expr) {
+                    let _ = shader_eval_expr(mut rt, program, step_expr)
+                }
+                iterations += 1u64
+            }
+            shader_rt_pop_scope(mut rt)
+            result
+        },
+        .Return { value, .. } => match value {
+            .Some(expr) => {
+                let evaluated: ShaderValue = shader_eval_expr(mut rt, program, expr)
+                .Return { value: evaluated }
+            },
+            .None => .Return { value: ShaderValue.Float { v: 0.0 } },
+        },
+        .Break { .. } => .Break,
+        .Continue { .. } => .Continue,
+    }
+}
+
+priv fn shader_resolve_uniforms(
+    program: view ShaderProgram,
+    bound: Vec<ShaderBoundUniform>,
+) -> Vec<ShaderValue> {
+    let values: Vec<ShaderValue> = Vec.new()
+    let i: u64 = 0u64
+    while i < program.uniforms.len() {
+        let u: view ShaderUniform = program.uniforms[i]
+        let value: ShaderValue = u.default_value
+        let j: u64 = 0u64
+        while j < bound.len() {
+            if bound[j].name == u.name && u.accepts_value(bound[j].value) {
+                let converted: ShaderValue = shader_value_convert(bound[j].value, u.type_name) ?? bound[j].value
+                value = converted
+            }
+            j += 1u64
+        }
+        values.push(value)
+        i += 1u64
+    }
+    values
+}
+
+priv fn shader_rt_new(
+    program: view ShaderProgram,
+    uniform_values: view Vec<ShaderValue>,
+    textures: view Vec<ShaderTexture>,
+) -> ShaderRuntime {
+    ShaderRuntime {
+        program,
+        uniform_values,
+        textures,
+        scopes: Vec.new(),
+        varyings: Vec.new(),
+        vertex: ShaderValue.Vec2 { x: 0.0, y: 0.0 },
+        uv: ShaderValue.Vec2 { x: 0.0, y: 0.0 },
+        color: ShaderValue.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+        texture_pixel_size: ShaderValue.Vec2 { x: 1.0, y: 1.0 },
+        screen_uv: ShaderValue.Vec2 { x: 0.0, y: 0.0 },
+        screen_pixel_size: ShaderValue.Vec2 { x: 0.0, y: 0.0 },
+        fragcoord: ShaderValue.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+        time: 0.0,
+        steps: 0u64,
+        budget_exceeded: false,
+        call_depth: 0u64,
+    }
+}
+
+/// Runs the vertex stage for the four quad corners and resolves uniform values.
+pub fn shader_prepare_quad(
+    program: view ShaderProgram,
+    bound: Vec<ShaderBoundUniform>,
+    corners: Vec<ShaderVertexInput>,
+    modulate: [f64; 4],
+    texture_width: u32,
+    texture_height: u32,
+    time: f64,
+    screen_width: f64,
+    screen_height: f64,
+    textures: Vec<ShaderTexture>,
+) -> ShaderPrepared {
+    let uniform_values: Vec<ShaderValue> = shader_resolve_uniforms(program, bound)
+    let result_corners: Vec<ShaderVertexResult> = Vec.new()
+    let vertex_index: Option<u64> = shader_find_decl_index(program, "vertex")
+    let vertex_decl: Option<u64> = vertex_index
+    for corner in corners {
+        let rt: ShaderRuntime = shader_rt_new(program, uniform_values, textures)
+        let runtime: ShaderRuntime = rt
+        runtime.vertex = ShaderValue.Vec2 { x: corner.local_x, y: corner.local_y }
+        runtime.uv = ShaderValue.Vec2 { x: corner.u, y: corner.v }
+        runtime.color = ShaderValue.Vec4 {
+            x: modulate[0u64],
+            y: modulate[1u64],
+            z: modulate[2u64],
+            w: modulate[3u64],
+        }
+        runtime.texture_pixel_size = ShaderValue.Vec2 {
+            x: if texture_width == 0u32 { 0.0 } else { 1.0 / texture_width.to_f64() },
+            y: if texture_height == 0u32 { 0.0 } else { 1.0 / texture_height.to_f64() },
+        }
+        runtime.screen_pixel_size = ShaderValue.Vec2 {
+            x: if screen_width == 0.0 { 0.0 } else { 1.0 / screen_width },
+            y: if screen_height == 0.0 { 0.0 } else { 1.0 / screen_height },
+        }
+        runtime.time = time
+        shader_rt_push_scope(mut runtime)
+        for i in 0..program.varyings.len() {
+            let ty: ShaderType = program.varyings[i].type_name
+            runtime.varyings.push(ShaderValue.zero(ty))
+        }
+        if vertex_decl is .Some(index) {
+            let decl: view ShaderFunctionDecl = program.functions[index]
+            let _ = shader_eval_block(mut runtime, program, decl.body)
+        }
+        shader_rt_pop_scope(mut runtime)
+        result_corners.push(ShaderVertexResult {
+            vertex: runtime.vertex,
+            uv: runtime.uv,
+            color: runtime.color,
+            varyings: runtime.varyings.clone(),
+        })
+    }
+    ShaderPrepared { uniform_values, corners: result_corners }
+}
+
+priv fn shader_interp_value(
+    a: ShaderValue,
+    b: ShaderValue,
+    c: ShaderValue,
+    d: ShaderValue,
+    u: f64,
+    v: f64,
+) -> ShaderValue {
+    let .Some(pa) = a.components() else {
+        return a
+    }
+    let .Some(pb) = b.components() else {
+        return a
+    }
+    let .Some(pc) = c.components() else {
+        return a
+    }
+    let .Some(pd) = d.components() else {
+        return a
+    }
+    if pa.len() != pb.len() || pa.len() != pc.len() || pa.len() != pd.len() {
+        return a
+    }
+    let out: Vec<f64> = Vec.new()
+    let w00: f64 = (1.0 - u) * (1.0 - v)
+    let w10: f64 = u * (1.0 - v)
+    let w01: f64 = (1.0 - u) * v
+    let w11: f64 = u * v
+    let i: u64 = 0u64
+    while i < pa.len() {
+        out.push(pa[i] * w00 + pb[i] * w10 + pc[i] * w01 + pd[i] * w11)
+        i += 1u64
+    }
+    shader_value_from_components(a.type_of(), out.view_of())
+}
+
+priv fn shader_sample_slot(
+    textures: view Vec<ShaderTexture>,
+    slot: u64,
+    uv: ShaderValue,
+) -> ShaderValue {
+    if slot >= textures.len() {
+        return ShaderValue.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    }
+    let tex: view ShaderTexture = textures[slot]
+    if tex.width == 0u32 || tex.height == 0u32 {
+        return ShaderValue.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    }
+    if tex.pixels.len() < tex.width.to_u64() * tex.height.to_u64() * 4u64 {
+        return ShaderValue.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 }
+    }
+    let u: f64 = match uv {
+        .Vec2 { x, .. } => x,
+        .Float { v } => v,
+        _ => 0.0,
+    }
+    let v: f64 = match uv {
+        .Vec2 { y, .. } => y,
+        .Float { v } => v,
+        _ => 0.0,
+    }
+    let sx: f64 = u * tex.width.to_f64()
+    let sy: f64 = v * tex.height.to_f64()
+    let sample: [f64; 4] = shader_sample_pixels(
+        tex.pixels,
+        tex.width,
+        tex.height,
+        tex.linear_filter,
+        tex.repeat,
+        sx,
+        sy,
+    )
+    ShaderValue.Vec4 {
+        x: sample[0u64] / 255.0,
+        y: sample[1u64] / 255.0,
+        z: sample[2u64] / 255.0,
+        w: sample[3u64] / 255.0,
+    }
+}
+
+priv fn shader_clamp_index(value: i64, lo: i64, hi: i64) -> i64 {
+    if value < lo {
+        lo
+    } else if value > hi {
+        hi
+    } else {
+        value
+    }
+}
+
+priv fn shader_wrap_index(value: i64, size: i64, repeat: i64) -> i64 {
+    if size <= 0i64 {
+        return 0i64
+    }
+    if repeat == 2i64 {
+        let wrapped: i64 = value % size
+        if wrapped < 0i64 {
+            wrapped + size
+        } else {
+            wrapped
+        }
+    } else if repeat == 3i64 {
+        let period: i64 = size * 2i64
+        let wrapped: i64 = value % period
+        let positive: i64 = if wrapped < 0i64 { wrapped + period } else { wrapped }
+        if positive >= size {
+            period - 1i64 - positive
+        } else {
+            positive
+        }
+    } else {
+        shader_clamp_index(value, 0i64, size - 1i64)
+    }
+}
+
+priv fn shader_fetch_texel(
+    pixels: view Vec<u8>,
+    tex_w: u32,
+    tex_h: u32,
+    repeat: i64,
+    x: i64,
+    y: i64,
+) -> [f64; 4] {
+    let ix: i64 = shader_wrap_index(x, tex_w.to_i64(), repeat)
+    let iy: i64 = shader_wrap_index(y, tex_h.to_i64(), repeat)
+    let at: u64 = (iy.to_u64() * tex_w.to_u64() + ix.to_u64()) * 4u64
+    [
+        pixels[at].to_f64(),
+        pixels[at + 1u64].to_f64(),
+        pixels[at + 2u64].to_f64(),
+        pixels[at + 3u64].to_f64(),
+    ]
+}
+
+priv fn shader_sample_pixels(
+    pixels: view Vec<u8>,
+    tex_w: u32,
+    tex_h: u32,
+    linear_filter: bool,
+    repeat: i64,
+    sx: f64,
+    sy: f64,
+) -> [f64; 4] {
+    if !linear_filter {
+        return shader_fetch_texel(
+            pixels,
+            tex_w,
+            tex_h,
+            repeat,
+            std.f64.floor(sx).to_i64(),
+            std.f64.floor(sy).to_i64(),
+        )
+    }
+    let fx: f64 = sx - 0.5
+    let fy: f64 = sy - 0.5
+    let x0: i64 = std.f64.floor(fx).to_i64()
+    let y0: i64 = std.f64.floor(fy).to_i64()
+    let tx: f64 = fx - x0.to_f64()
+    let ty: f64 = fy - y0.to_f64()
+    let c00: [f64; 4] = shader_fetch_texel(pixels, tex_w, tex_h, repeat, x0, y0)
+    let c10: [f64; 4] = shader_fetch_texel(pixels, tex_w, tex_h, repeat, x0 + 1i64, y0)
+    let c01: [f64; 4] = shader_fetch_texel(pixels, tex_w, tex_h, repeat, x0, y0 + 1i64)
+    let c11: [f64; 4] = shader_fetch_texel(pixels, tex_w, tex_h, repeat, x0 + 1i64, y0 + 1i64)
+    let w00: f64 = (1.0 - tx) * (1.0 - ty)
+    let w10: f64 = tx * (1.0 - ty)
+    let w01: f64 = (1.0 - tx) * ty
+    let w11: f64 = tx * ty
+    [
+        c00[0u64] * w00 + c10[0u64] * w10 + c01[0u64] * w01 + c11[0u64] * w11,
+        c00[1u64] * w00 + c10[1u64] * w10 + c01[1u64] * w01 + c11[1u64] * w11,
+        c00[2u64] * w00 + c10[2u64] * w10 + c01[2u64] * w01 + c11[2u64] * w11,
+        c00[3u64] * w00 + c10[3u64] * w10 + c01[3u64] * w01 + c11[3u64] * w11,
+    ]
+}
+
+/// Runs the fragment stage for one pixel and returns the final `COLOR` vec4.
+pub fn shader_eval_fragment(
+    program: view ShaderProgram,
+    prepared: view ShaderPrepared,
+    textures: Vec<ShaderTexture>,
+    input: ShaderFragmentInput,
+) -> ShaderValue {
+    let rt: ShaderRuntime = shader_rt_new(program, prepared.uniform_values, textures)
+    let runtime: ShaderRuntime = rt
+    let c0: view ShaderVertexResult = prepared.corners[0u64]
+    let c1: view ShaderVertexResult = prepared.corners[1u64]
+    let c2: view ShaderVertexResult = prepared.corners[2u64]
+    let c3: view ShaderVertexResult = prepared.corners[3u64]
+    let raw_u: f64 = input.raw_u
+    let raw_v: f64 = input.raw_v
+    let interp_uv: ShaderValue = shader_interp_value(c0.uv, c1.uv, c2.uv, c3.uv, raw_u, raw_v)
+    let interp_color: ShaderValue = shader_interp_value(c0.color, c1.color, c2.color, c3.color, raw_u, raw_v)
+    let interp_vertex: ShaderValue = shader_interp_value(c0.vertex, c1.vertex, c2.vertex, c3.vertex, raw_u, raw_v)
+    runtime.vertex = interp_vertex
+    runtime.uv = interp_uv
+    runtime.texture_pixel_size = ShaderValue.Vec2 {
+        x: if input.texture_width == 0u32 { 0.0 } else { 1.0 / input.texture_width.to_f64() },
+        y: if input.texture_height == 0u32 { 0.0 } else { 1.0 / input.texture_height.to_f64() },
+    }
+    runtime.screen_uv = ShaderValue.Vec2 {
+        x: if input.screen_width == 0.0 { 0.0 } else { (input.px + 0.5) / input.screen_width },
+        y: if input.screen_height == 0.0 { 0.0 } else { (input.py + 0.5) / input.screen_height },
+    }
+    runtime.screen_pixel_size = ShaderValue.Vec2 {
+        x: if input.screen_width == 0.0 { 0.0 } else { 1.0 / input.screen_width },
+        y: if input.screen_height == 0.0 { 0.0 } else { 1.0 / input.screen_height },
+    }
+    runtime.fragcoord = ShaderValue.Vec4 {
+        x: input.px + 0.5,
+        y: input.py + 0.5,
+        z: 0.0,
+        w: 1.0,
+    }
+    runtime.time = input.time
+    let i: u64 = 0u64
+    while i < program.varyings.len() {
+        let interp: ShaderValue = if i < c0.varyings.len() && i < c1.varyings.len()
+            && i < c2.varyings.len() && i < c3.varyings.len()
+        {
+            shader_interp_value(
+                c0.varyings[i],
+                c1.varyings[i],
+                c2.varyings[i],
+                c3.varyings[i],
+                raw_u,
+                raw_v,
+            )
+        } else {
+            ShaderValue.zero(program.varyings[i].type_name)
+        }
+        runtime.varyings.push(interp)
+        i += 1u64
+    }
+    let sampled: ShaderValue = shader_sample_slot(runtime.textures, 0u64, interp_uv)
+    let initial: ShaderValue = shader_value_binary("*", sampled, interp_color)
+    runtime.color = initial
+    let fragment_index: Option<u64> = shader_find_decl_index(program, "fragment")
+    shader_rt_push_scope(mut runtime)
+    if fragment_index is .Some(index) {
+        let decl: view ShaderFunctionDecl = program.functions[index]
+        let _ = shader_eval_block(mut runtime, program, decl.body)
+    }
+    shader_rt_pop_scope(mut runtime)
+    let .Some(components) = runtime.color.components() else {
+        return ShaderValue.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    }
+    let final_color: ShaderValue = ShaderValue.Vec4 {
+        x: components[0u64],
+        y: components[1u64],
+        z: components[2u64],
+        w: components[3u64],
+    }
+    final_color
+}

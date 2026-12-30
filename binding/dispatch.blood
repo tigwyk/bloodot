@@ -114,6 +114,28 @@ pub fn audio_server_property_value(
     )
 }
 
+priv fn node_material_variant(
+    state: view NativeState,
+    node: view bloodot.scene.Node,
+) -> bloodot.core.Variant {
+    match node.material {
+        .Some(material_id) => {
+            if !state.store.object_is_valid(material_id) {
+                return bloodot.core.Variant.nil()
+            }
+            match state.store.object_class_name(material_id) {
+                .Some(class_name) => if bloodot.scene.resource_class_inherits(class_name, "Material") {
+                    bloodot.core.Variant.from_object(material_id)
+                } else {
+                    bloodot.core.Variant.nil()
+                },
+                .None => bloodot.core.Variant.nil(),
+            }
+        },
+        .None => bloodot.core.Variant.nil(),
+    }
+}
+
 pub fn node_property_variant(
     mut state: NativeState,
     path: str,
@@ -287,6 +309,9 @@ pub fn node_property_variant(
         }
         if property == "use_parent_material" {
             return bloodot.core.Variant.from_bool(node.use_parent_material)
+        }
+        if property == "material" {
+            return node_material_variant(state, node)
         }
         if property == "position" {
             return bloodot.core.Variant.Vector2 { value: node.position }
@@ -1091,6 +1116,436 @@ priv fn numeric_f64_variant(
     }
 }
 
+priv fn shader_name_text_arg(
+    mut state: NativeState,
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> str fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = variant_arg(args, index, what)?
+    match value {
+        .String { value: text } => bloodot.core.GodotString.to_str_lossy(text),
+        .StringName { value: name } => bloodot.core.GodotString.to_str_lossy(
+            state.store.string_name_text(name),
+        ),
+        _ => fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "$what argument ${index} must be a string or StringName",
+            .Cli,
+        ),
+    }
+}
+
+priv fn shader_validate_code(code: str) fails { bloodot.core.Fault } {
+    if code.len() == 0u64 {
+        return
+    }
+    let _ = bloodot.shader.shader_compile(code)?
+}
+
+priv fn shader_texture_object_valid(state: view NativeState, value: bloodot.core.Variant) -> bool {
+    match value {
+        .Null => true,
+        .Object { id } => {
+            if !state.store.object_is_valid(id) {
+                return false
+            }
+            match state.store.object_class_name(id) {
+                .Some(class_name) => bloodot.scene.resource_class_inherits(class_name, "Texture2D"),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn shader_shader_object_valid(state: view NativeState, value: bloodot.core.Variant) -> bool {
+    match value {
+        .Null => true,
+        .Object { id } => {
+            if !state.store.object_is_valid(id) {
+                return false
+            }
+            match state.store.object_class_name(id) {
+                .Some(class_name) => bloodot.scene.resource_class_inherits(class_name, "Shader"),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn shader_uniform_list_value(mut state: NativeState, id: u64) -> bloodot.core.Variant {
+    let code: str = bloodot.scene.shader_code_text(state.store, id)
+    let items: Vec<bloodot.core.Variant> = Vec.new()
+    if code.len() == 0u64 {
+        return state.store.array_new(move items)
+    }
+    let compiled: Option<bloodot.shader.ShaderProgram> = try {
+        .Some(bloodot.shader.shader_compile(code)?)
+    } catch {
+        bloodot.core.Fault { .. } => .None,
+    }
+    let .Some(program) = compiled else {
+        return state.store.array_new(move items)
+    }
+    let i: u64 = 0u64
+    while i < program.uniforms.len() {
+        let u: view bloodot.shader.ShaderUniform = program.uniforms[i]
+        let entries: Vec<bloodot.core.DictEntry> = Vec.new()
+        entries.push(bloodot.core.DictEntry {
+            key: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str("name")),
+            value: bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.from_str(u.name.clone()),
+            ),
+        })
+        entries.push(bloodot.core.DictEntry {
+            key: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str("class_name")),
+            value: bloodot.core.Variant.from_string_name(
+                state.store.intern_name(bloodot.core.GodotString.empty()),
+            ),
+        })
+        entries.push(bloodot.core.DictEntry {
+            key: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str("type")),
+            value: bloodot.core.Variant.from_int(u.type_id),
+        })
+        entries.push(bloodot.core.DictEntry {
+            key: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str("hint")),
+            value: bloodot.core.Variant.from_int(u.hint),
+        })
+        entries.push(bloodot.core.DictEntry {
+            key: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str("hint_string")),
+            value: bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.from_str(u.hint_string.clone()),
+            ),
+        })
+        entries.push(bloodot.core.DictEntry {
+            key: bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str("usage")),
+            value: bloodot.core.Variant.from_int(6i64),
+        })
+        items.push(state.store.dict_new(move entries))
+        i += 1u64
+    }
+    state.store.array_new(move items)
+}
+
+priv fn validate_shader_material_parameter(
+    state: view NativeState,
+    material_id: u64,
+    name: str,
+    value: bloodot.core.Variant,
+) fails { bloodot.core.Fault } {
+    let shader_id: u64 = match state.store.object_get_property(material_id, "shader") {
+        .Some(.Object { id }) => id,
+        _ => return,
+    }
+    if !state.store.object_is_valid(shader_id) {
+        return
+    }
+    let code: str = bloodot.scene.shader_code_text(state.store, shader_id)
+    if code.len() == 0u64 {
+        return
+    }
+    let program: bloodot.shader.ShaderProgram = bloodot.shader.shader_compile(code)?
+    let .Some(u) = bloodot.shader.shader_find_uniform(program, name) else {
+        fail bloodot.core.Fault.new(
+            "shader.parameter_unknown",
+            "shader has no uniform named '$name'",
+            .Project,
+        )
+    }
+    if u.type_name is .Sampler2D {
+        if !shader_texture_object_valid(state, value) {
+            fail bloodot.core.Fault.new(
+                "shader.parameter_type_mismatch",
+                "shader parameter '$name' expects a Texture2D or null",
+                .Project,
+            )
+        }
+        return
+    }
+    if shader_uniform_value_from_variant(u, value) is .None {
+        fail bloodot.core.Fault.new(
+            "shader.parameter_type_mismatch",
+            "shader parameter '$name' expects a value compatible with '${u.type_name.name()}'",
+            .Project,
+        )
+    }
+}
+
+priv fn set_shader_material_parameter(
+    mut state: NativeState,
+    material_id: u64,
+    name: str,
+    value: bloodot.core.Variant,
+) -> bool {
+    let old: Option<bloodot.core.Variant> =
+        bloodot.scene.material_shader_parameter(state.store, material_id, name)
+    state.store.retain_value_objects(value)
+    let ok: bool = bloodot.scene.material_set_shader_parameter(
+        mut state.store,
+        material_id,
+        name,
+        value,
+    )
+    if !ok {
+        return false
+    }
+    match old {
+        .Some(previous) => state.store.release_value_objects(previous),
+        .None => (),
+    }
+    true
+}
+
+priv fn shader_resource_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_mode" {
+        ensure_no_args(args, "Shader.get_mode")?
+        let code: str = bloodot.scene.shader_code_text(state.store, id)
+        if code.len() == 0u64 {
+            return bloodot.core.Variant.from_int(0i64)
+        }
+        let mode: i64 = try {
+            let compiled: bloodot.shader.ShaderProgram = bloodot.shader.shader_compile(code)?
+            compiled.mode_id
+        } catch {
+            bloodot.core.Fault { .. } => 0i64,
+        }
+        return bloodot.core.Variant.from_int(mode)
+    }
+    if method == "get_code" {
+        ensure_no_args(args, "Shader.get_code")?
+        let code: str = bloodot.scene.shader_code_text(state.store, id)
+        return bloodot.core.Variant.from_string(bloodot.core.GodotString.from_str(code))
+    }
+    if method == "set_code" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Shader.set_code requires one argument",
+                .Cli,
+            )
+        }
+        let code: str = shader_name_text_arg(mut state, args, 0u64, "Shader.set_code")?
+        shader_validate_code(code)?
+        let value: bloodot.core.Variant = bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(code),
+        )
+        let _ = reflection_set_property(mut state, id, "code", value)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "set_default_texture_parameter" {
+        if args.len() < 2u64 || args.len() > 3u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Shader.set_default_texture_parameter requires 2 or 3 arguments",
+                .Cli,
+            )
+        }
+        let name: str = shader_name_text_arg(
+            mut state,
+            args,
+            0u64,
+            "Shader.set_default_texture_parameter",
+        )?
+        let value: bloodot.core.Variant = variant_arg(args, 1u64, "Shader.set_default_texture_parameter")?
+        if args.len() == 3u64 {
+            let index: i64 = int_arg(args, 2u64, "Shader.set_default_texture_parameter")?
+            if index != 0i64 {
+                fail bloodot.core.Fault.new(
+                    "scenario.argument_invalid",
+                    "Shader.set_default_texture_parameter only supports index 0 for sampler2D uniforms",
+                    .Cli,
+                )
+            }
+        }
+        if !shader_texture_object_valid(state, value) {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Shader.set_default_texture_parameter requires a Texture2D or null",
+                .Cli,
+            )
+        }
+        let old: Option<bloodot.core.Variant> =
+            bloodot.scene.shader_default_texture_parameter(state.store, id, name)
+        state.store.retain_value_objects(value)
+        let _ = bloodot.scene.shader_set_default_texture_parameter(
+            mut state.store,
+            id,
+            name,
+            value,
+        )
+        match old {
+            .Some(previous) => state.store.release_value_objects(previous),
+            .None => (),
+        }
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_default_texture_parameter" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Shader.get_default_texture_parameter requires 1 or 2 arguments",
+                .Cli,
+            )
+        }
+        let name: str = shader_name_text_arg(
+            mut state,
+            args,
+            0u64,
+            "Shader.get_default_texture_parameter",
+        )?
+        if args.len() == 2u64 {
+            let _ = int_arg(args, 1u64, "Shader.get_default_texture_parameter")?
+        }
+        return match bloodot.scene.shader_default_texture_parameter(state.store, id, name) {
+            .Some(value) => value,
+            .None => bloodot.core.Variant.nil(),
+        }
+    }
+    if method == "get_shader_uniform_list" {
+        ensure_no_args(args, "Shader.get_shader_uniform_list")?
+        return shader_uniform_list_value(mut state, id)
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on resource 'Shader'",
+        .Unsupported,
+    )
+}
+
+priv fn shader_material_method(
+    mut state: NativeState,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_shader" {
+        ensure_no_args(args, "ShaderMaterial.get_shader")?
+        return match state.store.object_get_property(id, "shader") {
+            .Some(value) => value,
+            .None => bloodot.core.Variant.nil(),
+        }
+    }
+    if method == "set_shader" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ShaderMaterial.set_shader requires one argument",
+                .Cli,
+            )
+        }
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, "ShaderMaterial.set_shader")?
+        if !shader_shader_object_valid(state, value) {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ShaderMaterial.set_shader requires a Shader resource or null",
+                .Cli,
+            )
+        }
+        if value is .Object {
+            let shader_id: u64 = match value {
+                .Object { id: object_id } => object_id,
+                _ => 0u64,
+            }
+            let code: str = bloodot.scene.shader_code_text(state.store, shader_id)
+            shader_validate_code(code)?
+        }
+        let _ = reflection_set_property(mut state, id, "shader", value)?
+        return bloodot.core.Variant.nil()
+    }
+    if method == "set_shader_parameter" {
+        if args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ShaderMaterial.set_shader_parameter requires two arguments",
+                .Cli,
+            )
+        }
+        let name: str = shader_name_text_arg(
+            mut state,
+            args,
+            0u64,
+            "ShaderMaterial.set_shader_parameter",
+        )?
+        let value: bloodot.core.Variant = variant_arg(args, 1u64, "ShaderMaterial.set_shader_parameter")?
+        validate_shader_material_parameter(state, id, name, value)?
+        let _ = set_shader_material_parameter(mut state, id, name, value)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_shader_parameter" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ShaderMaterial.get_shader_parameter requires one argument",
+                .Cli,
+            )
+        }
+        let name: str = shader_name_text_arg(
+            mut state,
+            args,
+            0u64,
+            "ShaderMaterial.get_shader_parameter",
+        )?
+        return match bloodot.scene.material_shader_parameter(state.store, id, name) {
+            .Some(value) => value,
+            .None => bloodot.core.Variant.nil(),
+        }
+    }
+    if method == "get_render_priority" || method == "set_render_priority" {
+        return material_resource_method(mut state, id, "ShaderMaterial", method, args)?
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on resource 'ShaderMaterial'",
+        .Unsupported,
+    )
+}
+
+priv fn material_resource_method(
+    mut state: NativeState,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_render_priority" {
+        ensure_no_args(args, "Material.get_render_priority")?
+        return match bloodot.scene.resource_get_property(mut state.store, id, "render_priority") {
+            .Some(value) => value,
+            .None => bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "set_render_priority" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "Material.set_render_priority requires one argument",
+                .Cli,
+            )
+        }
+        let priority: i64 = int_arg(args, 0u64, "Material.set_render_priority")?
+        let _ = reflection_set_property(
+            mut state,
+            id,
+            "render_priority",
+            bloodot.core.Variant.from_int(priority),
+        )?
+        return bloodot.core.Variant.nil()
+    }
+    let _ = class_name
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on resource 'Material'",
+        .Unsupported,
+    )
+}
+
 priv fn object_method(
     mut state: NativeState,
     id: u64,
@@ -1384,6 +1839,12 @@ priv fn object_method(
             let value: bloodot.core.Variant = variant_arg(args, 0u64, "Resource.set_local_to_scene")?
             let _ = reflection_set_property(mut state, id, "resource_local_to_scene", value)?
             return bloodot.core.Variant.nil()
+        } else if class_name == "ShaderMaterial" {
+            return shader_material_method(mut state, id, method, args)?
+        } else if class_name == "Shader" {
+            return shader_resource_method(mut state, id, method, args)?
+        } else if bloodot.core.surface_class_inherits(class_name, "Material") {
+            return material_resource_method(mut state, id, class_name, method, args)?
         } else if bloodot.core.surface_class_inherits(class_name, "AudioStream") {
             return audio_stream_method(mut state, id, method, args)?
         } else if class_name == "Gradient" && method == "get_offsets" {
@@ -1453,6 +1914,14 @@ priv fn object_method(
             return bloodot.core.Variant.nil()
         } else if bloodot.core.surface_class_inherits(class_name, "Texture2D") {
             return texture_method(
+                mut state.store,
+                id,
+                class_name,
+                method,
+                args,
+            )?
+        } else if bloodot.core.surface_class_inherits(class_name, "Font") {
+            return font_method(
                 mut state.store,
                 id,
                 class_name,
@@ -2038,6 +2507,51 @@ priv fn reflection_set_property(
             .Unsupported,
         )
     }
+    if class_name == "Shader" && property == "code" {
+        match value.clone() {
+            .String { value: text } => {
+                let code: str = bloodot.core.GodotString.to_str_lossy(text)
+                shader_validate_code(code)?
+            },
+            .StringName { value: name } => {
+                let code: str = bloodot.core.GodotString.to_str_lossy(
+                    state.store.string_name_text(name),
+                )
+                shader_validate_code(code)?
+            },
+            _ => (),
+        }
+    }
+    if class_name == "ShaderMaterial" && property == "shader" {
+        if !shader_shader_object_valid(state, value) {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "property 'shader' requires a Shader resource or null",
+                .Cli,
+            )
+        }
+        if value is .Object {
+            let shader_id: u64 = match value {
+                .Object { id: object_id } => object_id,
+                _ => 0u64,
+            }
+            let code: str = bloodot.scene.shader_code_text(state.store, shader_id)
+            shader_validate_code(code)?
+        }
+    }
+    if class_name == "ShaderMaterial" && property.starts_with("shader_parameter/") {
+        if property.len() <= 17u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "shader parameter name must not be empty",
+                .Cli,
+            )
+        }
+        let param_name: str = property[17u64..].clone()
+        validate_shader_material_parameter(state, id, param_name, value)?
+        let _ = set_shader_material_parameter(mut state, id, param_name, value)
+        return bloodot.core.Variant.nil()
+    }
     match bloodot.scene.resource_convert_value(
         mut state.store,
         class_name,
@@ -2359,8 +2873,8 @@ priv fn refresh_root_viewport(mut state: NativeState) fails { bloodot.core.Fault
     )
     let frame: bloodot.presentation.Frame = try {
         if state.loaded {
-            let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(state)
-            bloodot.presentation.render_root_viewport_scene_draws(state.viewport, draws)?
+            let draws: Vec<bloodot.presentation.SceneQuadDraw> = scene_render_draws(mut state)
+            bloodot.presentation.render_root_viewport_scene_draws_with_shaders(state.viewport, draws, state.shader_programs)?
         } else {
             bloodot.presentation.initial_root_viewport_frame(state.viewport)?
         }
@@ -2582,6 +3096,59 @@ priv fn node_apply_class_property(
                 .Cli,
             )
         },
+    }
+    if property == "material" {
+        let next: Option<u64> = match value.clone() {
+            .Null => .None,
+            .Object { id } => {
+                if !state.store.object_is_valid(id) {
+                    fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "property 'material' requires a valid Material resource or null",
+                        .Cli,
+                    )
+                }
+                match state.store.object_class_name(id) {
+                    .Some(target_class) => if bloodot.scene.resource_class_inherits(target_class, "Material") {
+                        .Some(id)
+                    } else {
+                        fail bloodot.core.Fault.new(
+                            "scenario.argument_invalid",
+                            "property 'material' requires a Material resource or null",
+                            .Cli,
+                        )
+                    },
+                    .None => fail bloodot.core.Fault.new(
+                        "scenario.argument_invalid",
+                        "property 'material' requires a valid Material resource or null",
+                        .Cli,
+                    ),
+                }
+            },
+            _ => fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "property 'material' requires a Material resource or null",
+                .Cli,
+            ),
+        }
+        let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
+        updated.material = next
+        match next {
+            .Some(material_id) => state.store.retain_value_objects(
+                bloodot.core.Variant.from_object(material_id),
+            ),
+            .None => (),
+        }
+        let _ = install_node_update(mut state, updated)
+        match node.material {
+            .Some(previous) => {
+                if state.store.object_is_valid(previous) {
+                    state.store.release_value_objects(bloodot.core.Variant.from_object(previous))
+                }
+            },
+            .None => (),
+        }
+        return read_fresh_node_property(mut state, node.id, property)?
     }
     if bloodot.core.surface_class_inherits(class_name, "AudioStreamPlayer") {
         let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(node)
@@ -4858,6 +5425,27 @@ priv fn canvas_item_method(
     method: str,
     args: Vec<bloodot.core.Variant>,
 ) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if method == "get_material" {
+        ensure_no_args(args, "CanvasItem.get_material")?
+        return .Some(node_material_variant(state, node))
+    }
+    if method == "set_material" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "CanvasItem.set_material requires one argument",
+                .Cli,
+            )
+        }
+        let value: bloodot.core.Variant = variant_arg(args, 0u64, "CanvasItem.set_material")?
+        let _ = node_apply_class_property(
+            mut state,
+            bloodot.scene.Node.duplicate(node),
+            "material",
+            value,
+        )?
+        return .Some(bloodot.core.Variant.nil())
+    }
     if method == "set_visible" {
         if args.len() != 1u64 {
             fail bloodot.core.Fault.new(
