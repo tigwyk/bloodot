@@ -1,0 +1,915 @@
+namespace bloodot.runtime
+
+/// Deterministic host I/O limits reported by `io.*` diagnostics and supported_surface limits.
+pub const HOST_IO_MAX_FILE_BYTES: u64 = 4_194_304u64
+pub const HOST_IO_MAX_OPEN_FILES: u64 = 64u64
+
+/// One script-visible `FileAccess` object backed by sandboxed host paths and an in-memory buffer.
+pub struct RuntimeFileObject {
+    pub id: u64,
+    pub raw_path: str,
+    pub host_path: str,
+    pub mode: i64,
+    pub data: Vec<u8>,
+    pub position: u64,
+    pub open: bool,
+}
+
+priv fn host_io_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+priv fn host_parent_path(path: str) -> str {
+    let cleaned: str = trim_trailing_slash(path)
+    if cleaned == "/" {
+        return "/"
+    }
+    let i: u64 = cleaned.len()
+    let mut_i: u64 = i
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        if cleaned.byte(mut_i) == 47u8 {
+            if mut_i == 0u64 {
+                return "/"
+            }
+            return cleaned[0u64..mut_i].clone()
+        }
+    }
+    "."
+}
+
+priv fn host_validate_relative(path: str, what: str) -> str fails { bloodot.core.Fault } {
+    if path.len() == 0u64 {
+        return ""
+    }
+    if path.byte(0u64) == 47u8 || path.ends_with("/") || path.contains("\\") {
+        fail host_io_fault(
+            "path.invalid",
+            "${what} path must be a relative path without backslashes",
+            .Project,
+        )
+    }
+    for part in path.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            fail host_io_fault(
+                "path.invalid",
+                "${what} path must not contain empty, '.' or '..' segments",
+                .Project,
+            )
+        }
+    }
+    path.clone()
+}
+
+/// Resolves a script path through the VFS sandbox, rejecting unsupported schemes, traversal,
+/// read-only `res://` writes, and targets outside the resolved project/user roots.
+pub fn host_resolve_path(
+    state: view Execution,
+    raw: str,
+    writable: bool,
+) -> str needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let is_project: bool = raw.starts_with("res://")
+    let relative: str = if is_project {
+        host_validate_relative(raw[6u64..].clone(), "res")?
+    } else if raw.starts_with("user://") {
+        host_validate_relative(raw[7u64..].clone(), "user")?
+    } else {
+        fail host_io_fault(
+            "path.unsupported",
+            "path '$raw' must start with res:// or user://",
+            .Unsupported,
+        )
+    }
+    if writable && is_project {
+        fail host_io_fault(
+            "io.read_only",
+            "path '$raw' is read-only in runtime runs (res:// cannot be written)",
+            .Unsupported,
+        )
+    }
+    let root_host: str = if is_project {
+        let cleaned: str = trim_trailing_slash(state.project_path)
+        try {
+            trim_trailing_slash(std.sys.Fs.resolve(cleaned)?)
+        } catch {
+            std.sys.IoError { .. } => if cleaned.len() == 0u64 {
+                "."
+            } else {
+                cleaned
+            },
+        }
+    } else {
+        trim_trailing_slash(state.user_data_root)
+    }
+    let host_path: str = if relative.len() == 0u64 {
+        root_host.clone()
+    } else {
+        join_path(root_host, relative)
+    }
+    let canonical_root: str = canonical_path(root_host)
+    let canonical_target: str = canonical_path(host_path)
+    if !path_is_within_root(canonical_target, canonical_root) {
+        fail host_io_fault(
+            "io.path_outside_sandbox",
+            "path '$raw' resolves outside its sandbox root",
+            .Unsupported,
+        )
+    }
+    if writable && project_path_write_forbidden(state.project_path, host_path) {
+        fail host_io_fault(
+            "io.read_only",
+            "path '$raw' would modify the project directory",
+            .Unsupported,
+        )
+    }
+    host_path
+}
+
+priv fn host_read_resolved(host_path: str) -> (i64, Vec<u8>) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(host_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(info) = stat_opt else {
+        return (7i64, Vec.new())
+    }
+    match info.kind {
+        .File => (),
+        .Dir | .Symlink | .Other => return (12i64, Vec.new()),
+    }
+    if info.len > HOST_IO_MAX_FILE_BYTES {
+        fail host_io_fault(
+            "io.limit_exceeded",
+            "file '${host_path}' exceeds the runtime file size limit",
+            .Project,
+        )
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(host_path)?
+    } catch {
+        std.sys.IoError { .. } => return (12i64, Vec.new()),
+    }
+    if bytes.len() > HOST_IO_MAX_FILE_BYTES {
+        fail host_io_fault(
+            "io.limit_exceeded",
+            "file '${host_path}' exceeds the runtime file size limit",
+            .Project,
+        )
+    }
+    (0i64, bytes)
+}
+
+priv fn host_write_resolved(host_path: str, bytes: [u8]) -> i64 needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if bytes.len() > HOST_IO_MAX_FILE_BYTES {
+        fail host_io_fault(
+            "io.limit_exceeded",
+            "write to '${host_path}' exceeds the runtime file size limit",
+            .Project,
+        )
+    }
+    let parent: str = host_parent_path(host_path)
+    if parent != "." && parent != "/" {
+        let made: bool = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !made {
+            return 13i64
+        }
+    }
+    let ok: bool = try {
+        std.sys.Fs.write_atomic(host_path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok {
+        0i64
+    } else {
+        13i64
+    }
+}
+
+priv fn host_read_script_file(
+    state: view Execution,
+    raw: str,
+) -> (i64, Vec<u8>) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let host_path: str = host_resolve_path(state, raw, false)?
+    host_read_resolved(host_path)?
+}
+
+pub fn host_file_exists(
+    state: view Execution,
+    raw: str,
+) -> bool needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let (status, _) = host_read_script_file(state, raw)?
+    status == 0i64
+}
+
+priv fn host_file_index(state: view Execution, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.host_files.len() {
+        if state.host_files[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn host_file_readable(mode: i64) -> bool {
+    mode == 1i64 || mode == 3i64 || mode == 7i64
+}
+
+priv fn host_file_writable(mode: i64) -> bool {
+    mode == 2i64 || mode == 3i64 || mode == 7i64
+}
+
+priv fn host_file_open(
+    mut state: Execution,
+    raw: str,
+    mode: i64,
+) -> bloodot.core.Variant needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if mode != 1i64 && mode != 2i64 && mode != 3i64 && mode != 7i64 {
+        state.last_file_open_error = 31i64
+        return bloodot.core.Variant.nil()
+    }
+    let open_count: u64 = 0u64
+    let handle_i: u64 = 0u64
+    while handle_i < state.host_files.len() {
+        if state.host_files[handle_i].open {
+            open_count += 1u64
+        }
+        handle_i += 1u64
+    }
+    if open_count >= HOST_IO_MAX_OPEN_FILES {
+        fail host_io_fault(
+            "io.limit_exceeded",
+            "too many open FileAccess handles in one run",
+            .Project,
+        )
+    }
+    let writable: bool = host_file_writable(mode)
+    let host_path: str = host_resolve_path(state, raw, writable)?
+    let mut_data: Vec<u8> = Vec.new()
+    if mode == 1i64 || mode == 3i64 {
+        let (status, bytes) = host_read_resolved(host_path)?
+        if status != 0i64 {
+            state.last_file_open_error = status
+            return bloodot.core.Variant.nil()
+        }
+        mut_data = bytes
+    }
+    if mode == 2i64 || mode == 7i64 {
+        let status: i64 = host_write_resolved(host_path, mut_data.view_of())?
+        if status != 0i64 {
+            state.last_file_open_error = status
+            return bloodot.core.Variant.nil()
+        }
+    }
+    let object_id: u64 = state.native.store.object_new("FileAccess", true)
+    state.host_files.push(RuntimeFileObject {
+        id: object_id,
+        raw_path: raw.clone(),
+        host_path,
+        mode,
+        data: mut_data,
+        position: 0u64,
+        open: true,
+    })
+    state.last_file_open_error = 0i64
+    bloodot.core.Variant.from_object(object_id)
+}
+
+priv fn host_file_write_at(data: view Vec<u8>, position: u64, bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len() + position + bytes.len())
+    let payload_len: u64 = bytes.len()
+    let i: u64 = 0u64
+    let mut_i: u64 = i
+    while mut_i < position && mut_i < data.len() {
+        out.push(data[mut_i])
+        mut_i += 1u64
+    }
+    if out.len() < position {
+        out.resize_u8(position, 0u8)
+    }
+    for byte in bytes {
+        out.push(byte)
+    }
+    let tail_start: u64 = position + payload_len
+    let j: u64 = tail_start
+    let mut_j: u64 = j
+    while mut_j < data.len() {
+        out.push(data[mut_j])
+        mut_j += 1u64
+    }
+    out
+}
+
+priv fn host_file_write_bytes(
+    mut state: Execution,
+    index: u64,
+    bytes: Vec<u8>,
+) -> bool needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let position: u64 = state.host_files[index].position
+    let payload_len: u64 = bytes.len()
+    let existing: Vec<u8> = state.host_files[index].data.clone()
+    let replacement: Vec<u8> = host_file_write_at(existing, position, bytes)
+    if replacement.len() > HOST_IO_MAX_FILE_BYTES {
+        fail host_io_fault(
+            "io.limit_exceeded",
+            "FileAccess write exceeds the runtime file size limit",
+            .Project,
+        )
+    }
+    let host_path: str = state.host_files[index].host_path.clone()
+    let status: i64 = host_write_resolved(host_path, replacement.view_of())?
+    if status != 0i64 {
+        return false
+    }
+    state.host_files[index].data = replacement
+    state.host_files[index].position = position + payload_len
+    true
+}
+
+priv fn host_push_u32_le(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+priv fn host_read_u32_le(bytes: view Vec<u8>, position: u64) -> u32 {
+    bytes[position].to_u32()
+        | (bytes[position + 1u64].to_u32() << 8u32)
+        | (bytes[position + 2u64].to_u32() << 16u32)
+        | (bytes[position + 3u64].to_u32() << 24u32)
+}
+
+/// Dispatches one script method on a `FileAccess` object handle.
+pub fn host_file_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let .Some(index) = host_file_index(state, id) else {
+        fail host_io_fault(
+            "scenario.target_invalid",
+            "FileAccess object handle is invalid",
+            .Project,
+        )
+    }
+    if method == "close" {
+        if args.len() != 0u64 {
+            fail host_io_fault("scenario.argument_invalid", "FileAccess.close takes no arguments", .Cli)
+        }
+        state.host_files[index].open = false
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_line" {
+        if args.len() != 0u64 {
+            fail host_io_fault("scenario.argument_invalid", "FileAccess.get_line takes no arguments", .Cli)
+        }
+        let open: bool = state.host_files[index].open
+        let mode: i64 = state.host_files[index].mode
+        if !open || !host_file_readable(mode) {
+            return bloodot.core.Variant.from_string(bloodot.core.GodotString.empty())
+        }
+        let data: Vec<u8> = state.host_files[index].data.clone()
+        let position: u64 = state.host_files[index].position
+        if position >= data.len() {
+            return bloodot.core.Variant.from_string(bloodot.core.GodotString.empty())
+        }
+        let line_bytes: Vec<u8> = Vec.new()
+        let mut_i: u64 = position
+        while mut_i < data.len() {
+            let byte: u8 = data[mut_i]
+            if byte == 10u8 {
+                mut_i += 1u64
+                break
+            }
+            if byte == 13u8 {
+                mut_i += 1u64
+                if mut_i < data.len() && data[mut_i] == 10u8 {
+                    mut_i += 1u64
+                }
+                break
+            }
+            if byte == 0u8 {
+                mut_i += 1u64
+                break
+            }
+            line_bytes.push(byte)
+            mut_i += 1u64
+        }
+        state.host_files[index].position = mut_i
+        let decoded = bloodot.core.GodotString.decode_utf8(line_bytes.view_of())
+        let text: bloodot.core.GodotString = match decoded {
+            (value, _) => value,
+        }
+        return bloodot.core.Variant.from_string(text)
+    }
+    if method == "store_string" || method == "store_line" {
+        let what: str = if method == "store_string" {
+            "FileAccess.store_string"
+        } else {
+            "FileAccess.store_line"
+        }
+        if args.len() != 1u64 {
+            fail host_io_fault("scenario.argument_invalid", "${what} requires one argument", .Cli)
+        }
+        let open: bool = state.host_files[index].open
+        let mode: i64 = state.host_files[index].mode
+        if !open || !host_file_writable(mode) {
+            return bloodot.core.Variant.from_bool(false)
+        }
+        let text: bloodot.core.GodotString = bloodot.binding.string_arg(args, 0u64, what)?
+        let bytes: Vec<u8> = bloodot.core.GodotString.encode_utf8(text)
+        if method == "store_line" {
+            bytes.push(10u8)
+        }
+        let written: bool = host_file_write_bytes(mut state, index, bytes)?
+        bloodot.core.Variant.from_bool(written)
+    } else if method == "store_var" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail host_io_fault(
+                "scenario.argument_invalid",
+                "FileAccess.store_var requires one or two arguments",
+                .Cli,
+            )
+        }
+        let open: bool = state.host_files[index].open
+        let mode: i64 = state.host_files[index].mode
+        if !open || !host_file_writable(mode) {
+            return bloodot.core.Variant.from_bool(false)
+        }
+        let value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            0u64,
+            "FileAccess.store_var",
+        )?
+        let full_objects: bool = if args.len() == 2u64 {
+            bloodot.binding.bool_argument(args, 1u64, "FileAccess.store_var")?
+        } else {
+            false
+        }
+        let payload: Vec<u8> = bloodot.net.encode_variant_objects(
+            state.native.store,
+            value,
+            full_objects,
+        )?
+        if payload.len() > HOST_IO_MAX_FILE_BYTES {
+            fail host_io_fault(
+                "io.limit_exceeded",
+                "FileAccess.store_var payload exceeds the runtime file size limit",
+                .Project,
+            )
+        }
+        let framed: Vec<u8> = Vec.new()
+        host_push_u32_le(mut framed, payload.len().to_u32())
+        for byte in payload {
+            framed.push(byte)
+        }
+        let written: bool = host_file_write_bytes(mut state, index, framed)?
+        bloodot.core.Variant.from_bool(written)
+    } else if method == "get_var" {
+        if args.len() != 0u64 && args.len() != 1u64 {
+            fail host_io_fault(
+                "scenario.argument_invalid",
+                "FileAccess.get_var requires zero or one argument",
+                .Cli,
+            )
+        }
+        let open: bool = state.host_files[index].open
+        let mode: i64 = state.host_files[index].mode
+        if !open || !host_file_readable(mode) {
+            return bloodot.core.Variant.nil()
+        }
+        let allow_objects: bool = if args.len() == 1u64 {
+            bloodot.binding.bool_argument(args, 0u64, "FileAccess.get_var")?
+        } else {
+            false
+        }
+        let data: Vec<u8> = state.host_files[index].data.clone()
+        let position: u64 = state.host_files[index].position
+        if position + 4u64 > data.len() {
+            return bloodot.core.Variant.nil()
+        }
+        let length: u64 = host_read_u32_le(data, position).to_u64()
+        if length > HOST_IO_MAX_FILE_BYTES {
+            fail host_io_fault(
+                "io.limit_exceeded",
+                "FileAccess.get_var payload exceeds the runtime file size limit",
+                .Project,
+            )
+        }
+        if position + 4u64 + length > data.len() {
+            return bloodot.core.Variant.nil()
+        }
+        let payload: Vec<u8> = Vec.new()
+        let i: u64 = 0u64
+        while i < length {
+            payload.push(data[position + 4u64 + i])
+            i += 1u64
+        }
+        state.host_files[index].position = position + 4u64 + length
+        bloodot.net.decode_variant_objects(
+            mut state.native.store,
+            payload.view_of(),
+            allow_objects,
+        )?
+    } else {
+        fail host_io_fault(
+            "scenario.method_unsupported",
+            "method '$method' is not supported on FileAccess",
+            .Unsupported,
+        )
+    }
+}
+
+priv fn host_config_index(state: view Execution, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.native.objects.len() {
+        if state.native.objects[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Dispatches script-facing `ConfigFile.load` / `ConfigFile.save` through the sandbox host.
+/// Returns `.None` for other ConfigFile methods so the pure binding layer handles them.
+pub fn host_config_file_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if method != "load" && method != "save" {
+        return .None
+    }
+    let .Some(index) = host_config_index(state, id) else {
+        return .None
+    }
+    if args.len() != 1u64 {
+        fail host_io_fault(
+            "scenario.argument_invalid",
+            "ConfigFile.${method} requires one argument",
+            .Cli,
+        )
+    }
+    let raw: str = bloodot.core.GodotString.to_str_lossy(
+        bloodot.binding.string_arg(args, 0u64, "ConfigFile.${method}")?,
+    )
+    if method == "load" {
+        let (status, bytes) = host_read_script_file(state, raw)?
+        if status != 0i64 {
+            return .Some(bloodot.core.Variant.from_int(status))
+        }
+        let decoded = bloodot.core.GodotString.decode_utf8(bytes.view_of())
+        let text: bloodot.core.GodotString = match decoded {
+            (value, valid) => if !valid {
+                return .Some(bloodot.core.Variant.from_int(43i64))
+            } else {
+                value
+            },
+        }
+        let cfg: bloodot.formats.ConfigFile = state.native.objects[index].config.clone()
+        let parse_ok: bool = try {
+            cfg.parse(mut state.native.store, text)?
+            true
+        } catch {
+            bloodot.core.Fault { .. } => false,
+        }
+        if parse_ok {
+            state.native.objects[index].config = cfg
+            .Some(bloodot.core.Variant.from_int(0i64))
+        } else {
+            .Some(bloodot.core.Variant.from_int(43i64))
+        }
+    } else {
+        let cfg: bloodot.formats.ConfigFile = state.native.objects[index].config.clone()
+        if cfg.contains_objects(state.native.store) {
+            fail host_io_fault(
+                "format.unsupported_value",
+                "ConfigFile object-bearing values are not supported in scripts",
+                .Unsupported,
+            )
+        }
+        let text: str = bloodot.formats.write_config_file(state.native.store, cfg)?
+        let bytes: Vec<u8> = std.bytes.of_str(text)
+        let host_path: str = host_resolve_path(state, raw, true)?
+        let status: i64 = host_write_resolved(host_path, bytes.view_of())?
+        .Some(bloodot.core.Variant.from_int(status))
+    }
+}
+
+/// Dispatches supported native static methods (`FileAccess.*`, `JSON.*`) for script execution.
+pub fn host_static_call(
+    mut state: Execution,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if class_name == "FileAccess" {
+        if method == "file_exists" {
+            if args.len() != 1u64 {
+                fail host_io_fault(
+                    "scenario.argument_invalid",
+                    "FileAccess.file_exists requires one argument",
+                    .Cli,
+                )
+            }
+            let raw: str = bloodot.core.GodotString.to_str_lossy(
+                bloodot.binding.string_arg(args, 0u64, "FileAccess.file_exists")?,
+            )
+            let exists: bool = host_file_exists(state, raw)?
+            return bloodot.core.Variant.from_bool(exists)
+        }
+        if method == "open" {
+            if args.len() != 2u64 {
+                fail host_io_fault(
+                    "scenario.argument_invalid",
+                    "FileAccess.open requires two arguments",
+                    .Cli,
+                )
+            }
+            let raw: str = bloodot.core.GodotString.to_str_lossy(
+                bloodot.binding.string_arg(args, 0u64, "FileAccess.open")?,
+            )
+            let mode: i64 = bloodot.binding.int_arg(args, 1u64, "FileAccess.open")?
+            return host_file_open(mut state, raw, mode)?
+        }
+        if method == "get_open_error" {
+            if args.len() != 0u64 {
+                fail host_io_fault(
+                    "scenario.argument_invalid",
+                    "FileAccess.get_open_error takes no arguments",
+                    .Cli,
+                )
+            }
+            return bloodot.core.Variant.from_int(state.last_file_open_error)
+        }
+    }
+    if class_name == "JSON" {
+        if method == "stringify" {
+            if args.len() < 1u64 || args.len() > 4u64 {
+                fail host_io_fault(
+                    "scenario.argument_invalid",
+                    "JSON.stringify requires one to four arguments",
+                    .Cli,
+                )
+            }
+            let value: bloodot.core.Variant = bloodot.binding.variant_arg(
+                args,
+                0u64,
+                "JSON.stringify",
+            )?
+            let indent: str = if args.len() >= 2u64 {
+                bloodot.core.GodotString.to_str_lossy(
+                    bloodot.binding.string_arg(
+                        args,
+                        1u64,
+                        "JSON.stringify",
+                    )?,
+                )
+            } else {
+                ""
+            }
+            let sort_keys: bool = if args.len() >= 3u64 {
+                bloodot.binding.bool_argument(
+                    args,
+                    2u64,
+                    "JSON.stringify",
+                )?
+            } else {
+                true
+            }
+            let full_precision: bool = if args.len() >= 4u64 {
+                bloodot.binding.bool_argument(args, 3u64, "JSON.stringify")?
+            } else {
+                false
+            }
+            let options: bloodot.formats.JsonStringifyOptions = bloodot.formats.JsonStringifyOptions {
+                indent,
+                sort_keys,
+                full_precision,
+            }
+            let text: str = bloodot.formats.json_stringify(
+                state.native.store,
+                value,
+                options,
+            )?
+            return bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.from_str(text),
+            )
+        }
+        if method == "parse_string" {
+            if args.len() != 1u64 {
+                fail host_io_fault(
+                    "scenario.argument_invalid",
+                    "JSON.parse_string requires one argument",
+                    .Cli,
+                )
+            }
+            let text: bloodot.core.GodotString = bloodot.binding.string_arg(
+                args,
+                0u64,
+                "JSON.parse_string",
+            )?
+            let result: bloodot.formats.JsonParseResult = bloodot.formats.json_parse(
+                mut state.native.store,
+                text,
+            )
+            if result.status == 0i64 {
+                return result.value
+            }
+            return bloodot.core.Variant.nil()
+        }
+    }
+    fail host_io_fault(
+        "script.native_member_unsupported",
+        "static member '${method}' is not supported on native class '${class_name}'",
+        .Unsupported,
+    )
+}
+
+/// Host I/O requests queued by pure trait methods and executed by the runtime's
+/// capability-bearing `load_miss` trampoline.
+pub enum HostIoRequest {
+    Static {
+        class_name: str,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    },
+    FileMethod {
+        id: u64,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    },
+    ConfigMethod {
+        id: u64,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    },
+}
+
+pub enum HostIoResponse {
+    Value(bloodot.core.Variant),
+    MaybeValue(Option<bloodot.core.Variant>),
+    Failed(bloodot.core.Fault),
+}
+
+pub fn dispatch_host_io_request(
+    mut state: Execution,
+    request: HostIoRequest,
+) needs { std.sys.Fs } {
+    match request {
+        .Static { class_name, method, args } => {
+            let outcome: Result<bloodot.core.Variant, bloodot.core.Fault> = try {
+                .Ok(host_static_call(mut state, class_name, method, args)?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match outcome {
+                .Ok(value) => state.host_io_responses.push(HostIoResponse.Value(value)),
+                .Err(fault) => state.host_io_responses.push(HostIoResponse.Failed(fault)),
+            }
+        },
+        .FileMethod { id, method, args } => {
+            let outcome: Result<bloodot.core.Variant, bloodot.core.Fault> = try {
+                .Ok(host_file_method(mut state, id, method, args)?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match outcome {
+                .Ok(value) => state.host_io_responses.push(HostIoResponse.Value(value)),
+                .Err(fault) => state.host_io_responses.push(HostIoResponse.Failed(fault)),
+            }
+        },
+        .ConfigMethod { id, method, args } => {
+            let outcome: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+                .Ok(host_config_file_method(mut state, id, method, args)?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match outcome {
+                .Ok(value) => state.host_io_responses.push(HostIoResponse.MaybeValue(value)),
+                .Err(fault) => state.host_io_responses.push(HostIoResponse.Failed(fault)),
+            }
+        },
+    }
+}
+
+pub fn host_io_static_call(
+    mut state: Execution,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    state.host_io_requests.push(HostIoRequest.Static {
+        class_name: class_name.clone(),
+        method: method.clone(),
+        args: args.clone(),
+    })
+    let _ = load_miss(mut state, "res://__bloodot_host_io__", "")
+    let response_count: u64 = state.host_io_responses.len()
+    if response_count == 0u64 {
+        fail host_io_fault(
+            "script.host_io_failed",
+            "host static call did not produce a response",
+            .Project,
+        )
+    }
+    let response: HostIoResponse = state.host_io_responses[response_count - 1u64].clone()
+    state.host_io_responses.truncate(response_count - 1u64)
+    match response {
+        .Value(value) => value,
+        .Failed(fault) => fail fault,
+        .MaybeValue(_) => fail host_io_fault(
+            "script.host_io_failed",
+            "host static call returned an unexpected response shape",
+            .Project,
+        ),
+    }
+}
+
+pub fn host_io_file_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    state.host_io_requests.push(HostIoRequest.FileMethod {
+        id,
+        method: method.clone(),
+        args: args.clone(),
+    })
+    let _ = load_miss(mut state, "res://__bloodot_host_io__", "")
+    let response_count: u64 = state.host_io_responses.len()
+    if response_count == 0u64 {
+        fail host_io_fault(
+            "script.host_io_failed",
+            "host FileAccess call did not produce a response",
+            .Project,
+        )
+    }
+    let response: HostIoResponse = state.host_io_responses[response_count - 1u64].clone()
+    state.host_io_responses.truncate(response_count - 1u64)
+    match response {
+        .Value(value) => value,
+        .Failed(fault) => fail fault,
+        .MaybeValue(_) => fail host_io_fault(
+            "script.host_io_failed",
+            "host FileAccess call returned an unexpected response shape",
+            .Project,
+        ),
+    }
+}
+
+pub fn host_io_config_file_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    state.host_io_requests.push(HostIoRequest.ConfigMethod {
+        id,
+        method: method.clone(),
+        args: args.clone(),
+    })
+    let _ = load_miss(mut state, "res://__bloodot_host_io__", "")
+    let response_count: u64 = state.host_io_responses.len()
+    if response_count == 0u64 {
+        fail host_io_fault(
+            "script.host_io_failed",
+            "host ConfigFile call did not produce a response",
+            .Project,
+        )
+    }
+    let response: HostIoResponse = state.host_io_responses[response_count - 1u64].clone()
+    state.host_io_responses.truncate(response_count - 1u64)
+    match response {
+        .MaybeValue(value) => value,
+        .Failed(fault) => fail fault,
+        .Value(_) => fail host_io_fault(
+            "script.host_io_failed",
+            "host ConfigFile call returned an unexpected response shape",
+            .Project,
+        ),
+    }
+}
