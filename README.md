@@ -2752,6 +2752,18 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   stretch, deterministic `inject_input` payloads, and input diagnostics through the
   oracle-compared trace. Their oracle runs are headless and deterministic; the oracle driver
   flushes injected events immediately before each `frame_started` like Bloodot.
+- `conformance/scenarios/stage6-primitives.json` and `stage6-primitives-capture.json` (fixture
+  `fixtures/stage6-primitives`) cover `ColorRect`, `AnimatedSprite2D`/`SpriteFrames` playback and
+  signals, `CanvasItem.get_viewport_rect`, `Node.set_deferred`,
+  `Node.reset_physics_interpolation`, `Node3D.look_at_from_position`, immediate/reverse group
+  calls, and `SceneTree.create_timer` timeouts. The non-capture case compares script results,
+  signal watch events, script-property reads, and snapshots against the pinned oracle; the
+  capture case compares the 64x64 ColorRect/AnimatedSprite2D frame pixel-for-pixel with the
+  oracle capture. `conformance/scenarios/stage6-scene-transitions.json` (fixture
+  `fixtures/stage6-scene-transitions`) executes file/packed scene changes, reload, exit-tree
+  callbacks, transition error return codes, deferred SceneTree quit, and stopped follow-up steps;
+  it is honestly labeled Bloodot-only (`generator: "bloodot-runtime"`) because the scenario
+  harness exits only on successful completion.
 - `conformance/scenarios/stage6-input-map.json` (fixture `fixtures/stage6-input-map`) covers
   project-defined `InputMap` actions/events and script-facing `InputMap`/`InputEvent` APIs,
   including project action iteration order, `has_action`/`action_get_events`, event identity,
@@ -2920,8 +2932,9 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`,
   `ResourceLoader`, `ProjectSettings`, `OS`, `Node`,
-  `CanvasItem`, `Node2D`, `Sprite2D`, `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`,
-  `SceneTree`, `Viewport`, `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
+  `CanvasItem`, `Node2D`, `Sprite2D`, `AnimatedSprite2D`, `ColorRect`, `SpriteFrames`,
+  `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`, `SceneTree`, `SceneTreeTimer`, `Viewport`,
+  `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
   `AudioServer`, `AudioBusLayout`,
   `AudioStream`, `AudioStreamWAV`, synthetic `AudioStreamFLAC`, and `AudioStreamPlayer`; every
   supported class's ancestors are also required to be present in the manifest. Stage 4 adds the
@@ -3525,6 +3538,53 @@ Bloodot-only (`generator: "bloodot-runtime"`) over deterministic virtual peers.
 round-trips, modes, authorization, limits, scenario/golden trace parity, repeated-run byte
 identity, and fixture immutability. Supported-surface lists intentionally omit unsupported
 members (raw `send_bytes`, auth handshake, and some lifecycle signals).
+
+## Stage 6 runtime primitives
+
+`ColorRect` implements the `Control`/`CanvasItem` composition path with `color`, `set_color`,
+`get_color`, visibility, modulate, and deterministic headless/capture drawing. `SpriteFrames`
+stores canonical sorted `animations` with all ClassDB animation/frame methods
+(`add_animation`, `has_animation`, `duplicate_animation`, `remove_animation`,
+`rename_animation`, `get_animation_names`, animation speed/loop/loop-mode getters/setters,
+`add_frame`/`set_frame`/`remove_frame`, frame count/texture/duration, `clear`, `clear_all`,
+`_set_animations`/`_get_animations`) and scene/resource property serialization.
+`AnimatedSprite2D` exposes all `sprite_frames`, `animation`, `autoplay`, `frame`,
+`frame_progress`, `speed_scale`, `centered`, `offset`, and `flip_h`/`flip_v` properties and
+methods, fixed-step frame progression with none/linear/ping-pong loops, backwards playback,
+autoplay on entering the tree, and queued `sprite_frames_changed`, `animation_changed`,
+`frame_changed`, `animation_looped`, and `animation_finished` signal delivery after callbacks
+can observe state. Scene loading applies embedded properties before stored connections attach
+without replaying queued property-change signals.
+
+P0 node helpers: `CanvasItem.get_viewport_rect()` returns the enclosing viewport content rect
+(or a zero rect when detached), `Node.set_deferred(property, value)` queues a property write
+through the deterministic deferred flush, `Node.reset_physics_interpolation()` is an explicit
+normalized no-op (physics interpolation itself remains outside the supported surface), and
+`Node3D.look_at_from_position(position, target, up, use_model_front)` follows
+`Basis.looking_at` while preserving local scale.
+
+`SceneTree` adds `call_group`/`call_group_flags` (preorder, reverse, deferred, and unique
+deferred de-duplication; empty groups are ignored before de-duplication), `create_timer(seconds,
+process_always, process_in_physics, ignore_time_scale)` returning an awaitable scheduler-retained
+`SceneTreeTimer` that honors fixed-step ordering, pause/process-always, and `timeout`,
+`reload_current_scene()`, `change_scene_to_file(path)` (with sandbox/path validation and return
+codes), `change_scene_to_packed(packed)` (empty invalid scenes return `ERR_CANT_CREATE`), and
+`quit(code)` whose exit code propagates through `run` and `scenario` and stops remaining
+scenario steps/waits. Scene changes detach the previous scene immediately through exit-tree
+callbacks (leaving the old object alive until the flush point), install the replacement at the
+next flush point, preserve autoload roots, and return `ERR_UNCONFIGURED`/`ERR_CANT_OPEN` for
+missing or pathless reload targets. Deferred SceneTree callables route through the runtime
+dispatcher.
+
+`runtime/primitive_tests.blood` covers ColorRect composition/capture and determinism,
+SpriteFrames/AnimatedSprite2D methods, signals, autoplay, embedded resources and no-replay
+loading, inline SpriteFrames selection, detached node helpers, group calls, deferred writes,
+idle/physics/awaitable timers, repeated runs without project mutation, scene transitions/reload/
+packed change with synchronous exit callbacks and detached old scenes, sandbox/missing-path/
+packed-empty return codes, scenario quit exit-code propagation with stopped follow-up steps, and
+quit exit codes. `metadata/supported_surface.json` records the new classes, members, and
+evidence; `core/surface_generated.blood` and `metadata/provenance_manifest.json` are regenerated
+from the manifest and checked-in conformance artifacts.
 
 ## Out of scope
 

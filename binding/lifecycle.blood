@@ -800,6 +800,54 @@ pub fn detach_node_with_hooks<H: LifecycleHooks>(
     .Some(cleaned)
 }
 
+/// Detaches the tree root itself through exit-tree hooks, leaving an empty destroyed tree and
+/// storing the removed subtree as a detached node (matching SceneTree scene replacement).
+pub fn detach_tree_root_with_hooks<H: LifecycleHooks>(
+    mut host: H,
+    load_miss: (mut H, str, str) -> u64,
+) -> Option<bloodot.scene.Node> fails { bloodot.core.Fault } {
+    let native: NativeState = host.take_native()
+    if !native.loaded || native.tree.is_destroyed() {
+        host.put_native(move native)
+        return .None
+    }
+    let root_id: u64 = native.tree.root_id()
+    let .Some(root) = native.tree.find_node_by_id(root_id) else {
+        host.put_native(move native)
+        return .None
+    }
+    host.put_native(move native)
+    exit_pre_tree_with_hooks(mut host, root, .None, load_miss)?
+    let native: NativeState = host.take_native()
+    if !(native.loaded && !native.tree.is_destroyed()
+        && native.tree.find_node_by_id(root_id) is .Some(_))
+    {
+        host.put_native(move native)
+        return .None
+    }
+    let path: str = native.tree.root_path()
+    let .Some(removed) = native.tree.remove_node(path) else {
+        host.put_native(move native)
+        return .None
+    }
+    let ids: Vec<u64> = Vec.new()
+    collect_subtree_ids(removed, mut ids)
+    refresh_subtree_handle_paths(mut native, removed, .None)
+    let cleaned: bloodot.scene.Node = clean_owners_outside_subtree(removed, ids)
+    native.detached_nodes.push(DetachedNode { id: cleaned.id, node: cleaned.clone() })
+    host.put_native(move native)
+    host.dispatch_tree_signal("tree_changed", Vec.new(), load_miss)?
+    let native: NativeState = host.take_native()
+    emit_probe_phase(mut native, cleaned.id, "unparented")
+    host.put_native(move native)
+    host.script_notification(cleaned.id, 19i64, load_miss)?
+    exit_post_tree_with_hooks(mut host, cleaned.clone(), load_miss)?
+    let native: NativeState = host.take_native()
+    sync_current_camera(mut native)
+    host.put_native(move native)
+    .Some(cleaned)
+}
+
 /// Legacy binding detach entry point backed by the single hook-driven traversal.
 priv fn detach_node_with_lifecycle(
     mut state: NativeState,
@@ -837,6 +885,10 @@ pub fn release_node_values(
 ) {
     match node.sprite_texture {
         .Some(texture_id) => store.release_value_objects(bloodot.core.Variant.from_object(texture_id)),
+        .None => (),
+    }
+    match node.animated_sprite_frames {
+        .Some(frames_id) => store.release_value_objects(bloodot.core.Variant.from_object(frames_id)),
         .None => (),
     }
     for handle in bloodot.scene.particle_config_object_handles(node.particle) {
@@ -1196,6 +1248,42 @@ priv fn canvas_sprite_quad(
     if dst.w <= 0.0 || dst.h <= 0.0 {
         return .None
     }
+    canvas_texture_sprite_quad(
+        mut state,
+        canvas_node,
+        xform,
+        modulate_this,
+        cfg,
+        light_z,
+        node,
+        tex_w,
+        tex_h,
+        move pixels,
+        src,
+        dst,
+        node.sprite_flip_h,
+        node.sprite_flip_v,
+        node.sprite_region_enabled && node.sprite_region_filter_clip_enabled,
+    )
+}
+
+priv fn canvas_texture_sprite_quad(
+    mut state: NativeState,
+    canvas_node: view CanvasNode,
+    xform: bloodot.scene.Transform2DMat,
+    modulate_this: bloodot.core.Color,
+    cfg: view CanvasRenderConfig,
+    light_z: i64,
+    node: view bloodot.scene.Node,
+    tex_w: i64,
+    tex_h: i64,
+    move pixels: Vec<u8>,
+    src: bloodot.core.Rect2,
+    dst: bloodot.core.Rect2,
+    flip_h: bool,
+    flip_v: bool,
+    region_clip: bool,
+) -> Option<bloodot.presentation.SpriteQuad> {
     let (xx, xy, yx, yy, ox, oy) = bloodot.scene.transform2d_components(xform)
     let filter: i64 = canvas_node.filter
     let linear_filter: bool = filter != 1i64 && filter != 3i64 && filter != 5i64
@@ -1217,14 +1305,14 @@ priv fn canvas_sprite_quad(
         src_y: src.y.to_f32(),
         src_w: src.w.to_f32(),
         src_h: src.h.to_f32(),
-        flip_h: node.sprite_flip_h,
-        flip_v: node.sprite_flip_v,
+        flip_h,
+        flip_v,
         transpose: false,
         texture_width: tex_w.to_u32(),
         texture_height: tex_h.to_u32(),
         pixels,
         linear_filter,
-        region_clip: node.sprite_region_enabled && node.sprite_region_filter_clip_enabled,
+        region_clip,
         texture_repeat: canvas_node.repeat,
         modulate: canvas_color_mul(modulate_this, node.self_modulate),
         snap_vertices: cfg.snap_vertices,
@@ -1235,6 +1323,74 @@ priv fn canvas_sprite_quad(
         light_mask: node.light_mask,
         light_z,
     })
+}
+
+priv fn canvas_animated_sprite_quad(
+    mut state: NativeState,
+    canvas_node: view CanvasNode,
+    xform: bloodot.scene.Transform2DMat,
+    modulate_this: bloodot.core.Color,
+    cfg: view CanvasRenderConfig,
+    light_z: i64,
+) -> Option<bloodot.presentation.SpriteQuad> {
+    let node: view bloodot.scene.Node = canvas_node.node
+    let .Some(texture_id) = bloodot.scene.animated_sprite_current_texture(
+        state.store,
+        node,
+    ) else {
+        return .None
+    }
+    if !state.store.object_is_valid(texture_id) {
+        return .None
+    }
+    let class_name: str = match state.store.object_class_name(texture_id) {
+        .Some(name) => name,
+        .None => return .None,
+    }
+    if !bloodot.scene.resource_class_inherits(class_name, "Texture2D") {
+        return .None
+    }
+    let tex_w: i64 = bloodot.scene.texture_width(state.store, texture_id)
+    let tex_h: i64 = bloodot.scene.texture_height(state.store, texture_id)
+    if tex_w <= 0i64 || tex_h <= 0i64 {
+        return .None
+    }
+    let pixels: Vec<u8> = bloodot.scene.texture_rgba_bytes(state.store, texture_id)
+    if pixels.len() < tex_w.to_u64() * tex_h.to_u64() * 4u64 {
+        return .None
+    }
+    let src: bloodot.core.Rect2 = bloodot.core.Rect2.new(
+        0.0f64,
+        0.0f64,
+        tex_w.to_f64(),
+        tex_h.to_f64(),
+    )
+    let dst: bloodot.core.Rect2 = bloodot.scene.animated_sprite_destination_rect(
+        node,
+        tex_w.to_f32(),
+        tex_h.to_f32(),
+        cfg.snap_transforms,
+    )
+    if dst.w <= 0.0 || dst.h <= 0.0 {
+        return .None
+    }
+    canvas_texture_sprite_quad(
+        mut state,
+        canvas_node,
+        xform,
+        modulate_this,
+        cfg,
+        light_z,
+        node,
+        tex_w,
+        tex_h,
+        move pixels,
+        src,
+        dst,
+        node.sprite_flip_h,
+        node.sprite_flip_v,
+        false,
+    )
 }
 
 priv fn canvas_particle_quads(
@@ -1395,6 +1551,20 @@ priv fn canvas_item_quads(
     let out: Vec<bloodot.presentation.SpriteQuad> = Vec.new()
     if bloodot.core.surface_class_inherits(canvas_node.node.class, "Sprite2D") {
         match canvas_sprite_quad(
+            mut state,
+            canvas_node,
+            final_xform,
+            modulate_this,
+            cfg,
+            light_z,
+        ) {
+            .Some(quad) => out.push(quad),
+            .None => (),
+        }
+        return out
+    }
+    if bloodot.core.surface_class_inherits(canvas_node.node.class, "AnimatedSprite2D") {
+        match canvas_animated_sprite_quad(
             mut state,
             canvas_node,
             final_xform,
@@ -1925,7 +2095,36 @@ pub fn ready_tree_with_hooks<H: LifecycleHooks>(
         updated.timer_autostart = false
         let _ = install_node_update(mut native, updated)
     }
+    let autoplay_signals: Vec<str> = Vec.new()
+    if fresh.class == "AnimatedSprite2D" && fresh.animated_autoplay.len() > 0u64 {
+        match fresh.animated_sprite_frames {
+            .Some(frames_id) => if native.store.object_is_valid(frames_id)
+                && bloodot.scene.sprite_frames_has_animation(
+                    native.store,
+                    frames_id,
+                    fresh.animated_autoplay,
+                )
+            {
+                let updated: bloodot.scene.Node = bloodot.scene.Node.duplicate(fresh)
+                let signals: Vec<str> = bloodot.scene.animated_sprite_play(
+                    native.store,
+                    mut updated,
+                    fresh.animated_autoplay,
+                    1.0f64,
+                    false,
+                )
+                let _ = install_node_update(mut native, updated)
+                for signal in signals {
+                    autoplay_signals.push(signal.clone())
+                }
+            },
+            .None => (),
+        }
+    }
     host.put_native(move native)
+    for signal in autoplay_signals {
+        host.dispatch_node_signal(node.id, signal, Vec.new(), load_miss)?
+    }
     host.dispatch_node_signal(node.id, "ready", Vec.new(), load_miss)?
 }
 
@@ -2148,6 +2347,11 @@ priv fn extract_detached_node(mut state: NativeState, node_id: u64) -> Option<bl
     }
     state.detached_nodes = kept
     found
+}
+
+/// Removes a detached node subtree entry by its root id.
+pub fn take_detached_node(mut state: NativeState, node_id: u64) -> Option<bloodot.scene.Node> {
+    extract_detached_node(mut state, node_id)
 }
 
 /// Ensures a node has a signal-capable object handle, creating one when needed.
@@ -3445,6 +3649,20 @@ fn ui_control_scene_draws(
                 time,
             )?
         }
+        return draws
+    }
+    if bloodot.core.surface_class_inherits(node.class, "ColorRect") {
+        let color_modulate: bloodot.core.Color = canvas_color_mul(
+            modulate_this,
+            node.self_modulate,
+        )
+        ui_push_solid_quad(
+            mut draws,
+            rect,
+            node.color_rect_color,
+            color_modulate,
+            time,
+        )
         return draws
     }
     if bloodot.core.surface_class_inherits(node.class, "Panel")

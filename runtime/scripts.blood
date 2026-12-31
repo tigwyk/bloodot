@@ -246,6 +246,7 @@ impl bloodot.scripting.ScriptHost for Execution {
         target: bloodot.core.Variant,
         property: str,
         value: bloodot.core.Variant,
+        load_miss: (mut Self, str, str) -> u64,
     ) -> bloodot.core.Variant fails { bloodot.core.Fault } {
         let .Object { id } = target else {
             fail bloodot.core.Fault.new(
@@ -289,6 +290,7 @@ impl bloodot.scripting.ScriptHost for Execution {
             property,
             value,
         )?
+        dispatch_pending_node_signals(mut host, load_miss)?
         if button_before is .Some((node_id, old_pressed)) {
             let new_pressed: bool = match requested_pressed {
                 .Some(flag) => flag,
@@ -302,7 +304,7 @@ impl bloodot.scripting.ScriptHost for Execution {
                     node_id,
                     "_toggled",
                     args,
-                    { (mut _st: Execution, _path: str, _method: str) -> u64 => 0u64 },
+                    load_miss,
                 )?
             }
         }
@@ -328,6 +330,7 @@ impl bloodot.scripting.ScriptHost for Execution {
         }
         if host.native.store.object_is_node(id)
             || (id == host.native.root_window && method == "add_child")
+            || host.native.store.object_class_name(id) == .Some("SceneTree")
         {
             return invoke_object_method(mut host, id, method, args, load_miss)?
         }
@@ -385,12 +388,14 @@ impl bloodot.scripting.ScriptHost for Execution {
             },
             .None => (),
         }
-        bloodot.binding.NativeBinding.call_method(
+        let result: bloodot.core.Variant = bloodot.binding.NativeBinding.call_method(
             mut host.native,
             bloodot.binding.NativeTarget.Object { id },
             method,
             args,
         )?
+        dispatch_pending_node_signals(mut host, load_miss)?
+        result
     }
 
     fn make_string_name(mut host: Self, text: str) -> bloodot.core.Variant {
@@ -4423,7 +4428,24 @@ pub fn resume_runtime_coroutine(
         return
     }
     let module: bloodot.scripting.ScriptModule = state.scripts.modules[module_index].module.clone()
+    let live_index: Option<u64> = match entry.owner.clone() {
+        .Object { id } => match state.native.store.object_node_id(id) {
+            .Some(node_id) => script_instance_index(state, node_id),
+            .None => script_entry_for_object(state, id),
+        },
+        _ => .None,
+    }
+    let live_generation: Option<u64> = match live_index {
+        .Some(index) => .Some(state.scripts.instances[index].generation),
+        .None => .None,
+    }
     let entry_state: bloodot.scripting.CoroutineState = entry.state.clone()
+    match live_index {
+        .Some(index) => {
+            entry_state.instance = state.scripts.instances[index].instance.clone()
+        },
+        .None => (),
+    }
     let resumed: bloodot.scripting.CoroutineResumeOutcome = bloodot.scripting.resume_coroutine_with_loader(
         mut state,
         module,
@@ -4431,9 +4453,36 @@ pub fn resume_runtime_coroutine(
         args,
         load_miss,
     )?
+    let after_index: Option<u64> = match entry.owner.clone() {
+        .Object { id } => match state.native.store.object_node_id(id) {
+            .Some(node_id) => script_instance_index(state, node_id),
+            .None => script_entry_for_object(state, id),
+        },
+        _ => .None,
+    }
+    let write_index: Option<u64> = match (after_index, live_generation) {
+        (.Some(index), .Some(generation)) => {
+            if state.scripts.instances[index].generation == generation {
+                .Some(index)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    if live_generation is .Some(_) && write_index is .None {
+        return
+    }
     match resumed {
-        .Completed { .. } => (),
+        .Completed { value: _value, instance } => match write_index {
+            .Some(index) => state.scripts.instances[index].instance = instance,
+            .None => (),
+        },
         .Suspended { state: suspended } => {
+            match write_index {
+                .Some(index) => state.scripts.instances[index].instance = suspended.instance.clone(),
+                .None => (),
+            }
             let mut_waiter: Option<u64> = .None
             match suspended.wait.clone() {
                 .Some(wait) => {
@@ -5548,6 +5597,7 @@ pub fn apply_scene_runtime_properties(
             }
         }
     }
+    state.native.pending_node_signals.clear()
 }
 
 /// Instantiates script state for one in-tree node that carries a compiled script.
@@ -6211,6 +6261,7 @@ priv fn instantiate_packed_scene_node(
             }
         }
     }
+    state.native.pending_node_signals.clear()
     validate_scene_connections(state, root)?
     attach_detached_scene_connections(mut state, root)?
     bloodot.binding.node_object_variant_by_id(mut state.native, root.id)?
