@@ -1,0 +1,600 @@
+namespace bloodot.scene
+
+/// Scene state captured at the moment one AnimatedSprite2D signal fires.
+pub struct AnimatedSpriteSignalPoint {
+    pub signal: str,
+    pub frame: i64,
+    pub frame_progress: f64,
+    pub playing: bool,
+    pub custom_speed: f64,
+    pub animation: str,
+}
+
+/// One fixed-step AnimatedSprite2D update plus ordered signal snapshots.
+pub struct AnimatedSpriteTick {
+    pub node: Node,
+    pub points: Vec<AnimatedSpriteSignalPoint>,
+}
+
+priv fn animated_sprite_point(signal: str, n: view Node) -> AnimatedSpriteSignalPoint {
+    AnimatedSpriteSignalPoint {
+        signal: signal.clone(),
+        frame: n.animated_frame,
+        frame_progress: n.animated_frame_progress,
+        playing: n.animated_playing,
+        custom_speed: n.animated_custom_speed,
+        animation: n.animated_animation.clone(),
+    }
+}
+
+priv fn animated_sprite_variant_bool(value: bloodot.core.Variant) -> bool {
+    match value {
+        .Bool { value: flag } => flag,
+        _ => false,
+    }
+}
+
+priv fn animated_sprite_variant_text(
+    state: view bloodot.core.ValueStore,
+    value: bloodot.core.Variant,
+) -> Option<str> {
+    match value {
+        .String { value: text } => .Some(bloodot.core.GodotString.to_str_lossy(text)),
+        .StringName { value: name } => .Some(
+            bloodot.core.GodotString.to_str_lossy(state.string_name_text(name)),
+        ),
+        _ => .None,
+    }
+}
+
+priv fn animated_sprite_variant_number(value: bloodot.core.Variant) -> Option<f64> {
+    match value {
+        .Int { value: number } => .Some(number.to_f64()),
+        .Float { value: number } => if number.is_finite() { .Some(number) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Applies one validated AnimatedSprite2D property without firing signals.
+pub fn animated_sprite_apply_property(
+    mut n: Node,
+    name: str,
+    value: bloodot.core.Variant,
+) -> bool {
+    if name == "sprite_frames" {
+        match value {
+            .Object { id } => n.animated_sprite_frames = .Some(id),
+            .Null => n.animated_sprite_frames = .None,
+            _ => (),
+        }
+        return true
+    }
+    if name == "animation" {
+        match value {
+            .String { value: text } => n.animated_animation = bloodot.core.GodotString.to_str_lossy(text),
+            .StringName { .. } => (),
+            _ => (),
+        }
+        return true
+    }
+    if name == "autoplay" {
+        match value {
+            .String { value: text } => n.animated_autoplay = bloodot.core.GodotString.to_str_lossy(text),
+            .StringName { .. } => (),
+            _ => (),
+        }
+        return true
+    }
+    if name == "frame" {
+        match value {
+            .Int { value: frame } => n.animated_frame = frame,
+            _ => (),
+        }
+        return true
+    }
+    if name == "frame_progress" {
+        match animated_sprite_variant_number(value) {
+            .Some(number) => n.animated_frame_progress = bloodot.core.real32(number),
+            .None => (),
+        }
+        return true
+    }
+    if name == "speed_scale" {
+        match animated_sprite_variant_number(value) {
+            .Some(number) => n.animated_speed_scale = bloodot.core.real32(number),
+            .None => (),
+        }
+        return true
+    }
+    if name == "centered" {
+        n.sprite_centered = animated_sprite_variant_bool(value)
+        return true
+    }
+    if name == "offset" {
+        match value {
+            .Vector2 { value: vec } => n.sprite_offset = node_quantize_vector2(vec),
+            _ => (),
+        }
+        return true
+    }
+    if name == "flip_h" {
+        n.sprite_flip_h = animated_sprite_variant_bool(value)
+        return true
+    }
+    if name == "flip_v" {
+        n.sprite_flip_v = animated_sprite_variant_bool(value)
+        return true
+    }
+    false
+}
+
+/// Applies one validated AnimatedSprite2D property, resolving StringName text through the store.
+pub fn animated_sprite_apply_property_state(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+    name: str,
+    value: bloodot.core.Variant,
+) -> bool {
+    if name == "animation" {
+        match animated_sprite_variant_text(state, value) {
+            .Some(text) => n.animated_animation = text,
+            .None => (),
+        }
+        return true
+    }
+    if name == "autoplay" {
+        match animated_sprite_variant_text(state, value) {
+            .Some(text) => n.animated_autoplay = text,
+            .None => (),
+        }
+        return true
+    }
+    animated_sprite_apply_property(mut n, name, value)
+}
+
+/// Returns the effective playing speed (signed frames per second, 0 when stopped).
+pub fn animated_sprite_get_playing_speed(n: view Node) -> f64 {
+    if !n.animated_playing {
+        return 0.0
+    }
+    bloodot.core.real32(n.animated_speed_scale * n.animated_custom_speed)
+}
+
+/// Godot `AnimatedSprite2D::set_frame_and_progress`. Returns true when the frame changed
+/// (compared before clamping, matching Godot's signal behavior).
+pub fn animated_sprite_set_frame_and_progress(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+    frame: i64,
+    progress: f64,
+) -> bool {
+    let .Some(frames_id) = n.animated_sprite_frames else {
+        return false
+    }
+    if !state.object_is_valid(frames_id) {
+        return false
+    }
+    let has_animation: bool = sprite_frames_has_animation(state, frames_id, n.animated_animation)
+    let end_frame: i64 = if has_animation {
+        let count: u64 = sprite_frames_frame_count(state, frames_id, n.animated_animation)
+        if count > 0u64 { (count - 1u64).to_i64() } else { 0i64 }
+    } else {
+        0i64
+    }
+    let is_changed: bool = n.animated_frame != frame
+    let next_frame: i64 = if frame < 0i64 {
+        0i64
+    } else if has_animation && frame > end_frame {
+        end_frame
+    } else {
+        frame
+    }
+    n.animated_frame = next_frame
+    n.animated_frame_progress = bloodot.core.real32(progress)
+    is_changed
+}
+
+/// Applies Godot `AnimatedSprite2D::set_frame` semantics (progress side depends on playing speed).
+pub fn animated_sprite_set_frame(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+    frame: i64,
+) -> bool {
+    let progress: f64 = if animated_sprite_get_playing_speed(n) < 0.0 { 1.0 } else { 0.0 }
+    animated_sprite_set_frame_and_progress(state, mut n, frame, progress)
+}
+
+/// Applies `AnimatedSprite2D::set_animation` and returns ordered signal names.
+pub fn animated_sprite_set_animation(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+    name: str,
+) -> Vec<str> {
+    let signals: Vec<str> = Vec.new()
+    if n.animated_animation == name {
+        return signals
+    }
+    n.animated_animation = name.clone()
+    signals.push("animation_changed")
+    let .Some(frames_id) = n.animated_sprite_frames else {
+        n.animated_animation = ""
+        let changed: bool = animated_sprite_stop_into(state, mut n)
+        if changed {
+            signals.push("frame_changed")
+        }
+        return signals
+    }
+    if !state.object_is_valid(frames_id) {
+        n.animated_animation = ""
+        let changed: bool = animated_sprite_stop_into(state, mut n)
+        if changed {
+            signals.push("frame_changed")
+        }
+        return signals
+    }
+    if n.animated_animation.len() == 0u64 {
+        let changed: bool = animated_sprite_stop_into(state, mut n)
+        if changed {
+            signals.push("frame_changed")
+        }
+        return signals
+    }
+    let count: u64 = sprite_frames_frame_count(state, frames_id, n.animated_animation)
+    if count == 0u64 {
+        let changed: bool = animated_sprite_stop_into(state, mut n)
+        if changed {
+            signals.push("frame_changed")
+        }
+        return signals
+    }
+    if !sprite_frames_has_animation(state, frames_id, n.animated_animation) {
+        n.animated_animation = ""
+        let changed: bool = animated_sprite_stop_into(state, mut n)
+        if changed {
+            signals.push("frame_changed")
+        }
+        return signals
+    }
+    let backward: bool = animated_sprite_get_playing_speed(n) < 0.0
+    let target_frame: i64 = if backward { (count - 1u64).to_i64() } else { 0i64 }
+    let target_progress: f64 = if backward { 1.0 } else { 0.0 }
+    let changed: bool = animated_sprite_set_frame_and_progress(
+        state,
+        mut n,
+        target_frame,
+        target_progress,
+    )
+    if changed {
+        signals.push("frame_changed")
+    }
+    signals
+}
+
+/// Godot `AnimatedSprite2D::play`: starts/updates playback and returns ordered signal names.
+pub fn animated_sprite_play(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+    name: str,
+    custom_speed: f64,
+    from_end: bool,
+) -> Vec<str> {
+    let signals: Vec<str> = Vec.new()
+    let requested: str = if name.len() == 0u64 {
+        n.animated_animation.clone()
+    } else {
+        name
+    }
+    let .Some(frames_id) = n.animated_sprite_frames else {
+        return signals
+    }
+    if !state.object_is_valid(frames_id) {
+        return signals
+    }
+    if !sprite_frames_has_animation(state, frames_id, requested) {
+        return signals
+    }
+    let count: u64 = sprite_frames_frame_count(state, frames_id, requested)
+    if count == 0u64 {
+        return signals
+    }
+    n.animated_playing = true
+    n.animated_custom_speed = bloodot.core.real32(custom_speed)
+    if requested != n.animated_animation {
+        n.animated_animation = requested
+        let end_frame: i64 = if count > 0u64 { (count - 1u64).to_i64() } else { 0i64 }
+        let target_frame: i64 = if from_end { end_frame } else { 0i64 }
+        let target_progress: f64 = if from_end { 1.0 } else { 0.0 }
+        let changed: bool = animated_sprite_set_frame_and_progress(
+            state,
+            mut n,
+            target_frame,
+            target_progress,
+        )
+        if changed {
+            signals.push("frame_changed")
+        }
+        signals.push("animation_changed")
+    } else {
+        let end_frame: i64 = if count > 0u64 { (count - 1u64).to_i64() } else { 0i64 }
+        let signed_speed: f64 = n.animated_speed_scale * n.animated_custom_speed
+        let is_backward: bool = signed_speed < 0.0
+        if from_end && is_backward && n.animated_frame == 0i64
+            && n.animated_frame_progress <= 0.0
+        {
+            let changed: bool = animated_sprite_set_frame_and_progress(
+                state,
+                mut n,
+                end_frame,
+                1.0,
+            )
+            if changed {
+                signals.push("frame_changed")
+            }
+        } else if !from_end && !is_backward && n.animated_frame == end_frame
+            && n.animated_frame_progress >= 1.0
+        {
+            let changed: bool = animated_sprite_set_frame_and_progress(
+                state,
+                mut n,
+                0i64,
+                0.0,
+            )
+            if changed {
+                signals.push("frame_changed")
+            }
+        }
+    }
+    signals
+}
+
+/// Stops playback without resetting frame progress (`pause`).
+pub fn animated_sprite_pause_into(mut n: Node) {
+    n.animated_playing = false
+}
+
+/// Internal stop helper. Returns true when resetting the frame changed it.
+pub fn animated_sprite_stop_into(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+) -> bool {
+    n.animated_playing = false
+    n.animated_custom_speed = 1.0
+    animated_sprite_set_frame_and_progress(state, mut n, 0i64, 0.0)
+}
+
+/// Godot `AnimatedSprite2D::stop`.
+pub fn animated_sprite_stop(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+) -> bool {
+    animated_sprite_stop_into(state, mut n)
+}
+
+/// Replaces the node's SpriteFrames pointer, matching `set_sprite_frames` signal ordering.
+pub fn animated_sprite_set_sprite_frames(
+    state: view bloodot.core.ValueStore,
+    mut n: Node,
+    next: Option<u64>,
+) -> Vec<str> {
+    let signals: Vec<str> = Vec.new()
+    if n.animated_sprite_frames == next {
+        return signals
+    }
+    n.animated_sprite_frames = next
+    if next is .Some(frames_id) {
+        if state.object_is_valid(frames_id) {
+            let names: Vec<str> = sprite_frames_animation_names(state, frames_id)
+            if names.len() == 0u64 {
+                if n.animated_animation.len() > 0u64 {
+                    let anim_signals: Vec<str> = animated_sprite_set_animation(
+                        state,
+                        mut n,
+                        "",
+                    )
+                    for signal in anim_signals {
+                        signals.push(signal.clone())
+                    }
+                }
+                n.animated_autoplay = ""
+            } else {
+                let current_known: bool = names.contains(n.animated_animation)
+                if !current_known {
+                    let anim_signals: Vec<str> = animated_sprite_set_animation(
+                        state,
+                        mut n,
+                        names[0u64].clone(),
+                    )
+                    for signal in anim_signals {
+                        signals.push(signal.clone())
+                    }
+                }
+                if !names.contains(n.animated_autoplay) {
+                    n.animated_autoplay = ""
+                }
+            }
+        }
+    }
+    let frame_changed: bool = animated_sprite_stop_into(state, mut n)
+    if frame_changed {
+        signals.push("frame_changed")
+    }
+    signals.push("sprite_frames_changed")
+    signals
+}
+
+/// Returns the current frame texture handle for an AnimatedSprite2D.
+pub fn animated_sprite_current_texture(
+    state: view bloodot.core.ValueStore,
+    n: view Node,
+) -> Option<u64> {
+    let .Some(frames_id) = n.animated_sprite_frames else {
+        return .None
+    }
+    if !state.object_is_valid(frames_id) {
+        return .None
+    }
+    sprite_frames_frame_texture(
+        state,
+        frames_id,
+        n.animated_animation,
+        n.animated_frame,
+    )
+}
+
+/// Local destination rectangle for the current frame texture (centered/offset/snap).
+pub fn animated_sprite_destination_rect(
+    n: view Node,
+    texture_width: f32,
+    texture_height: f32,
+    snap_transforms_to_pixel: bool,
+) -> bloodot.core.Rect2 {
+    let dx_raw: f32 = n.sprite_offset.x.to_f32()
+    let dy_raw: f32 = n.sprite_offset.y.to_f32()
+    let dx_centered: f32 = if n.sprite_centered {
+        dx_raw - texture_width / 2.0f32
+    } else {
+        dx_raw
+    }
+    let dy_centered: f32 = if n.sprite_centered {
+        dy_raw - texture_height / 2.0f32
+    } else {
+        dy_raw
+    }
+    let dx: f32 = if snap_transforms_to_pixel {
+        std.f32.floor(dx_centered + 0.5f32)
+    } else {
+        dx_centered
+    }
+    let dy: f32 = if snap_transforms_to_pixel {
+        std.f32.floor(dy_centered + 0.5f32)
+    } else {
+        dy_centered
+    }
+    bloodot.core.Rect2.new(
+        dx.to_f64(),
+        dy.to_f64(),
+        texture_width.to_f64(),
+        texture_height.to_f64(),
+    )
+}
+
+/// Advances one playing AnimatedSprite2D by `delta`, matching Godot's internal process loop.
+pub fn animated_sprite_tick(
+    state: view bloodot.core.ValueStore,
+    node: view Node,
+    delta: f64,
+) -> AnimatedSpriteTick {
+    let updated: Node = Node.duplicate(node)
+    let points: Vec<AnimatedSpriteSignalPoint> = Vec.new()
+    if !updated.animated_playing {
+        return AnimatedSpriteTick { node: updated, points }
+    }
+    let .Some(frames_id) = updated.animated_sprite_frames else {
+        return AnimatedSpriteTick { node: updated, points }
+    }
+    if !state.object_is_valid(frames_id) {
+        return AnimatedSpriteTick { node: updated, points }
+    }
+    let .Some(anim) = sprite_frames_find_animation(
+        state,
+        frames_id,
+        updated.animated_animation,
+    ) else {
+        return AnimatedSpriteTick { node: updated, points }
+    }
+    let fc: u64 = anim.frames.len()
+    if fc == 0u64 {
+        return AnimatedSpriteTick { node: updated, points }
+    }
+    let last_frame: i64 = (fc - 1u64).to_i64()
+    let mut_remaining: f64 = delta
+    let mut_progress: f64 = updated.animated_frame_progress
+    let iterations: u64 = 0u64
+    while mut_remaining != 0.0 {
+        if updated.animated_frame < 0i64 {
+            updated.animated_frame = 0i64
+        } else if updated.animated_frame > last_frame {
+            updated.animated_frame = last_frame
+        }
+        let frame_index: u64 = updated.animated_frame.to_u64()
+        let duration: f64 = if frame_index < fc {
+            std.f64.max(anim.frames[frame_index].duration, SPRITE_FRAMES_MIN_FRAME_DURATION)
+        } else {
+            1.0
+        }
+        let frame_speed_scale: f64 = bloodot.core.real32(1.0 / duration)
+        let speed: f64 = anim.speed * updated.animated_speed_scale
+            * updated.animated_custom_speed * frame_speed_scale
+        if speed == 0.0 {
+            break
+        }
+        let abs_speed: f64 = std.f64.abs(speed)
+        if speed > 0.0 {
+            if mut_progress >= 1.0 {
+                if updated.animated_frame >= last_frame {
+                    if anim.loop_mode == SPRITE_LOOP_NONE {
+                        updated.animated_frame = last_frame
+                        updated.animated_playing = false
+                        updated.animated_frame_progress = bloodot.core.real32(mut_progress)
+                        points.push(animated_sprite_point("animation_finished", updated))
+                        return AnimatedSpriteTick { node: updated, points }
+                    }
+                    if anim.loop_mode == SPRITE_LOOP_PINGPONG {
+                        updated.animated_frame = last_frame
+                        updated.animated_custom_speed = bloodot.core.real32(
+                            updated.animated_custom_speed * -1.0,
+                        )
+                    } else {
+                        updated.animated_frame = 0i64
+                    }
+                    updated.animated_frame_progress = bloodot.core.real32(mut_progress)
+                    points.push(animated_sprite_point("animation_looped", updated))
+                } else {
+                    updated.animated_frame += 1i64
+                }
+                mut_progress = 0.0
+                updated.animated_frame_progress = 0.0f64
+                points.push(animated_sprite_point("frame_changed", updated))
+            }
+            let to_process: f64 = std.f64.min((1.0 - mut_progress) / abs_speed, mut_remaining)
+            mut_progress = bloodot.core.real32(mut_progress + to_process * abs_speed)
+            mut_remaining -= to_process
+        } else {
+            if mut_progress <= 0.0 {
+                if updated.animated_frame <= 0i64 {
+                    if anim.loop_mode == SPRITE_LOOP_NONE {
+                        updated.animated_frame = 0i64
+                        updated.animated_playing = false
+                        updated.animated_frame_progress = bloodot.core.real32(mut_progress)
+                        points.push(animated_sprite_point("animation_finished", updated))
+                        return AnimatedSpriteTick { node: updated, points }
+                    }
+                    if anim.loop_mode == SPRITE_LOOP_PINGPONG {
+                        updated.animated_frame = 0i64
+                        updated.animated_custom_speed = bloodot.core.real32(
+                            updated.animated_custom_speed * -1.0,
+                        )
+                    } else {
+                        updated.animated_frame = last_frame
+                    }
+                    updated.animated_frame_progress = bloodot.core.real32(mut_progress)
+                    points.push(animated_sprite_point("animation_looped", updated))
+                } else {
+                    updated.animated_frame -= 1i64
+                }
+                mut_progress = 1.0
+                updated.animated_frame_progress = 1.0f64
+                points.push(animated_sprite_point("frame_changed", updated))
+            }
+            let to_process: f64 = std.f64.min(mut_progress / abs_speed, mut_remaining)
+            mut_progress = bloodot.core.real32(mut_progress - to_process * abs_speed)
+            mut_remaining -= to_process
+        }
+        iterations += 1u64
+        if iterations > fc {
+            break
+        }
+    }
+    updated.animated_frame_progress = bloodot.core.real32(mut_progress)
+    AnimatedSpriteTick { node: updated, points }
+}
