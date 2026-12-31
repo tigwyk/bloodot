@@ -65,6 +65,19 @@ settings defaults, trace-safe `globalize_path` tokens, read-only OS queries, and
 byte-identical (`immutable: true`). Remaining P0 blockers are ticket 06 input runtime APIs,
 ticket 07 node/UI/SceneTree primitives, and the documented cache-only class_name policy.
 
+Post-ticket-06 strict rerun (2026-12-30): `InputMap.get_actions/has_action/action_get_events/
+action_erase_events/action_add_event`, `InputEvent.as_text`, joypad event classes/fields, and
+the bounded object-bearing Variant codec (including `StringName` dictionary keys) are implemented.
+`input-mapping` strict `validate` and `run` now pass (exit 0): `InputRemapMenu.tscn` Control
+layout hints (`layout_mode`, `anchors_preset`) are accepted, and overrides on instanced nodes
+are applied as runtime properties so `ActionRemapButton` receives its `action` value. `pong`,
+`dodge-the-creeps`, `kinematic-character-3d`, `serialization`, and `multiplayer-pong` no longer
+report `project.input_event_unsupported` for joypad event classes; their strict blockers are
+scene/resource classes (`ColorRect`, `SpriteFrames`, `MeshLibrary`, `ProgressBar`) and the
+documented `class_name` cache policy. All nine corpus trees remained byte-identical
+(`immutable: true`). Remaining P0 blockers are ticket 07 primitives and the documented
+cache-only class_name policy.
+
 ## Strict and probe results
 
 | Project | Tier | Strict failure (validate/run) | Settings probe (removed → next blocker) |
@@ -146,7 +159,7 @@ Full results (including `DisplayServer`/`Time`/`OS` host APIs, `ENet`/multiplaye
 | 3 | [03 GDScript typed loop variables and corpus syntax](issues/03-gdscript-typed-loop-and-corpus-syntax.md) | P0 | resolved | Typed loop variables and built-in static constant inference parse/analyze/compile/execute; oracle-verified; no remaining P0 parser/compiler failures |
 | 4 | [04 FileAccess, JSON, and ConfigFile host I/O](issues/04-script-host-io-fileaccess-json-configfile.md) | P0 | resolved | `FileAccess`/`JSON`/script `ConfigFile` surface implemented and oracle-verified; corpus advances past host I/O blockers |
 | 5 | [05 ResourceLoader, ProjectSettings, and safe OS subset](issues/05-script-core-globals-resourceloader-projectsettings-os.md) | P0 | resolved | ResourceLoader/ProjectSettings/OS singletons implemented and oracle-verified; `autoload` advances to scene properties and `serialization` to global class cache |
-| 6 | [06 InputMap and InputEvent runtime APIs](issues/06-inputmap-and-input-event-runtime-apis.md) | P0 | ready-for-agent | Blocks `input-mapping`, input remapping |
+| 6 | [06 InputMap and InputEvent runtime APIs](issues/06-inputmap-and-input-event-runtime-apis.md) | P0 | resolved | InputMap/InputEvent APIs and keymap persistence implemented; `input-mapping` strict validate/run exit 0 |
 | 7 | [07 P0 2D/3D node, UI, and SceneTree primitives](issues/07-p0-2d-ui-and-scenetree-runtime-primitives.md) | P0 | ready-for-agent | Blocks `pong`, `dodge-the-creeps`, `autoload`, `serialization`, `kinematic-character-3d` |
 | 8 | [08 P0 corpus release gate, provenance, and docs](issues/08-p0-corpus-release-gate-and-docs.md) | P0 | ready-for-agent | Release gate and support-matrix closure |
 | 9 | [09 Linux x86_64 tier-one execution](issues/09-linux-x64-tier-one-execution.md) | P0 | ready-for-human | Unverified release target; requires executed Linux gate |

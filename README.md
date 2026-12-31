@@ -952,8 +952,9 @@ runtime, CLI, capture, and resource codes:
   even though live device input remains bounded to the supported input surface. Other
   `InputEvent` classes fail project load with `project.input_event_unsupported` (exit 3), and
   malformed actions, deadzones, or event properties fail with `project.setting_invalid`. Only
-  project-defined actions are loaded; built-in `ui_*` actions and `InputEvent` resources are not
-  synthesized.
+  project-defined actions are returned by `InputMap.get_actions()` (built-in `ui_*` actions
+  remain absent); script-visible event objects are materialized on demand from parsed bindings,
+  and standalone `InputEvent` resource files are not synthesized.
 
 ## Autoload singletons
 
@@ -1969,8 +1970,21 @@ Value conventions:
   `get_action_strength` (deadzone-adjusted), `get_action_raw_strength`, `get_axis`,
   `get_vector` (circular deadzone and normalization), `get_mouse_button_mask`,
   `get_last_mouse_velocity`, `get_last_mouse_screen_velocity`, `is_anything_pressed`,
-  `action_press`, and `action_release`; `InputMap` supports `has_action`,
-  `action_get_deadzone`, and `action_set_deadzone`. Just-pressed/just-released states are
+  `action_press`, and `action_release`; `InputMap` supports `get_actions` (typed
+  `Array[StringName]` of project-defined actions in declaration order), `has_action`,
+  `action_get_events` (typed `Array[InputEvent]`, empty for a missing action),
+  `action_erase_events`, `action_add_event`, `action_get_deadzone`, and
+  `action_set_deadzone`. Script-visible action events are lazily materialized
+  `InputEventKey`/`InputEventMouseButton`/`InputEventMouseMotion`/`InputEventJoypadButton`/
+  `InputEventJoypadMotion` objects with stable identity. `action_add_event` normalizes a
+  zero device to `16` for keys and `32` for mouse events, ignores events matching an existing
+  binding (including distinct objects), preserves the supplied object handle, and no-ops for
+  missing actions; `action_erase_events` clears bindings while keeping the action. Supported
+  `InputEvent` objects expose their fields and `as_text()` formatting (key labels/keycodes/
+  physical keys and modifiers, mouse buttons/motion vectors, joypad button/axis descriptions
+  and pressure/axis values), and joypad events expose `get_button_index`/`set_button_index`/
+  `get_pressure`/`set_pressure`/`get_axis`/`set_axis`/`get_axis_value`/`set_axis_value`.
+  Just-pressed/just-released states are
   frame-stamped and clear at the next frame boundary (same-frame `action_press`/`action_release`
   report true immediately and false after the next frame; queued host/injected events report
   false when queried after their frame has advanced). Modifier matching uses Godot's subset rule
@@ -1990,7 +2004,7 @@ Value conventions:
   wrong-typed fields report `scenario.malformed`; unknown kinds or out-of-range/invalid values
   report `scenario.argument_invalid`. Input/InputMap methods and properties outside the listed
   surface fail `scenario.method_unsupported`/`scenario.property_unsupported` (for example
-  `Input.parse_input_event` and `InputMap.action_add_event`); other
+  `Input.parse_input_event` and `InputMap.add_action`/`InputMap.erase_action`); other
   unsupported host/device events are ignored without diagnostics. `Input.mouse_mode` is a
   supported reflected property with deterministic state for the Godot MouseMode values
   (`0` VISIBLE, `1` HIDDEN, `2` CAPTURED, `3` CONFINED, `4` CONFINED_HIDDEN; `5` MAX is rejected
@@ -2327,10 +2341,13 @@ Value conventions:
   `io.max_file_bytes` (4194304) and `io.max_open_files` (64) with `io.limit_exceeded`. Writes
   use atomic temporary-file commits and never mutate the project tree. `store_var`/`get_var`
   frame the binary Variant payload with a little-endian u32 length; `full_objects`/`allow_objects`
-  encode supported `InputEventKey`, `InputEventMouseButton`, and `InputEventMouseMotion` objects
-  with the pinned Godot 4.9 property layout and defaults, while unsupported classes, properties,
-  object IDs, or object-disabled calls fail with `net.object_class_unsupported`/
-  `net.object_property_unsupported`/`net.object_encoding_unsupported`.
+  encode supported `InputEventKey`, `InputEventMouseButton`, `InputEventMouseMotion`,
+  `InputEventJoypadButton`, and `InputEventJoypadMotion` objects with the pinned Godot 4.9
+  property layout and defaults, while unsupported classes, properties, object IDs, or
+  object-disabled calls fail with `net.object_class_unsupported`/
+  `net.object_property_unsupported`/`net.object_encoding_unsupported`. Dictionary keys support
+  both `String` and `StringName` variants, including `StringName` keys from
+  `InputMap.get_actions()` used by keymap persistence dictionaries.
 - Script-facing `JSON` methods: `JSON.new()`, `parse(text[, keep_text])`,
   `parse_string(text)` (static), `get_data()`, `get_error_message()`, `get_error_line()`, and
   `stringify(value[, indent, sort_keys = true, full_precision = false])` (static). Parsing follows
@@ -2735,6 +2752,13 @@ JSON strings escape quotes, backslashes, and control characters; UTF-8 passes th
   stretch, deterministic `inject_input` payloads, and input diagnostics through the
   oracle-compared trace. Their oracle runs are headless and deterministic; the oracle driver
   flushes injected events immediately before each `frame_started` like Bloodot.
+- `conformance/scenarios/stage6-input-map.json` (fixture `fixtures/stage6-input-map`) covers
+  project-defined `InputMap` actions/events and script-facing `InputMap`/`InputEvent` APIs,
+  including project action iteration order, `has_action`/`action_get_events`, event identity,
+  `as_text` output for key/mouse/joypad events and defaults, `action_erase_events`,
+  `action_add_event` append/dedupe behavior, and `FileAccess.store_var`/`get_var` round-trips
+  containing joypad events and `StringName` action keys through the object-bearing Variant codec.
+  Its oracle-derived golden is compared with the pinned Godot oracle and Bloodot runtime.
 - `conformance/cases.json` entries may carry an optional `scene_override`, recorded in the
   golden's `scenario` object as `scene_override`; regeneration passes it to the oracle driver as
   `--scene-override` and tests pass it to Bloodot as `--scene`.
@@ -2927,8 +2951,12 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   position); `Input` exposes the keyboard/mouse/action state, strength, axis/vector, mask,
   velocity, `is_anything_pressed`, action press/release methods, and the `mouse_mode` property
   listed in the input contract;
-  `InputMap` exposes `has_action`, `action_get_deadzone`, and `action_set_deadzone`; all other
-  Input/InputMap members are reported unsupported;
+  `InputMap` exposes `get_actions`, `has_action`, `action_get_events`, `action_erase_events`,
+  `action_add_event`, `action_get_deadzone`, and `action_set_deadzone`; other Input/InputMap
+  management members (for example `add_action`/`erase_action`) are reported unsupported. The
+  supported `InputEvent` classes are `InputEvent`, `InputEventKey`, `InputEventMouseButton`,
+  `InputEventMouseMotion`, `InputEventJoypadButton`, and `InputEventJoypadMotion`, with
+  `InputEvent.as_text()` and the joypad event fields/methods listed in the input contract;
   `DisplayServer` exposes the deterministic headless screen/window metadata and control methods
   (`get_name`, `has_feature`, screen queries, window size/position/mode/title/focus/can-draw/
   attention), while unsupported members such as `screen_get_usable_rect` fail with
@@ -3080,13 +3108,14 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   shapes, trails, sub-emitters, additional draw passes, rotation-3D/scale-3D process modes,
   and advanced material features report stable `particles.unsupported_feature` or
   `particles.limit_exceeded` diagnostics without mutating simulation state.
-- Input conformance limitations: gamepad/joypad, touch, tablet, IME text, scroll-wheel events,
-  `InputEvent` resources, scripts, `Input.warp_mouse`/emulation and other `Input` methods, and
-  `InputMap` action editing (`add_action`, `action_add_event`, and related resource-based
-  members) are not supported in this stage; `Input.mouse_mode` state/reflection is supported as
-  noted above without OS cursor capture. Project `[input]` actions with unsupported event
-  classes fail explicitly at load, and scenario access to unsupported members reports the
-  documented diagnostics.
+- Input conformance limitations: live gamepad/joypad, touch, tablet, IME text, scroll-wheel
+  events, scripts on `InputEvent` resources, `Input.warp_mouse`/emulation and other `Input`
+  methods, and `InputMap` action management (`add_action`, `erase_action`,
+  `load_from_project_settings`, and related resource-based members) are not supported in this
+  stage; `Input.mouse_mode` state/reflection is supported as noted above without OS cursor
+  capture. Project `[input]` actions with event classes outside the supported five
+  `InputEvent` classes fail explicitly at load, and scenario access to unsupported members
+  reports the documented diagnostics.
 - Unsupported classes (everything in ClassDB not claimed by the manifest) and unsupported
   direct members of supported classes, including unsupported `Input`/`InputMap` members and
   other `InputEvent` classes in project `[input]` actions, signals, and methods like
@@ -3198,7 +3227,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
 - Deterministic network formats (`bloodot.net`): `net_stream_buffer` (positioned byte buffers
   and `StreamPeerBuffer` primitive/string/UTF-8 encodings), `net_variant_binary` (u32 type/flag
   header with little-endian variant payloads, including bounded full-object `FileAccess.store_var`
-  encoding for `InputEventKey`/`InputEventMouseButton`/`InputEventMouseMotion`), and
+  encoding for `InputEventKey`/`InputEventMouseButton`/`InputEventMouseMotion`/
+  `InputEventJoypadButton`/`InputEventJoypadMotion`, plus `StringName` dictionary keys), and
   `net_packet_frame` (16-byte little-endian header with kind/mode/channel/sequence/fragment
   metadata and bounded 1024-byte payload fragments). Malformed frames/variants and limit
   violations report `net.packet_malformed`/`net.packet_oversized`/`net.invalid_mode`/
@@ -3275,7 +3305,12 @@ existing fixture round-trips deterministically and that `fixtures/stage5-text-ro
  oracle and Bloodot runtime. `fixtures/stage6-script-globals/` exercises `ResourceLoader`,
  `ProjectSettings`, and `OS` script singletons; its oracle-derived `stage6-script-globals` case
  compares deterministic settings defaults, sandboxed `globalize_path` shapes, resource existence,
- caching, scene instantiation, and read-only OS queries against the pinned oracle.
+  caching, scene instantiation, and read-only OS queries against the pinned oracle.
+  `fixtures/stage6-input-map/` exercises project-defined `InputMap` actions and the script-facing
+  `InputMap`/`InputEvent` APIs; its oracle-derived `stage6-input-map` case compares project action
+  iteration, event lookup/add/erase, event `as_text()` formatting (including joypad events and
+  defaults), identity/dedupe behavior, and `FileAccess.store_var`/`get_var` keymap persistence
+  with `StringName` action keys against the pinned oracle.
 
 ## Stage 5 editor document core
 
