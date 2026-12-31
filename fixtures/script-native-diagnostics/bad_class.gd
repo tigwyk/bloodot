@@ -1,5 +1,5 @@
 extends Node
 
 func go():
-	var x = RichTextLabel.new()
+	var x = Tree.new()
 	print(x)

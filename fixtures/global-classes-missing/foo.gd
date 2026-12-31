@@ -1,4 +1,4 @@
-class_name Foo
+class_name Bar
 extends RefCounted
 
 static func static_fn() -> int:

@@ -57,6 +57,35 @@ individually in `conformance/upstream_triage.json`. Per-file origins,
 upstream commit/version, source paths, generators, licenses, and BLAKE3 digests for fixtures and
 derived reference data are recorded in `metadata/provenance_manifest.json`.
 
+## Godot Demo Projects Compatibility Corpus
+
+The checked-in compatibility corpus under `corpus/` is imported from the Godot demo projects
+repository for the Stage 6 P0/P1 compatibility gate:
+
+- Repository: `https://github.com/godotengine/godot-demo-projects`
+- Branch: `master`
+- Pinned commit: `64e8cd6dd1495acf1dfa1461d632b9b18abeab0e`
+- License: MIT (copyright (c) 2014-present Godot Engine contributors; copyright
+  (c) 2007-2014 Juan Linietsky, Ariel Manzur; full license text in `corpus/LICENSE.md`)
+- Machine-readable provenance: `corpus/manifest.json`
+- Exclusions: `screenshots/`, `.git/`, `.godot/`
+
+Imported project paths (upstream path -> local corpus path; each local copy retains its
+upstream README):
+
+- `2d/pong` -> `corpus/pong` (`corpus/pong/README.md`)
+- `2d/dodge_the_creeps` -> `corpus/dodge-the-creeps` (`corpus/dodge-the-creeps/README.md`)
+- `3d/kinematic_character` -> `corpus/kinematic-character-3d` (`corpus/kinematic-character-3d/README.md`)
+- `gui/input_mapping` -> `corpus/input-mapping` (`corpus/input-mapping/README.md`)
+- `loading/autoload` -> `corpus/autoload` (`corpus/autoload/README.md`)
+- `loading/serialization` -> `corpus/serialization` (`corpus/serialization/README.md`)
+- `gui/control_gallery` -> `corpus/control-gallery` (`corpus/control-gallery/README.md`)
+- `misc/os_test` -> `corpus/os-test` (`corpus/os-test/README.md`)
+- `networking/multiplayer_pong` -> `corpus/multiplayer-pong` (`corpus/multiplayer-pong/README.md`)
+
+The corpus is run unchanged by `scripts/run-corpus.sh` and its checked-in fresh report is
+`corpus/report.json`. Corpus documentation is `corpus/README.md`.
+
 The referenced Godot Engine license follows:
 
 ```text

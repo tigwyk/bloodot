@@ -25,7 +25,7 @@ trap 'rm -rf "$TMP"' EXIT
 RUNTIME="$TMP/bloodot"
 CONFORMANCE="$TMP/bloodot-conformance"
 
-status_before="$(git status --porcelain --untracked-files=all -- fixtures conformance core metadata)"
+status_before="$(git status --porcelain --untracked-files=all -- fixtures conformance core metadata corpus)"
 
 echo "tier-one: $os $arch via $BLOOD"
 "$BLOOD" check
@@ -304,7 +304,13 @@ grep -q '"code":"render3d.limit_exceeded"' "$TMP/diag-stage4-limit/trace.jsonl" 
 run_scenario fixtures/fonts-bad conformance/scenarios/fonts-diagnostics.json "$TMP/diag-stage4-font"
 grep -q '"code":"font.feature_unsupported"' "$TMP/diag-stage4-font/trace.jsonl" || fail "Stage 4 unsupported diagnostic missing from trace"
 
-status_after="$(git status --porcelain --untracked-files=all -- fixtures conformance core metadata)"
-[ "$status_before" = "$status_after" ] || fail "project fixture/conformance tree changed during tier-one gate"
+# Offline real-project corpus release gate: P0 pass/determinism/immutability,
+# P1 clean exit-3 classification, metadata/provenance checks, and report freshness.
+"$ROOT/scripts/run-corpus.sh" --gate --bloodot "$RUNTIME" \
+  --out "$TMP/corpus-report.json" --expected-report "$ROOT/corpus/report.json"
+"$ROOT/scripts/test-corpus-gate.sh" "$RUNTIME"
+
+status_after="$(git status --porcelain --untracked-files=all -- fixtures conformance core metadata corpus)"
+[ "$status_before" = "$status_after" ] || fail "project fixture/conformance/corpus tree changed during tier-one gate"
 
 echo "tier-one: ok ($os $arch)"

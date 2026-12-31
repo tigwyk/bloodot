@@ -1,174 +1,185 @@
-# Stage 6 Compatibility Corpus Baseline
+# Stage 6 Compatibility Report
 
-Baseline executed on 2026-12-30 against the merged Stage 5 tip (`9b4db65`, Blood `0.0.23`) on macOS arm64 with `/tmp/bloodot-stage6` built from that source.
+Final Stage 6 corpus and release-gate report for branch `integration/godot-stage-6-t08`,
+verified on macOS arm64 (`Darwin arm64`) with Blood `0.0.23` and the pinned Godot reference
+baseline (`b729a56c899680fdc5093270d727c5c8f31479a9`, `4.9.dev`). Linux x86_64 is not executed
+in this environment and remains an unverified target (issue 09).
 
-## Corpus
+## Corpus provenance and licensing
 
-Nine official Godot demo projects from `godotengine/godot-demo-projects` at commit `64e8cd6dd1495acf1dfa1461d632b9b18abeab0e` (MIT, `corpus/LICENSE.md`; screenshots/VCS/editor caches excluded; see `corpus/manifest.json`):
+- Stable corpus path: `corpus/` (moved from the scratch directory).
+- Stable runner: `scripts/run-corpus.sh`; checked-in fresh report: `corpus/report.json`.
+- Upstream repository: `https://github.com/godotengine/godot-demo-projects`
+- Branch: `master`
+- Pinned commit: `64e8cd6dd1495acf1dfa1461d632b9b18abeab0e`
+- License: MIT (`corpus/LICENSE.md`; notice in `THIRD_PARTY_NOTICES.md`).
+- Exclusions recorded in `corpus/manifest.json`: `screenshots/`, `.git/`, `.godot/`.
+- Imported projects retain their upstream READMEs; `corpus/README.md` documents provenance,
+  gate usage, and the imported path/readme table.
+- `metadata/provenance_manifest.json` records `corpus/LICENSE.md`, `corpus/README.md`,
+  `corpus/manifest.json`, and `corpus/report.json` as `corpus_record` entries with the pinned
+  commit, MIT license, and digests.
+- Generated corpus reports contain no absolute host paths or timestamps; the report uses
+  `bloodot_binary: "bloodot"` and normalized `res://` diagnostics.
 
-- P0 must-pass: `pong`, `dodge-the-creeps`, `kinematic-character-3d`, `input-mapping`, `autoload`, `serialization`
-- P1 clean-classification: `control-gallery`, `os-test`, `multiplayer-pong`
+## Gate contract and checks
+
+`scripts/run-corpus.sh --gate --bloodot <binary> --out <report> --expected-report corpus/report.json`
+runs strictly offline:
+
+- Every project is validated (`project validate --path <project>`) and executed headlessly
+  (`run --headless --quit-after 5 --fixed-fps 60 --seed 0`) twice with independent fresh
+  caches; strict traces must be byte-identical and project tree hashes unchanged.
+- **P0 projects** must validate and run with exit 0, produce a trace containing
+  `run_started` headless and `run_finished` frames 5, be deterministic, and leave their trees
+  unchanged.
+- **P1 projects** must fail cleanly with exit 3 at both validate and run, emit a stable
+  `bloodot: <code>:` unsupported diagnostic (not a parser/analyzer or project-setting crash),
+  and leave no success trace.
+- Manifest metadata is checked before execution: schema, pinned repository/commit, MIT license
+  file/text, notice entry, exclusions, P0/P1 labels, focus labels, project README records and
+  `project.godot` files, no absolute paths/timestamps, and exact P0/P1 project sets.
+- Every failure names the offending project and its first diagnostic. Report freshness fails
+  when the fresh deterministic report differs from the checked-in `corpus/report.json`.
+- The diagnostic settings-probe layer remains in the report (copying a project and removing
+  only `project.setting_unsupported` settings); probe results never claim support for the
+  unmodified project.
+- `scripts/test-corpus-gate.sh <binary>` exercises failure paths: project mutation during a
+  run, a regressed `--quit-after` command (trace contract), stale commit metadata, missing
+  license label/file, unlabeled project priority, and a stale checked-in report.
+- `scripts/tier-one.sh` invokes the full gate with report freshness and the regression checks;
+  existing Stage 1–5 gates and counts are unchanged.
+
+## Exact corpus results
+
+| Project | Tier | Validate | Run | Trace lines | Deterministic | Immutable | First diagnostic / result |
+| --- | --- | ---: | ---: | ---: | --- | --- | --- |
+| `pong` | P0 | 0 | 0 | 60 | yes | yes | pass |
+| `dodge-the-creeps` | P0 | 0 | 0 | 36 | yes | yes | pass |
+| `kinematic-character-3d` | P0 | 0 | 0 | 81 | yes | yes | pass |
+| `input-mapping` | P0 | 0 | 0 | 34 | yes | yes | pass |
+| `autoload` | P0 | 0 | 0 | 18 | yes | yes | pass |
+| `serialization` | P0 | 0 | 0 | 82 | yes | yes | pass |
+| `control-gallery` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.document_unsupported: document 'res://control_gallery.tscn': node class 'HSplitContainer' is not supported (line 54)`; run: `resource.type_unsupported: subresource type 'CodeHighlighter' is not supported in this stage (line 17)` |
+| `os-test` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.script_unsupported: script 'res://actions.gd' failed validation: Static member "create" is not supported on native class "Image". (line 46)`; run: `script.native_class_unsupported: Native class "Time" is not supported in this stage. (line 105)` |
+| `multiplayer-pong` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.document_unsupported: document 'res://lobby.tscn': node class 'LinkButton' is not supported (line 137)`; run: `script.native_class_unsupported: Native class "LinkButton" is not supported in this stage. (line 14)` |
+
+All nine projects leave their trees unchanged (`immutable: true`). P0 repeated traces are
+byte-identical; P1 runs fail before trace creation with clean exit-3 unsupported diagnostics.
 
 Reproduce:
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 blood build bloodot.runtime.main -o /tmp/bloodot-stage6
-.scratch/godot-port-stage-6/run-corpus.sh --bloodot /tmp/bloodot-stage6 --out /tmp/stage6-corpus-report.json
-.scratch/godot-port-stage-6/surface-gaps.sh --bloodot /tmp/bloodot-stage6 --out /tmp/stage6-surface-gaps.json
+scripts/run-corpus.sh --gate --bloodot /tmp/bloodot-stage6 \
+  --out /tmp/corpus-report.json --expected-report corpus/report.json
+scripts/test-corpus-gate.sh /tmp/bloodot-stage6
 ```
 
-`run-corpus.sh` runs two layers:
+## 1.0 supported subset
 
-- **Strict**: untouched project, `project validate` and `run --headless --quit-after 5 --fixed-fps 60 --seed 0`.
-- **Probe**: temp copy with only `project.setting_unsupported` keys repeatedly stripped, to expose the next blocker. Probe results are diagnostic only; the mutilated copy is not a compatibility claim.
+Stage 6 closes the P0 corpus path on the verified macOS arm64 target:
 
- All nine corpus trees remained byte-identical after the baseline run (`immutable: true`).
+- Project settings, InputMap bindings, unique node IDs, `.tscn`/`.tres`/binary resource
+  loading, autoloads, script attachment, and read-only global script classes (with the
+  source-scan fallback below).
+- GDScript parser/analyzer/compiler/VM corpus surface: typed loops, dictionary key sugar,
+  `is` branch narrowing, Node-to-node typed assignments, extension-API member/return
+  inference, void-return normalization, coroutines/signals, and bounded budgets.
+- Host I/O and globals: sandboxed `FileAccess`, `JSON`, `ConfigFile`, `ResourceLoader`,
+  `ProjectSettings`, and the safe `OS` subset.
+- Runtime nodes and UI needed by the P0 corpus: `ColorRect`, `SpriteFrames`/
+  `AnimatedSprite2D`, `Marker2D`, `VisibleOnScreenNotifier2D`, `GridMap`, `Range`,
+  `ProgressBar`, `RichTextLabel`, `InputEventAction`, `Shortcut`, `MeshLibrary`, plus existing
+  Stage 1–5 node/UI/3D/animation/physics/navigation surfaces.
+- SceneTree helpers and physics/3D camera/body APIs used by `dodge-the-creeps`,
+  `kinematic-character-3d`, `pong`, `input-mapping`, `autoload`, and `serialization`.
+- Asset loaders normalized for the P0 projects: `.mesh` (including compressed `RSCC` opaque
+  meshes), `.ttf`/`.otf` metrics, `.ogg`/`.oga` audio containers, image/audio sidecar import
+  options, and glTF sidecar options used by the corpus.
 
-Post-ticket-01 strict rerun (2026-12-30): all nine projects advance past project settings and
-InputMap parsing. The next blockers are `.tscn` `unique_id` (all projects, plus `MeshLibrary` in
-`kinematic-character-3d` validate), GDScript typed `for` loops (`input-mapping` run), and
-`ResourceLoader` (`autoload` run).
+Verified targets: `macos-arm64` executable. Linux x86_64 remains unverified until issue 09 is
+run. Other platform profiles remain metadata-only and never claim executable support.
 
-Post-ticket-02 strict rerun (2026-12-30): `.tscn` `unique_id` no longer blocks any project.
-`input-mapping` validate reaches root `layout_mode` (run: typed `for` parse error);
-`autoload` validate reaches root `anchors_preset` (run: `ResourceLoader`);
-`control-gallery` validate reaches root `layout_mode` (run: `CodeHighlighter` subresource);
-`os-test` validate reaches root `anchors_preset` (run: `RichTextLabel` type);
-`pong`/`dodge-the-creeps`/`serialization`/`kinematic-character-3d`/`multiplayer-pong` validate
-reach their next class/property/resource layers.
+## Known divergences, normalizations, and limitations
 
-Post-ticket-03 strict rerun (2026-12-30): typed `for` loop variables parse, analyze, compile, and
-execute (including `for action: StringName in keymaps.keys()`); `Vector2.LEFT`-style built-in
-static constants infer their type. No P0 corpus parser/compiler syntax failure remains.
- `input-mapping` run reaches `FileAccess` (line 20) instead of the line-32 parse error; `pong`
- compiles and reaches `ColorRect` scene support. Remaining blockers: `FileAccess` (ticket 04),
- `ResourceLoader` (ticket 05), scene/resource classes (ticket 07), and `class_name` globals
- requiring `.godot/global_script_class_cache.cfg` (`serialization`, documented cache-only policy).
+- **Renderer**: software 2D/3D subset; no full Forward+/Metal/pixel parity claim. Environment
+  tone mapping mode 4 (AgX) is accepted and normalized rather than rejected; glow strength/bloom/
+  levels/blend and directional shadow properties are validated and accepted where the corpus
+  uses them, but full shadow/glow rendering fidelity is not claimed. `surface_material_override`
+  is accepted for loading; lighting/shadow simulation fidelity remains limited to tested subset.
+- **Physics engine and interpolation**: `Jolt Physics` project settings normalize to
+  `GodotPhysics3D`; physics interpolation is disabled/normalized (`reset_physics_interpolation`
+  is a deterministic no-op). Physics is the deterministic fixed-step subset, not a full engine
+  port.
+- **Global script classes**: if `.godot/global_script_class_cache.cfg` is absent, project `.gd`
+  sources are scanned for `class_name`/`extends` as a deterministic compatibility fallback;
+  when the cache exists it remains authoritative. Forward global-class references are compiled
+  with deferred retries. This differs from Godot's cache-only behavior and is a documented
+  normalization.
+- **Fonts**: `.ttf`/`.otf` loading is metrics-only using TrueType `cmap`/`hmtx` tables with
+  deterministic synthetic ASCII glyphs; no rasterization or full shaping/OT layout parity.
+  BMFont text import remains the full captured-font path.
+- **Opaque binary assets**: compressed `.mesh` (`RSRC`/`RSCC`) files load as opaque placeholder
+  `ArrayMesh` resources (no surface extraction); `.ogg`/`.oga` files validate the `OggS`
+  container and load as deterministic silent `AudioStreamWAV` placeholders (no Vorbis decoding).
+- **Import option normalization**: image `compress/mode` (0..2) and `mipmaps/generate`,
+  audio `compress/mode` (0..2), `edit/trim`, `edit/normalize`, and Godot 4.7 glTF sidecar
+  options (`nodes/root_script`, `nodes/apply_root_scale`, `meshes/*`, `animation/import`,
+  `gltf/naming_version`, `gltf/texture_map_mode`, import-script/material options) are accepted
+  as deterministic no-ops where the corpus requires them; out-of-range values remain explicit
+  `import.option_unsupported` diagnostics.
+- **New P0 node/resource behavior**: `Marker2D` gizmo extents, `VisibleOnScreenNotifier2D`
+  rect/show-rect placeholders (`is_on_screen` deterministic false), `GridMap` property/cell
+  queries (empty cells/`-1`), `Range`/`ProgressBar`/`RichTextLabel` property and method subsets
+  (plain text storage; BBCode is not parsed), `InputEventAction` properties, `Shortcut.events`
+  storage, and `MeshLibrary` empty resource behavior are implemented for scene/load/script
+  support; full interactive behavior is outside P0 scope.
+- **Particle validation fix**: inverted Curve/Gradient validity predicates in
+  `scene/particles.blood` were corrected (a bug fix, not a compatibility relaxation).
+- **Out of scope / post-1.0**: broad UI widgets/containers (`HSplitContainer`/
+  `VSplitContainer`, `TabContainer`, `Tree`, `TreeItem`, `CheckBox`, `CodeEdit`,
+  `CodeHighlighter`, `GraphEdit`, `GraphNode`, `FoldableContainer`, `LinkButton`,
+  `TextureProgressBar`, `SpinBox`, `OptionButton`, `MenuButton`, `ItemList`, `TextEdit`, and
+  neighbors), `DisplayServer`/`Time`/`RenderingServer`/full `OS` host surface, `ENet`/real
+  socket/HTTP/WebSocket transport and live multiplayer lifecycle, editor UI, C#/.NET,
+  native GDExtension ABI execution, full renderer/audio/font fidelity, and full physics/engine
+  parity.
 
-Post-ticket-04 strict rerun (2026-12-30): `FileAccess`, `JSON`, and script-facing `ConfigFile` load/save/value
-methods are implemented with sandboxed host I/O, canonical ConfigFile/JSON codecs, and bounded
-InputEvent object variant encoding; `stage6-host-io` matches the pinned oracle trace. Corpus
-`input-mapping` and `serialization` no longer hit `FileAccess`/`JSON`/`ConfigFile` unsupported
-class/member failures; next blockers are scene/settings (`layout_mode`, `ProgressBar`) and
-GDScript/global-class issues (typed inference, `Player` global class cache) tracked by tickets
-01–03 and 06–07.
+## Post-1.0 inventory (ranked, grouped)
 
-Post-ticket-05 strict rerun (2026-12-30, merged with ticket 04): `ResourceLoader`, `ProjectSettings`,
-and `OS` script singletons compile and run with sandboxed `load`/`exists`, Godot-compatible
-settings defaults, trace-safe `globalize_path` tokens, read-only OS queries, and gated
-`OS.shell_open` (`os.action_unsupported`). `autoload` run reaches
-`scene.property_unsupported` `anchors_preset` (line 6); `serialization` run reaches
-`script.analyze_error` missing `Player` global class cache (line 10); `input-mapping` reaches
-`project.document_unsupported` `layout_mode` (validate, line 6) and typed-inference
-`script.analyze_error` `current_key` (run, line 49). All nine corpus trees remained
-byte-identical (`immutable: true`). Remaining P0 blockers are ticket 06 input runtime APIs,
-ticket 07 node/UI/SceneTree primitives, and the documented cache-only class_name policy.
+1. **UI widgets and containers** (P1 corpus blockers and remaining control-gallery/os-test
+   surface): `HSplitContainer`/`VSplitContainer`, `TabContainer`, `Tree`/`TreeItem`,
+   `FoldableContainer`, `CheckBox`/`CheckButton`, `OptionButton`, `MenuButton`, `SpinBox`,
+   `HSlider`, `ItemList`, `TextEdit`/`CodeEdit`, `CodeHighlighter`, `GraphEdit`/`GraphNode`,
+   `TextureProgressBar`, `LinkButton`, plus their theme/input/layout members.
+2. **Host OS/display/time surface** (`os-test` first blockers): `Time` class, `Image.create`
+   static API, `DisplayServer` global menu/window operations, `RenderingServer`, `Engine`,
+   `OS` shell actions and feature queries beyond the safe subset.
+3. **Real networking and multiplayer lifecycle** (`multiplayer-pong` first blockers):
+   `ENetMultiplayerPeer`, `ENetConnection`, live peer/socket transport, and multiplayer
+   lifecycle signals (`connected_to_server`, `peer_connected`, etc.).
+4. **Full asset and rendering fidelity**: Vorbis/Ogg decode, mesh surface extraction, TrueType
+   rasterization/shaping, full Forward+/glow/shadow/tonemap rendering, and expanded audio/video
+   codecs.
 
-Post-ticket-06 strict rerun (2026-12-30): `InputMap.get_actions/has_action/action_get_events/
-action_erase_events/action_add_event`, `InputEvent.as_text`, joypad event classes/fields, and
-the bounded object-bearing Variant codec (including `StringName` dictionary keys) are implemented.
-`input-mapping` strict `validate` and `run` now pass (exit 0): `InputRemapMenu.tscn` Control
-layout hints (`layout_mode`, `anchors_preset`) are accepted, and overrides on instanced nodes
-are applied as runtime properties so `ActionRemapButton` receives its `action` value. `pong`,
-`dodge-the-creeps`, `kinematic-character-3d`, `serialization`, and `multiplayer-pong` no longer
-report `project.input_event_unsupported` for joypad event classes; their strict blockers are
-scene/resource classes (`ColorRect`, `SpriteFrames`, `MeshLibrary`, `ProgressBar`) and the
-documented `class_name` cache policy. All nine corpus trees remained byte-identical
-(`immutable: true`). Remaining P0 blockers are ticket 07 primitives and the documented
-cache-only class_name policy.
+Exact P1 first blockers are recorded in the table above; `corpus/report.json` is the source
+of truth for current corpus classification.
 
-## Strict and probe results
+## Issue status
 
-| Project | Tier | Strict failure (validate/run) | Settings probe (removed → next blocker) |
-| --- | --- | --- | --- |
-| `pong` | P0 | exit 3 `project.setting_unsupported` `display/window/stretch/scale_mode` | 3 settings → validate/run exit 3 `project.input_event_unsupported`: `InputEventJoypadButton` |
-| `dodge-the-creeps` | P0 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → `project.input_event_unsupported`: `InputEventJoypadButton` |
-| `kinematic-character-3d` | P0 | exit 3 `project.setting_unsupported` `rendering/lights_and_shadows/directional_shadow/soft_shadow_filter_quality` | 4 settings → `project.setting_unsupported`: `physics/3d/physics_engine 'Jolt Physics'` |
-| `input-mapping` | P0 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → validate `project.document_unsupported`: `unique_id` (line 5); run exit 1 `script.parse_error`: `Expected 'in' after loop variable.` (line 32, `KeyPersistence.gd` typed `for` loop) |
-| `autoload` | P0 | exit 3 `project.setting_unsupported` `display/window/vsync/vsync_mode` | 3 settings → validate `project.document_unsupported`: `unique_id` (line 5); run `script.native_class_unsupported`: `ResourceLoader` (line 24) |
-| `serialization` | P0 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → `project.input_event_unsupported`: `InputEventJoypadMotion` |
-| `control-gallery` | P1 | exit 3 `project.setting_unsupported` `display/window/vsync/vsync_mode` | 3 settings → `project.document_unsupported`/`scene.unsupported`: `unique_id` (line 37) |
-| `os-test` | P1 | exit 3 `project.setting_unsupported` `rendering/renderer/rendering_method` | 2 settings → `project.document_unsupported`/`scene.unsupported`: `unique_id` (line 8) |
-| `multiplayer-pong` | P1 | exit 3 `project.setting_unsupported` `display/window/stretch/scale_mode` | 3 settings → `project.input_event_unsupported`: `InputEventJoypadButton` |
-
-## Unsupported surface referenced by the corpus
-
-`surface-gaps.sh` reported 47 unsupported ClassDB classes and 46 unsupported member-token names referenced by copied scripts/scenes/project files (member tokens are a heuristic, not type-resolved; `bloodot capabilities` currently lists 223 supported classes, 778 unclaimed classes, and 4,366 unsupported direct-member entries).
-
-### Unsupported classes (top 20 by project reach)
-
-| Class | Projects | Occurrences | Notes |
-| --- | ---: | ---: | --- |
-| `InputEventJoypadButton` | 5 | 21 | project InputMap definitions in P0/P1 projects |
-| `InputEventJoypadMotion` | 5 | 18 | project InputMap definitions |
-| `ColorRect` | 4 | 4 | `pong`, `dodge-the-creeps`, `control-gallery`, `multiplayer-pong` |
-| `OS` | 3 | 73 | `os-test`, `serialization`, `multiplayer-pong` |
-| `RichTextLabel` | 3 | 10 | UI/control gallery and others |
-| `ProjectSettings` | 3 | 5 | `serialization`, `os-test`, `multiplayer-pong` |
-| `FileAccess` | 2 | 11 | `serialization`, `input-mapping` |
-| `ProgressBar` | 2 | 4 | `serialization`, `control-gallery` |
-| `LinkButton` | 2 | 3 | `control-gallery`, `multiplayer-pong` |
-| `ResourceLoader` | 2 | 2 | `autoload`, `os-test` |
-| `AnimatedSprite2D` | 1 | 11 | `dodge-the-creeps` |
-| `Time` | 1 | 8 | `os-test` |
-| `RenderingServer` | 1 | 5 | `os-test` |
-| `CheckBox` | 1 | 4 | `control-gallery` |
-| `TreeItem` | 1 | 4 | `control-gallery` |
-| `ENetMultiplayerPeer` | 1 | 3 | `multiplayer-pong` |
-| `JSON` | 1 | 3 | `serialization` |
-| `ENetConnection` | 1 | 2 | `multiplayer-pong` |
-| `Engine` | 1 | 2 | `os-test` |
-| `FoldableContainer` | 1 | 2 | `control-gallery` |
-
-Remaining classes: `SpriteFrames`, `HSeparator`, `HSplitContainer`, `Tree`, `ButtonGroup`, `CheckButton`, `CodeEdit`, `CodeHighlighter`, `ColorPickerButton`, `FoldableGroup`, `GraphEdit`, `GraphFrame`, `GraphNode`, `GridMap`, `HSlider`, `InputEventAction`, `ItemList`, `Marker2D`, `MenuButton`, `OptionButton`, `Shortcut`, `SpinBox`, `TabContainer`, `TextEdit`, `TextureProgressBar`, `VSplitContainer`, `VisibleOnScreenNotifier2D`.
-
-### Unsupported member tokens (top 20)
-
-| Member | Projects | Occurrences | Classes / notes |
-| --- | ---: | ---: | --- |
-| `get_viewport_rect` | 3 | 4 | `CanvasItem`; P0 `pong`/`dodge-the-creeps` |
-| `call_group` | 2 | 3 | `SceneTree`; P0 `dodge-the-creeps`/`serialization` |
-| `create_timer` | 2 | 3 | `SceneTree`; P0 `dodge-the-creeps` |
-| `global_menu_remove_item` | 1 | 8 | `DisplayServer`; P1 `os-test` |
-| `global_menu_add_item` | 1 | 4 | `DisplayServer`; P1 `os-test` |
-| `set_value` | 1 | 4 | `ConfigFile`; P0 `serialization` |
-| `action_get_events` | 1 | 3 | `InputMap`; P0 `input-mapping` |
-| `action_add_event` | 1 | 2 | `InputMap`; P0 `input-mapping` |
-| `action_erase_events` | 1 | 2 | `InputMap`; P0 `input-mapping` |
-| `as_text` | 1 | 2 | `InputEvent`; P0 `input-mapping` |
-| `get_window` | 1 | 2 | `Node`; P1 `multiplayer-pong` |
-| `get_actions` | 1 | 1 | `InputMap`; P0 `input-mapping` |
-| `look_at_from_position` | 1 | 1 | `Node3D`; P0 `kinematic-character-3d` |
-| `quit` | 1 | 1 | `SceneTree`; P0 `kinematic-character-3d` |
-| `reload_current_scene` | 1 | 1 | `SceneTree`; P0 `serialization` |
-| `reset_physics_interpolation` | 1 | 1 | `Node`; P0 `kinematic-character-3d` |
-| `save` | 1 | 1 | `ConfigFile`; P0 `serialization` |
-| `connected_to_server` | 1 | 1 | `MultiplayerAPI`; P1 `multiplayer-pong` |
-| `peer_connected` | 1 | 1 | Multiplayer lifecycle signal; P1 `multiplayer-pong` |
-| `set_deferred` | 1 | 1 | `Node`; P0 `dodge-the-creeps` |
-
-Full results (including `DisplayServer`/`Time`/`OS` host APIs, `ENet`/multiplayer lifecycle signals, and UI widget members) are produced by `surface-gaps.sh`.
-
-## Ranked issues
-
-| Rank | Issue | Priority | Status | Primary corpus/gate impact |
+| Rank | Issue | Priority | Status | Result |
 | ---: | --- | --- | --- | --- |
-| 1 | [01 Standard project settings and InputMap](issues/01-project-settings-and-inputmap-compatibility.md) | P0 | resolved | Project settings/InputMap no longer block startup of any corpus project |
-| 2 | [02 `.tscn` `unique_id` attribute](issues/02-scene-unique-id-attribute-compatibility.md) | P0 | resolved | `.tscn` `unique_id` accepted, preserved, and oracle-verified; corpus advances to next layers |
-| 3 | [03 GDScript typed loop variables and corpus syntax](issues/03-gdscript-typed-loop-and-corpus-syntax.md) | P0 | resolved | Typed loop variables and built-in static constant inference parse/analyze/compile/execute; oracle-verified; no remaining P0 parser/compiler failures |
-| 4 | [04 FileAccess, JSON, and ConfigFile host I/O](issues/04-script-host-io-fileaccess-json-configfile.md) | P0 | resolved | `FileAccess`/`JSON`/script `ConfigFile` surface implemented and oracle-verified; corpus advances past host I/O blockers |
-| 5 | [05 ResourceLoader, ProjectSettings, and safe OS subset](issues/05-script-core-globals-resourceloader-projectsettings-os.md) | P0 | resolved | ResourceLoader/ProjectSettings/OS singletons implemented and oracle-verified; `autoload` advances to scene properties and `serialization` to global class cache |
-| 6 | [06 InputMap and InputEvent runtime APIs](issues/06-inputmap-and-input-event-runtime-apis.md) | P0 | resolved | InputMap/InputEvent APIs and keymap persistence implemented; `input-mapping` strict validate/run exit 0 |
-| 7 | [07 P0 2D/3D node, UI, and SceneTree primitives](issues/07-p0-2d-ui-and-scenetree-runtime-primitives.md) | P0 | ready-for-agent | Blocks `pong`, `dodge-the-creeps`, `autoload`, `serialization`, `kinematic-character-3d` |
-| 8 | [08 P0 corpus release gate, provenance, and docs](issues/08-p0-corpus-release-gate-and-docs.md) | P0 | ready-for-agent | Release gate and support-matrix closure |
-| 9 | [09 Linux x86_64 tier-one execution](issues/09-linux-x64-tier-one-execution.md) | P0 | ready-for-human | Unverified release target; requires executed Linux gate |
-| 10 | [10 P1 clean unsupported classification](issues/10-p1-clean-unsupported-classification.md) | P1 | needs-triage | `control-gallery`, `os-test`, `multiplayer-pong` clean boundaries + post-1.0 inventory |
-| 11 | [11 Post-1.0 UI widget and host OS surface](issues/11-post-1.0-ui-and-host-os-surface.md) | Post-1.0 | needs-triage | Broad UI/OS/DisplayServer gap inventory |
-| 12 | [12 Post-1.0 real network transports](issues/12-post-1.0-real-network-transports.md) | Post-1.0 | needs-triage | ENet/WebSocket/live multiplayer gap inventory |
-
-## Conclusions
-
-1. **Project loading is the first wall, not gameplay.** All 9 demos fail before their main scene executes because of benign standard project settings; after scanning settings, InputMap joypad event types, `.tscn` `unique_id`, GDScript typed loop syntax, and script host classes are the next walls.
-2. **P0 scope is bounded and concrete.** Six projects can become release-gate proof by fixing project/InputMap parsing, `unique_id`, typed loops, host I/O/globals, and a small set of 2D/UI/SceneTree APIs; broad UI widgets, OS/DisplayServer APIs, and real ENet networking belong to P1/post-1.0.
-3. **Linux x86_64 is still an unexecuted release gate.** Nothing in the current baseline changes that; issue 09 must run on Linux before claiming release readiness.
+| 1 | 01 Project settings and InputMap | P0 | resolved | project settings/InputMap no longer block startup |
+| 2 | 02 `.tscn` `unique_id` | P0 | resolved | accepted/preserved; corpus advances |
+| 3 | 03 GDScript typed loops and corpus syntax | P0 | resolved | typed loops/static inference; no P0 syntax blockers |
+| 4 | 04 FileAccess/JSON/ConfigFile host I/O | P0 | resolved | sandboxed host I/O implemented; corpus advances |
+| 5 | 05 ResourceLoader/ProjectSettings/safe OS | P0 | resolved | globals implemented; corpus advances |
+| 6 | 06 InputMap and InputEvent runtime APIs | P0 | resolved | input-mapping strict pass |
+| 7 | 07 P0 2D/3D node, UI, and SceneTree primitives | P0 | resolved | corpus P0 primitives and tests pass |
+| 8 | 08 P0 corpus release gate, provenance, and docs | P0 | resolved | gate, report freshness, provenance, tests, and docs complete |
+| 9 | 09 Linux x86_64 tier-one execution | P0 | ready-for-human | unverified target; requires executed Linux gate |
+| 10 | 10 P1 clean unsupported classification | P1 | needs-triage | P1 exit-3 classification enforced and verified; post-1.0 inventory above |
+| 11 | 11 Post-1.0 UI and host OS surface | Post-1.0 | needs-triage | inventory above |
+| 12 | 12 Post-1.0 real network transports | Post-1.0 | needs-triage | inventory above |
