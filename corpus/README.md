@@ -51,7 +51,8 @@ report containing no absolute host paths or timestamps.
   `run_finished` frames 5, be deterministic across repeated runs, and leave
   the project tree unchanged.
 - **P1 projects** must fail cleanly with exit 3 at both validate and run with a
-  stable `bloodot: <code>:` unsupported diagnostic (not a parser/analyzer or
+  stable `bloodot: <code>:` unsupported diagnostic matching the documented
+  `gate.p1.expectations` code in `corpus/manifest.json` (not a parser/analyzer or
   setting crash) and no misleading success trace.
 - `corpus/report.json` is the checked-in fresh report used by
   `scripts/tier-one.sh`; a gate failure names the offending project and first

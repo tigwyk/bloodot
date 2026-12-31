@@ -9,16 +9,21 @@
 #   supported on any class and not a leading-underscore callback; this is a
 #   ranking heuristic, not type-resolved call-site analysis.
 #
+# Each ranked entry records the project count, total occurrences, and per-project
+# evidence, sorted by projects descending, occurrences descending, then name.
+#
 # Usage: surface-gaps.sh [--bloodot <binary>] [--out <report.json>]
+#                        [--expected-report <inventory.json>]
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-CORPUS_DIR="$SCRIPT_DIR/corpus"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CORPUS_DIR="$REPO_ROOT/corpus"
 MANIFEST="$CORPUS_DIR/manifest.json"
 BLOODOT="${BLOODOT_BIN:-$REPO_ROOT/bloodot}"
 OUT_JSON=""
+EXPECTED_REPORT=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -38,8 +43,16 @@ while [ $# -gt 0 ]; do
             OUT_JSON="${1#--out=}"
             shift
             ;;
+        --expected-report)
+            EXPECTED_REPORT="$2"
+            shift 2
+            ;;
+        --expected-report=*)
+            EXPECTED_REPORT="${1#--expected-report=}"
+            shift
+            ;;
         -h|--help)
-            sed -n '2,16p' "$0"
+            sed -n '2,22p' "$0"
             exit 0
             ;;
         *)
@@ -138,26 +151,22 @@ done
 
 aggregate() {
     local input="$1"
-    awk -F'\t' '
-        {
-            name = $2
-            count[name] += $3
-            if (!(name in seen_project) || seen_project[name] != $1) {
-                seen_project[name] = $1
-                projects[name] = projects[name] + 1
-            }
-        }
-        END {
-            for (name in count) {
-                printf "%s\t%d\t%d\n", name, projects[name], count[name]
-            }
-        }
-    ' "$input" \
-        | LC_ALL=C sort -t $'\t' -k2,2nr -k3,3nr -k1,1 \
-        | awk -F'\t' '{
-            printf "{\"name\":\"%s\",\"projects\":%s,\"occurrences\":%s}\n", $1, $2, $3
-        }' \
-        | jq -s '.'
+    jq -R -s '
+        split("\n")
+        | map(select(length > 0) | split("\t") | {
+            project: .[0],
+            name: .[1],
+            occurrences: (.[2] | tonumber)
+        })
+        | group_by(.name)
+        | map({
+            name: .[0].name,
+            projects: (map(.project) | unique | length),
+            occurrences: (map(.occurrences) | add),
+            evidence: (map({project: .project, occurrences: .occurrences}) | sort_by(.project))
+        })
+        | sort_by(-.projects, -.occurrences, .name)
+    ' "$input"
 }
 
 CLASS_JSON="$(aggregate "$CLASS_OCC")"
@@ -175,9 +184,17 @@ REPORT_JSON="$(jq -n \
         unsupported_member_tokens: $members
     }')"
 
+if [ -n "$EXPECTED_REPORT" ]; then
+    FRESH_REPORT="$TMP_DIR/report.json"
+    printf '%s\n' "$REPORT_JSON" > "$FRESH_REPORT"
+    if ! cmp -s "$EXPECTED_REPORT" "$FRESH_REPORT"; then
+        echo "surface-gaps.sh: FAIL: inventory freshness: $EXPECTED_REPORT differs from the fresh inventory" >&2
+        exit 1
+    fi
+fi
 if [ -n "$OUT_JSON" ]; then
     printf '%s\n' "$REPORT_JSON" > "$OUT_JSON"
     echo "wrote $OUT_JSON" >&2
-else
+elif [ -z "$EXPECTED_REPORT" ]; then
     printf '%s\n' "$REPORT_JSON"
 fi

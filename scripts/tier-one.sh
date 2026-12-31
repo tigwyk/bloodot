@@ -304,6 +304,10 @@ grep -q '"code":"render3d.limit_exceeded"' "$TMP/diag-stage4-limit/trace.jsonl" 
 run_scenario fixtures/fonts-bad conformance/scenarios/fonts-diagnostics.json "$TMP/diag-stage4-font"
 grep -q '"code":"font.feature_unsupported"' "$TMP/diag-stage4-font/trace.jsonl" || fail "Stage 4 unsupported diagnostic missing from trace"
 
+# Ranked post-1.0 surface-gap inventory stays in sync with the corpus.
+"$ROOT/scripts/surface-gaps.sh" --bloodot "$RUNTIME" \
+  --out "$TMP/surface-gaps.json" \
+  --expected-report "$ROOT/.scratch/godot-port-stage-6/post-1.0-inventory.json"
 # Offline real-project corpus release gate: P0 pass/determinism/immutability,
 # P1 clean exit-3 classification, metadata/provenance checks, and report freshness.
 "$ROOT/scripts/run-corpus.sh" --gate --bloodot "$RUNTIME" \

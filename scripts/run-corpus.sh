@@ -31,6 +31,8 @@ EXPECTED_UPSTREAM_REPO="https://github.com/godotengine/godot-demo-projects"
 EXPECTED_UPSTREAM_COMMIT="64e8cd6dd1495acf1dfa1461d632b9b18abeab0e"
 EXPECTED_P0="autoload,dodge-the-creeps,input-mapping,kinematic-character-3d,pong,serialization"
 EXPECTED_P1="control-gallery,multiplayer-pong,os-test"
+P1_UNSUPPORTED_CODE_RE='^[a-z][a-z0-9_.]*unsupported[a-z0-9_.]*$'
+P1_UNSUPPORTED_DIAG_RE='^bloodot: [a-z][a-z0-9_.]*unsupported[a-z0-9_.]*:'
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -258,6 +260,16 @@ check_metadata() {
     [ "$(jq -r '.gate.p0.immutable' "$MANIFEST")" = "true" ] || manifest_fail "unexpected P0 immutability contract"
     [ "$(jq -r '.gate.p1.validate_exit' "$MANIFEST")" = "3" ] || manifest_fail "unexpected P1 validate contract"
     [ "$(jq -r '.gate.p1.run_exit' "$MANIFEST")" = "3" ] || manifest_fail "unexpected P1 run contract"
+    P1_EXPECTED_NAMES="$(jq -r '.gate.p1.expectations | keys[]' "$MANIFEST" 2>/dev/null | LC_ALL=C sort | paste -sd, -)"
+    [ "$P1_EXPECTED_NAMES" = "$EXPECTED_P1" ] || manifest_fail "P1 classification expectations do not match the release gate"
+    for EXPECTED_PROJECT in $(printf '%s' "$EXPECTED_P1" | tr ',' ' '); do
+        P1_VALIDATE_CODE="$(jq -r --arg name "$EXPECTED_PROJECT" '.gate.p1.expectations[$name].validate_code // empty' "$MANIFEST")"
+        P1_RUN_CODE="$(jq -r --arg name "$EXPECTED_PROJECT" '.gate.p1.expectations[$name].run_code // empty' "$MANIFEST")"
+        printf '%s\n' "$P1_VALIDATE_CODE" | grep -Eq "$P1_UNSUPPORTED_CODE_RE" \
+            || manifest_fail "$EXPECTED_PROJECT validate classification is not a stable unsupported diagnostic"
+        printf '%s\n' "$P1_RUN_CODE" | grep -Eq "$P1_UNSUPPORTED_CODE_RE" \
+            || manifest_fail "$EXPECTED_PROJECT run classification is not a stable unsupported diagnostic"
+    done
     [ "$(jq -r '.gate.runner' "$MANIFEST")" = "scripts/run-corpus.sh" ] || manifest_fail "unexpected runner path"
     [ "$(jq -r '.gate.report' "$MANIFEST")" = "corpus/report.json" ] || manifest_fail "unexpected report path"
     if grep -Eq '"/[^/]|"/$|/Users/|/home/|/tmp/|/private/|[0-9]{4}-[0-9]{2}-[0-9]{2}T' "$MANIFEST"; then
@@ -508,6 +520,8 @@ if [ "$GATE" = true ]; then
                 GATE_FAILED=1
             fi
         elif [ "$PRIORITY" = "p1" ]; then
+            P1_VALIDATE_EXPECTED="$(jq -r --arg name "$NAME" '.gate.p1.expectations[$name].validate_code // empty' "$MANIFEST")"
+            P1_RUN_EXPECTED="$(jq -r --arg name "$NAME" '.gate.p1.expectations[$name].run_code // empty' "$MANIFEST")"
             if [ "$V_EXIT" -ne 3 ] || [ -z "$V_ERR" ]; then
                 DIAG="$V_ERR"
                 [ -n "$DIAG" ] || DIAG="exit $V_EXIT"
@@ -520,10 +534,30 @@ if [ "$GATE" = true ]; then
                 echo "run-corpus.sh: FAIL: $NAME: run: expected clean unsupported exit 3, got $DIAG" >&2
                 GATE_FAILED=1
             fi
-            if printf '%s\n' "$V_ERR$R_ERR" | grep -Eq 'script\.(analyze|parse)_error|project\.setting_unsupported'; then
-                echo "run-corpus.sh: FAIL: $NAME: run: P1 failure is a parser/analyzer or setting crash: $R_ERR" >&2
+            P1_DIAGS="$(printf '%s\n%s\n' "$V_ERR" "$R_ERR")"
+            if printf '%s\n' "$P1_DIAGS" | grep -Eq 'script\.(analyze|parse)_error|project\.setting_unsupported'; then
+                echo "run-corpus.sh: FAIL: $NAME: P1 failure is a parser/analyzer or setting crash: validate '$V_ERR' run '$R_ERR'" >&2
                 GATE_FAILED=1
             fi
+            if ! printf '%s\n' "$V_ERR" | grep -Eq "$P1_UNSUPPORTED_DIAG_RE" \
+                || ! printf '%s\n' "$R_ERR" | grep -Eq "$P1_UNSUPPORTED_DIAG_RE"; then
+                echo "run-corpus.sh: FAIL: $NAME: P1 failure is not a stable unsupported diagnostic: validate '$V_ERR' run '$R_ERR'" >&2
+                GATE_FAILED=1
+            fi
+            case "$V_ERR" in
+                "bloodot: $P1_VALIDATE_EXPECTED:"*) ;;
+                *)
+                    echo "run-corpus.sh: FAIL: $NAME: validate: expected documented P1 diagnostic 'bloodot: $P1_VALIDATE_EXPECTED:', got '${V_ERR:-exit $V_EXIT}'" >&2
+                    GATE_FAILED=1
+                    ;;
+            esac
+            case "$R_ERR" in
+                "bloodot: $P1_RUN_EXPECTED:"*) ;;
+                *)
+                    echo "run-corpus.sh: FAIL: $NAME: run: expected documented P1 diagnostic 'bloodot: $P1_RUN_EXPECTED:', got '${R_ERR:-exit $R_EXIT}'" >&2
+                    GATE_FAILED=1
+                    ;;
+            esac
             if [ "$R_LINES" -ne 0 ]; then
                 echo "run-corpus.sh: FAIL: $NAME: run: P1 project left a success trace ($R_LINES lines)" >&2
                 GATE_FAILED=1

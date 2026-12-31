@@ -118,4 +118,119 @@ expect_fail stale_report "FAIL: corpus report freshness" \
   "$ROOT/scripts/run-corpus.sh" --gate --bloodot "$RUNTIME" \
   --out "$TMP/fresh-report.json" --expected-report "$TMP/stale-report.json"
 
+copy_corpus "$TMP/missing-expectation-corpus"
+jq 'del(.gate.p1.expectations["os-test"])' \
+  "$TMP/missing-expectation-corpus/manifest.json" > "$TMP/missing-expectation-corpus/manifest.new"
+mv "$TMP/missing-expectation-corpus/manifest.new" "$TMP/missing-expectation-corpus/manifest.json"
+expect_fail missing_p1_expectation "P1 classification expectations do not match the release gate" \
+  "$ROOT/scripts/run-corpus.sh" --gate --project pong \
+  --corpus-dir "$TMP/missing-expectation-corpus" --bloodot "$RUNTIME"
+
+copy_corpus "$TMP/parser-expectation-corpus"
+jq '.gate.p1.expectations["control-gallery"].validate_code = "script.parse_error"' \
+  "$TMP/parser-expectation-corpus/manifest.json" > "$TMP/parser-expectation-corpus/manifest.new"
+mv "$TMP/parser-expectation-corpus/manifest.new" "$TMP/parser-expectation-corpus/manifest.json"
+expect_fail parser_p1_expectation "control-gallery validate classification is not a stable unsupported diagnostic" \
+  "$ROOT/scripts/run-corpus.sh" --gate --project pong \
+  --corpus-dir "$TMP/parser-expectation-corpus" --bloodot "$RUNTIME"
+
+# 5. P1 classification must reject unrelated errors, parser/setting crashes,
+# unexpected success, and misleading success traces.
+cat > "$TMP/fake-p1-bloodot" <<'EOF'
+#!/usr/bin/env bash
+args="$*"
+mode="${FAKE_P1_MODE:-}"
+trace=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--trace" ]; then
+    trace="$arg"
+  fi
+  prev="$arg"
+done
+case "$args" in
+  *control-gallery*)
+    case "$mode" in
+      success)
+        exit 0
+        ;;
+      invalid)
+        echo "bloodot: project.script_invalid: fake unrelated failure" >&2
+        exit 3
+        ;;
+      parser)
+        echo "bloodot: script.parse_error: fake parser failure" >&2
+        exit 3
+        ;;
+      wrong_unsupported)
+        echo "bloodot: resource.type_unsupported: fake unrelated unsupported diagnostic" >&2
+        exit 3
+        ;;
+      trace)
+        if [ "${1:-}" = "validate" ]; then
+          echo "bloodot: project.document_unsupported: fake node class" >&2
+        else
+          echo "bloodot: script.native_class_unsupported: fake native class" >&2
+          if [ -n "$trace" ]; then
+            printf '{"v":1}\n' > "$trace"
+          fi
+        fi
+        exit 3
+        ;;
+    esac
+    ;;
+esac
+exec "$REAL_BLOODOT" "$@"
+EOF
+chmod +x "$TMP/fake-p1-bloodot"
+
+run_p1_case() {
+  local label="$1"
+  local mode="$2"
+  local pattern="$3"
+  copy_corpus "$TMP/p1-$label-corpus"
+  expect_fail "p1_$label" "$pattern" \
+    env FAKE_P1_MODE="$mode" \
+    "$ROOT/scripts/run-corpus.sh" --gate --project control-gallery \
+    --corpus-dir "$TMP/p1-$label-corpus" --bloodot "$TMP/fake-p1-bloodot"
+}
+run_p1_case unexpected_success success \
+  "FAIL: control-gallery: validate: expected clean unsupported exit 3"
+run_p1_case unrelated_error invalid \
+  "FAIL: control-gallery: P1 failure is not a stable unsupported diagnostic"
+run_p1_case parser_crash parser \
+  "P1 failure is a parser/analyzer or setting crash"
+run_p1_case wrong_unsupported wrong_unsupported \
+  "FAIL: control-gallery: validate: expected documented P1 diagnostic"
+run_p1_case success_trace trace \
+  "FAIL: control-gallery: run: P1 project left a success trace"
+
+# 6. The post-1.0 surface-gap inventory must rank classes with project evidence
+# and reject a stale expected inventory.
+"$ROOT/scripts/surface-gaps.sh" --bloodot "$RUNTIME" --out "$TMP/surface-gaps.json"
+jq -e '
+  .schema == 1 and
+  (.unsupported_classes | map(select(.name == "LinkButton")) | .[0] |
+    .projects == 2 and .occurrences == 3 and
+    (.evidence | map(.project) | sort) == ["control-gallery", "multiplayer-pong"]) and
+  (.unsupported_classes | map(select(.name == "Time")) | .[0] |
+    .projects == 1 and .occurrences == 8 and .evidence == [{"project":"os-test","occurrences":8}]) and
+  (.unsupported_classes | map(select(.name == "ENetMultiplayerPeer")) | .[0] |
+    .projects == 1 and .occurrences == 3 and .evidence == [{"project":"multiplayer-pong","occurrences":3}]) and
+  (.unsupported_member_tokens | map(select(.name == "connected_to_server")) | .[0] |
+    .projects == 1 and .occurrences == 1 and .evidence == [{"project":"multiplayer-pong","occurrences":1}])
+' "$TMP/surface-gaps.json" >/dev/null \
+  || fail "surface_gaps_contract: inventory lacks expected class counts/evidence"
+
+jq -e '[.supported_classes[].name] |
+  index("LinkButton") == null and index("Time") == null and index("ENetMultiplayerPeer") == null
+' "$ROOT/metadata/supported_surface.json" >/dev/null \
+  || fail "surface_gaps_claim: inventory classes must remain unclaimed in supported surface"
+
+jq '.unsupported_classes[0].occurrences += 1' "$TMP/surface-gaps.json" \
+  > "$TMP/stale-surface-gaps.json"
+expect_fail stale_surface_inventory "FAIL: inventory freshness" \
+  "$ROOT/scripts/surface-gaps.sh" --bloodot "$RUNTIME" \
+  --out "$TMP/stale-surface-gaps.json" --expected-report "$TMP/stale-surface-gaps.json"
+
 echo "test-corpus-gate: ok"
