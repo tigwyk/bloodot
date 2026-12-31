@@ -6,11 +6,11 @@
 
 **Priority:** P0 — rank 5
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `ResourceLoader.load(path, type_hint, cache_mode)` and `ResourceLoader.exists(path, type_hint)` integrate with the existing transactional resource loader/cache, preserve supported type hints/cache modes, reject unsafe paths/malformed resources with stable diagnostics, and keep `res://` read-only. Cover `autoload/global.gd`'s `ResourceLoader.load(path)` + `PackedScene.instantiate()` path.
-- [ ] `ProjectSettings.get_setting(name, default)` reads effective project settings with Godot-compatible defaults/typed values; `ProjectSettings.globalize_path(path)` maps `res://` and `user://` to sandboxed paths without exposing host paths in traces; unsupported settings/actions fail with stable diagnostics.
-- [ ] Minimal `OS` script surface required for P0 compilation/reflection: read-only host queries used by corpus (`has_feature`, `get_name`, environment queries as scoped) and `shell_open` bound such that the method compiles/reflects but unsafe host launch fails with a documented stable diagnostic (or is explicitly gated). No network/process/environment mutation from scripts.
-- [ ] Deterministic tests cover ResourceLoader load/exists (cached and uncached, missing/malformed, path safety), ProjectSettings lookup/default/globalize behavior, and OS query/unsupported-action behavior across repeated runs; add oracle-derived scenarios where pinned Godot supports the same public API.
-- [ ] Update supported-surface metadata/capabilities/provenance/docs/limits/diagnostics evidence for all newly claimed classes/members.
-- [ ] Corpus `autoload` and `serialization` scripts advance past ResourceLoader/ProjectSettings/OS native-class failures (subject to issues 01–04 and 06–07).
+- [x] `ResourceLoader.load(path, type_hint, cache_mode)` and `ResourceLoader.exists(path, type_hint)` integrate with the existing transactional resource loader/cache, preserve supported type hints/cache modes, reject unsafe paths/malformed resources with stable diagnostics, and keep `res://` read-only. Cover `autoload/global.gd`'s `ResourceLoader.load(path)` + `PackedScene.instantiate()` path.
+- [x] `ProjectSettings.get_setting(name, default)` reads effective project settings with Godot-compatible defaults/typed values; `ProjectSettings.globalize_path(path)` maps `res://` and `user://` to sandboxed paths without exposing host paths in traces; unsupported settings/actions fail with stable diagnostics.
+- [x] Minimal `OS` script surface required for P0 compilation/reflection: read-only host queries used by corpus (`has_feature`, `get_name`, environment queries as scoped) and `shell_open` bound such that the method compiles/reflects but unsafe host launch fails with a documented stable diagnostic (or is explicitly gated). No network/process/environment mutation from scripts.
+- [x] Deterministic tests cover ResourceLoader load/exists (cached and uncached, missing/malformed, path safety), ProjectSettings lookup/default/globalize behavior, and OS query/unsupported-action behavior across repeated runs; add oracle-derived scenarios where pinned Godot supports the same public API.
+- [x] Update supported-surface metadata/capabilities/provenance/docs/limits/diagnostics evidence for all newly claimed classes/members.
+- [x] Corpus `autoload` and `serialization` scripts advance past ResourceLoader/ProjectSettings/OS native-class failures (subject to issues 01–04 and 06–07).

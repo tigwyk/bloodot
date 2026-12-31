@@ -1,0 +1,719 @@
+namespace bloodot.runtime
+
+/// One capability-bearing request emitted by pure `ScriptHost` methods and executed by the
+/// runtime adapter through `runtime_script_load_miss`.
+pub struct CoreRequest {
+    pub kind: u8,
+    pub path: str,
+    pub type_hint: str,
+    pub cache_mode: i64,
+}
+
+/// Result of a `CoreRequest`; kind 0 is an object/null value, 1 a bool, 2 a string, 3 a fault.
+pub struct CoreResponse {
+    pub kind: u8,
+    pub object_value: bloodot.core.Variant,
+    pub bool_value: bool,
+    pub string_value: str,
+    pub fault: bloodot.core.Fault,
+}
+
+pub const CORE_REQUEST_RESOURCE_LOAD: u8 = 0u8
+pub const CORE_REQUEST_RESOURCE_EXISTS: u8 = 1u8
+pub const CORE_REQUEST_GLOBALIZE_PATH: u8 = 2u8
+pub const CORE_RESPONSE_OBJECT: u8 = 0u8
+pub const CORE_RESPONSE_BOOL: u8 = 1u8
+pub const CORE_RESPONSE_STRING: u8 = 2u8
+pub const CORE_RESPONSE_FAULT: u8 = 3u8
+
+priv fn core_empty_response(kind: u8) -> CoreResponse {
+    CoreResponse {
+        kind,
+        object_value: bloodot.core.Variant.nil(),
+        bool_value: false,
+        string_value: "",
+        fault: bloodot.core.Fault.new("", "", .Project),
+    }
+}
+
+priv fn core_fault_response(fault: bloodot.core.Fault) -> CoreResponse {
+    CoreResponse {
+        kind: CORE_RESPONSE_FAULT,
+        object_value: bloodot.core.Variant.nil(),
+        bool_value: false,
+        string_value: "",
+        fault: fault.clone(),
+    }
+}
+
+priv fn core_bool_response(value: bool) -> CoreResponse {
+    let response: CoreResponse = core_empty_response(CORE_RESPONSE_BOOL)
+    let mut_response: CoreResponse = response
+    mut_response.bool_value = value
+    mut_response
+}
+
+priv fn core_string_response(value: str) -> CoreResponse {
+    let response: CoreResponse = core_empty_response(CORE_RESPONSE_STRING)
+    let mut_response: CoreResponse = response
+    mut_response.string_value = value.clone()
+    mut_response
+}
+
+priv fn core_object_response(value: bloodot.core.Variant) -> CoreResponse {
+    let response: CoreResponse = core_empty_response(CORE_RESPONSE_OBJECT)
+    let mut_response: CoreResponse = response
+    mut_response.object_value = value.clone()
+    mut_response
+}
+
+/// Executes one queued core request inside a capability-bearing runtime function.
+pub fn dispatch_core_request(mut state: Execution) -> () needs { std.sys.Fs } {
+    if state.core_requests.len() == 0u64 {
+        return
+    }
+    let index: u64 = state.core_requests.len() - 1u64
+    let request: CoreRequest = state.core_requests[index].clone()
+    state.core_requests.truncate(index)
+    let response: CoreResponse = try {
+        dispatch_core_request_inner(mut state, request)?
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => core_fault_response(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    state.core_responses.push(response)
+}
+
+priv fn dispatch_core_request_inner(
+    mut state: Execution,
+    request: CoreRequest,
+) -> CoreResponse needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    if request.kind == CORE_REQUEST_RESOURCE_LOAD {
+        return core_resource_load(mut state, request)?
+    }
+    if request.kind == CORE_REQUEST_RESOURCE_EXISTS {
+        return core_resource_exists(mut state, request.path, request.type_hint)?
+    }
+    if request.kind == CORE_REQUEST_GLOBALIZE_PATH {
+        return core_globalize_path(state, request.path)?
+    }
+    fail bloodot.core.Fault.new(
+        "script.runtime_error",
+        "unknown core host request kind ${request.kind}",
+        .Project,
+    )
+}
+
+priv fn core_resource_load(
+    mut state: Execution,
+    request: CoreRequest,
+) -> CoreResponse needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let cache_mode: i64 = request.cache_mode
+    if cache_mode < 0i64 || cache_mode > 4i64 {
+        fail bloodot.core.Fault.new(
+            "scenario.argument_invalid",
+            "ResourceLoader.load cache_mode must be between 0 and 4",
+            .Cli,
+        )
+    }
+    let raw_path: str = request.path
+    let res_path: str = if raw_path.starts_with("uid://") {
+        match state.loader.resolve_script_reference(
+            state.project_path,
+            "",
+            raw_path,
+        ) {
+            .Some(resolved) => resolved,
+            .None => fail bloodot.core.Fault.new(
+                "resource.path_invalid",
+                "'$raw_path' is not a valid resource UID reference",
+                .Project,
+            ),
+        }
+    } else {
+        raw_path.clone()
+    }
+    if bloodot.formats.res_file_path(res_path) is .None {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        )
+    }
+    let expected: Option<str> = if request.type_hint.len() > 0u64 {
+        .Some(request.type_hint.clone())
+    } else {
+        .None
+    }
+    let loaded: Result<u64, bloodot.core.Fault> = try {
+        .Ok(state.loader.load_resource_with_options(
+            mut state.native.store,
+            state.project_path,
+            res_path,
+            expected,
+            cache_mode,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match loaded {
+        .Ok(handle) => core_object_response(bloodot.core.Variant.from_object(handle)),
+        .Err(fault) => if fault.code == "resource.file_missing"
+            || fault.code == "script.file_missing"
+            || fault.code == "resource.type_mismatch"
+        {
+            core_object_response(bloodot.core.Variant.nil())
+        } else {
+            fail fault
+        },
+    }
+}
+
+priv fn core_resource_extension_supported(path: str) -> bool {
+    path.ends_with(".tres")
+        || path.ends_with(".tscn")
+        || path.ends_with(".res")
+        || path.ends_with(".scn")
+        || path.ends_with(".gd")
+        || path.ends_with(".po")
+        || bloodot.formats.is_image_source_path(path)
+        || bloodot.formats.is_gltf_source_path(path)
+        || bloodot.formats.is_audio_source_path(path)
+        || bloodot.formats.is_bmfont_source_path(path)
+}
+
+priv fn core_extract_text_resource_type(text: str) -> Option<str> {
+    let marker: str = "type=\""
+    let start: u64 = try {
+        text.find_from(marker, 0u64)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let value_start: u64 = start + marker.len()
+    let end: u64 = try {
+        text.find_from("\"", value_start)?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    if end <= value_start {
+        return .None
+    }
+    .Some(text[value_start..end].clone())
+}
+
+priv fn core_resource_declared_type(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.ends_with(".tscn") || path.ends_with(".scn")
+        || bloodot.formats.is_gltf_source_path(path)
+    {
+        return .Some("PackedScene")
+    }
+    if path.ends_with(".gd") {
+        return .Some("GDScript")
+    }
+    if path.ends_with(".wav") {
+        return .Some("AudioStreamWAV")
+    }
+    if path.ends_with(".flac") {
+        return .Some("AudioStreamFLAC")
+    }
+    if bloodot.formats.is_bmfont_source_path(path) {
+        return .Some("FontFile")
+    }
+    if path.ends_with(".po") {
+        return .Some("Translation")
+    }
+    if path.ends_with(".tres") {
+        let text: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        let .Some(content) = text else {
+            return .None
+        }
+        let parsed: Option<bloodot.formats.TextResourceDocument> = try {
+            .Some(bloodot.formats.parse_text_resource(content, false)?)
+        } catch {
+            bloodot.core.Fault { .. } => .None,
+        }
+        match parsed {
+            .Some(document) => return .Some(document.resource_type.clone()),
+            .None => return core_extract_text_resource_type(content),
+        }
+    }
+    if resource_is_binary_path(path) {
+        let bytes: Option<Vec<u8>> = try {
+            .Some(std.sys.Fs.read(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(data) = bytes else {
+            return .None
+        }
+        let parsed: Option<bloodot.formats.BinaryResourceDocument> = try {
+            .Some(bloodot.formats.parse_binary_document(data.view_of())?)
+        } catch {
+            bloodot.core.Fault { .. } => .None,
+        }
+        match parsed {
+            .Some(document) => return .Some(document.main_type.clone()),
+            .None => return .Some("Resource"),
+        }
+    }
+    if bloodot.formats.is_image_source_path(path) {
+        return .Some("Resource")
+    }
+    .None
+}
+
+priv fn core_resource_type_matches(actual: str, hint: str) -> bool {
+    if hint.len() == 0u64 || hint == "Resource" || hint == "Object" {
+        return true
+    }
+    if actual == hint {
+        return true
+    }
+    if (actual == "GDScript" || actual == "Script")
+        && (hint == "GDScript" || hint == "Script")
+    {
+        return true
+    }
+    bloodot.scene.resource_class_inherits(actual, hint)
+}
+
+priv fn core_resource_exists(
+    mut state: Execution,
+    raw_path: str,
+    type_hint: str,
+) -> CoreResponse needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let res_path: str = if raw_path.starts_with("uid://") {
+        match state.loader.resolve_script_reference(
+            state.project_path,
+            "",
+            raw_path,
+        ) {
+            .Some(resolved) => resolved,
+            .None => return core_bool_response(false),
+        }
+    } else {
+        raw_path.clone()
+    }
+    let relative: str = match bloodot.formats.res_file_path(res_path) {
+        .Some(value) => value,
+        .None => fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "'$res_path' is not a valid res:// file path",
+            .Project,
+        ),
+    }
+    if !core_resource_extension_supported(res_path) {
+        return core_bool_response(false)
+    }
+    let .Some(full) = contained_project_path(state.project_path, relative) else {
+        fail bloodot.core.Fault.new(
+            "resource.path_invalid",
+            "resource '$res_path' resolves outside the project directory",
+            .Project,
+        )
+    }
+    let kind: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat(full)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(file_kind) = kind else {
+        return core_bool_response(false)
+    }
+    match file_kind {
+        .File => (),
+        _ => return core_bool_response(false),
+    }
+    if type_hint.len() == 0u64 {
+        return core_bool_response(true)
+    }
+    let actual: Option<str> = core_resource_declared_type(full)
+    let .Some(class_name) = actual else {
+        return core_bool_response(false)
+    }
+    core_bool_response(core_resource_type_matches(class_name, type_hint))
+}
+
+priv fn core_path_trailing_check(
+    relative: str,
+    is_user: bool,
+) fails { bloodot.core.Fault } {
+    let display: str = if is_user { "user" } else { "res" }
+    if relative.len() == 0u64 {
+        return
+    }
+    if relative.byte(0u64) == 47u8 || relative.contains("\\") {
+        fail bloodot.core.Fault.new(
+            "path.invalid",
+            "$display path must be relative without backslashes",
+            .Project,
+        )
+    }
+    let without_trailing: str = if relative.ends_with("/") {
+        relative[0u64..relative.len() - 1u64].clone()
+    } else {
+        relative.clone()
+    }
+    for part in without_trailing.split("/") {
+        if part.len() == 0u64 || part == "." || part == ".." {
+            fail bloodot.core.Fault.new(
+                "path.invalid",
+                "$display path must not contain empty, '.' or '..' segments",
+                .Project,
+            )
+        }
+    }
+}
+
+priv fn core_globalize_path(
+    state: view Execution,
+    raw_path: str,
+) -> CoreResponse needs { std.sys.Fs } fails { bloodot.core.Fault } {
+    let is_project: bool = raw_path.starts_with("res://")
+    let is_user: bool = raw_path.starts_with("user://")
+    if !is_project && !is_user {
+        fail bloodot.core.Fault.new(
+            "path.unsupported",
+            "path '$raw_path' must start with res:// or user://",
+            .Unsupported,
+        )
+    }
+    let prefix_len: u64 = if is_project { 6u64 } else { 7u64 }
+    let rest: str = raw_path[prefix_len..].clone()
+    core_path_trailing_check(rest, is_user)?
+    let has_trailing: bool = rest.len() == 0u64 || rest.ends_with("/")
+    let stripped: str = if rest.ends_with("/") && rest.len() > 0u64 {
+        rest[0u64..rest.len() - 1u64].clone()
+    } else {
+        rest.clone()
+    }
+    if is_project {
+        if stripped.len() > 0u64 {
+            match contained_project_path(state.project_path, stripped) {
+                .Some(_) => (),
+                .None => fail bloodot.core.Fault.new(
+                    "path.invalid",
+                    "path '$raw_path' resolves outside the project directory",
+                    .Project,
+                ),
+            }
+        }
+        let token: str = if stripped.len() == 0u64 {
+            "<project>/"
+        } else if has_trailing {
+            "<project>/${stripped}/"
+        } else {
+            "<project>/${stripped}"
+        }
+        return core_string_response(token)
+    }
+    if stripped.len() > 0u64 {
+        match contained_user_path(state.user_data_root, stripped) {
+            .Some(_) => (),
+            .None => fail bloodot.core.Fault.new(
+                "path.invalid",
+                "path '$raw_path' resolves outside the user data directory",
+                .Project,
+            ),
+        }
+    }
+    let root: str = bloodot.runtime.user_data_dir_display(state.settings)
+    let token: str = if stripped.len() == 0u64 {
+        "${root}/"
+    } else if has_trailing {
+        "${root}/${stripped}/"
+    } else {
+        "${root}/${stripped}"
+    }
+    core_string_response(token)
+}
+
+priv fn core_dispatch_request(
+    mut host: Execution,
+    request: CoreRequest,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> CoreResponse {
+    host.core_requests.push(request.clone())
+    let _ = load_miss(mut host, "", "")
+    if host.core_responses.len() == 0u64 {
+        return core_fault_response(bloodot.core.Fault.new(
+            "script.runtime_error",
+            "core host dispatcher returned no response",
+            .Project,
+        ))
+    }
+    let index: u64 = host.core_responses.len() - 1u64
+    let response: CoreResponse = host.core_responses[index].clone()
+    host.core_responses.truncate(index)
+    response
+}
+
+priv fn core_response_value(response: CoreResponse) fails { bloodot.core.Fault } {
+    if response.kind == CORE_RESPONSE_FAULT {
+        fail response.fault.clone()
+    }
+    fail bloodot.core.Fault.new(
+        "script.runtime_error",
+        "unexpected core host response kind ${response.kind}",
+        .Project,
+    )
+}
+
+priv fn core_os_env_value(state: view Execution, name: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < state.env_vars.len() {
+        if state.env_vars[i].0 == name {
+            return .Some(state.env_vars[i].1.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn core_resource_loader_call(
+    mut host: Execution,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "load" {
+        if args.len() < 1u64 || args.len() > 3u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ResourceLoader.load requires one to three arguments",
+                .Cli,
+            )
+        }
+        let path: str = bloodot.core.GodotString.to_str_lossy(
+            bloodot.binding.string_arg(args, 0u64, "ResourceLoader.load")?,
+        )
+        let type_hint: str = if args.len() >= 2u64 {
+            bloodot.core.GodotString.to_str_lossy(
+                bloodot.binding.string_arg(args, 1u64, "ResourceLoader.load")?,
+            )
+        } else {
+            ""
+        }
+        let cache_mode: i64 = if args.len() == 3u64 {
+            bloodot.binding.int_arg(args, 2u64, "ResourceLoader.load")?
+        } else {
+            1i64
+        }
+        let request: CoreRequest = CoreRequest {
+            kind: CORE_REQUEST_RESOURCE_LOAD,
+            path,
+            type_hint,
+            cache_mode,
+        }
+        let response: CoreResponse = core_dispatch_request(mut host, request, load_miss)
+        if response.kind == CORE_RESPONSE_FAULT {
+            fail response.fault.clone()
+        }
+        return response.object_value
+    }
+    if method == "exists" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ResourceLoader.exists requires one or two arguments",
+                .Cli,
+            )
+        }
+        let path: str = bloodot.core.GodotString.to_str_lossy(
+            bloodot.binding.string_arg(args, 0u64, "ResourceLoader.exists")?,
+        )
+        let type_hint: str = if args.len() == 2u64 {
+            bloodot.core.GodotString.to_str_lossy(
+                bloodot.binding.string_arg(args, 1u64, "ResourceLoader.exists")?,
+            )
+        } else {
+            ""
+        }
+        let request: CoreRequest = CoreRequest {
+            kind: CORE_REQUEST_RESOURCE_EXISTS,
+            path,
+            type_hint,
+            cache_mode: 1i64,
+        }
+        let response: CoreResponse = core_dispatch_request(mut host, request, load_miss)
+        if response.kind == CORE_RESPONSE_FAULT {
+            fail response.fault.clone()
+        }
+        return bloodot.core.Variant.from_bool(response.bool_value)
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on ResourceLoader",
+        .Unsupported,
+    )
+}
+
+priv fn core_project_settings_call(
+    mut host: Execution,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_setting" {
+        if args.len() != 1u64 && args.len() != 2u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ProjectSettings.get_setting requires one or two arguments",
+                .Cli,
+            )
+        }
+        let key: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            0u64,
+            "ProjectSettings.get_setting",
+        )?
+        let default_value: bloodot.core.Variant = if args.len() == 2u64 {
+            bloodot.binding.variant_arg(args, 1u64, "ProjectSettings.get_setting")?
+        } else {
+            bloodot.core.Variant.nil()
+        }
+        return host.settings.get_setting(
+            mut host.native.store,
+            key,
+            default_value,
+        )
+    }
+    if method == "globalize_path" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "ProjectSettings.globalize_path requires one argument",
+                .Cli,
+            )
+        }
+        let path: str = bloodot.core.GodotString.to_str_lossy(
+            bloodot.binding.string_arg(args, 0u64, "ProjectSettings.globalize_path")?,
+        )
+        let request: CoreRequest = CoreRequest {
+            kind: CORE_REQUEST_GLOBALIZE_PATH,
+            path,
+            type_hint: "",
+            cache_mode: 1i64,
+        }
+        let response: CoreResponse = core_dispatch_request(mut host, request, load_miss)
+        if response.kind == CORE_RESPONSE_FAULT {
+            fail response.fault.clone()
+        }
+        return bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(response.string_value),
+        )
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on ProjectSettings",
+        .Unsupported,
+    )
+}
+
+priv fn core_os_call(
+    host: Execution,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    if method == "get_name" {
+        bloodot.binding.ensure_no_args(args, "OS.get_name")?
+        return bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(bloodot.runtime.host_os_name()),
+        )
+    }
+    if method == "has_feature" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "OS.has_feature requires one argument",
+                .Cli,
+            )
+        }
+        let tag: str = bloodot.core.GodotString.to_str_lossy(
+            bloodot.binding.string_arg(args, 0u64, "OS.has_feature")?,
+        )
+        return bloodot.core.Variant.from_bool(bloodot.runtime.host_os_has_feature(tag))
+    }
+    if method == "has_environment" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "OS.has_environment requires one argument",
+                .Cli,
+            )
+        }
+        let name: str = bloodot.core.GodotString.to_str_lossy(
+            bloodot.binding.string_arg(args, 0u64, "OS.has_environment")?,
+        )
+        return bloodot.core.Variant.from_bool(core_os_env_value(host, name).is_some())
+    }
+    if method == "get_environment" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "OS.get_environment requires one argument",
+                .Cli,
+            )
+        }
+        let name: str = bloodot.core.GodotString.to_str_lossy(
+            bloodot.binding.string_arg(args, 0u64, "OS.get_environment")?,
+        )
+        let value: str = match core_os_env_value(host, name) {
+            .Some(found) => found,
+            .None => "",
+        }
+        return bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(value),
+        )
+    }
+    if method == "shell_open" {
+        if args.len() != 1u64 {
+            fail bloodot.core.Fault.new(
+                "scenario.argument_invalid",
+                "OS.shell_open requires one argument",
+                .Cli,
+            )
+        }
+        let _uri: str = bloodot.core.GodotString.to_str_lossy(
+            bloodot.binding.string_arg(args, 0u64, "OS.shell_open")?,
+        )
+        fail bloodot.core.Fault.new(
+            "os.action_unsupported",
+            "OS.shell_open is disabled in the sandboxed runtime",
+            .Unsupported,
+        )
+    }
+    fail bloodot.core.Fault.new(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on OS",
+        .Unsupported,
+    )
+}
+
+/// Dispatches supported script-facing calls on core engine singleton classes.
+pub fn script_core_call(
+    mut host: Execution,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if class_name == "ResourceLoader" {
+        return .Some(core_resource_loader_call(mut host, method, args, load_miss)?)
+    }
+    if class_name == "ProjectSettings" {
+        return .Some(core_project_settings_call(mut host, method, args, load_miss)?)
+    }
+    if class_name == "OS" {
+        return .Some(core_os_call(host, method, args)?)
+    }
+    .None
+}
