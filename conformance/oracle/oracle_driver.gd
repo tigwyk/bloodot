@@ -5576,7 +5576,9 @@ func _input_method_allowed(method: String) -> bool:
 
 
 func _input_map_method_allowed(method: String) -> bool:
-	return method == "has_action" or method == "action_get_deadzone" \
+	return method == "get_actions" or method == "has_action" \
+		or method == "action_get_events" or method == "action_erase_events" \
+		or method == "action_add_event" or method == "action_get_deadzone" \
 		or method == "action_set_deadzone"
 
 
@@ -5645,9 +5647,18 @@ func _input_args_error(method: String, args: Array):
 
 
 func _input_map_args_error(method: String, args: Array):
-	if method == "has_action" or method == "action_get_deadzone":
+	if method == "get_actions":
+		if args.size() != 0:
+			return _err("scenario.argument_invalid", "InputMap.get_actions takes no arguments")
+		return null
+	if method == "has_action" or method == "action_get_deadzone" \
+		or method == "action_get_events" or method == "action_erase_events":
 		if args.size() != 1 or not _input_strict_string(args[0]):
 			return _err("scenario.argument_invalid", "InputMap." + method + " requires one string argument")
+		return null
+	if method == "action_add_event":
+		if args.size() != 2 or not _input_strict_string(args[0]) or not (args[1] is InputEvent):
+			return _err("scenario.argument_invalid", "InputMap.action_add_event requires an action name and an InputEvent")
 		return null
 	if method == "action_set_deadzone":
 		if args.size() != 2 or not _input_strict_string(args[0]) or not _is_number(args[1]):
