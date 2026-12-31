@@ -324,24 +324,27 @@ physics, navigation, animation, tile-map, UI/font capture, 3D scene/lighting/vie
 glTF, and helper scenarios; four concurrent scripted runs sharing one cache; deterministic
 repair of corrupted metadata and Stage 4 import cache entries; isolated cache comparison;
 Stage 4 unsupported/invalid/limit diagnostics and exit status probes; Stage 5 repeated-run
-networking transport/script determinism checks; and a fixture/conformance tree immutability
-check. It requires no Godot binary, display server, audio device, or network access.
-Executed on macOS arm64 with Blood `0.0.23` on 2026-12-30 (Stage 5 integration branch):
+networking transport/script determinism checks; the offline P0/P1 compatibility corpus gate
+with report freshness and gate regression checks; and a fixture/conformance/corpus tree
+immutability check. It requires no Godot binary, display server, audio device, or network
+access.
+Executed on macOS arm64 with Blood `0.0.23` on 2026-12-31 (Stage 6 integration branch):
 `blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
-(608/608 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
-pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 276
+(650/650 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
+pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 287
 registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
 shared-cache/import-cache concurrency and corruption recovery, isolated caches,
-CLI/diagnostic exit-status probes, and `scripts/tier-one.sh` passed (`tier-one: ok
-(Darwin arm64)`). Pinned-oracle verification on the same tip verified 162 oracle-derived
-cases against Godot `4.9.dev.custom_build.b729a56c8` and 114 Bloodot-only runtime goldens
-against the release runtime (`162 oracle`, `114 bloodot-only`). All Stage 5 tickets 01–13 are
-resolved; known limitations and deliberately unsupported members are recorded in the Stage 5
-sections and supported-surface manifest. Linux x64 was **not executed** in this environment and
-remains **unverified**; the same offline script is documented for Linux x64 with Blood `0.0.23`
-and Clang 16 or newer (the Linux toolchain is not bundled in the macOS development environment).
-Release binaries link only the platform C runtime (macOS `libSystem`, Linux `libc`); no
-upstream Godot C++ is linked.
+CLI/diagnostic exit-status probes, the P0/P1 corpus gate and report freshness check,
+`scripts/test-corpus-gate.sh` regression checks, and `scripts/tier-one.sh` passed (`tier-one:
+ok (Darwin arm64)`). Pinned-oracle verification on the same tip verified 170 oracle-derived
+cases against Godot `4.9.dev.custom_build.b729a56c8` and 117 Bloodot-only runtime goldens
+against the release runtime (`170 oracle`, `117 bloodot-only`). All Stage 5 tickets 01–13 and
+Stage 6 P0 tickets 01–08 are resolved; known limitations and deliberately unsupported members
+are recorded in the Stage 5/6 sections and supported-surface manifest. Linux x64 was **not
+executed** in this environment and remains **unverified**; the same offline script is
+documented for Linux x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not
+bundled in the macOS development environment). Release binaries link only the platform C
+runtime (macOS `libSystem`, Linux `libc`); no upstream Godot C++ is linked.
 
 `blood test` is the offline conformance gate: it verifies every supported-surface manifest
 class/member/builtin/format/flag/diagnostic/limit has existing linked evidence, every supported
@@ -2909,10 +2912,9 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   UI/font/particle/render3d/shader/glTF/helper classes and the complete implemented direct-member
   subsets), built-ins (including `Signal` methods and Stage 4 `AABB`/`Basis`/`Plane`/
   `Projection`/`Quaternion`/`Transform3D`), utilities (including `load`/`preload`), all 22 global
-  enums, all 15 global constants, all 139 diagnostic codes (18 `script.*` plus 121 Stage 4
-  codes), formats (including `font_bmfont_source`, `font_import_sidecar`, `font_import_cache`),
-  flags (including Stage 4 subsystem flags), and 157 deterministic limits with values and
-  evidence. `supported_builtins` methods, global enums, constants, formats, flags, diagnostics,
+  enums, all 15 global constants, all 389 diagnostic codes, formats (including
+  `font_bmfont_source`, `font_import_sidecar`, `font_import_cache`), flags (including Stage 4
+  subsystem flags), and 249 deterministic limits with values and evidence. `supported_builtins` methods, global enums, constants, formats, flags, diagnostics,
   and limits are validated against the pinned extension API/baselines and implemented constants
   by `blood test`; diagnostics require existing linked files containing the code (scenario/
   golden or source `*_tests.blood`/implementation files), limits match manifest/capability
@@ -2932,7 +2934,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   Supported classes include
   `Object`, `RefCounted`, `Resource`, `Gradient`, `PackedScene`, `ConfigFile`, `WeakRef`,
   `ResourceLoader`, `ProjectSettings`, `OS`, `Node`,
-  `CanvasItem`, `Node2D`, `Sprite2D`, `AnimatedSprite2D`, `ColorRect`, `SpriteFrames`,
+  `CanvasItem`, `Node2D`, `Sprite2D`, `AnimatedSprite2D`, `Marker2D`,
+  `VisibleOnScreenNotifier2D`, `ColorRect`, `SpriteFrames`,
   `Camera2D`, `CanvasLayer`, `Timer`, `MainLoop`, `SceneTree`, `SceneTreeTimer`, `Viewport`,
   `SubViewport`, `Window`, `Input`, `InputMap`, `DisplayServer`,
   `AudioServer`, `AudioBusLayout`,
@@ -2943,9 +2946,11 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   `PhysicsShapeQueryParameters2D`/`3D`, `PhysicsPointQueryParameters2D`/`3D`,
   `KinematicCollision2D`/`3D`, `CharacterBody2D`/`3D`, `NavigationServer2D`/`3D`,
   `NavigationRegion2D`/`3D`, `NavigationAgent2D`/`3D`, `Control`/`Container`/`Label`/`Button`/
-  `LineEdit`, `Theme`/`StyleBoxFlat`, `Font`/`FontFile`/`LabelSettings`, `CPUParticles2D`/
-  `GPUParticles2D`, `Node3D`/`MeshInstance3D`/`Camera3D`/`WorldEnvironment`, `Shader`/
-  `ShaderMaterial`/`Sky`, `Skeleton3D`/`Skin`, and the 2D/3D gameplay helper nodes). Audio
+  `LineEdit`/`Range`/`ProgressBar`/`RichTextLabel`, `InputEventAction`/`Shortcut`,
+  `GridMap`/`MeshLibrary`, `Theme`/`StyleBoxFlat`, `Font`/`FontFile`/`LabelSettings`,
+  `CPUParticles2D`/`GPUParticles2D`, `Node3D`/`MeshInstance3D`/`Camera3D`/`WorldEnvironment`,
+  `Shader`/`ShaderMaterial`/`Sky`, `Skeleton3D`/`Skin`, and the 2D/3D gameplay helper nodes).
+  Audio
   formats are `wav_source`, `flac_source`, `audio_import_sidecar`, `audio_import_cache`, and
   `audio_bus_layout`; font formats are `font_bmfont_source`, `font_import_sidecar`, and
   `font_import_cache`; capture and movie output formats are `png_capture`, `wav_capture`, and
@@ -3163,7 +3168,14 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   "bloodot-runtime"` and `runtime_only: true` with no claim of real network/socket parity.
 - `THIRD_PARTY_NOTICES.md` records the Godot Engine MIT attribution and distinguishes
   oracle-derived reference data/goldens/sidecars from original Bloodot fixtures and runtime-only
-  goldens/captures.
+  goldens/captures. It also records the Stage 6 compatibility corpus imported from
+  `godotengine/godot-demo-projects` at commit
+  `64e8cd6dd1495acf1dfa1461d632b9b18abeab0e` under MIT (`corpus/LICENSE.md`), including the
+  imported project source/local paths, retained upstream READMEs, and exclusions
+  (`screenshots/`, `.git/`, `.godot/`). `corpus/manifest.json` and `corpus/README.md` are the
+  machine-readable and human provenance records; `corpus/report.json` is the deterministic,
+  host-path-free fresh gate report. `metadata/provenance_manifest.json` lists those corpus
+  records with pinned commit, license, and BLAKE3 digests.
 - `metadata/provenance_manifest.json` records the project license, upstream repository,
   reference commit/version, oracle version, oracle renderer/rendering driver/rendering method,
   build identity, BLAKE3 digest, and a unique entry for every fixture file, class cache, golden,
@@ -3171,7 +3183,8 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   module with its origin (`original`/`derived`), upstream commit/version, upstream source path
   where derived, generator, license, and BLAKE3 digest. Runtime-only goldens carry
   `runtime_only: true` in the manifest and `"generator": "bloodot-runtime"` in the golden;
-  generated modules use kind `generated_metadata`. Checks reject duplicate/missing entries,
+  generated modules use kind `generated_metadata`; Stage 6 corpus records use kind
+  `corpus_record`. Checks reject duplicate/missing entries,
   unknown/missing kinds or provenance fields, unlabeled runtime-only goldens, runtime goldens
   carrying a Godot oracle block, oracle goldens without the oracle generator label, stale
   digests, missing generated entries, missing fixture/golden/capture coverage, and derived
@@ -3586,6 +3599,59 @@ quit exit codes. `metadata/supported_surface.json` records the new classes, memb
 evidence; `core/surface_generated.blood` and `metadata/provenance_manifest.json` are regenerated
 from the manifest and checked-in conformance artifacts.
 
+## Stage 6 corpus and release gate
+
+The checked-in Stage 6 compatibility corpus lives in `corpus/` with provenance, upstream
+READMEs, MIT license (`corpus/LICENSE.md`), exclusions, and the pinned manifest in
+`corpus/manifest.json` (upstream `godotengine/godot-demo-projects` commit
+`64e8cd6dd1495acf1dfa1461d632b9b18abeab0e`). `scripts/run-corpus.sh --gate` is the offline
+release gate; `corpus/report.json` is the checked-in fresh report verified by
+`scripts/tier-one.sh`. The gate checks manifest/license markup, runs every project strictly
+(`project validate`; `run --headless --quit-after 5 --fixed-fps 60 --seed 0`) twice with fresh
+caches, requires byte-identical traces and unchanged project trees, enforces P0 exit-0 and P1
+clean exit-3 classification, and fails with the project name and first diagnostic.
+`scripts/test-corpus-gate.sh` verifies mutation, runner-command regression, stale/unlabeled
+metadata, and report freshness failures.
+
+Exact results on the verified macOS arm64 target (all project trees unchanged):
+
+| Project | Tier | Validate / Run | Trace lines | Classification |
+| --- | --- | --- | ---: | --- |
+| `pong` | P0 | 0 / 0 | 60 | pass |
+| `dodge-the-creeps` | P0 | 0 / 0 | 36 | pass |
+| `kinematic-character-3d` | P0 | 0 / 0 | 81 | pass |
+| `input-mapping` | P0 | 0 / 0 | 34 | pass |
+| `autoload` | P0 | 0 / 0 | 18 | pass |
+| `serialization` | P0 | 0 / 0 | 82 | pass |
+| `control-gallery` | P1 | 3 / 3 | 0 | validate: `project.document_unsupported` (`HSplitContainer`); run: `resource.type_unsupported` (`CodeHighlighter`) |
+| `os-test` | P1 | 3 / 3 | 0 | validate: `project.script_unsupported` (`Image.create`); run: `script.native_class_unsupported` (`Time`) |
+| `multiplayer-pong` | P1 | 3 / 3 | 0 | validate: `project.document_unsupported` (`LinkButton`); run: `script.native_class_unsupported` (`LinkButton`) |
+
+The 1.0 supported subset is the P0 corpus path: standard project settings/InputMap, text and
+binary scene/resource loading, autoloads, read-only global classes (with the documented
+source-scan fallback when `.godot/global_script_class_cache.cfg` is absent), the Stage 3
+GDScript VM, sandboxed host I/O/globals, Stage 1–5 node/UI/3D/animation/physics/navigation/
+audio surfaces, Stage 6 primitives (`ColorRect`, `AnimatedSprite2D`/`SpriteFrames`,
+`Marker2D`, `VisibleOnScreenNotifier2D`, `GridMap`, `Range`, `ProgressBar`, `RichTextLabel`,
+`InputEventAction`, `Shortcut`, `MeshLibrary`, SceneTree helpers), and the asset loaders/import
+normalizations exercised by the six P0 projects. Verified executable target: `macos-arm64`.
+Linux x86_64 is not executed in this environment and remains unverified (issue 09); other
+platform profiles are metadata-only.
+
+Known Stage 6 divergences/normalizations (details in
+`.scratch/godot-port-stage-6/compatibility-report.md`): software 2D/3D rendering subset with
+AgX tone mapping, glow/shadow properties, and `surface_material_override` accepted/normalized
+without full renderer fidelity; `Jolt Physics` normalized to `GodotPhysics3D`; physics
+interpolation disabled/normalized (`reset_physics_interpolation` no-op); `.ttf`/`.otf` metrics
+with synthetic ASCII glyphs and no rasterization; compressed `.mesh` loaded as opaque
+`ArrayMesh`; `.ogg`/`.oga` validated as silent `AudioStreamWAV`; image/audio/glTF 4.7 sidecar
+options normalized as no-ops; `GridMap` cell queries return empty/`-1`; `VisibleOnScreenNotifier2D`
+uses deterministic placeholder visibility; `Range`/`ProgressBar`/`RichTextLabel` support the
+listed property/method subset with plain-text storage (no BBCode parsing). Post-1.0 UI
+widgets/containers, host OS/DisplayServer/Time surface, real network transports, full
+renderer/audio/font/mesh fidelity, and editor/C#/native ABI features are out of scope (see
+below and the compatibility report's ranked inventory).
+
 ## Out of scope
 
 - Full interactive GUI editor shell (docks, 2D/3D viewport editing and gizmos, script
@@ -3605,9 +3671,11 @@ from the manifest and checked-in conformance artifacts.
 - GDScript binary token mode, `GDScriptTokenizerBuffer` internals, disassembler/decompiler
   output, Godot C++ test harness internals, and requiring a tests/editor-capable oracle build
   or `gdscript_test_runner`.
-- Script-facing DirAccess/Logger host I/O, OS environment mutation and process launch
-  (`OS.shell_open` is bound but always fails `os.action_unsupported`), source scanning to
-  synthesize global class names, and host process/environment mutation APIs from scripts.
+  - Script-facing DirAccess/Logger host I/O, OS environment mutation and process launch
+  (`OS.shell_open` is bound but always fails `os.action_unsupported`), and host
+  process/environment mutation APIs from scripts. When a project has no
+  `.godot/global_script_class_cache.cfg`, Stage 6 uses a documented source-scan fallback for
+  `class_name`/`extends` global classes; when the cache exists it stays authoritative.
   Unsupported `FileAccess` methods/encodings (compressed/encrypted starts, object IDs, arbitrary
   host writes outside the `user://` sandbox) remain out of scope; the supported sandboxed
   `FileAccess`/`JSON`/`ConfigFile` subset is documented above.

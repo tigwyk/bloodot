@@ -116,6 +116,12 @@ pub fn project_file_is_binary_document(path: str) -> bool {
     path.ends_with(".scn") || path.ends_with(".res")
 }
 
+/// True when the project scanner must read raw bytes for UID indexing even if the asset is
+/// not decoded as a binary scene/resource document by validation.
+pub fn project_file_is_binary_asset(path: str) -> bool {
+    project_file_is_binary_document(path) || path.ends_with(".mesh")
+}
+
 priv fn pm_has_control(text: str) -> bool {
     for code: u32 in text.chars() {
         if code < 32u32 || code == 127u32 {
@@ -499,15 +505,152 @@ pub fn parse_global_class_cache(
     out
 }
 
+priv struct PmRawGlobalClass {
+    name: str,
+    base: str,
+    path: str,
+}
+
+/// Scans project GDScript sources for top-level `class_name` declarations when the editor cache
+/// is absent (for example in checked-out or exported projects with no `.godot/` directory).
+pub fn project_source_global_classes(
+    files: view Vec<ProjectFile>,
+) -> Vec<ProjectGlobalClass> {
+    let raw: Vec<PmRawGlobalClass> = Vec.new()
+    let sorted_paths: Vec<str> = Vec.new()
+    let scan_i: u64 = 0u64
+    while scan_i < files.len() {
+        let scan_path: str = files[scan_i].path.clone()
+        if scan_path.ends_with(".gd") && !sorted_paths.contains(scan_path.clone()) {
+            sorted_paths.push(scan_path)
+        }
+        scan_i += 1u64
+    }
+    sorted_paths.sort()
+    for path in sorted_paths {
+        let file_opt: Option<ProjectFile> = pm_find_file(files, path)
+        let .Some(file) = file_opt else {
+            continue
+        }
+        let class_name: str = ""
+        let base_name: str = "RefCounted"
+        let mut_base_seen: bool = false
+        for raw_line in file.text.lines() {
+            if raw_line.len() == 0u64 {
+                continue
+            }
+            let first: u8 = raw_line.byte(0u64)
+            if first == 32u8 || first == 9u8 {
+                continue
+            }
+            let line: str = raw_line.trim()
+            if line.starts_with("#") || line.len() == 0u64 {
+                continue
+            }
+            if line == "class_name" || line.starts_with("class_name ") {
+                let rest: str = line[10u64..].clone().trim()
+                let parts: Vec<str> = rest.split(" ")
+                if parts.len() > 0u64 && pm_identifier_valid(parts[0u64].clone()) {
+                    class_name = parts[0u64].clone()
+                }
+            }
+            if (line == "extends" || line.starts_with("extends "))
+                && !mut_base_seen
+            {
+                let rest: str = line[7u64..].clone().trim()
+                if rest.len() > 0u64 {
+                    let token: str = pm_first_source_token(rest)
+                    let resolved: str = if token.starts_with("\"") && token.ends_with("\"")
+                        && token.len() >= 2u64
+                    {
+                        token[1u64..token.len() - 1u64].clone()
+                    } else {
+                        token
+                    }
+                    if resolved.len() > 0u64 {
+                        base_name = resolved
+                        mut_base_seen = true
+                    }
+                }
+            }
+        }
+        if class_name.len() == 0u64 {
+            continue
+        }
+        let mut_index: i64 = -1i64
+        let i: u64 = 0u64
+        while i < raw.len() {
+            if raw[i].name == class_name {
+                mut_index = i.to_i64()
+            }
+            i += 1u64
+        }
+        let entry: PmRawGlobalClass = PmRawGlobalClass {
+            name: class_name,
+            base: base_name,
+            path: "res://${path}",
+        }
+        if mut_index >= 0i64 {
+            raw[mut_index.to_u64()] = entry
+        } else {
+            raw.push(entry)
+        }
+    }
+    let out: Vec<ProjectGlobalClass> = Vec.new()
+    for item in raw {
+        let mut_base: str = item.base.clone()
+        if mut_base.starts_with("res://") {
+            for other in raw {
+                if other.path == mut_base && other.name != item.name {
+                    mut_base = other.name.clone()
+                    break
+                }
+            }
+        }
+        out.push(ProjectGlobalClass {
+            name: item.name,
+            base: mut_base,
+            path: item.path,
+            language: "GDScript",
+            icon: "",
+            is_abstract: false,
+            is_tool: false,
+        })
+    }
+    out
+}
+
+priv fn pm_first_source_token(text: str) -> str {
+    let out: str = ""
+    let quoted: bool = text.starts_with("\"")
+    let i: u64 = 0u64
+    while i < text.len() {
+        let ch: u8 = text.byte(i)
+        if quoted {
+            out.push(text[i..i + 1u64].clone())
+            if i > 0u64 && ch == 34u8 {
+                return out
+            }
+        } else if ch == 32u8 || ch == 9u8 || ch == 35u8 {
+            return out
+        } else {
+            out.push(text[i..i + 1u64].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
 /// Returns the parsed global script classes declared by the project's read-only cache file
-/// (`.godot/global_script_class_cache.cfg`), or an empty list when the cache is absent.
+/// (`.godot/global_script_class_cache.cfg`), or by scanning project GDScript sources when the
+/// cache is absent.
 pub fn project_global_classes(
     mut store: bloodot.core.ValueStore,
     files: view Vec<ProjectFile>,
 ) -> Vec<ProjectGlobalClass> fails { bloodot.core.Fault } {
     match pm_find_file(files, ".godot/global_script_class_cache.cfg") {
         .Some(cache_file) => parse_global_class_cache(mut store, cache_file.text)?,
-        .None => Vec.new(),
+        .None => project_source_global_classes(files),
     }
 }
 
@@ -704,7 +847,7 @@ priv fn pm_build_uid_index(
                 },
                 .None => (),
             }
-        } else if project_file_is_binary_document(file.path) {
+        } else if project_file_is_binary_asset(file.path) {
             let bytes: Vec<u8> = file.bytes.clone()
             match binary_file_uid(bytes.view_of()) {
                 .Some(uid) => pm_uid_add(mut index, uid, res_path, res_path)?,

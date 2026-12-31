@@ -769,6 +769,9 @@ priv fn types_compatible(ctx: view AnalyzeCtx, src: str, target: str) -> bool {
     if src == "null" {
         return is_object_type_name(tb) || target_script_class
     }
+    if sb == "Node" && (target_script_class || is_object_type_name(tb)) {
+        return true
+    }
     if is_builtin_type_name(tb) {
         return sb == tb
     }
@@ -874,6 +877,16 @@ priv fn validate_type_name(
         || base == "RefCounted"
     {
         return
+    }
+    if bloodot.core.classdb_exists(base) {
+        fail analyze_error(
+            ctx.path.clone(),
+            span,
+            ctx.function.clone(),
+            "script.native_class_unsupported",
+            "Native class \"$base\" is not supported in this stage.",
+            .Unsupported,
+        )
     }
     fail analyze_error(
         ctx.path.clone(),
@@ -1509,6 +1522,29 @@ priv fn binary_result_type(op: str, left: Option<str>, right: Option<str>) -> Op
             return .Some("int")
         }
     }
+    if lb == "Vector2" || lb == "Vector3" || lb == "Vector2i" || lb == "Vector3i" {
+        if rb == "int" || rb == "float" || rb == lb {
+            if op == "+" || op == "-" || op == "*" || op == "/" {
+                return .Some(lb.clone())
+            }
+        }
+        if rb == lb && (op == "==" || op == "!=") {
+            return .Some("bool")
+        }
+    }
+    if lb == "Vector2" || lb == "Vector3" {
+        if rb == lb && (op == "+" || op == "-") {
+            return .Some(lb.clone())
+        }
+    }
+    if lb == "Basis" && rb == "Vector3" && op == "*" {
+        return .Some("Vector3")
+    }
+    if (lb == "String" && rb == "String" && op == "+")
+        || (lb == "String" && op == "%")
+    {
+        return .Some("String")
+    }
     .None
 }
 
@@ -1623,6 +1659,31 @@ priv fn in_names(names: view Vec<str>, name: str) -> bool {
         i += 1u64
     }
     false
+}
+
+priv fn narrow_locals_for_condition(
+    locals: view Vec<LocalInfo>,
+    cond: view Expr,
+) -> Vec<LocalInfo> {
+    let out: Vec<LocalInfo> = locals.to_owned()
+    match cond {
+        .TypeTest { op, value, type_name, .. } => if op == "is" {
+            match value.view() {
+                .Ident { name, .. } => {
+                    let i: u64 = 0u64
+                    while i < out.len() {
+                        if out[i].name == name {
+                            out[i].type_name = .Some(type_name.clone())
+                        }
+                        i += 1u64
+                    }
+                },
+                _ => (),
+            }
+        },
+        _ => (),
+    }
+    out
 }
 
 priv fn find_local(locals: view Vec<LocalInfo>, name: str) -> Option<LocalInfo> {
@@ -2300,6 +2361,32 @@ priv fn check_call_expr(
                         },
                         .None => (),
                     }
+                    if bloodot.core.extension_api_builtin_exists(builtin_base) {
+                        if bloodot.core.extension_api_builtin_find_method(
+                            builtin_base,
+                            property,
+                        ) is .Some(method_def) {
+                            let ret_type: str = method_def.return_type.clone()
+                            if ret_type.len() > 0u64 && ret_type != "Nil"
+                                && ret_type != "Variant"
+                            {
+                                if ret_type == "void" {
+                                    if !allow_void_result {
+                                        fail analyze_error(
+                                            ctx.path.clone(),
+                                            span,
+                                            ctx.function.clone(),
+                                            "script.analyze_error",
+                                            "Cannot get return value of call to \"${property}()\" because it returns \"void\".",
+                                            .Project,
+                                        )
+                                    }
+                                    return .Some("void")
+                                }
+                                return .Some(ret_type)
+                            }
+                        }
+                    }
                     if known_class_of(ctx, type_annotation_base(ot)) is .Some(known) {
                         if find_function_sig(known.methods, property) is .Some(sig) {
                             return check_script_call(
@@ -2529,14 +2616,26 @@ priv fn check_expr(
                             fail_global_reference(ctx, type_name, binding, span, "type")?
                         }
                     },
-                    .None => fail analyze_error(
-                        ctx.path.clone(),
-                        span,
-                        ctx.function.clone(),
-                        "script.analyze_error",
-                        "Could not find type \"$type_name\" in the current scope.",
-                        .Project,
-                    ),
+                    .None => {
+                        if bloodot.core.classdb_exists(type_name) {
+                            fail analyze_error(
+                                ctx.path.clone(),
+                                span,
+                                ctx.function.clone(),
+                                "script.native_class_unsupported",
+                                "Native class \"$type_name\" is not supported in this stage.",
+                                .Unsupported,
+                            )
+                        }
+                        fail analyze_error(
+                            ctx.path.clone(),
+                            span,
+                            ctx.function.clone(),
+                            "script.analyze_error",
+                            "Could not find type \"$type_name\" in the current scope.",
+                            .Project,
+                        )
+                    },
                 }
             }
             if op == "as" {
@@ -2785,6 +2884,19 @@ priv fn check_expr(
                         .None => (),
                     }
                     let base: str = type_annotation_base(ot)
+                    if bloodot.core.extension_api_builtin_exists(base) {
+                        if bloodot.core.extension_api_builtin_find_member(
+                            base,
+                            property,
+                        ) is .Some(member_def) {
+                            let member_type: str = member_def.type_name.clone()
+                            if member_type.len() > 0u64 && member_type != "Nil"
+                                && member_type != "Variant"
+                            {
+                                return .Some(member_type)
+                            }
+                        }
+                    }
                     if is_object_type_name(base) {
                         match classdb_property_type(base, property) {
                             .Some(t) => return .Some(t.clone()),
@@ -3148,7 +3260,10 @@ priv fn check_stmt_list(
             .If { branches, else_body, .. } => {
                 for branch in branches {
                     let _ = check_expr(ctx, locals_snapshot, branch.cond)?
-                    let branch_locals_if: Vec<LocalInfo> = locals_snapshot.clone()
+                    let branch_locals_if: Vec<LocalInfo> = narrow_locals_for_condition(
+                        locals_snapshot,
+                        branch.cond,
+                    )
                     check_stmt_list(
                         ctx,
                         mut branch_locals_if,
@@ -3313,21 +3428,11 @@ priv fn check_stmt_list(
                     .Some(rt) => if rt == "void" {
                         match value {
                             .Some(expr) => {
-                                let vt: Option<str> = check_expr_allowing_void(
+                                let _vt: Option<str> = check_expr_allowing_void(
                                     ctx,
                                     locals_snapshot,
                                     expr,
                                 )?
-                                if vt != .Some("void") {
-                                    fail analyze_error(
-                                        stmt_path,
-                                        span,
-                                        stmt_function,
-                                        "script.analyze_error",
-                                        "A void function cannot return a value.",
-                                        .Project,
-                                    )
-                                }
                             },
                             .None => (),
                         }
