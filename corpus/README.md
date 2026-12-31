@@ -28,8 +28,8 @@ copied without modification; runs must leave every project tree unchanged.
 | `input-mapping` | `gui/input_mapping` | P0 | input, GUI, file I/O, project settings |
 | `autoload` | `loading/autoload` | P0 | autoloads, scene switching, resource loading |
 | `serialization` | `loading/serialization` | P0 | file I/O, JSON, ConfigFile, basic GUI |
-| `control-gallery` | `gui/control_gallery` | P1 | unsupported widget/container classification |
-| `os-test` | `misc/os_test` | P1 | unsupported OS/time/display classification |
+| `control-gallery` | `gui/control_gallery` | P0 | GUI widgets, containers, themes |
+| `os-test` | `misc/os_test` | P0 | OS, display server, time, logging, display |
 | `multiplayer-pong` | `networking/multiplayer_pong` | P1 | unsupported network/UI classification |
 
 ## Gate Contract

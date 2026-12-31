@@ -119,7 +119,7 @@ expect_fail stale_report "FAIL: corpus report freshness" \
   --out "$TMP/fresh-report.json" --expected-report "$TMP/stale-report.json"
 
 copy_corpus "$TMP/missing-expectation-corpus"
-jq 'del(.gate.p1.expectations["os-test"])' \
+jq 'del(.gate.p1.expectations["multiplayer-pong"])' \
   "$TMP/missing-expectation-corpus/manifest.json" > "$TMP/missing-expectation-corpus/manifest.new"
 mv "$TMP/missing-expectation-corpus/manifest.new" "$TMP/missing-expectation-corpus/manifest.json"
 expect_fail missing_p1_expectation "P1 classification expectations do not match the release gate" \
@@ -127,10 +127,10 @@ expect_fail missing_p1_expectation "P1 classification expectations do not match 
   --corpus-dir "$TMP/missing-expectation-corpus" --bloodot "$RUNTIME"
 
 copy_corpus "$TMP/parser-expectation-corpus"
-jq '.gate.p1.expectations["control-gallery"].validate_code = "script.parse_error"' \
+jq '.gate.p1.expectations["multiplayer-pong"].validate_code = "script.parse_error"' \
   "$TMP/parser-expectation-corpus/manifest.json" > "$TMP/parser-expectation-corpus/manifest.new"
 mv "$TMP/parser-expectation-corpus/manifest.new" "$TMP/parser-expectation-corpus/manifest.json"
-expect_fail parser_p1_expectation "control-gallery validate classification is not a stable unsupported diagnostic" \
+expect_fail parser_p1_expectation "multiplayer-pong validate classification is not a stable unsupported diagnostic" \
   "$ROOT/scripts/run-corpus.sh" --gate --project pong \
   --corpus-dir "$TMP/parser-expectation-corpus" --bloodot "$RUNTIME"
 
@@ -149,7 +149,7 @@ for arg in "$@"; do
   prev="$arg"
 done
 case "$args" in
-  *control-gallery*)
+  *multiplayer-pong*)
     case "$mode" in
       success)
         exit 0
@@ -191,30 +191,26 @@ run_p1_case() {
   copy_corpus "$TMP/p1-$label-corpus"
   expect_fail "p1_$label" "$pattern" \
     env FAKE_P1_MODE="$mode" \
-    "$ROOT/scripts/run-corpus.sh" --gate --project control-gallery \
+    "$ROOT/scripts/run-corpus.sh" --gate --project multiplayer-pong \
     --corpus-dir "$TMP/p1-$label-corpus" --bloodot "$TMP/fake-p1-bloodot"
 }
 run_p1_case unexpected_success success \
-  "FAIL: control-gallery: validate: expected clean unsupported exit 3"
+  "FAIL: multiplayer-pong: validate: expected clean unsupported exit 3"
 run_p1_case unrelated_error invalid \
-  "FAIL: control-gallery: P1 failure is not a stable unsupported diagnostic"
+  "FAIL: multiplayer-pong: P1 failure is not a stable unsupported diagnostic"
 run_p1_case parser_crash parser \
   "P1 failure is a parser/analyzer or setting crash"
 run_p1_case wrong_unsupported wrong_unsupported \
-  "FAIL: control-gallery: validate: expected documented P1 diagnostic"
+  "FAIL: multiplayer-pong: validate: expected documented P1 diagnostic"
 run_p1_case success_trace trace \
-  "FAIL: control-gallery: run: P1 project left a success trace"
+  "FAIL: multiplayer-pong: run: P1 project left a success trace"
 
 # 6. The post-1.0 surface-gap inventory must rank classes with project evidence
 # and reject a stale expected inventory.
 "$ROOT/scripts/surface-gaps.sh" --bloodot "$RUNTIME" --out "$TMP/surface-gaps.json"
 jq -e '
   .schema == 1 and
-  (.unsupported_classes | map(select(.name == "LinkButton")) | .[0] |
-    .projects == 2 and .occurrences == 3 and
-    (.evidence | map(.project) | sort) == ["control-gallery", "multiplayer-pong"]) and
-  (.unsupported_classes | map(select(.name == "Time")) | .[0] |
-    .projects == 1 and .occurrences == 8 and .evidence == [{"project":"os-test","occurrences":8}]) and
+  ([.unsupported_classes[] | select(.name == "LinkButton" or .name == "Time")] | length) == 0 and
   (.unsupported_classes | map(select(.name == "ENetMultiplayerPeer")) | .[0] |
     .projects == 1 and .occurrences == 3 and .evidence == [{"project":"multiplayer-pong","occurrences":3}]) and
   (.unsupported_member_tokens | map(select(.name == "connected_to_server")) | .[0] |
@@ -222,8 +218,13 @@ jq -e '
 ' "$TMP/surface-gaps.json" >/dev/null \
   || fail "surface_gaps_contract: inventory lacks expected class counts/evidence"
 
+jq -e '[.unsupported_classes[].name] |
+  index("LinkButton") == null and index("Time") == null and index("ENetMultiplayerPeer") != null
+' "$TMP/surface-gaps.json" >/dev/null \
+  || fail "surface_gaps_contract: newly supported classes remain unsupported"
+
 jq -e '[.supported_classes[].name] |
-  index("LinkButton") == null and index("Time") == null and index("ENetMultiplayerPeer") == null
+  index("LinkButton") != null and index("Time") != null and index("ENetMultiplayerPeer") == null
 ' "$ROOT/metadata/supported_surface.json" >/dev/null \
   || fail "surface_gaps_claim: inventory classes must remain unclaimed in supported surface"
 

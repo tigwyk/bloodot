@@ -1,5 +1,5 @@
 extends Node
 
 func go():
-	var x = Tree.new()
+	var x = ENetMultiplayerPeer.new()
 	print(x)

@@ -331,16 +331,17 @@ display server, audio device, or network access.
 Executed on macOS arm64 with Blood `0.0.23` on 2026-12-31 (Stage 6 integration branch):
 `blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
 (650/650 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
-pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 287
+pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 289
 registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
 shared-cache/import-cache concurrency and corruption recovery, isolated caches,
 CLI/diagnostic exit-status probes, the P0/P1 corpus gate and report freshness check,
 `scripts/test-corpus-gate.sh` regression checks, and `scripts/tier-one.sh` passed (`tier-one:
 ok (Darwin arm64)`). Pinned-oracle verification on the same tip verified 170 oracle-derived
-cases against Godot `4.9.dev.custom_build.b729a56c8` and 117 Bloodot-only runtime goldens
-against the release runtime (`170 oracle`, `117 bloodot-only`). All Stage 5 tickets 01–13 and
-Stage 6 P0 tickets 01–08 are resolved; known limitations and deliberately unsupported members
-are recorded in the Stage 5/6 sections and supported-surface manifest. Linux x64 was **not
+cases against Godot `4.9.dev.custom_build.b729a56c8` and 119 Bloodot-only runtime goldens
+against the release runtime (`170 oracle`, `119 bloodot-only`). All Stage 5 tickets 01–13 and
+Stage 6 P0 tickets 01–08 plus post-1.0 ticket 11 are resolved; known limitations and
+deliberately unsupported members are recorded in the Stage 5/6 sections and supported-surface
+manifest. Linux x64 was **not
 executed** in this environment and remains **unverified**; the same offline script is
 documented for Linux x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not
 bundled in the macOS development environment). Release binaries link only the platform C
@@ -3626,9 +3627,9 @@ Exact results on the verified macOS arm64 target (all project trees unchanged):
 | `input-mapping` | P0 | 0 / 0 | 34 | pass |
 | `autoload` | P0 | 0 / 0 | 18 | pass |
 | `serialization` | P0 | 0 / 0 | 82 | pass |
-| `control-gallery` | P1 | 3 / 3 | 0 | validate: `project.document_unsupported` (`HSplitContainer`); run: `resource.type_unsupported` (`CodeHighlighter`) |
-| `os-test` | P1 | 3 / 3 | 0 | validate: `project.script_unsupported` (`Image.create`); run: `script.native_class_unsupported` (`Time`) |
-| `multiplayer-pong` | P1 | 3 / 3 | 0 | validate: `project.document_unsupported` (`LinkButton`); run: `script.native_class_unsupported` (`LinkButton`) |
+| `control-gallery` | P0 | 0 / 0 | 100 | pass |
+| `os-test` | P0 | 0 / 0 | 130 | pass |
+| `multiplayer-pong` | P1 | 3 / 3 | 0 | validate: `project.document_unsupported` (`editable` section); run: `script.native_class_unsupported` (`ENetMultiplayerPeer`) |
 
 The 1.0 supported subset is the P0 corpus path: standard project settings/InputMap, text and
 binary scene/resource loading, autoloads, read-only global classes (with the documented
@@ -3636,8 +3637,10 @@ source-scan fallback when `.godot/global_script_class_cache.cfg` is absent), the
 GDScript VM, sandboxed host I/O/globals, Stage 1–5 node/UI/3D/animation/physics/navigation/
 audio surfaces, Stage 6 primitives (`ColorRect`, `AnimatedSprite2D`/`SpriteFrames`,
 `Marker2D`, `VisibleOnScreenNotifier2D`, `GridMap`, `Range`, `ProgressBar`, `RichTextLabel`,
-`InputEventAction`, `Shortcut`, `MeshLibrary`, SceneTree helpers), and the asset loaders/import
-normalizations exercised by the six P0 projects. Verified executable target: `macos-arm64`.
+`InputEventAction`, `Shortcut`, `MeshLibrary`, SceneTree helpers), post-1.0 UI widgets/
+containers and host `OS`/`DisplayServer`/`Time`/`Engine`/`RenderingServer`/`AudioServer`
+queries (issue 11), and the asset loaders/import normalizations exercised by the eight P0
+projects. Verified executable target: `macos-arm64`.
 Linux x86_64 is not executed in this environment and remains unverified (issue 09); other
 platform profiles are metadata-only.
 
@@ -3650,10 +3653,11 @@ with synthetic ASCII glyphs and no rasterization; compressed `.mesh` loaded as o
 `ArrayMesh`; `.ogg`/`.oga` validated as silent `AudioStreamWAV`; image/audio/glTF 4.7 sidecar
 options normalized as no-ops; `GridMap` cell queries return empty/`-1`; `VisibleOnScreenNotifier2D`
 uses deterministic placeholder visibility; `Range`/`ProgressBar`/`RichTextLabel` support the
-listed property/method subset with plain-text storage (no BBCode parsing). Post-1.0 UI
-widgets/containers, host OS/DisplayServer/Time surface, real network transports, full
-renderer/audio/font/mesh fidelity, and editor/C#/native ABI features are out of scope (see
-below and the compatibility report's ranked inventory).
+listed property/method subset with plain-text storage (no BBCode parsing); post-1.0 UI
+widgets/containers use deterministic headless state/queries, and host queries use fixed
+deterministic values with synthetic paths and explicit `os.action_unsupported` for unsafe
+actions. Real network transports, full renderer/audio/font/mesh fidelity, and editor/C#/native
+ABI features remain out of scope (see below and the compatibility report's ranked inventory).
 
 ## Out of scope
 

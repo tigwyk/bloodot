@@ -61,9 +61,9 @@ runs strictly offline:
 | `input-mapping` | P0 | 0 | 0 | 34 | yes | yes | pass |
 | `autoload` | P0 | 0 | 0 | 18 | yes | yes | pass |
 | `serialization` | P0 | 0 | 0 | 82 | yes | yes | pass |
-| `control-gallery` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.document_unsupported: document 'res://control_gallery.tscn': node class 'HSplitContainer' is not supported (line 54)`; run: `resource.type_unsupported: subresource type 'CodeHighlighter' is not supported in this stage (line 17)` |
-| `os-test` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.script_unsupported: script 'res://actions.gd' failed validation: Static member "create" is not supported on native class "Image". (line 46)`; run: `script.native_class_unsupported: Native class "Time" is not supported in this stage. (line 105)` |
-| `multiplayer-pong` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.document_unsupported: document 'res://lobby.tscn': node class 'LinkButton' is not supported (line 137)`; run: `script.native_class_unsupported: Native class "LinkButton" is not supported in this stage. (line 14)` |
+| `control-gallery` | P0 | 0 | 0 | 100 | yes | yes | pass |
+| `os-test` | P0 | 0 | 0 | 130 | yes | yes | pass |
+| `multiplayer-pong` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.document_unsupported: document 'res://pong.tscn': section 'editable' is not supported in this slice (line 87)`; run: `script.native_class_unsupported: Native class "ENetMultiplayerPeer" is not supported in this stage. (line 16)` |
 
 All nine projects leave their trees unchanged (`immutable: true`). P0 repeated traces are
 byte-identical; P1 runs fail before trace creation with clean exit-3 unsupported diagnostics.
@@ -139,14 +139,37 @@ run. Other platform profiles remain metadata-only and never claim executable sup
   support; full interactive behavior is outside P0 scope.
 - **Particle validation fix**: inverted Curve/Gradient validity predicates in
   `scene/particles.blood` were corrected (a bug fix, not a compatibility relaxation).
-- **Out of scope / post-1.0**: broad UI widgets/containers (`HSplitContainer`/
-  `VSplitContainer`, `TabContainer`, `Tree`, `TreeItem`, `CheckBox`, `CodeEdit`,
-  `CodeHighlighter`, `GraphEdit`, `GraphNode`, `FoldableContainer`, `LinkButton`,
-  `TextureProgressBar`, `SpinBox`, `OptionButton`, `MenuButton`, `ItemList`, `TextEdit`, and
-  neighbors), `DisplayServer`/`Time`/`RenderingServer`/full `OS` host surface, `ENet`/real
-  socket/HTTP/WebSocket transport and live multiplayer lifecycle, editor UI, C#/.NET,
-  native GDExtension ABI execution, full renderer/audio/font fidelity, and full physics/engine
-  parity.
+- **Out of scope / post-1.0**: `ENet`/real socket/HTTP/WebSocket transport and live
+  multiplayer lifecycle (issue 12), real host actions (clipboard writes, shell open, OS alert/
+  kill, window management), editor UI, C#/.NET, native GDExtension ABI execution, full
+  renderer/audio/font fidelity, and full physics/engine parity.
+
+## Post-1.0 UI and host OS surface (issue 11)
+
+Issue 11 adds the widget/host surface needed by `control-gallery`, `os-test`, and typical
+desktop projects, recorded in `metadata/supported_surface.json` and verified by
+`fixtures/stage6-ui-widgets` and `fixtures/stage6-host-surface` conformance cases:
+
+- **UI/widgets**: `LinkButton`, `CheckBox`, `CheckButton`, `ColorPickerButton`, `OptionButton`,
+  `MenuButton`, `Slider`/`HSlider`/`VSlider`, `SpinBox`, `TextureProgressBar`, `ItemList`,
+  `Tree`/`TreeItem`, `TextEdit`, `CodeEdit`, `GraphEdit`/`GraphElement`/`GraphFrame`/
+  `GraphNode`, `Separator`/`HSeparator`/`VSeparator`, `SplitContainer` and horizontal/vertical
+  splits, `TabContainer`, `FoldableContainer`/`FoldableGroup`, `ButtonGroup`,
+  `SyntaxHighlighter`/`CodeHighlighter`, generic Control transform properties (`scale`,
+  `rotation`, `rotation_degrees`, `pivot_offset`), and scene-validated dynamic item/popup
+  properties. Unmatched Control/widget properties use a generic `Node.ui_props` store; behavior
+  remains deterministic headless state/queries rather than full theme/interaction fidelity.
+- **Host/OS**: `Time` (fixed `2026-01-01T00:00:00Z` UTC epoch), `Engine` and `RenderingServer`
+  deterministic query subsets, `DisplayServer` screen/clipboard/menu/dark-mode/accessibility
+  subset with in-process state, `AudioServer` device/latency/mix queries, and expanded safe
+  `OS` queries (synthetic `res://`/`user://` paths, fixed ids/locale/hardware, empty CA certs,
+  deterministic `--headless` args). Host actions that cannot be deterministic
+  (`OS.alert`/`kill`/`shell_open`/`shell_show_in_file_manager`) fail explicitly with
+  `os.action_unsupported`; absolute host environment values are filtered to `""` so traces
+  never leak host paths.
+- **Image/resources**: static `Image.create`/`create_empty`/`create_from_data` and
+  `ImageTexture.create_from_image`, plus nearest-neighbor RGBA8 `Image.resize`, with preload
+  image/`tscn` type inference and global `Key` enum casts.
 
 ## Post-1.0 inventory (ranked, grouped)
 
@@ -163,61 +186,15 @@ total occurrences, and per-project evidence; member tokens are a ranking heurist
 type-resolved call sites, and documented first blockers remain authoritative. All listed
 classes/members remain absent from `metadata/supported_surface.json` and
 `bloodot capabilities` (`surface_tests.blood` keeps that boundary explicit). The checked-in
-JSON holds the full 30-class / 67-member-token inventory.
+JSON now holds a 2-class / 7-member-token inventory; issue 11 removed the previous UI/widget
+and host-OS entries listed above.
 
-### Issue 11 — UI widgets, containers, and Node/Control members
+### Issue 11 — UI widgets, host OS, display, and time (resolved)
 
-| Rank | Class | Projects | Occurrences | Project evidence |
-| ---: | --- | ---: | ---: | --- |
-| 1 | `LinkButton` | 2 | 3 | `control-gallery`: 1; `multiplayer-pong`: 2 (P1 validate/run blocker) |
-| 2 | `CheckBox` | 1 | 4 | `control-gallery`: 4 |
-| 3 | `TreeItem` | 1 | 4 | `control-gallery`: 4 |
-| 4 | `FoldableContainer` | 1 | 2 | `control-gallery`: 2 |
-| 5 | `HSeparator` | 1 | 2 | `control-gallery`: 2 |
-| 6 | `HSplitContainer` | 1 | 2 | `control-gallery`: 2 (P1 validate first blocker) |
-| 7 | `Tree` | 1 | 2 | `control-gallery`: 2 |
-| 8 | `ButtonGroup` | 1 | 1 | `control-gallery`: 1 |
-| 9 | `CheckButton` | 1 | 1 | `control-gallery`: 1 |
-| 10 | `CodeEdit` | 1 | 1 | `control-gallery`: 1 |
-| 11 | `CodeHighlighter` | 1 | 1 | `control-gallery`: 1 (P1 run first blocker) |
-| 12 | `ColorPickerButton` | 1 | 1 | `control-gallery`: 1 |
-| 13 | `FoldableGroup` | 1 | 1 | `control-gallery`: 1 |
-| 14 | `GraphEdit` | 1 | 1 | `control-gallery`: 1 |
-| 15 | `GraphFrame` | 1 | 1 | `control-gallery`: 1 |
-| 16 | `GraphNode` | 1 | 1 | `control-gallery`: 1 |
-| 17 | `HSlider` | 1 | 1 | `control-gallery`: 1 |
-| 18 | `ItemList` | 1 | 1 | `control-gallery`: 1 |
-| 19 | `MenuButton` | 1 | 1 | `control-gallery`: 1 |
-| 20 | `OptionButton` | 1 | 1 | `control-gallery`: 1 |
-| 21 | `SpinBox` | 1 | 1 | `control-gallery`: 1 |
-| 22 | `TabContainer` | 1 | 1 | `control-gallery`: 1 |
-| 23 | `TextEdit` | 1 | 1 | `control-gallery`: 1 |
-| 24 | `TextureProgressBar` | 1 | 1 | `control-gallery`: 1 |
-| 25 | `VSplitContainer` | 1 | 1 | `control-gallery`: 1 |
-
-UI/Node member tokens (top): `create_item` (`control-gallery`: 4), `append_text`
-(`os-test`: 2), `get_window` (`multiplayer-pong`: 2), `set_icon` (`os-test`: 1),
-`set_script` (`os-test`: 1).
-
-### Issue 11 — Host OS, display, and time
-
-| Rank | Class | Projects | Occurrences | Project evidence |
-| ---: | --- | ---: | ---: | --- |
-| 1 | `Time` | 1 | 8 | `os-test`: 8 (P1 run first blocker) |
-| 2 | `RenderingServer` | 1 | 5 | `os-test`: 5 |
-| 3 | `Engine` | 1 | 2 | `os-test`: 2 |
-
-Host member tokens (top): `get_system_dir` (`os-test`: 8), `global_menu_remove_item`
-(`os-test`: 8), `alert` (`os-test`: 7), `global_menu_add_item` (`os-test`: 4),
-`get_system_font_path_for_text` (`os-test`: 3), plus six two-occurrence tokens
-(`get_process_id`, `get_system_ca_certificates`, `global_menu_add_separator`,
-`global_menu_add_submenu_item`, `screen_get_refresh_rate`, `vibrate_handheld`) and 45
-single-occurrence OS/DisplayServer query/action tokens. The `os-test` validate first blocker
-`Image.create` calls `create` as a static GDScript member, while `metadata/supported_surface.json`
-lists `Image.create` as a supported instance method (evidence
-`conformance/scenarios/image-operations.json` calls it on a local instance). The member-token
-heuristic excludes the name because it is claimed on `Image`; static-call support is not claimed,
-and the authoritative P1 table records this limitation directly.
+All UI/widget classes and Node/Control member tokens formerly listed here are supported with
+linked fixtures and goldens (`stage6-ui-widgets`, `stage6-host-surface`); `control-gallery` and
+`os-test` now pass the P0 gate (`100` and `130` trace lines). No issue 11 entries remain in
+`.scratch/godot-port-stage-6/post-1.0-inventory.json`.
 
 ### Issue 12 — Real network transports and live multiplayer
 
@@ -226,11 +203,11 @@ and the authoritative P1 table records this limitation directly.
 | 1 | `ENetMultiplayerPeer` | 1 | 3 | `multiplayer-pong`: 3 |
 | 2 | `ENetConnection` | 1 | 2 | `multiplayer-pong`: 2 |
 
-Network member tokens: `compress` (`multiplayer-pong`: 2), `connected_to_server`,
-`connection_failed`, `peer_connected`, `peer_disconnected`, `server_disconnected`
-(`multiplayer-pong`: 1 each). `multiplayer-pong` currently stops earlier at `LinkButton` in the
-validate and run first blockers, so network diagnostics remain post-1.0 inventory rather than
-claimed classification.
+Network member tokens: `compress` (`multiplayer-pong`: 2), `get_window` (`multiplayer-pong`: 2),
+`connected_to_server`, `connection_failed`, `peer_connected`, `peer_disconnected`,
+`server_disconnected` (`multiplayer-pong`: 1 each). `multiplayer-pong` now validates to the
+first unsupported scene section (`editable`) and runs to `ENetMultiplayerPeer`, so remaining
+network and scene-member diagnostics are tracked here as post-1.0 work.
 
 ### Full asset and rendering fidelity
 
@@ -254,5 +231,5 @@ classification and determinism.
 | 8 | 08 P0 corpus release gate, provenance, and docs | P0 | resolved | gate, report freshness, provenance, tests, and docs complete |
 | 9 | 09 Linux x86_64 tier-one execution | P0 | ready-for-human | unverified target; requires executed Linux gate |
 | 10 | 10 P1 clean unsupported classification | P1 | resolved | P1 exit-3 stable diagnostics enforced; ranked project-evidenced inventory checked fresh |
-| 11 | 11 Post-1.0 UI and host OS surface | Post-1.0 | needs-triage | inventory above |
-| 12 | 12 Post-1.0 real network transports | Post-1.0 | needs-triage | inventory above |
+| 11 | 11 Post-1.0 UI and host OS surface | Post-1.0 | resolved | `control-gallery` and `os-test` pass P0; widget/host surface implemented, evidence and inventory refreshed |
+| 12 | 12 Post-1.0 real network transports | Post-1.0 | needs-triage | `multiplayer-pong` remains P1; ENet classes/members in inventory above |
