@@ -30,7 +30,7 @@ copied without modification; runs must leave every project tree unchanged.
 | `serialization` | `loading/serialization` | P0 | file I/O, JSON, ConfigFile, basic GUI |
 | `control-gallery` | `gui/control_gallery` | P0 | GUI widgets, containers, themes |
 | `os-test` | `misc/os_test` | P0 | OS, display server, time, logging, display |
-| `multiplayer-pong` | `networking/multiplayer_pong` | P1 | unsupported network/UI classification |
+| `multiplayer-pong` | `networking/multiplayer_pong` | P0 | ENet API, deterministic multiplayer loopback, 2D |
 
 ## Gate Contract
 
@@ -53,7 +53,8 @@ report containing no absolute host paths or timestamps.
 - **P1 projects** must fail cleanly with exit 3 at both validate and run with a
   stable `bloodot: <code>:` unsupported diagnostic matching the documented
   `gate.p1.expectations` code in `corpus/manifest.json` (not a parser/analyzer or
-  setting crash) and no misleading success trace.
+  setting crash) and no misleading success trace. The runner retains this
+  contract; the current corpus has no P1 projects (`gate.p1.expectations` is `{}`).
 - `corpus/report.json` is the checked-in fresh report used by
   `scripts/tier-one.sh`; a gate failure names the offending project and first
   diagnostic.

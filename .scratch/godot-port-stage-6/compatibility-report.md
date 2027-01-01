@@ -36,7 +36,8 @@ runs strictly offline:
 - **P1 projects** must fail cleanly with exit 3 at both validate and run, emit a stable
   `bloodot: <code>:` unsupported diagnostic matching the project's documented
   `gate.p1.expectations` code in `corpus/manifest.json` (not a parser/analyzer or
-  project-setting crash), and leave no success trace.
+  project-setting crash), and leave no success trace. The P1 contract remains enforced by the
+  runner; the current nine-project corpus has no P1 projects (`gate.p1.expectations` is `{}`).
 - Manifest metadata is checked before execution: schema, pinned repository/commit, MIT license
   file/text, notice entry, exclusions, P0/P1 labels, focus labels, project README records and
   `project.godot` files, no absolute paths/timestamps, and exact P0/P1 project sets.
@@ -63,10 +64,10 @@ runs strictly offline:
 | `serialization` | P0 | 0 | 0 | 82 | yes | yes | pass |
 | `control-gallery` | P0 | 0 | 0 | 100 | yes | yes | pass |
 | `os-test` | P0 | 0 | 0 | 130 | yes | yes | pass |
-| `multiplayer-pong` | P1 | 3 | 3 | 0 | n/a | yes | validate: `project.document_unsupported: document 'res://pong.tscn': section 'editable' is not supported in this slice (line 87)`; run: `script.native_class_unsupported: Native class "ENetMultiplayerPeer" is not supported in this stage. (line 16)` |
+| `multiplayer-pong` | P0 | 0 | 0 | 27 | yes | yes | pass |
 
-All nine projects leave their trees unchanged (`immutable: true`). P0 repeated traces are
-byte-identical; P1 runs fail before trace creation with clean exit-3 unsupported diagnostics.
+All nine projects leave their trees unchanged (`immutable: true`). Repeated strict traces are
+byte-identical and every project validates and runs cleanly with exit 0.
 
 Reproduce:
 
@@ -96,6 +97,12 @@ Stage 6 closes the P0 corpus path on the verified macOS arm64 target:
   Stage 1–5 node/UI/3D/animation/physics/navigation surfaces.
 - SceneTree helpers and physics/3D camera/body APIs used by `dodge-the-creeps`,
   `kinematic-character-3d`, `pong`, `input-mapping`, `autoload`, and `serialization`.
+- Deterministic ENet surface and editable scene metadata: `ENetConnection` and
+  `ENetMultiplayerPeer` map onto the virtual transport with deterministic loopback peers,
+  compression/bandwidth/statistics state, `MultiplayerAPI` lifecycle signals, and explicit
+  `net.unsupported_feature` for DTLS; `[editable path="..."]` sections parse, round-trip, and
+  remain editor-only metadata at runtime. This completes `multiplayer-pong` (P0, 27 trace
+  lines) without claiming real host sockets.
 - Asset loaders normalized for the P0 projects: `.mesh` (including compressed `RSCC` opaque
   meshes), `.ttf`/`.otf` metrics, `.ogg`/`.oga` audio containers, image/audio sidecar import
   options, and glTF sidecar options used by the corpus.
@@ -139,10 +146,11 @@ run. Other platform profiles remain metadata-only and never claim executable sup
   support; full interactive behavior is outside P0 scope.
 - **Particle validation fix**: inverted Curve/Gradient validity predicates in
   `scene/particles.blood` were corrected (a bug fix, not a compatibility relaxation).
-- **Out of scope / post-1.0**: `ENet`/real socket/HTTP/WebSocket transport and live
-  multiplayer lifecycle (issue 12), real host actions (clipboard writes, shell open, OS alert/
-  kill, window management), editor UI, C#/.NET, native GDExtension ABI execution, full
-  renderer/audio/font fidelity, and full physics/engine parity.
+- **Out of scope / post-1.0**: real host socket/HTTP/WebSocket transports and live cross-machine
+  networking (the deterministic ENet API surface lands with issue 12 partial; real host
+  transports remain pending), real host actions (clipboard writes, shell open, OS alert/kill,
+  window management), editor UI, C#/.NET, native GDExtension ABI execution, full renderer/audio/
+  font fidelity, and full physics/engine parity.
 
 ## Post-1.0 UI and host OS surface (issue 11)
 
@@ -186,8 +194,8 @@ total occurrences, and per-project evidence; member tokens are a ranking heurist
 type-resolved call sites, and documented first blockers remain authoritative. All listed
 classes/members remain absent from `metadata/supported_surface.json` and
 `bloodot capabilities` (`surface_tests.blood` keeps that boundary explicit). The checked-in
-JSON now holds a 2-class / 7-member-token inventory; issue 11 removed the previous UI/widget
-and host-OS entries listed above.
+JSON now holds an empty 0-class / 0-member-token inventory after issue 11 removed the UI/host
+entries and issue 12 removed the ENet/editable/get_window entries.
 
 ### Issue 11 — UI widgets, host OS, display, and time (resolved)
 
@@ -196,24 +204,32 @@ linked fixtures and goldens (`stage6-ui-widgets`, `stage6-host-surface`); `contr
 `os-test` now pass the P0 gate (`100` and `130` trace lines). No issue 11 entries remain in
 `.scratch/godot-port-stage-6/post-1.0-inventory.json`.
 
-### Issue 12 — Real network transports and live multiplayer
+### Issue 12 — Real network transports and live multiplayer (partial)
 
-| Rank | Class | Projects | Occurrences | Project evidence |
-| ---: | --- | ---: | ---: | --- |
-| 1 | `ENetMultiplayerPeer` | 1 | 3 | `multiplayer-pong`: 3 |
-| 2 | `ENetConnection` | 1 | 2 | `multiplayer-pong`: 2 |
+The deterministic ENet/editable-scene portion is implemented and verified on macOS arm64:
 
-Network member tokens: `compress` (`multiplayer-pong`: 2), `get_window` (`multiplayer-pong`: 2),
-`connected_to_server`, `connection_failed`, `peer_connected`, `peer_disconnected`,
-`server_disconnected` (`multiplayer-pong`: 1 each). `multiplayer-pong` now validates to the
-first unsupported scene section (`editable`) and runs to `ENetMultiplayerPeer`, so remaining
-network and scene-member diagnostics are tracked here as post-1.0 work.
+- `[editable path="..."]` sections parse/validate/round-trip and are accepted as editor-only
+  metadata by runtime scene loading; binary `editable_instances` arrays are accepted without
+  changing runtime behavior.
+- `ENetConnection` and `ENetMultiplayerPeer` are registered in `metadata/supported_surface.json`
+  and backed by deterministic virtual state with virtual loopback connections, `host`
+  property, server/client/mesh creation, compression/bandwidth/statistics state, and explicit
+  `net.unsupported_feature` for DTLS. `MultiplayerAPI` lifecycle signals
+  (`peer_connected`, `peer_disconnected`, `connected_to_server`, `connection_failed`,
+  `server_disconnected`) are exposed and script-connectable.
+- `fixtures/stage6-enet-surface` and `conformance/goldens/stage6-enet-surface.json` exercise the
+  ENet surface, loopback peer status, signals, and `Node.get_window`/Window title access;
+  `multiplayer-pong` is promoted to P0 (27 trace lines, deterministic, immutable).
+- The corpus surface inventory is empty (0 unsupported classes, 0 unsupported member tokens).
+- Remaining issue 12 work: real host UDP/TCP/TLS/HTTP/WebSocket transport FFI boundaries,
+  live cross-machine networking, and real OS loopback tests. ENet remains a deterministic
+  virtual transport, not a socket implementation.
 
 ### Full asset and rendering fidelity
 
 Unranked beyond the corpus heuristic: Vorbis/Ogg decoding, mesh surface extraction, TrueType
 rasterization/shaping, full Forward+/glow/shadow/tonemap rendering, and expanded audio/video
-codecs remain out of scope. Exact P1 first blockers are recorded in the table above;
+codecs remain out of scope. Exact corpus results are recorded in the table above;
 `corpus/report.json` and `scripts/run-corpus.sh --gate` are the source of truth for current
 classification and determinism.
 
@@ -232,4 +248,4 @@ classification and determinism.
 | 9 | 09 Linux x86_64 tier-one execution | P0 | ready-for-human | unverified target; requires executed Linux gate |
 | 10 | 10 P1 clean unsupported classification | P1 | resolved | P1 exit-3 stable diagnostics enforced; ranked project-evidenced inventory checked fresh |
 | 11 | 11 Post-1.0 UI and host OS surface | Post-1.0 | resolved | `control-gallery` and `os-test` pass P0; widget/host surface implemented, evidence and inventory refreshed |
-| 12 | 12 Post-1.0 real network transports | Post-1.0 | needs-triage | `multiplayer-pong` remains P1; ENet classes/members in inventory above |
+| 12 | 12 Post-1.0 real network transports | Post-1.0 | partial | deterministic ENet/editable surface shipped, `multiplayer-pong` P0; real host sockets/live cross-machine networking remain |

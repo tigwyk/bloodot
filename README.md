@@ -63,9 +63,12 @@ ordering, unreliable and unreliable-ordered delivery, channels, and seeded virtu
 latency/loss/duplicate/reorder scheduling without host sockets. `PacketPeer`, `StreamPeer`,
 `StreamPeerBuffer`, and `MultiplayerPeer` expose Godot-compatible primitive get/put, variant
 encoding, buffer, channel, transfer-mode, connection, and packet metadata methods and
-properties through the shared binding layer and GDScript/scenario reflection. Real socket,
-ENet, TLS, HTTP, and WebSocket transport classes fail explicitly with
-`net.unsupported_transport`. Stage 5 metadata, `net.*` diagnostics, limits, formats, flags, and
+properties through the shared binding layer and GDScript/scenario reflection. The ENet API
+surface (`ENetConnection`, `ENetMultiplayerPeer`) maps onto the deterministic virtual transport
+with virtual loopback peers and no host sockets; DTLS actions fail explicitly with
+`net.unsupported_feature`. Real socket, TLS, HTTP, and WebSocket transport classes fail
+explicitly with `net.unsupported_transport`. Stage 5 metadata, `net.*` diagnostics, limits,
+formats, flags, and
 evidence are recorded in `metadata/supported_surface.json`; oracle-derived goldens carry pinned
 oracle provenance while Bloodot-only runtime/diagnostic cases are explicitly labeled
 `generator: "bloodot-runtime"`.
@@ -337,11 +340,11 @@ shared-cache/import-cache concurrency and corruption recovery, isolated caches,
 CLI/diagnostic exit-status probes, the P0/P1 corpus gate and report freshness check,
 `scripts/test-corpus-gate.sh` regression checks, and `scripts/tier-one.sh` passed (`tier-one:
 ok (Darwin arm64)`). Pinned-oracle verification on the same tip verified 170 oracle-derived
-cases against Godot `4.9.dev.custom_build.b729a56c8` and 119 Bloodot-only runtime goldens
-against the release runtime (`170 oracle`, `119 bloodot-only`). All Stage 5 tickets 01–13 and
-Stage 6 P0 tickets 01–08 plus post-1.0 ticket 11 are resolved; known limitations and
-deliberately unsupported members are recorded in the Stage 5/6 sections and supported-surface
-manifest. Linux x64 was **not
+cases against Godot `4.9.dev.custom_build.b729a56c8` and 120 Bloodot-only runtime goldens
+against the release runtime (`170 oracle`, `120 bloodot-only`). All Stage 5 tickets 01–13 and
+Stage 6 P0 tickets 01–08 plus post-1.0 ticket 11 and the deterministic ENet/editable-scene
+portion of ticket 12 are resolved; known limitations and deliberately unsupported members are
+recorded in the Stage 5/6 sections and supported-surface manifest. Linux x64 was **not
 executed** in this environment and remains **unverified**; the same offline script is
 documented for Linux x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not
 bundled in the macOS development environment). Release binaries link only the platform C
@@ -799,9 +802,9 @@ runtime, CLI, capture, and resource codes:
   `net.invalid_mode`, `net.packet_oversized`, `net.packet_malformed`, `net.queue_full`,
   `net.window_exhausted`, `net.buffer_limit`, `net.disconnected`, `net.packet_unavailable`,
   `net.unsupported_transport`, `net.unsupported_feature`, `net.connection_refused`, and
-  `net.limit_exceeded`. Unsupported real socket/ENet/TLS/HTTP/WebSocket classes report
-  `net.unsupported_transport` (exit 3); deterministic limits report `net.*` codes with
-  scenario-local context.
+  `net.limit_exceeded`. Unsupported real socket/TLS/HTTP/WebSocket classes report
+  `net.unsupported_transport` (exit 3); ENet DTLS actions report `net.unsupported_feature`
+  (exit 3); deterministic limits report `net.*` codes with scenario-local context.
 - Audio source import and playback diagnostics: `audio.malformed`, `audio.unsupported_format`,
   `audio.unsupported_container`, `audio.limit_exceeded`, `import.option_unsupported`,
   `import.sidecar_malformed`, `import.cache_failed` (no import cache directory or an atomic
@@ -1238,7 +1241,12 @@ runtime, CLI, capture, and resource codes:
   section takes no attributes; a root node requires `name` and either `type` or `instance`;
   non-root nodes require `parent` and either `type`, `instance`, or neither (override);
   connections require `signal`, `from`, `to`, and `method` and accept `flags`, bracketed `binds`,
-  and `unbinds`; property assignments inside connections are rejected. Property assignments
+  and `unbinds`; property assignments inside connections are rejected. `[editable path="..."]`
+  sections after node/connection sections record instanced-scene editable-node paths, require a
+  non-empty `path` attribute, reject unknown attributes with `scene.unsupported`, are rejected in
+  `.tres` documents, and are preserved by text-writer/editor round-trips; runtime scene loading
+  treats them as editor-only metadata, and binary `editable_instances` arrays are accepted
+  without affecting runtime behavior. Property assignments
   accept quoted/escaped keys and dotted names, preserve comments and blank lines, and support
   multi-line bracketed values. Attribute strings decode `\b`, `\f`, `\n`, `\r`, `\t`, `\"`,
   `\\`, `\uXXXX`, and `\UXXXXXX` escapes with scalar validation; Variant strings additionally
@@ -1843,9 +1851,11 @@ and limits with linked evidence; `bloodot capabilities` embeds the same report.
   exercises all transfer modes, fragmentation, channels, seeded loss/duplication/reordering,
   stale drops, acknowledgements, and retransmission; `stage5-net-diagnostics` covers every
   `net.*` code; `stage5-net-script` proves GDScript access to `StreamPeerBuffer`. Known
-  divergences: this is a deterministic virtual transport rather than real ENet/UDP/TCP/TLS/HTTP/
-  WebSocket networking, `generate_unique_id` is deterministic, and object-bearing variant modes
-  and `MultiplayerPeer` connection signals remain unsupported.
+  divergences: this is a deterministic virtual transport rather than real host UDP/TCP/TLS/HTTP/
+  WebSocket networking; the ENet API surface and virtual loopback peer test-double share this
+  transport, `generate_unique_id` is deterministic, and object-bearing variant modes remain
+  unsupported. MultiplayerAPI lifecycle signals are exposed and connected by scripts; live
+  cross-machine transport remains post-1.0 work.
 
 ## Scenario schema v1
 
@@ -3162,11 +3172,13 @@ checked-in oracle-derived goldens/captures and never needs Godot or a display se
   file's origin, license, and BLAKE3 digest is recorded in `metadata/provenance_manifest.json`.
   Runtime-only Stage 4 goldens/captures are labeled `runtime_only: true` /
   `generator: "bloodot-runtime"` and make no Godot pixel or solver-parity claim. The Stage 5
-  networking fixtures (`fixtures/stage5-net`, `fixtures/stage5-net-script`) are original
-  Bloodot projects; the oracle-derived `stage5-net-stream-oracle` golden carries pinned oracle
+  networking fixtures (`fixtures/stage5-net`, `fixtures/stage5-net-script`) and the Stage 6
+  deterministic ENet surface fixture (`fixtures/stage6-enet-surface`) are original Bloodot
+  projects; the oracle-derived `stage5-net-stream-oracle` golden carries pinned oracle
   provenance, while `stage5-net-stream-buffer`, `stage5-net-peers`, `stage5-net-transport`,
-  `stage5-net-diagnostics`, and `stage5-net-script` are labeled `generator:
-  "bloodot-runtime"` and `runtime_only: true` with no claim of real network/socket parity.
+  `stage5-net-diagnostics`, `stage5-net-script`, and `stage6-enet-surface` are labeled
+  `generator: "bloodot-runtime"` and `runtime_only: true` with no claim of real network/socket
+  parity.
 - `THIRD_PARTY_NOTICES.md` records the Godot Engine MIT attribution and distinguishes
   oracle-derived reference data/goldens/sidecars from original Bloodot fixtures and runtime-only
   goldens/captures. It also records the Stage 6 compatibility corpus imported from
@@ -3612,8 +3624,9 @@ release gate; `corpus/report.json` is the checked-in fresh report verified by
 caches, requires byte-identical traces and unchanged project trees, enforces P0 exit-0 and P1
 clean exit-3 classification, and fails with the project name and first diagnostic.
 `scripts/test-corpus-gate.sh` verifies mutation, runner-command regression, stale/unlabeled
-metadata, report freshness failures, and P1 classification regressions. The ranked post-1.0
-surface inventory is generated by `scripts/surface-gaps.sh` into
+metadata, report freshness failures, and stray P1 classification expectations (the P1 exit-3
+contract remains enforced by the runner; the current nine-project corpus has no P1 projects).
+The ranked post-1.0 surface inventory is generated by `scripts/surface-gaps.sh` into
 `.scratch/godot-port-stage-6/post-1.0-inventory.json` (freshness checked by
 `scripts/tier-one.sh`) and summarized in the compatibility report.
 
@@ -3629,7 +3642,7 @@ Exact results on the verified macOS arm64 target (all project trees unchanged):
 | `serialization` | P0 | 0 / 0 | 82 | pass |
 | `control-gallery` | P0 | 0 / 0 | 100 | pass |
 | `os-test` | P0 | 0 / 0 | 130 | pass |
-| `multiplayer-pong` | P1 | 3 / 3 | 0 | validate: `project.document_unsupported` (`editable` section); run: `script.native_class_unsupported` (`ENetMultiplayerPeer`) |
+| `multiplayer-pong` | P0 | 0 / 0 | 27 | pass |
 
 The 1.0 supported subset is the P0 corpus path: standard project settings/InputMap, text and
 binary scene/resource loading, autoloads, read-only global classes (with the documented
@@ -3639,7 +3652,8 @@ audio surfaces, Stage 6 primitives (`ColorRect`, `AnimatedSprite2D`/`SpriteFrame
 `Marker2D`, `VisibleOnScreenNotifier2D`, `GridMap`, `Range`, `ProgressBar`, `RichTextLabel`,
 `InputEventAction`, `Shortcut`, `MeshLibrary`, SceneTree helpers), post-1.0 UI widgets/
 containers and host `OS`/`DisplayServer`/`Time`/`Engine`/`RenderingServer`/`AudioServer`
-queries (issue 11), and the asset loaders/import normalizations exercised by the eight P0
+queries (issue 11), deterministic ENet API/virtual loopback and `[editable]` scene metadata
+(issue 12 partial), and the asset loaders/import normalizations exercised by the nine P0
 projects. Verified executable target: `macos-arm64`.
 Linux x86_64 is not executed in this environment and remains unverified (issue 09); other
 platform profiles are metadata-only.
@@ -3656,8 +3670,9 @@ uses deterministic placeholder visibility; `Range`/`ProgressBar`/`RichTextLabel`
 listed property/method subset with plain-text storage (no BBCode parsing); post-1.0 UI
 widgets/containers use deterministic headless state/queries, and host queries use fixed
 deterministic values with synthetic paths and explicit `os.action_unsupported` for unsafe
-actions. Real network transports, full renderer/audio/font/mesh fidelity, and editor/C#/native
-ABI features remain out of scope (see below and the compatibility report's ranked inventory).
+actions. ENet is a deterministic virtual-transport API surface (no host sockets); real host
+network transports, full renderer/audio/font/mesh fidelity, and editor/C#/native ABI features
+remain out of scope (see below and the compatibility report's ranked inventory).
 
 ## Out of scope
 
@@ -3686,10 +3701,10 @@ ABI features remain out of scope (see below and the compatibility report's ranke
   Unsupported `FileAccess` methods/encodings (compressed/encrypted starts, object IDs, arbitrary
   host writes outside the `user://` sandbox) remain out of scope; the supported sandboxed
   `FileAccess`/`JSON`/`ConfigFile` subset is documented above.
-- Real network sockets/ENet/WebSocket/TCP/UDP/TLS/HTTP transports and live cross-machine
-  networking; deterministic virtual transport and the Stage 5 multiplayer/RPC/spawner surface
-  are implemented as a Partial slice described above. Threads/workers and audio effects remain
-  out of scope.
+- Real host network sockets/WebSocket/TCP/UDP/TLS/HTTP transports and live cross-machine
+  networking; the deterministic virtual transport, ENet API/virtual loopback surface, and the
+  Stage 5 multiplayer/RPC/spawner surface are implemented as a Partial slice described above.
+  Threads/workers and audio effects remain out of scope.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
 - Native classes/members outside the supported surface and Stage 4 subsets explicitly excluded

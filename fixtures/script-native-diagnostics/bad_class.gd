@@ -1,5 +1,5 @@
 extends Node
 
 func go():
-	var x = ENetMultiplayerPeer.new()
+	var x = WebSocketPeer.new()
 	print(x)

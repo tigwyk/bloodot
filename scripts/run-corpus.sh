@@ -29,8 +29,8 @@ GATE=false
 EXPECTED_REPORT=""
 EXPECTED_UPSTREAM_REPO="https://github.com/godotengine/godot-demo-projects"
 EXPECTED_UPSTREAM_COMMIT="64e8cd6dd1495acf1dfa1461d632b9b18abeab0e"
-EXPECTED_P0="autoload,control-gallery,dodge-the-creeps,input-mapping,kinematic-character-3d,os-test,pong,serialization"
-EXPECTED_P1="multiplayer-pong"
+EXPECTED_P0="autoload,control-gallery,dodge-the-creeps,input-mapping,kinematic-character-3d,multiplayer-pong,os-test,pong,serialization"
+EXPECTED_P1=""
 P1_UNSUPPORTED_CODE_RE='^[a-z][a-z0-9_.]*unsupported[a-z0-9_.]*$'
 P1_UNSUPPORTED_DIAG_RE='^bloodot: [a-z][a-z0-9_.]*unsupported[a-z0-9_.]*:'
 
