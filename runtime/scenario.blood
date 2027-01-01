@@ -289,6 +289,11 @@ priv struct Execution {
     core_requests: Vec<bloodot.runtime.CoreRequest>,
     core_responses: Vec<bloodot.runtime.CoreResponse>,
     env_vars: Vec<(str, str)>,
+    udp_peers: Vec<UdpPeerState>,
+    next_udp_port: i64,
+    net_live: bool,
+    host_net_requests: Vec<HostNetRequest>,
+    host_net_responses: Vec<HostNetResponse>,
 }
 
 priv fn json_field(obj: std.json.Value, key: str) -> Option<std.json.Value> {
@@ -3100,7 +3105,7 @@ priv fn exec_load_scene(
     scene: str,
     mut state: Execution,
     load_miss: (mut Execution, str, str) -> u64,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let relative: str = scenario_res_relative(scene)?
     let .Some(path) = contained_project_path(state.project_path, relative) else {
         fail bloodot.core.Fault.new(
@@ -3150,7 +3155,7 @@ priv fn install_scene_node_under_project_root(
     move node: bloodot.scene.Node,
     mut state: Execution,
     load_miss: (mut Execution, str, str) -> u64,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     compile_scene_scripts(mut state, node)?
     invalidate_all_viewport_targets(mut state)
     let updated: bloodot.scene.Node = renumber_scene_for_tree(mut state, node)
@@ -3193,7 +3198,7 @@ priv fn install_scene_node(
     move node: bloodot.scene.Node,
     mut state: Execution,
     load_miss: (mut Execution, str, str) -> u64,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     validate_scene_node_viewport_budget(node)?
     if state.native.loaded && state.native.tree.is_project_root() {
         install_scene_node_under_project_root(move node, mut state, load_miss)?
@@ -3987,7 +3992,7 @@ pub fn scene_tree_runtime_method(
 pub fn flush_pending_scene_change(
     mut state: Execution,
     load_miss: (mut Execution, str, str) -> u64,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     match std.mem.replace(mut state.native.pending_old_scene_id, .None) {
         .Some(old_id) => release_pending_old_scene(mut state, old_id),
         .None => (),
@@ -4007,7 +4012,7 @@ pub fn flush_pending_scene_change(
 priv fn advance_one_frame(
     mut state: Execution,
     load_miss: (mut Execution, str, str) -> u64,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let delta: f64 = state.services.frame_delta()
     let frame: u64 = state.native.frames
     process_pending_input(mut state, load_miss)?
@@ -4126,7 +4131,7 @@ priv fn exec_advance_frames(
     count: u64,
     mut state: Execution,
     load_miss: (mut Execution, str, str) -> u64,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let i: u64 = 0u64
     while i < count && !state.native.quit_requested {
         advance_one_frame(mut state, load_miss)?
@@ -4138,7 +4143,7 @@ priv fn exec_wait_signal(
     signal: str,
     mut state: Execution,
     load_miss: (mut Execution, str, str) -> u64,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let initial: u64 = match state.native.signal_counts.get_view(signal) {
         .Some(count) => count.to_owned(),
         .None => fail bloodot.core.Fault.new(
@@ -4258,11 +4263,18 @@ priv fn exec_get_property(
             match target_value {
                 .Object { id } => match script_object_get_property(mut state, id, property)? {
                     .Some(value) => value,
-                    .None => bloodot.binding.object_property_value(
-                        mut state.native,
+                    .None => match bloodot.runtime.host_net_udp_property_get(
+                        state,
                         id,
                         property,
-                    )?,
+                    ) {
+                        .Some(value) => value,
+                        .None => bloodot.binding.object_property_value(
+                            mut state.native,
+                            id,
+                            property,
+                        )?,
+                    },
                 },
                 .Callable { .. } | .Signal { .. } => fail bloodot.core.Fault.new(
                     "scenario.property_unsupported",
@@ -4380,12 +4392,20 @@ priv fn exec_set_property(
                 evaluated,
             )? {
                 .Some(value) => value,
-                .None => bloodot.binding.object_set_property_value(
-                    mut state.native,
+                .None => match bloodot.runtime.host_net_udp_property_set(
+                    mut state,
                     target_id,
                     property,
                     evaluated,
-                )?,
+                )? {
+                    .Some(value) => value,
+                    .None => bloodot.binding.object_set_property_value(
+                        mut state.native,
+                        target_id,
+                        property,
+                        evaluated,
+                    )?,
+                },
             }
             dispatch_pending_node_signals(mut state, load_miss)?
             if property == "visible" {
@@ -5933,6 +5953,22 @@ priv fn exec_instantiate(
             .Object { id } => id,
             _ => 0u64,
         }
+    } else if class_name == "PacketPeerUDP" {
+        match host_net_udp_construct(mut state) {
+            .Object { id } => id,
+            .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+                | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+                | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. }
+                | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+                | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. }
+                | .Projection { .. } | .Color { .. } | .Callable { .. } | .Signal { .. }
+                | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                | .PackedColorArray { .. } => 0u64,
+        }
     } else if bloodot.binding.net_is_unsupported_transport(class_name) {
         fail bloodot.core.Fault.new(
             "net.unsupported_transport",
@@ -6208,7 +6244,7 @@ priv fn exec_load_resource(
     path: str,
     into: Option<str>,
     mut state: Execution,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let _ = res_relative(path, "resource")?
     state.loader.set_translation_environment(
         state.native.translations.locale.clone(),
@@ -6246,7 +6282,7 @@ priv fn exec_load_resource(
 priv fn exec_check_script(
     path: str,
     mut state: Execution,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let _ = ensure_script_compiled(mut state, path)?
     state.native.trace.push(script_checked_event(path))
     state.native.trace.push("\n")
@@ -6256,7 +6292,7 @@ priv fn exec_load_script(
     path: str,
     into: Option<str>,
     mut state: Execution,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let _ = ensure_script_compiled(mut state, path)?
     let handle: u64 = load_script_resource_handle(mut state, path)?
     state.native.trace.push(script_loaded_event(path))
@@ -6271,7 +6307,7 @@ priv fn exec_run_script(
     method: str,
     into: Option<str>,
     mut state: Execution,
-) needs { std.sys.Fs } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Net } fails { bloodot.core.Fault } {
     let result: bloodot.core.Variant = run_standalone_script(mut state, path, method)?
     store_into(mut state, into, result)
 }
@@ -7383,7 +7419,7 @@ priv fn exec_multiplayer_rpc(
 priv fn execute_step(
     move step: Step,
     mut state: Execution,
-) needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net } fails { bloodot.core.Fault } {
     match step {
         .LoadScene { scene } => exec_load_scene(scene, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         .AdvanceFrames { count } => exec_advance_frames(count, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
@@ -7873,7 +7909,7 @@ priv fn extension_path_args(path: str) -> Vec<bloodot.core.Variant> {
 priv fn execute_steps(
     steps: Vec<Step>,
     mut state: Execution,
-) needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Net } fails { bloodot.core.Fault } {
     let i: u64 = 0u64
     while i < steps.len() && !state.native.quit_requested {
         let .Some(step) = steps.get_cloned(i) else {
@@ -7996,7 +8032,8 @@ priv fn run_scenario(
     move capture_dir: Option<str>,
     move authoring_dir: Option<str>,
     move services: RuntimeServices,
-) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
+    net_driver: str,
+) -> (str, u8) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net } fails { bloodot.core.Fault } {
     let scenario: Scenario = parse_scenario(scenario_text)?
     let expected: Option<str> = scenario.expect_startup_diagnostic.clone()
     let started: Result<Execution, bloodot.core.Fault> = try {
@@ -8009,6 +8046,7 @@ priv fn run_scenario(
             move capture_dir,
             move authoring_dir,
             move services,
+            net_driver,
         )?)
     } catch {
         bloodot.core.Fault { code, message, line, class } => .Err(
@@ -8046,6 +8084,7 @@ priv fn run_scenario(
     execute_steps(scenario.steps, mut state)?
     write_capture_sidecars(state)?
     pck_flush_pending_outputs(mut state)?
+    host_net_udp_close_all(mut state)
     state.native.trace.push(run_finished(state.native.frames))
     state.native.trace.push("\n")
     (state.native.trace, project_exit_code(state))
@@ -8060,7 +8099,8 @@ priv fn start_scenario_execution(
     move capture_dir: Option<str>,
     move authoring_dir: Option<str>,
     move services: RuntimeServices,
-) -> Execution needs { std.sys.Fs, std.sys.Env } fails { bloodot.core.Fault } {
+    net_driver: str,
+) -> Execution needs { std.sys.Fs, std.sys.Env, std.sys.Net } fails { bloodot.core.Fault } {
     let settings_path: str = match contained_project_path(project_path, "project.godot") {
         .Some(path) => path,
         .None => fail bloodot.core.Fault.new(
@@ -8176,6 +8216,11 @@ priv fn start_scenario_execution(
         core_requests: Vec.new(),
         core_responses: Vec.new(),
         env_vars,
+        udp_peers: Vec.new(),
+        next_udp_port: 40_000i64,
+        net_live: net_driver == "system",
+        host_net_requests: Vec.new(),
+        host_net_responses: Vec.new(),
         host_files: Vec.new(),
         last_file_open_error: 0i64,
         host_io_requests: Vec.new(),
@@ -8397,9 +8442,10 @@ pub fn run_project_scene_trace(
     seed: u64,
     windowed: bool,
     audio_driver: str,
+    net_driver: str,
     overrides: bloodot.presentation.WindowOverrides,
     movie_base: Option<str>,
-) -> ProjectSceneOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, WindowHost, AudioSink } fails { bloodot.core.Fault } {
+) -> ProjectSceneOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, WindowHost, AudioSink } fails { bloodot.core.Fault } {
     let project_name: str = settings.project_name.clone()
     let normalized_trace: str = project_setting_normalized_trace(settings)
     let extension_catalog: bloodot.gdextension.ExtensionCatalog = build_extension_catalog(
@@ -8475,6 +8521,11 @@ pub fn run_project_scene_trace(
         core_requests: Vec.new(),
         core_responses: Vec.new(),
         env_vars,
+        udp_peers: Vec.new(),
+        next_udp_port: 40_000i64,
+        net_live: net_driver == "system",
+        host_net_requests: Vec.new(),
+        host_net_responses: Vec.new(),
         host_files: Vec.new(),
         last_file_open_error: 0i64,
         host_io_requests: Vec.new(),
@@ -8654,6 +8705,7 @@ pub fn run_project_scene_trace(
             .None => exec_advance_frames(quit_after, mut state, { (mut st: Execution, p: str, f: str) -> u64 => runtime_script_load_miss(mut st, p, f) })?,
         }
         pck_flush_pending_outputs(mut state)?
+        host_net_udp_close_all(mut state)
         state.native.trace.push(run_finished(state.native.frames))
         state.native.trace.push("\n")
         return ProjectSceneOutcome {
@@ -8739,6 +8791,7 @@ pub fn run_project_scene_trace(
         .None => (),
     }
     pck_flush_pending_outputs(mut state)?
+    host_net_udp_close_all(mut state)
     state.native.trace.push(run_finished(state.native.frames))
     state.native.trace.push("\n")
     ProjectSceneOutcome {
@@ -8787,7 +8840,8 @@ priv fn run_scenario_command(
     fixed_fps: u64,
     seed: u64,
     trace_path: Option<str>,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bloodot.core.Fault } {
+    net_driver: str,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net } fails { bloodot.core.Fault } {
     let validated_trace: Option<str> = match trace_path {
         .Some(path) => {
             let validated: str = validate_trace_path(path, project_path)?
@@ -8823,6 +8877,7 @@ priv fn run_scenario_command(
         move validated_capture,
         move validated_authoring,
         move services,
+        net_driver,
     )?
     write_trace_output(trace, validated_trace)?
     exit_code
@@ -8834,18 +8889,40 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio
 }
 
 /// Runs the CLI with a caller-provided window host (real UI adapter in the executable, memory
-/// host in contract tests).
+/// host in contract tests) over the deterministic virtual network transport.
 priv fn run_cli_with_host(
     args: [str],
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, WindowHost } {
-    execute_with_host(args)
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimNet,
+    } {
+        execute_with_host(args)
+    }
 }
 
 /// Runs the CLI with caller-provided window and audio sink adapters. The executable supplies
 /// the live adapters and contract tests supply memory sinks; headless/dummy runs still bypass
-/// sink delivery.
-pub fn run_cli_with_host_audio(
+/// sink delivery. Network transport stays deterministic unless the caller invokes the live entry.
+priv fn run_cli_with_host_audio(
     args: [str],
 ) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, WindowHost, AudioSink } {
+    provide {
+        std.sim.SimTapeStore,
+        std.sim.SimClockStore,
+        std.sim.SimNetStore,
+        std.sim.SimNet,
+    } {
+        execute_with_host_audio(args)
+    }
+}
+
+/// Executable entry: supplies the caller's `std.sys.Net` layer so `--net-driver system` can use
+/// real host sockets while the default `virtual` driver stays deterministic.
+pub fn run_cli_with_host_audio_live(
+    args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, WindowHost, AudioSink } {
     execute_with_host_audio(args)
 }

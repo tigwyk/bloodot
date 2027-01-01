@@ -1,0 +1,1151 @@
+namespace bloodot.runtime
+
+// Host network boundary for real socket transports. Deterministic runs keep `live` false and
+// use in-process virtual UDP endpoints; `--net-driver system` opts into `std.sys.Net` sockets.
+// The process-wide capability boundary is `runtime/package.blood` (`.Net`); pure packages never
+// link this file or touch `std.sys`.
+
+pub const HOST_UDP_OK: i64 = 0i64
+pub const HOST_UDP_ERR_UNAVAILABLE: i64 = 2i64
+pub const HOST_UDP_ERR_UNCONFIGURED: i64 = 3i64
+pub const HOST_UDP_ERR_ALREADY_IN_USE: i64 = 22i64
+pub const HOST_UDP_ERR_INVALID_PARAMETER: i64 = 31i64
+
+pub struct HostUdpPacket {
+    pub data: Vec<u8>,
+    pub host: str,
+    pub port: i64,
+}
+
+pub struct UdpPeerState {
+    pub object_id: u64,
+    pub live: bool,
+    pub raw_fd: i32,
+    pub bound: bool,
+    pub local_port: i64,
+    pub bind_host: str,
+    pub connected: bool,
+    pub dest_host: str,
+    pub dest_port: i64,
+    pub broadcast: bool,
+    pub queue: Vec<HostUdpPacket>,
+    pub last_host: str,
+    pub last_port: i64,
+    pub packet_error: i64,
+    pub encode_buffer_max_size: u64,
+    pub recv_buf_size: i64,
+}
+
+@derive(Copy)
+priv struct UdpBindOutcome {
+    code: i64,
+    raw_fd: i32,
+    local_port: i64,
+}
+
+priv struct UdpRecvOutcome {
+    status: i64,
+    data: Vec<u8>,
+    host: str,
+    port: i64,
+}
+
+/// Host socket requests queued by the pure runtime method adapter and executed by the
+/// capability-bearing `runtime_script_load_miss` trampoline, mirroring `HostIoRequest`.
+pub enum HostNetRequest {
+    UdpMethod {
+        id: u64,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    },
+}
+
+pub enum HostNetResponse {
+    MaybeValue(Option<bloodot.core.Variant>),
+    Failed(bloodot.core.Fault),
+}
+
+pub fn dispatch_host_net_request(
+    mut state: Execution,
+    request: HostNetRequest,
+) needs { std.sys.Net } {
+    match request {
+        .UdpMethod { id, method, args } => {
+            let outcome: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+                .Ok(host_net_udp_method_dispatch(mut state, id, method, args)?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match outcome {
+                .Ok(value) => state.host_net_responses.push(HostNetResponse.MaybeValue(value)),
+                .Err(fault) => state.host_net_responses.push(HostNetResponse.Failed(fault)),
+            }
+        },
+    }
+}
+
+priv fn host_net_fault(code: str, message: str, class: bloodot.core.ExitClass) -> bloodot.core.Fault {
+    bloodot.core.Fault.new(code, message, class)
+}
+
+pub fn host_net_udp_construct(mut state: Execution) -> bloodot.core.Variant {
+    let id: u64 = state.native.store.object_new("PacketPeerUDP", true)
+    state.udp_peers.push(UdpPeerState {
+        object_id: id,
+        live: state.net_live,
+        raw_fd: -1i32,
+        bound: false,
+        local_port: 0i64,
+        bind_host: "",
+        connected: false,
+        dest_host: "",
+        dest_port: 0i64,
+        broadcast: false,
+        queue: Vec.new(),
+        last_host: "",
+        last_port: 0i64,
+        packet_error: 0i64,
+        encode_buffer_max_size: bloodot.net.NET_DEFAULT_ENCODE_BUFFER,
+        recv_buf_size: 65_536i64,
+    })
+    bloodot.core.Variant.from_object(id)
+}
+
+pub fn host_net_udp_index(state: view Execution, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.udp_peers.len() {
+        if state.udp_peers[i].object_id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Closes every live UDP socket owned by this execution. Called at run teardown.
+pub fn host_net_udp_close_all(mut state: Execution) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < state.udp_peers.len() {
+        let raw: i32 = state.udp_peers[i].raw_fd
+        if raw >= 0i32 {
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            state.udp_peers[i].raw_fd = -1i32
+        }
+        state.udp_peers[i].bound = false
+        state.udp_peers[i].connected = false
+        state.udp_peers[i].local_port = 0i64
+        i += 1u64
+    }
+}
+
+priv fn udp_io_error_code(err: view std.sys.IoError) -> i64 {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => HOST_UDP_ERR_UNAVAILABLE,
+        std.sys.IoKind.Invalid => HOST_UDP_ERR_INVALID_PARAMETER,
+        std.sys.IoKind.Exists => HOST_UDP_ERR_ALREADY_IN_USE,
+        _ => HOST_UDP_ERR_UNAVAILABLE,
+    }
+}
+
+priv fn udp_trim_brackets(host: str) -> str {
+    if host.len() >= 2u64 && host.byte(0u64) == 91u8 && host.byte(host.len() - 1u64) == 93u8 {
+        return host[1u64..host.len() - 1u64].clone()
+    }
+    host.clone()
+}
+
+priv fn udp_parse_addr(host: str, port: i64) -> Option<std.sys.SocketAddr> {
+    if port < 0i64 || port > 65_535i64 {
+        return .None
+    }
+    let raw: str = udp_trim_brackets(host)
+    let name: str = if raw == "localhost" {
+        "127.0.0.1"
+    } else if raw == "*" || raw.len() == 0u64 {
+        "0.0.0.0"
+    } else {
+        raw.clone()
+    }
+    let v4: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(name)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if v4 is .Some(ip) {
+        return .Some(std.sys.SocketAddr.v4(ip, port.to_u16()))
+    }
+    let v6: Option<std.sys.Ipv6Addr> = try {
+        .Some(std.sys.Ipv6Addr.parse(name)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    if v6 is .Some(ip) {
+        return .Some(std.sys.SocketAddr.v6(ip, port.to_u16()))
+    }
+    .None
+}
+
+priv fn udp_canonical_host(host: str) -> Option<str> {
+    let .Some(addr) = udp_parse_addr(host, 0i64) else {
+        return .None
+    }
+    .Some(std.sys.IpAddr.text(std.sys.SocketAddr.ip(addr)))
+}
+
+priv fn udp_host_matches_bind(bind_host: str, dest_host: str) -> bool {
+    if bind_host == "*" || bind_host == "0.0.0.0" || bind_host == "::" {
+        return true
+    }
+    let bind_canon: Option<str> = udp_canonical_host(bind_host)
+    match bind_canon {
+        .Some(value) => value == dest_host,
+        .None => false,
+    }
+}
+
+priv fn udp_virtual_bind(mut state: Execution, idx: u64, host: str, port: i64) -> i64 {
+    if port < 0i64 || port > 65_535i64 {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    let .Some(_) = udp_parse_addr(host, port) else {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    if state.udp_peers[idx].bound {
+        return HOST_UDP_ERR_ALREADY_IN_USE
+    }
+    let chosen: i64 = if port == 0i64 {
+        let mut_port: i64 = state.next_udp_port
+        let limit: i64 = 60_000i64
+        while mut_port < limit {
+            let used: bool = false
+            let j: u64 = 0u64
+            while j < state.udp_peers.len() {
+                if j != idx && state.udp_peers[j].bound
+                    && state.udp_peers[j].local_port == mut_port
+                {
+                    used = true
+                    break
+                }
+                j += 1u64
+            }
+            if !used {
+                break
+            }
+            mut_port += 1i64
+        }
+        state.next_udp_port = mut_port + 1i64
+        mut_port
+    } else {
+        let used: bool = false
+        let j: u64 = 0u64
+        while j < state.udp_peers.len() {
+            if j != idx && state.udp_peers[j].bound
+                && state.udp_peers[j].local_port == port
+            {
+                used = true
+                break
+            }
+            j += 1u64
+        }
+        if used {
+            return HOST_UDP_ERR_ALREADY_IN_USE
+        }
+        port
+    }
+    state.udp_peers[idx].bound = true
+    state.udp_peers[idx].local_port = chosen
+    state.udp_peers[idx].bind_host = host.clone()
+    state.udp_peers[idx].queue = Vec.new()
+    HOST_UDP_OK
+}
+
+pub fn host_net_udp_set_execution_live(mut state: Execution, live: bool) {
+    state.net_live = live
+}
+
+/// Starts a fresh live socket bound to `host:port`. Nonblocking mode is enabled so polling
+/// never stalls the deterministic frame loop; `wait()` temporarily switches to blocking recv.
+priv fn udp_live_bind(host: str, port: i64) -> UdpBindOutcome needs { std.sys.Net } {
+    let .Some(addr) = udp_parse_addr(host, port) else {
+        return UdpBindOutcome {
+            code: HOST_UDP_ERR_INVALID_PARAMETER,
+            raw_fd: -1i32,
+            local_port: 0i64,
+        }
+    }
+    let sock: std.os.Fd = try {
+        std.sys.Net.socket(std.sys.SocketAddr.family(addr), std.sys.SockKind.Datagram)?
+    } catch {
+        err => return UdpBindOutcome {
+            code: udp_io_error_code(err),
+            raw_fd: -1i32,
+            local_port: 0i64,
+        },
+    }
+    let bind_err: Option<std.sys.IoError> = try {
+        std.sys.Net.bind(sock, addr)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match bind_err {
+        .Some(err) => {
+            std.sys.Net.close_quiet(move sock)
+            return UdpBindOutcome {
+                code: udp_io_error_code(err),
+                raw_fd: -1i32,
+                local_port: 0i64,
+            }
+        },
+        .None => (),
+    }
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(sock, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match nb_err {
+        .Some(err) => {
+            std.sys.Net.close_quiet(move sock)
+            return UdpBindOutcome {
+                code: udp_io_error_code(err),
+                raw_fd: -1i32,
+                local_port: 0i64,
+            }
+        },
+        .None => (),
+    }
+    let local_port: i64 = try {
+        std.sys.Net.local_port(sock)?.to_i64()
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move sock)
+            return UdpBindOutcome {
+                code: udp_io_error_code(err),
+                raw_fd: -1i32,
+                local_port: 0i64,
+            }
+        },
+    }
+    let raw: i32 = std.os.into_raw(move sock)
+    UdpBindOutcome {
+        code: HOST_UDP_OK,
+        raw_fd: raw,
+        local_port,
+    }
+}
+
+priv fn udp_live_set_nonblocking(raw: i32, on: bool) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, on)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    match err {
+        .Some(_) => false,
+        .None => true,
+    }
+}
+
+priv fn udp_live_send(raw: i32, host: str, port: i64, data: Vec<u8>) -> i64 needs { std.sys.Net } {
+    let .Some(addr) = udp_parse_addr(host, port) else {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let err: Option<std.sys.IoError> = try {
+        let _ = std.sys.Net.send_to(fd, addr, data.view_of())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    match err {
+        .Some(e) => udp_io_error_code(e),
+        .None => HOST_UDP_OK,
+    }
+}
+
+priv fn udp_live_recv_once(raw: i32, max_bytes: i64) -> UdpRecvOutcome needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let limit: u64 = if max_bytes <= 0i64 { 65_536u64 } else { max_bytes.to_u64() }
+    let got_len: u64 = 0u64
+    let got_host: str = ""
+    let got_port: i64 = 0i64
+    let err: Option<std.sys.IoError> = try {
+        let info: std.sys.DatagramInfo = std.sys.Net.recv_from(fd, mut rx, limit)?
+        got_len = info.len
+        got_host = std.sys.IpAddr.text(std.sys.SocketAddr.ip(info.addr))
+        got_port = std.sys.SocketAddr.port(info.addr).to_i64()
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    match err {
+        .Some(e) => if e.kind is std.sys.IoKind.WouldBlock {
+            UdpRecvOutcome {
+                status: 1i64,
+                data: Vec.new(),
+                host: "",
+                port: 0i64,
+            }
+        } else {
+            UdpRecvOutcome {
+                status: 2i64,
+                data: Vec.new(),
+                host: "",
+                port: 0i64,
+            }
+        },
+        .None => {
+            let data: Vec<u8> = rx.view_of()[0u64..got_len].to_vec()
+            UdpRecvOutcome {
+                status: 0i64,
+                data,
+                host: got_host,
+                port: got_port,
+            }
+        },
+    }
+}
+
+pub fn host_net_udp_bind(
+    mut state: Execution,
+    id: u64,
+    host: str,
+    port: i64,
+    recv_buf_size: i64,
+) -> i64 needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    if state.udp_peers[idx].bound {
+        return HOST_UDP_ERR_ALREADY_IN_USE
+    }
+    if port < 0i64 || port > 65_535i64 {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    let effective_buf: i64 = if recv_buf_size <= 0i64 { 65_536i64 } else { recv_buf_size }
+    if state.udp_peers[idx].live {
+        let .Some(_) = udp_parse_addr(host, port) else {
+            return HOST_UDP_ERR_INVALID_PARAMETER
+        }
+        let outcome: UdpBindOutcome = udp_live_bind(host, port)
+        if outcome.code != HOST_UDP_OK {
+            return outcome.code
+        }
+        state.udp_peers[idx].raw_fd = outcome.raw_fd
+        state.udp_peers[idx].bound = true
+        state.udp_peers[idx].local_port = outcome.local_port
+        state.udp_peers[idx].bind_host = host.clone()
+        state.udp_peers[idx].recv_buf_size = effective_buf
+        state.udp_peers[idx].queue = Vec.new()
+        return HOST_UDP_OK
+    }
+    let code: i64 = udp_virtual_bind(mut state, idx, host, port)
+    if code == HOST_UDP_OK {
+        state.udp_peers[idx].recv_buf_size = effective_buf
+    }
+    code
+}
+
+pub fn host_net_udp_connect(
+    mut state: Execution,
+    id: u64,
+    host: str,
+    port: i64,
+) -> i64 needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    let .Some(canon) = udp_canonical_host(host) else {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    if port < 0i64 || port > 65_535i64 {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    if !state.udp_peers[idx].bound {
+        let bind_code: i64 = host_net_udp_bind(mut state, id, "*", 0i64, 65_536i64)
+        if bind_code != HOST_UDP_OK {
+            return bind_code
+        }
+    }
+    state.udp_peers[idx].dest_host = canon
+    state.udp_peers[idx].dest_port = port
+    state.udp_peers[idx].connected = true
+    HOST_UDP_OK
+}
+
+pub fn host_net_udp_set_dest(
+    mut state: Execution,
+    id: u64,
+    host: str,
+    port: i64,
+) -> i64 {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    let .Some(canon) = udp_canonical_host(host) else {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    if port < 0i64 || port > 65_535i64 {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    state.udp_peers[idx].dest_host = canon
+    state.udp_peers[idx].dest_port = port
+    HOST_UDP_OK
+}
+
+pub fn host_net_udp_close(mut state: Execution, id: u64) needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return
+    }
+    let raw: i32 = state.udp_peers[idx].raw_fd
+    if raw >= 0i32 {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+    state.udp_peers[idx].raw_fd = -1i32
+    state.udp_peers[idx].bound = false
+    state.udp_peers[idx].local_port = 0i64
+    state.udp_peers[idx].connected = false
+    state.udp_peers[idx].dest_host = ""
+    state.udp_peers[idx].dest_port = 0i64
+    state.udp_peers[idx].queue = Vec.new()
+    state.udp_peers[idx].last_host = ""
+    state.udp_peers[idx].last_port = 0i64
+    state.udp_peers[idx].packet_error = HOST_UDP_OK
+}
+
+pub fn host_net_udp_set_broadcast(
+    mut state: Execution,
+    id: u64,
+    enabled: bool,
+) -> i64 {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    state.udp_peers[idx].broadcast = enabled
+    let raw: i32 = state.udp_peers[idx].raw_fd
+    if state.udp_peers[idx].live && raw >= 0i32 {
+        let _ = raw
+        let _ = enabled
+        return HOST_UDP_ERR_UNAVAILABLE
+    }
+    HOST_UDP_OK
+}
+
+pub fn host_net_udp_multicast(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    address: str,
+    interface_name: str,
+) -> i64 needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    if !state.udp_peers[idx].bound {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    let group: Option<std.sys.Ipv4Addr> = try {
+        .Some(std.sys.Ipv4Addr.parse(address)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(group_ip) = group else {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    let first_octet: u32 = std.sys.Ipv4Addr.bits(group_ip) >> 24u32
+    if first_octet < 224u32 || first_octet > 239u32 {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    let _ = interface_name
+    if method != "join_multicast_group" {
+        return HOST_UDP_ERR_UNAVAILABLE
+    }
+    if !state.udp_peers[idx].live {
+        return HOST_UDP_ERR_UNAVAILABLE
+    }
+    let raw: i32 = state.udp_peers[idx].raw_fd
+    if raw < 0i32 {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Net.join_multicast_v4(
+            fd,
+            group_ip,
+            std.sys.Ipv4Addr.UNSPECIFIED,
+        )?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    match err {
+        .Some(e) => udp_io_error_code(e),
+        .None => HOST_UDP_OK,
+    }
+}
+
+priv fn udp_live_poll(mut state: Execution, idx: u64) needs { std.sys.Net } {
+    if !state.udp_peers[idx].bound || !state.udp_peers[idx].live {
+        return
+    }
+    let max_packets: u64 = 64u64
+    let count: u64 = 0u64
+    while count < max_packets {
+        let raw: i32 = state.udp_peers[idx].raw_fd
+        if raw < 0i32 {
+            return
+        }
+        let recv: UdpRecvOutcome = udp_live_recv_once(raw, state.udp_peers[idx].recv_buf_size)
+        if recv.status != 0i64 {
+            return
+        }
+        let connected: bool = state.udp_peers[idx].connected
+        let want_host: str = state.udp_peers[idx].dest_host.clone()
+        let want_port: i64 = state.udp_peers[idx].dest_port
+        if connected && (recv.host != want_host || recv.port != want_port) {
+            continue
+        }
+        if state.udp_peers[idx].queue.len() < 256u64 {
+            state.udp_peers[idx].queue.push(HostUdpPacket {
+                data: recv.data,
+                host: recv.host,
+                port: recv.port,
+            })
+        }
+        count += 1u64
+    }
+}
+
+pub fn host_net_udp_poll(mut state: Execution, id: u64) needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return
+    }
+    udp_live_poll(mut state, idx)
+}
+
+pub fn host_net_udp_available(mut state: Execution, id: u64) -> i64 needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return 0i64
+    }
+    udp_live_poll(mut state, idx)
+    state.udp_peers[idx].queue.len().to_i64()
+}
+
+priv fn udp_take_packet(mut state: Execution, idx: u64) -> Option<HostUdpPacket> {
+    let len: u64 = state.udp_peers[idx].queue.len()
+    if len == 0u64 {
+        return .None
+    }
+    let data: Vec<u8> = state.udp_peers[idx].queue[0u64].data.clone()
+    let host: str = state.udp_peers[idx].queue[0u64].host.clone()
+    let port: i64 = state.udp_peers[idx].queue[0u64].port
+    let rest: Vec<HostUdpPacket> = Vec.new()
+    let i: u64 = 1u64
+    while i < len {
+        rest.push(HostUdpPacket {
+            data: state.udp_peers[idx].queue[i].data.clone(),
+            host: state.udp_peers[idx].queue[i].host.clone(),
+            port: state.udp_peers[idx].queue[i].port,
+        })
+        i += 1u64
+    }
+    state.udp_peers[idx].queue = rest
+    .Some(HostUdpPacket { data, host, port })
+}
+
+pub fn host_net_udp_get_packet(mut state: Execution, id: u64) -> bloodot.core.Variant needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return state.native.store.packed_byte_new(Vec.new())
+    }
+    udp_live_poll(mut state, idx)
+    match udp_take_packet(mut state, idx) {
+        .Some(packet) => {
+            state.udp_peers[idx].last_host = packet.host
+            state.udp_peers[idx].last_port = packet.port
+            state.udp_peers[idx].packet_error = HOST_UDP_OK
+            state.native.store.packed_byte_new(packet.data)
+        },
+        .None => {
+            state.udp_peers[idx].last_host = ""
+            state.udp_peers[idx].last_port = 0i64
+            state.udp_peers[idx].packet_error = HOST_UDP_ERR_UNAVAILABLE
+            state.native.store.packed_byte_new(Vec.new())
+        },
+    }
+}
+
+pub fn host_net_udp_send(
+    mut state: Execution,
+    id: u64,
+    data: Vec<u8>,
+) -> i64 needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    if !state.udp_peers[idx].bound {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    if !state.udp_peers[idx].connected && state.udp_peers[idx].dest_port <= 0i64 {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    let dest_host: str = state.udp_peers[idx].dest_host.clone()
+    let dest_port: i64 = state.udp_peers[idx].dest_port
+    if state.udp_peers[idx].live {
+        let raw: i32 = state.udp_peers[idx].raw_fd
+        if raw < 0i32 {
+            return HOST_UDP_ERR_UNCONFIGURED
+        }
+        return udp_live_send(raw, dest_host, dest_port, data)
+    }
+    let sender_port: i64 = state.udp_peers[idx].local_port
+    let sender_host: str = if dest_host.contains(":") { "::1" } else { "127.0.0.1" }
+    let j: u64 = 0u64
+    while j < state.udp_peers.len() {
+        if j != idx && state.udp_peers[j].bound && !state.udp_peers[j].live
+            && state.udp_peers[j].local_port == dest_port
+            && udp_host_matches_bind(state.udp_peers[j].bind_host, dest_host)
+        {
+            if state.udp_peers[j].queue.len() < 256u64 {
+                state.udp_peers[j].queue.push(HostUdpPacket {
+                    data: data.clone(),
+                    host: sender_host,
+                    port: sender_port,
+                })
+            }
+            break
+        }
+        j += 1u64
+    }
+    HOST_UDP_OK
+}
+
+pub fn host_net_udp_wait(mut state: Execution, id: u64) -> i64 needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    if !state.udp_peers[idx].bound {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    udp_live_poll(mut state, idx)
+    if state.udp_peers[idx].queue.len() > 0u64 {
+        return HOST_UDP_OK
+    }
+    if !state.udp_peers[idx].live {
+        return HOST_UDP_ERR_UNAVAILABLE
+    }
+    let raw: i32 = state.udp_peers[idx].raw_fd
+    if raw < 0i32 {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    let _ = udp_live_set_nonblocking(raw, false)
+    let recv: UdpRecvOutcome = udp_live_recv_once(raw, state.udp_peers[idx].recv_buf_size)
+    let _ = udp_live_set_nonblocking(raw, true)
+    if recv.status != 0i64 {
+        return HOST_UDP_ERR_UNAVAILABLE
+    }
+    let connected: bool = state.udp_peers[idx].connected
+    if connected && (recv.host != state.udp_peers[idx].dest_host
+        || recv.port != state.udp_peers[idx].dest_port)
+    {
+        return HOST_UDP_ERR_UNAVAILABLE
+    }
+    state.udp_peers[idx].queue.push(HostUdpPacket {
+        data: recv.data,
+        host: recv.host,
+        port: recv.port,
+    })
+    HOST_UDP_OK
+}
+
+pub fn host_net_udp_put_var(
+    mut state: Execution,
+    id: u64,
+    value: bloodot.core.Variant,
+    full_objects: bool,
+) -> i64 needs { std.sys.Net } fails { bloodot.core.Fault } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return HOST_UDP_ERR_UNCONFIGURED
+    }
+    let payload: Vec<u8> = bloodot.net.encode_variant_objects(
+        state.native.store,
+        value,
+        full_objects,
+    )?
+    if payload.len() > state.udp_peers[idx].encode_buffer_max_size {
+        return HOST_UDP_ERR_INVALID_PARAMETER
+    }
+    host_net_udp_send(mut state, id, payload)
+}
+
+pub fn host_net_udp_get_var(mut state: Execution, id: u64) -> bloodot.core.Variant needs { std.sys.Net } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return bloodot.core.Variant.nil()
+    }
+    udp_live_poll(mut state, idx)
+    let .Some(packet) = udp_take_packet(mut state, idx) else {
+        state.udp_peers[idx].last_host = ""
+        state.udp_peers[idx].last_port = 0i64
+        state.udp_peers[idx].packet_error = HOST_UDP_ERR_UNAVAILABLE
+        return bloodot.core.Variant.nil()
+    }
+    state.udp_peers[idx].last_host = packet.host.clone()
+    state.udp_peers[idx].last_port = packet.port
+    let decoded: Option<bloodot.core.Variant> = try {
+        .Some(bloodot.net.decode_variant(mut state.native.store, packet.data.view_of())?)
+    } catch {
+        bloodot.core.Fault { .. } => .None,
+    }
+    match decoded {
+        .Some(value) => {
+            state.udp_peers[idx].packet_error = HOST_UDP_OK
+            value
+        },
+        .None => {
+            state.udp_peers[idx].packet_error = 30i64
+            bloodot.core.Variant.nil()
+        },
+    }
+}
+
+pub fn host_net_udp_property_get(
+    state: view Execution,
+    id: u64,
+    property: str,
+) -> Option<bloodot.core.Variant> {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return .None
+    }
+    if property == "encode_buffer_max_size" {
+        return .Some(bloodot.core.Variant.from_int(
+            state.udp_peers[idx].encode_buffer_max_size.to_i64(),
+        ))
+    }
+    .None
+}
+
+pub fn host_net_udp_property_set(
+    mut state: Execution,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return .None
+    }
+    if property != "encode_buffer_max_size" {
+        return .None
+    }
+    let size: i64 = match value {
+        .Int { value: number } => number,
+        _ => fail host_net_fault(
+            "scenario.argument_invalid",
+            "PacketPeer.encode_buffer_max_size requires an int value",
+            .Cli,
+        ),
+    }
+    if size <= 0i64 || size.to_u64() > bloodot.net.NET_MAX_ENCODE_BUFFER {
+        fail host_net_fault(
+            "net.buffer_limit",
+            "encode buffer size ${size} is outside the deterministic limit",
+            .Project,
+        )
+    }
+    state.udp_peers[idx].encode_buffer_max_size = size.to_u64()
+    .Some(bloodot.core.Variant.from_int(size))
+}
+
+/// Effect-free method adapter for `PacketPeerUDP`: queues the request and runs it through the
+/// capability-bearing `load_miss` trampoline. Returns None for generic Object methods.
+pub fn host_net_udp_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    state.host_net_requests.push(HostNetRequest.UdpMethod {
+        id,
+        method: method.clone(),
+        args: args.clone(),
+    })
+    let _ = load_miss(mut state, "res://__bloodot_host_net__", "")
+    let response_count: u64 = state.host_net_responses.len()
+    if response_count == 0u64 {
+        fail host_net_fault(
+            "script.host_net_failed",
+            "host PacketPeerUDP call did not produce a response",
+            .Project,
+        )
+    }
+    let response: HostNetResponse = state.host_net_responses[response_count - 1u64].clone()
+    state.host_net_responses.truncate(response_count - 1u64)
+    match response {
+        .MaybeValue(value) => value,
+        .Failed(fault) => fail fault,
+    }
+}
+
+/// Capability-bearing dispatcher executed by the runtime load-miss trampoline.
+pub fn host_net_udp_method_dispatch(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> needs { std.sys.Net } fails { bloodot.core.Fault } {
+    let .Some(idx) = host_net_udp_index(state, id) else {
+        return .None
+    }
+    if method == "bind" {
+        if args.len() > 3u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeerUDP.bind accepts at most three arguments",
+                .Cli,
+            )
+        }
+        let port: i64 = if args.len() >= 1u64 {
+            bloodot.binding.numeric_i64_arg(args, 0u64, "PacketPeerUDP.bind")?
+        } else {
+            0i64
+        }
+        let bind_address: str = if args.len() >= 2u64 {
+            let text: bloodot.core.GodotString = bloodot.binding.string_arg(
+                args,
+                1u64,
+                "PacketPeerUDP.bind",
+            )?
+            bloodot.core.GodotString.to_str_lossy(text)
+        } else {
+            "*"
+        }
+        let recv_buf_size: i64 = if args.len() >= 3u64 {
+            bloodot.binding.numeric_i64_arg(args, 2u64, "PacketPeerUDP.bind")?
+        } else {
+            65_536i64
+        }
+        return .Some(bloodot.core.Variant.from_int(
+            host_net_udp_bind(mut state, id, bind_address, port, recv_buf_size),
+        ))
+    }
+    if method == "close" {
+        bloodot.binding.ensure_no_args(args, "PacketPeerUDP.close")?
+        host_net_udp_close(mut state, id)
+        return .Some(bloodot.core.Variant.nil())
+    }
+    if method == "wait" {
+        bloodot.binding.ensure_no_args(args, "PacketPeerUDP.wait")?
+        return .Some(bloodot.core.Variant.from_int(host_net_udp_wait(mut state, id)))
+    }
+    if method == "is_bound" {
+        bloodot.binding.ensure_no_args(args, "PacketPeerUDP.is_bound")?
+        return .Some(bloodot.core.Variant.from_bool(state.udp_peers[idx].bound))
+    }
+    if method == "is_socket_connected" {
+        bloodot.binding.ensure_no_args(args, "PacketPeerUDP.is_socket_connected")?
+        return .Some(bloodot.core.Variant.from_bool(state.udp_peers[idx].connected))
+    }
+    if method == "connect_to_host" || method == "set_dest_address" {
+        if args.len() != 2u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeerUDP.${method} requires two arguments",
+                .Cli,
+            )
+        }
+        let text: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            0u64,
+            "PacketPeerUDP.${method}",
+        )?
+        let host: str = bloodot.core.GodotString.to_str_lossy(text)
+        let port: i64 = bloodot.binding.numeric_i64_arg(args, 1u64, "PacketPeerUDP.${method}")?
+        let code: i64 = if method == "connect_to_host" {
+            host_net_udp_connect(mut state, id, host, port)
+        } else {
+            host_net_udp_set_dest(mut state, id, host, port)
+        }
+        return .Some(bloodot.core.Variant.from_int(code))
+    }
+    if method == "get_packet_ip" {
+        bloodot.binding.ensure_no_args(args, "PacketPeerUDP.get_packet_ip")?
+        return .Some(bloodot.core.Variant.from_string(
+            bloodot.core.GodotString.from_str(state.udp_peers[idx].last_host.clone()),
+        ))
+    }
+    if method == "get_packet_port" {
+        bloodot.binding.ensure_no_args(args, "PacketPeerUDP.get_packet_port")?
+        return .Some(bloodot.core.Variant.from_int(state.udp_peers[idx].last_port))
+    }
+    if method == "get_local_port" {
+        bloodot.binding.ensure_no_args(args, "PacketPeerUDP.get_local_port")?
+        let port: i64 = if state.udp_peers[idx].bound {
+            state.udp_peers[idx].local_port
+        } else {
+            0i64
+        }
+        return .Some(bloodot.core.Variant.from_int(port))
+    }
+    if method == "set_broadcast_enabled" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeerUDP.set_broadcast_enabled requires one argument",
+                .Cli,
+            )
+        }
+        let enabled: bool = bloodot.binding.bool_argument(
+            args,
+            0u64,
+            "PacketPeerUDP.set_broadcast_enabled",
+        )?
+        let code: i64 = host_net_udp_set_broadcast(mut state, id, enabled)
+        return .Some(bloodot.core.Variant.from_int(code))
+    }
+    if method == "join_multicast_group" || method == "leave_multicast_group" {
+        if args.len() != 2u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeerUDP.${method} requires two arguments",
+                .Cli,
+            )
+        }
+        let addr_text: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            0u64,
+            "PacketPeerUDP.${method}",
+        )?
+        let interface_text: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            1u64,
+            "PacketPeerUDP.${method}",
+        )?
+        let code: i64 = host_net_udp_multicast(
+            mut state,
+            id,
+            method,
+            bloodot.core.GodotString.to_str_lossy(addr_text),
+            bloodot.core.GodotString.to_str_lossy(interface_text),
+        )
+        return .Some(bloodot.core.Variant.from_int(code))
+    }
+    if method == "get_available_packet_count" {
+        bloodot.binding.ensure_no_args(args, "PacketPeer.get_available_packet_count")?
+        return .Some(bloodot.core.Variant.from_int(
+            host_net_udp_available(mut state, id),
+        ))
+    }
+    if method == "get_packet" {
+        bloodot.binding.ensure_no_args(args, "PacketPeer.get_packet")?
+        return .Some(host_net_udp_get_packet(mut state, id))
+    }
+    if method == "get_packet_error" {
+        bloodot.binding.ensure_no_args(args, "PacketPeer.get_packet_error")?
+        return .Some(bloodot.core.Variant.from_int(state.udp_peers[idx].packet_error))
+    }
+    if method == "put_packet" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.put_packet requires one argument",
+                .Cli,
+            )
+        }
+        let value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            0u64,
+            "PacketPeer.put_packet",
+        )?
+        let bytes: Vec<u8> = match value {
+            .PackedByteArray { id: packed_id } => state.native.store.packed_byte_items(packed_id),
+            _ => fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.put_packet requires a PackedByteArray argument",
+                .Cli,
+            ),
+        }
+        if bytes.len() > state.udp_peers[idx].encode_buffer_max_size {
+            return .Some(bloodot.core.Variant.from_int(HOST_UDP_ERR_INVALID_PARAMETER))
+        }
+        return .Some(bloodot.core.Variant.from_int(
+            host_net_udp_send(mut state, id, bytes),
+        ))
+    }
+    if method == "put_var" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.put_var requires one or two arguments",
+                .Cli,
+            )
+        }
+        let value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            0u64,
+            "PacketPeer.put_var",
+        )?
+        let full_objects: bool = if args.len() == 2u64 {
+            bloodot.binding.bool_argument(args, 1u64, "PacketPeer.put_var")?
+        } else {
+            false
+        }
+        return .Some(bloodot.core.Variant.from_int(
+            host_net_udp_put_var(mut state, id, value, full_objects)?,
+        ))
+    }
+    if method == "get_var" {
+        if args.len() > 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.get_var accepts at most one argument",
+                .Cli,
+            )
+        }
+        if args.len() == 1u64 {
+            let _ = bloodot.binding.bool_argument(args, 0u64, "PacketPeer.get_var")?
+        }
+        return .Some(host_net_udp_get_var(mut state, id))
+    }
+    if method == "get_encode_buffer_max_size" {
+        bloodot.binding.ensure_no_args(args, "PacketPeer.get_encode_buffer_max_size")?
+        return .Some(bloodot.core.Variant.from_int(
+            state.udp_peers[idx].encode_buffer_max_size.to_i64(),
+        ))
+    }
+    if method == "set_encode_buffer_max_size" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "PacketPeer.set_encode_buffer_max_size requires one argument",
+                .Cli,
+            )
+        }
+        let size: i64 = bloodot.binding.numeric_i64_arg(
+            args,
+            0u64,
+            "PacketPeer.set_encode_buffer_max_size",
+        )?
+        if size <= 0i64 || size.to_u64() > bloodot.net.NET_MAX_ENCODE_BUFFER {
+            fail host_net_fault(
+                "net.buffer_limit",
+                "encode buffer size ${size} is outside the deterministic limit",
+                .Project,
+            )
+        }
+        state.udp_peers[idx].encode_buffer_max_size = size.to_u64()
+        return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}

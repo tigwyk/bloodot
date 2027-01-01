@@ -62,9 +62,9 @@ for pkg in core formats editor gdextension export shader presentation scene phys
     fail "$pkg references host std.sys APIs"
   fi
 done
-grep -q 'caps: \[\.Fs, \.Env, \.Stdio\]' runtime/package.blood || fail "runtime capabilities changed"
+grep -q 'caps: \[\.Fs, \.Env, \.Net, \.Stdio\]' runtime/package.blood || fail "runtime capabilities changed"
 if grep -q '\.Process' runtime/package.blood; then fail "runtime must not hold process capability"; fi
-grep -q 'caps: \[\.Fs, \.Env, \.Stdio, \.Process\]' conformance/package.blood || fail "conformance capabilities changed"
+grep -q 'caps: \[\.Fs, \.Env, \.Net, \.Stdio, \.Process\]' conformance/package.blood || fail "conformance capabilities changed"
 if grep -RIn '\.Process' --include='package.blood' . | grep -v '^./conformance/package.blood:' >/dev/null; then
   fail "process capability is only allowed in the conformance package"
 fi
