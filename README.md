@@ -65,10 +65,11 @@ latency/loss/duplicate/reorder scheduling without host sockets. `PacketPeer`, `S
 encoding, buffer, channel, transfer-mode, connection, and packet metadata methods and
 properties through the shared binding layer and GDScript/scenario reflection. The ENet API
 surface (`ENetConnection`, `ENetMultiplayerPeer`) maps onto the deterministic virtual transport
-with virtual loopback peers and no host sockets; DTLS actions fail explicitly with
-`net.unsupported_feature`. Real socket, TLS, HTTP, and WebSocket transport classes fail
-explicitly with `net.unsupported_transport`. Stage 5 metadata, `net.*` diagnostics, limits,
-formats, flags, and
+by default with virtual loopback peers and no host sockets; `--net-driver system` moves live
+ENet peers onto real UDP sockets via an internal Bloodot wire protocol (not native ENet binary
+compatibility); DTLS actions fail explicitly with `net.unsupported_feature`. Real socket, TLS,
+HTTP, and WebSocket transport classes fail explicitly with `net.unsupported_transport`. Stage 5
+metadata, `net.*` diagnostics, limits, formats, flags, and
 evidence are recorded in `metadata/supported_surface.json`; oracle-derived goldens carry pinned
 oracle provenance while Bloodot-only runtime/diagnostic cases are explicitly labeled
 `generator: "bloodot-runtime"`.
@@ -331,24 +332,25 @@ networking transport/script determinism checks; the offline P0/P1 compatibility 
 with report freshness, ranked post-1.0 surface-inventory freshness, and gate regression
 checks; and a fixture/conformance/corpus tree immutability check. It requires no Godot binary,
 display server, audio device, or network access.
-Executed on macOS arm64 with Blood `0.0.23` on 2026-12-31 (Stage 6 integration branch):
+Executed on macOS arm64 with Blood `0.0.23` on 2027-01-02 (Stage 6 integration branch):
 `blood check`, `blood lint` (0 findings), full `BLOOD_NO_VERDICT_CACHE=1 blood test`
-(650/650 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
-pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 289
+(659/659 passed), release builds, generated ClassDB/extension-API/surface/provenance freshness,
+pure-package capability/FFI boundaries (including `net`), `--verify-release` against all 292
 registered cases, repeated Stage 4/5 trace/capture determinism and fixture immutability,
 shared-cache/import-cache concurrency and corruption recovery, isolated caches,
 CLI/diagnostic exit-status probes, the P0/P1 corpus gate and report freshness check,
 `scripts/test-corpus-gate.sh` regression checks, and `scripts/tier-one.sh` passed (`tier-one:
 ok (Darwin arm64)`). Pinned-oracle verification on the same tip verified 170 oracle-derived
-cases against Godot `4.9.dev.custom_build.b729a56c8` and 120 Bloodot-only runtime goldens
-against the release runtime (`170 oracle`, `120 bloodot-only`). All Stage 5 tickets 01–13 and
-Stage 6 P0 tickets 01–08 plus post-1.0 ticket 11 and the deterministic ENet/editable-scene
-portion of ticket 12 are resolved; known limitations and deliberately unsupported members are
-recorded in the Stage 5/6 sections and supported-surface manifest. Linux x64 was **not
-executed** in this environment and remains **unverified**; the same offline script is
-documented for Linux x64 with Blood `0.0.23` and Clang 16 or newer (the Linux toolchain is not
-bundled in the macOS development environment). Release binaries link only the platform C
-runtime (macOS `libSystem`, Linux `libc`); no upstream Godot C++ is linked.
+cases against Godot `4.9.dev.custom_build.b729a56c8` and 122 Bloodot-only runtime goldens
+against the release runtime (`170 oracle`, `122 bloodot-only`). All Stage 5 tickets 01–13 and
+Stage 6 P0 tickets 01–08 plus post-1.0 ticket 11 and the deterministic ENet/editable-scene and
+live UDP/TCP/ENet loopback portions of ticket 12 are resolved; known limitations and
+deliberately unsupported members are recorded in the Stage 5/6 sections and supported-surface
+manifest. Linux x64 was **not executed** in this environment and remains **unverified**; the
+same offline script is documented for Linux x64 with Blood `0.0.23` and Clang 16 or newer (the
+Linux toolchain is not bundled in the macOS development environment). Release binaries link
+only the platform C runtime (macOS `libSystem`, Linux `libc`); no upstream Godot C++ is
+linked.
 
 `blood test` is the offline conformance gate: it verifies every supported-surface manifest
 class/member/builtin/format/flag/diagnostic/limit has existing linked evidence, every supported
@@ -1851,11 +1853,13 @@ and limits with linked evidence; `bloodot capabilities` embeds the same report.
   exercises all transfer modes, fragmentation, channels, seeded loss/duplication/reordering,
   stale drops, acknowledgements, and retransmission; `stage5-net-diagnostics` covers every
   `net.*` code; `stage5-net-script` proves GDScript access to `StreamPeerBuffer`. Known
-  divergences: this is a deterministic virtual transport rather than real host UDP/TCP/TLS/HTTP/
-  WebSocket networking; the ENet API surface and virtual loopback peer test-double share this
-  transport, `generate_unique_id` is deterministic, and object-bearing variant modes remain
-  unsupported. MultiplayerAPI lifecycle signals are exposed and connected by scripts; live
-  cross-machine transport remains post-1.0 work.
+  divergences: the default transport is deterministic virtual UDP/TCP rather than real host
+  TLS/HTTP/WebSocket networking; `--net-driver system` adds runtime-only live loopback UDP,
+  TCP, and ENet sockets (ENet uses a Bloodot-internal wire protocol), the ENet API surface and
+  virtual loopback peer test-double share the deterministic transport, `generate_unique_id` is
+  deterministic, and object-bearing variant modes remain unsupported. MultiplayerAPI lifecycle
+  signals are exposed and connected by scripts; live cross-machine/oracle transport remains
+  post-1.0 work.
 
 ## Scenario schema v1
 
@@ -3670,9 +3674,10 @@ uses deterministic placeholder visibility; `Range`/`ProgressBar`/`RichTextLabel`
 listed property/method subset with plain-text storage (no BBCode parsing); post-1.0 UI
 widgets/containers use deterministic headless state/queries, and host queries use fixed
 deterministic values with synthetic paths and explicit `os.action_unsupported` for unsafe
-actions. ENet is a deterministic virtual-transport API surface (no host sockets); real host
-network transports, full renderer/audio/font/mesh fidelity, and editor/C#/native ABI features
-remain out of scope (see below and the compatibility report's ranked inventory).
+actions. ENet is a deterministic virtual-transport API surface by default; `--net-driver system`
+adds runtime-only live UDP/TCP/ENet loopback sockets (with an internal ENet wire protocol).
+TLS/WebSocket/HTTP transports, full renderer/audio/font/mesh fidelity, and editor/C#/native ABI
+features remain out of scope (see below and the compatibility report's ranked inventory).
 
 ## Out of scope
 
@@ -3701,10 +3706,10 @@ remain out of scope (see below and the compatibility report's ranked inventory).
   Unsupported `FileAccess` methods/encodings (compressed/encrypted starts, object IDs, arbitrary
   host writes outside the `user://` sandbox) remain out of scope; the supported sandboxed
   `FileAccess`/`JSON`/`ConfigFile` subset is documented above.
-- Real host network sockets/WebSocket/TCP/UDP/TLS/HTTP transports and live cross-machine
-  networking; the deterministic virtual transport, ENet API/virtual loopback surface, and the
-  Stage 5 multiplayer/RPC/spawner surface are implemented as a Partial slice described above.
-  Threads/workers and audio effects remain out of scope.
+- Real host TLS/HTTP/WebSocket transports and live cross-machine networking; the deterministic
+  virtual transport, ENet API/virtual loopback surface, live UDP/TCP/ENet loopback sockets under
+  `--net-driver system`, and the Stage 5 multiplayer/RPC/spawner surface are implemented as a
+  Partial slice described above. Threads/workers and audio effects remain out of scope.
 - Godot 3 legacy syntax/behavior and deprecated compatibility shims beyond pinned 4.9
   diagnostics.
 - Native classes/members outside the supported surface and Stage 4 subsets explicitly excluded

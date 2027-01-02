@@ -11,6 +11,68 @@ pub const HOST_UDP_ERR_UNCONFIGURED: i64 = 3i64
 pub const HOST_UDP_ERR_ALREADY_IN_USE: i64 = 22i64
 pub const HOST_UDP_ERR_INVALID_PARAMETER: i64 = 31i64
 
+pub const HOST_ENET_OK: i64 = 0i64
+pub const HOST_ENET_ERR_CANT_CREATE: i64 = 20i64
+pub const HOST_ENET_ERR_ALREADY_IN_USE: i64 = 22i64
+pub const HOST_ENET_ERR_INVALID_PARAMETER: i64 = 31i64
+pub const HOST_ENET_WIRE_VERSION: u8 = 1u8
+pub const HOST_ENET_WIRE_HELLO: u8 = 1u8
+pub const HOST_ENET_WIRE_HELLO_ACK: u8 = 2u8
+pub const HOST_ENET_WIRE_DATA: u8 = 3u8
+pub const HOST_ENET_WIRE_DISCONNECT: u8 = 4u8
+pub const HOST_ENET_WIRE_HEADER_BYTES: u64 = 14u64
+
+pub struct EnetLiveRemote {
+    pub peer_id: i64,
+    pub host: str,
+    pub port: i64,
+    pub connected: bool,
+}
+
+pub fn EnetLiveRemote.new(peer_id: i64, host: str, port: i64, connected: bool) -> EnetLiveRemote {
+    EnetLiveRemote { peer_id, host: host.clone(), port, connected }
+}
+
+@derive(Copy)
+pub struct EnetLiveEvent {
+    pub kind: i64,
+    pub peer_id: i64,
+    pub data: i64,
+    pub channel: i64,
+}
+
+pub struct EnetHostState {
+    pub object_id: u64,
+    pub raw_fd: i32,
+    pub bound: bool,
+    pub local_port: i64,
+    pub bind_host: str,
+    pub server: bool,
+    pub local_peer_id: i64,
+    pub remote_host: str,
+    pub remote_port: i64,
+    pub connecting: bool,
+    pub remotes: Vec<EnetLiveRemote>,
+    pub events: Vec<EnetLiveEvent>,
+}
+
+pub fn EnetHostState.new(object_id: u64) -> EnetHostState {
+    EnetHostState {
+        object_id,
+        raw_fd: -1i32,
+        bound: false,
+        local_port: 0i64,
+        bind_host: "0.0.0.0",
+        server: false,
+        local_peer_id: 0i64,
+        remote_host: "",
+        remote_port: 0i64,
+        connecting: false,
+        remotes: Vec.new(),
+        events: Vec.new(),
+    }
+}
+
 pub struct HostUdpPacket {
     pub data: Vec<u8>,
     pub host: str,
@@ -64,6 +126,13 @@ pub enum HostNetRequest {
         method: str,
         args: Vec<bloodot.core.Variant>,
     },
+    EnetMethod {
+        id: u64,
+        class_name: str,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    },
+    EnetPump,
 }
 
 pub enum HostNetResponse {
@@ -101,6 +170,23 @@ pub fn dispatch_host_net_request(
                 .Ok(value) => state.host_net_responses.push(HostNetResponse.MaybeValue(value)),
                 .Err(fault) => state.host_net_responses.push(HostNetResponse.Failed(fault)),
             }
+        },
+        .EnetMethod { id, class_name, method, args } => {
+            let outcome: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+                .Ok(host_net_enet_method_dispatch(mut state, id, class_name, method, args)?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match outcome {
+                .Ok(value) => state.host_net_responses.push(HostNetResponse.MaybeValue(value)),
+                .Err(fault) => state.host_net_responses.push(HostNetResponse.Failed(fault)),
+            }
+        },
+        .EnetPump => {
+            enet_live_pump_all(mut state)
+            state.host_net_responses.push(HostNetResponse.MaybeValue(.None))
         },
     }
 }
@@ -2867,6 +2953,1894 @@ pub fn host_net_tcp_method_dispatch(
                 .Project,
             ),
         }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Live ENet wire transport
+//
+// Deterministic runs keep using the pure virtual `ENetConnection` state in
+// `binding/enet.blood`. `--net-driver system` routes ENet methods here, where
+// each ENet host owns a real UDP socket and exchanges framed ENet wire
+// datagrams. Application packets still use the bounded `bloodot.net` frame
+// codec (fragmentation/reliability/channels); wire links bypass the in-process
+// deterministic scheduler and are sent/received through `std.sys.Net`.
+
+priv struct EnetWireDatagram {
+    msg_type: u8,
+    sender: i64,
+    payload: Vec<u8>,
+}
+
+fn enet_wire_push_u64(mut out: Vec<u8>, value: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push(((value >> (i * 8u64).to_u32()) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+fn enet_wire_read_u64(bytes: [u8], at: u64) -> u64 {
+    let value: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let part: u64 = bytes[at + i].to_u64()
+        value = value | (part << (i * 8u64).to_u32())
+        i += 1u64
+    }
+    value
+}
+
+fn enet_wire_encode(msg_type: u8, sender: i64, payload: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(0x42u8)
+    out.push(0x45u8)
+    out.push(0x4Eu8)
+    out.push(0x57u8)
+    out.push(HOST_ENET_WIRE_VERSION)
+    out.push(msg_type)
+    enet_wire_push_u64(mut out, sender.to_u64())
+    let i: u64 = 0u64
+    while i < payload.len() {
+        out.push(payload[i])
+        i += 1u64
+    }
+    out
+}
+
+fn enet_wire_decode(bytes: [u8]) -> Option<EnetWireDatagram> {
+    if bytes.len() < HOST_ENET_WIRE_HEADER_BYTES {
+        return .None
+    }
+    if bytes[0u64] != 0x42u8 || bytes[1u64] != 0x45u8 || bytes[2u64] != 0x4Eu8
+        || bytes[3u64] != 0x57u8 || bytes[4u64] != HOST_ENET_WIRE_VERSION
+    {
+        return .None
+    }
+    let msg_type: u8 = bytes[5u64]
+    let sender: i64 = enet_wire_read_u64(bytes, 6u64).to_i64()
+    let payload: Vec<u8> = Vec.new()
+    let i: u64 = HOST_ENET_WIRE_HEADER_BYTES
+    while i < bytes.len() {
+        payload.push(bytes[i])
+        i += 1u64
+    }
+    .Some(EnetWireDatagram { msg_type, sender, payload })
+}
+
+fn enet_live_host_index(state: view Execution, object_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.enet_hosts.len() {
+        if state.enet_hosts[i].object_id == object_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn enet_live_host_ensure(mut state: Execution, object_id: u64) -> u64 {
+    match enet_live_host_index(state, object_id) {
+        .Some(index) => index,
+        .None => {
+            state.enet_hosts.push(EnetHostState.new(object_id))
+            state.enet_hosts.len() - 1u64
+        },
+    }
+}
+
+fn enet_live_remote_index(state: view Execution, host_idx: u64, peer_id: i64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.enet_hosts[host_idx].remotes.len() {
+        if state.enet_hosts[host_idx].remotes[i].peer_id == peer_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn enet_live_remote_remove(mut state: Execution, host_idx: u64, peer_id: i64) {
+    let kept: Vec<EnetLiveRemote> = Vec.new()
+    let i: u64 = 0u64
+    while i < state.enet_hosts[host_idx].remotes.len() {
+        let remote: EnetLiveRemote = state.enet_hosts[host_idx].remotes[i].clone()
+        if remote.peer_id != peer_id {
+            kept.push(remote)
+        }
+        i += 1u64
+    }
+    state.enet_hosts[host_idx].remotes = kept
+}
+
+fn enet_live_push_event(
+    mut state: Execution,
+    host_idx: u64,
+    kind: i64,
+    peer_id: i64,
+    data: i64,
+    channel: i64,
+) {
+    if state.enet_hosts[host_idx].events.len() >= 64u64 {
+        return
+    }
+    state.enet_hosts[host_idx].events.push(EnetLiveEvent {
+        kind,
+        peer_id,
+        data,
+        channel,
+    })
+}
+
+fn enet_live_world_connected(state: view Execution, a: i64, b: i64) -> bool {
+    match bloodot.net.peer_index(state.native.net, a) {
+        .Some(pi) => {
+            let i: u64 = 0u64
+            while i < state.native.net.peers[pi].connected_peers.len() {
+                if state.native.net.peers[pi].connected_peers[i] == b {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+fn enet_live_add_sent(mut state: Execution, host_idx: u64, bytes: u64) {
+    let object_id: u64 = state.enet_hosts[host_idx].object_id
+    bloodot.binding.enet_add_connection_stats(
+        mut state.native,
+        object_id,
+        1i64,
+        bytes.to_i64(),
+        0i64,
+        0i64,
+    )
+}
+
+fn enet_live_add_received(mut state: Execution, host_idx: u64, bytes: u64) {
+    let object_id: u64 = state.enet_hosts[host_idx].object_id
+    bloodot.binding.enet_add_connection_stats(
+        mut state.native,
+        object_id,
+        0i64,
+        0i64,
+        1i64,
+        bytes.to_i64(),
+    )
+}
+
+fn enet_live_send_message(
+    mut state: Execution,
+    host_idx: u64,
+    host: str,
+    port: i64,
+    msg_type: u8,
+    sender: i64,
+    payload: Vec<u8>,
+    count_stats: bool,
+) -> i64 needs { std.sys.Net } {
+    let raw: i32 = state.enet_hosts[host_idx].raw_fd
+    if raw < 0i32 {
+        return HOST_ENET_ERR_CANT_CREATE
+    }
+    let encoded: Vec<u8> = enet_wire_encode(msg_type, sender, payload)
+    let bytes: u64 = encoded.len()
+    let code: i64 = udp_live_send(raw, host, port, encoded)
+    if code == HOST_UDP_OK && count_stats {
+        enet_live_add_sent(mut state, host_idx, bytes)
+    }
+    code
+}
+
+fn enet_live_hello_reject(mut state: Execution, host_idx: u64, host: str, port: i64) needs { std.sys.Net } {
+    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+    let payload: Vec<u8> = Vec.new()
+    payload.push(0u8)
+    let _ = enet_live_send_message(
+        mut state,
+        host_idx,
+        host,
+        port,
+        HOST_ENET_WIRE_HELLO_ACK,
+        local_id,
+        payload,
+        false,
+    )
+}
+
+fn enet_live_hello_accept(
+    mut state: Execution,
+    host_idx: u64,
+    host: str,
+    port: i64,
+) needs { std.sys.Net } {
+    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+    let payload: Vec<u8> = Vec.new()
+    payload.push(1u8)
+    let _ = enet_live_send_message(
+        mut state,
+        host_idx,
+        host,
+        port,
+        HOST_ENET_WIRE_HELLO_ACK,
+        local_id,
+        payload,
+        false,
+    )
+}
+
+fn enet_live_handle_hello(
+    mut state: Execution,
+    host_idx: u64,
+    client_id: i64,
+    recv_host: str,
+    recv_port: i64,
+) needs { std.sys.Net } {
+    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+    if local_id <= 0i64 {
+        return
+    }
+    // Retried HELLO from an already accepted client: re-acknowledge idempotently.
+    match enet_live_remote_index(state, host_idx, client_id) {
+        .Some(ri) => if state.enet_hosts[host_idx].remotes[ri].connected {
+            enet_live_hello_accept(mut state, host_idx, recv_host, recv_port)
+            return
+        },
+        .None => (),
+    }
+    let host_id: u64 = state.enet_hosts[host_idx].object_id
+    if bloodot.binding.enet_connection_refusing(state.native, host_id)
+        || client_id < 2i64 || client_id == local_id
+    {
+        enet_live_hello_reject(mut state, host_idx, recv_host, recv_port)
+        return
+    }
+    let max_peers: i64 = bloodot.binding.enet_connection_max_peers(state.native, host_id)
+    if max_peers > 0i64
+        && state.enet_hosts[host_idx].remotes.len().to_i64() >= max_peers
+    {
+        enet_live_hello_reject(mut state, host_idx, recv_host, recv_port)
+        return
+    }
+    if bloodot.net.peer_index(state.native.net, client_id) is .None {
+        let created: Result<i64, bloodot.core.Fault> = try {
+            .Ok(bloodot.net.create_peer(mut state.native.net, client_id, false)?)
+        } catch {
+            bloodot.core.Fault { code, message, line, class } => .Err(
+                bloodot.core.Fault { code, message, line, class },
+            ),
+        }
+        match created {
+            .Ok(_) => (),
+            .Err(_) => {
+                enet_live_hello_reject(mut state, host_idx, recv_host, recv_port)
+                return
+            },
+        }
+    } else if enet_live_world_connected(state, client_id, local_id) {
+        // Existing connected peer not represented by this host's remote table.
+        enet_live_hello_reject(mut state, host_idx, recv_host, recv_port)
+        return
+    }
+    let connected: Result<(), bloodot.core.Fault> = try {
+        .Ok(bloodot.net.connect_peers(mut state.native.net, local_id, client_id)?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match connected {
+        .Ok(_) => (),
+        .Err(_) => {
+            enet_live_hello_reject(mut state, host_idx, recv_host, recv_port)
+            return
+        },
+    }
+    bloodot.net.mark_wire_link(mut state.native.net, client_id, local_id)
+    bloodot.net.mark_wire_link(mut state.native.net, local_id, client_id)
+    match enet_live_remote_index(state, host_idx, client_id) {
+        .Some(ri) => {
+            state.enet_hosts[host_idx].remotes[ri].host = recv_host.clone()
+            state.enet_hosts[host_idx].remotes[ri].port = recv_port
+            state.enet_hosts[host_idx].remotes[ri].connected = true
+        },
+        .None => state.enet_hosts[host_idx].remotes.push(
+            EnetLiveRemote.new(client_id, recv_host, recv_port, true),
+        ),
+    }
+    enet_live_push_event(mut state, host_idx, 1i64, client_id, 0i64, 0i64)
+    enet_live_hello_accept(mut state, host_idx, recv_host, recv_port)
+}
+
+fn enet_live_handle_hello_ack(
+    mut state: Execution,
+    host_idx: u64,
+    server_id: i64,
+    payload: Vec<u8>,
+) {
+    if state.enet_hosts[host_idx].server {
+        return
+    }
+    let accepted: bool = payload.len() > 0u64 && payload[0u64] == 1u8
+    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+    if !accepted {
+        state.enet_hosts[host_idx].connecting = false
+        state.enet_hosts[host_idx].remotes.clear()
+        if local_id > 0i64 {
+            let closed: Result<(), bloodot.core.Fault> = try {
+                .Ok(bloodot.net.close_peer(mut state.native.net, local_id)?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            let _ = closed
+        }
+        enet_live_push_event(mut state, host_idx, 0i64, server_id, 0i64, 0i64)
+        return
+    }
+    if local_id <= 0i64 || server_id <= 0i64 || server_id == local_id {
+        return
+    }
+    if bloodot.net.peer_index(state.native.net, server_id) is .None {
+        let created: Result<i64, bloodot.core.Fault> = try {
+            .Ok(bloodot.net.create_peer(mut state.native.net, server_id, true)?)
+        } catch {
+            bloodot.core.Fault { code, message, line, class } => .Err(
+                bloodot.core.Fault { code, message, line, class },
+            ),
+        }
+        match created {
+            .Ok(_) => (),
+            .Err(_) => {
+                state.enet_hosts[host_idx].connecting = false
+                return
+            },
+        }
+    }
+    let connected: Result<(), bloodot.core.Fault> = try {
+        .Ok(bloodot.net.connect_peers(mut state.native.net, local_id, server_id)?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match connected {
+        .Ok(_) => (),
+        .Err(_) => {
+            state.enet_hosts[host_idx].connecting = false
+            return
+        },
+    }
+    bloodot.net.mark_wire_link(mut state.native.net, local_id, server_id)
+    bloodot.net.mark_wire_link(mut state.native.net, server_id, local_id)
+    state.enet_hosts[host_idx].connecting = false
+    match enet_live_remote_index(state, host_idx, server_id) {
+        .Some(ri) => {
+            state.enet_hosts[host_idx].remotes[ri].connected = true
+        },
+        .None => state.enet_hosts[host_idx].remotes.push(
+            EnetLiveRemote.new(
+                server_id,
+                state.enet_hosts[host_idx].remote_host.clone(),
+                state.enet_hosts[host_idx].remote_port,
+                true,
+            ),
+        ),
+    }
+    enet_live_push_event(mut state, host_idx, 1i64, server_id, 0i64, 0i64)
+}
+
+fn enet_live_handle_data(
+    mut state: Execution,
+    host_idx: u64,
+    sender_id: i64,
+    payload: Vec<u8>,
+) {
+    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+    if local_id <= 0i64 {
+        return
+    }
+    let known: bool = match enet_live_remote_index(state, host_idx, sender_id) {
+        .Some(ri) => state.enet_hosts[host_idx].remotes[ri].connected,
+        .None => false,
+    }
+    if !known || !enet_live_world_connected(state, sender_id, local_id) {
+        return
+    }
+    let bytes: u64 = payload.len()
+    let delivered: Result<(), bloodot.core.Fault> = try {
+        .Ok(bloodot.net.receive_wire_frame(
+            mut state.native.net,
+            sender_id,
+            local_id,
+            payload,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match delivered {
+        .Ok(_) => {
+            enet_live_add_received(mut state, host_idx, bytes)
+            let frame: Result<bloodot.net.WireFrame, bloodot.core.Fault> = try {
+                .Ok(bloodot.net.decode_frame(payload.view_of())?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match frame {
+                .Ok(wire) => if wire.kind == bloodot.net.FRAME_KIND_DATA {
+                    enet_live_push_event(
+                        mut state,
+                        host_idx,
+                        3i64,
+                        sender_id,
+                        0i64,
+                        wire.channel.to_i64(),
+                    )
+                },
+                .Err(_) => (),
+            }
+        },
+        .Err(_) => (),
+    }
+}
+
+fn enet_live_handle_disconnect(
+    mut state: Execution,
+    host_idx: u64,
+    sender_id: i64,
+) {
+    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+    if local_id <= 0i64 {
+        return
+    }
+    let disconnected: bool = try {
+        bloodot.net.disconnect_peers(mut state.native.net, local_id, sender_id)?
+        true
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => false,
+    }
+    let _ = disconnected
+    bloodot.net.unmark_wire_link(mut state.native.net, local_id, sender_id)
+    bloodot.net.unmark_wire_link(mut state.native.net, sender_id, local_id)
+    enet_live_remote_remove(mut state, host_idx, sender_id)
+    if !state.enet_hosts[host_idx].server {
+        state.enet_hosts[host_idx].connecting = false
+    }
+    enet_live_push_event(mut state, host_idx, 2i64, sender_id, 0i64, 0i64)
+}
+
+fn enet_live_ingest_host(mut state: Execution, host_idx: u64) needs { std.sys.Net } {
+    if !state.enet_hosts[host_idx].bound || state.enet_hosts[host_idx].raw_fd < 0i32 {
+        return
+    }
+    let count: u64 = 0u64
+    while count < 64u64 {
+        let raw: i32 = state.enet_hosts[host_idx].raw_fd
+        if raw < 0i32 {
+            return
+        }
+        let recv: UdpRecvOutcome = udp_live_recv_once(raw, 65_536i64)
+        if recv.status != 0i64 {
+            return
+        }
+        let decoded: Option<EnetWireDatagram> = enet_wire_decode(recv.data.view_of())
+        let .Some(datagram) = decoded else {
+            count += 1u64
+            continue
+        }
+        let is_server: bool = state.enet_hosts[host_idx].server
+        if datagram.msg_type == HOST_ENET_WIRE_HELLO {
+            if is_server {
+                enet_live_handle_hello(
+                    mut state,
+                    host_idx,
+                    datagram.sender,
+                    recv.host,
+                    recv.port,
+                )
+            }
+        } else if datagram.msg_type == HOST_ENET_WIRE_HELLO_ACK {
+            if !is_server {
+                enet_live_handle_hello_ack(
+                    mut state,
+                    host_idx,
+                    datagram.sender,
+                    datagram.payload,
+                )
+            }
+        } else if datagram.msg_type == HOST_ENET_WIRE_DATA {
+            enet_live_handle_data(
+                mut state,
+                host_idx,
+                datagram.sender,
+                datagram.payload,
+            )
+        } else if datagram.msg_type == HOST_ENET_WIRE_DISCONNECT {
+            enet_live_handle_disconnect(mut state, host_idx, datagram.sender)
+        }
+        count += 1u64
+    }
+}
+
+fn enet_live_send_hello(mut state: Execution, host_idx: u64) needs { std.sys.Net } {
+    if !state.enet_hosts[host_idx].connecting || state.enet_hosts[host_idx].server {
+        return
+    }
+    let raw: i32 = state.enet_hosts[host_idx].raw_fd
+    if raw < 0i32 {
+        return
+    }
+    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+    if local_id <= 0i64 {
+        return
+    }
+    let target_host: str = state.enet_hosts[host_idx].remote_host.clone()
+    let target_port: i64 = state.enet_hosts[host_idx].remote_port
+    let payload: Vec<u8> = Vec.new()
+    let _ = enet_live_send_message(
+        mut state,
+        host_idx,
+        target_host,
+        target_port,
+        HOST_ENET_WIRE_HELLO,
+        local_id,
+        payload,
+        false,
+    )
+}
+
+fn enet_live_find_host_for_peer(state: view Execution, peer_id: i64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.enet_hosts.len() {
+        if state.enet_hosts[i].local_peer_id == peer_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+fn enet_live_deliver_wire_frames(mut state: Execution) needs { std.sys.Net } {
+    let frames: Vec<bloodot.net.ScheduledFrame> = bloodot.net.drain_wire_out(
+        mut state.native.net,
+    )
+    let i: u64 = 0u64
+    while i < frames.len() {
+        let frame = frames[i]
+        match enet_live_find_host_for_peer(state, frame.from_peer) {
+            .Some(host_idx) => {
+                if state.enet_hosts[host_idx].server {
+                    match enet_live_remote_index(state, host_idx, frame.to_peer) {
+                        .Some(ri) => {
+                            let remote = state.enet_hosts[host_idx].remotes[ri]
+                            if remote.connected {
+                                let _ = enet_live_send_message(
+                                    mut state,
+                                    host_idx,
+                                    remote.host.clone(),
+                                    remote.port,
+                                    HOST_ENET_WIRE_DATA,
+                                    frame.from_peer,
+                                    frame.raw,
+                                    true,
+                                )
+                            }
+                        },
+                        .None => (),
+                    }
+                } else {
+                    let target_host: str = state.enet_hosts[host_idx].remote_host.clone()
+                    let target_port: i64 = state.enet_hosts[host_idx].remote_port
+                    let _ = enet_live_send_message(
+                        mut state,
+                        host_idx,
+                        target_host,
+                        target_port,
+                        HOST_ENET_WIRE_DATA,
+                        frame.from_peer,
+                        frame.raw,
+                        true,
+                    )
+                }
+            },
+            .None => (),
+        }
+        i += 1u64
+    }
+}
+
+fn enet_live_pump_all(mut state: Execution) needs { std.sys.Net } {
+    if !state.net_live || state.enet_hosts.len() == 0u64 {
+        return
+    }
+    let pass: u64 = 0u64
+    while pass < 2u64 {
+        let h: u64 = 0u64
+        while h < state.enet_hosts.len() {
+            enet_live_send_hello(mut state, h)
+            h += 1u64
+        }
+        h = 0u64
+        while h < state.enet_hosts.len() {
+            enet_live_ingest_host(mut state, h)
+            h += 1u64
+        }
+        h = 0u64
+        while h < state.enet_hosts.len() {
+            let local_peer_id: i64 = state.enet_hosts[h].local_peer_id
+            if local_peer_id > 0i64 {
+                let serviced: Result<(), bloodot.core.Fault> = try {
+                    .Ok(bloodot.net.service_live_peer(
+                        mut state.native.net,
+                        local_peer_id,
+                    )?)
+                } catch {
+                    bloodot.core.Fault { code, message, line, class } => .Err(
+                        bloodot.core.Fault { code, message, line, class },
+                    ),
+                }
+                let _ = serviced
+            }
+            h += 1u64
+        }
+        enet_live_deliver_wire_frames(mut state)
+        pass += 1u64
+    }
+}
+
+/// Effect-free adapter that pumps all live ENet hosts through the capability trampoline.
+pub fn host_net_enet_pump(
+    mut state: Execution,
+    load_miss: (mut Execution, str, str) -> u64,
+) fails { bloodot.core.Fault } {
+    if !state.net_live || state.enet_hosts.len() == 0u64 {
+        return
+    }
+    state.host_net_requests.push(HostNetRequest.EnetPump)
+    let _ = load_miss(mut state, "res://__bloodot_host_net__", "")
+    let response_count: u64 = state.host_net_responses.len()
+    if response_count == 0u64 {
+        fail host_net_fault(
+            "script.host_net_failed",
+            "host ENet pump did not produce a response",
+            .Project,
+        )
+    }
+    let response: HostNetResponse = state.host_net_responses[response_count - 1u64].clone()
+    state.host_net_responses.truncate(response_count - 1u64)
+    match response {
+        .MaybeValue(_) => (),
+        .Failed(fault) => fail fault,
+    }
+}
+
+/// Closes every live ENet host socket owned by this execution. Called at run teardown.
+pub fn host_net_enet_close_all(mut state: Execution) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < state.enet_hosts.len() {
+        let raw: i32 = state.enet_hosts[i].raw_fd
+        if raw >= 0i32 {
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            state.enet_hosts[i].raw_fd = -1i32
+        }
+        state.enet_hosts[i].bound = false
+        state.enet_hosts[i].local_port = 0i64
+        state.enet_hosts[i].connecting = false
+        state.enet_hosts[i].remotes.clear()
+        state.enet_hosts[i].events.clear()
+        i += 1u64
+    }
+    state.enet_hosts.clear()
+}
+
+fn enet_live_optional_int(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    fallback: i64,
+    what: str,
+) -> i64 fails { bloodot.core.Fault } {
+    if args.len() > index {
+        return bloodot.binding.int_arg(args, index, what)?
+    }
+    fallback
+}
+
+fn enet_live_string_arg(
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> str fails { bloodot.core.Fault } {
+    let gs: bloodot.core.GodotString = bloodot.binding.string_arg(args, index, what)?
+    bloodot.core.GodotString.to_str_lossy(gs)
+}
+
+fn enet_live_packed_arg(
+    state: view Execution,
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> Vec<u8> fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bloodot.binding.variant_arg(args, index, what)?
+    match value {
+        .PackedByteArray { id } => state.native.store.packed_byte_items(id),
+        .Null | .Bool { .. } | .Int { .. } | .Float { .. } | .String { .. }
+            | .StringName { .. } | .NodePath { .. } | .Rid { .. } | .Vector2 { .. }
+            | .Vector2i { .. } | .Rect2 { .. } | .Transform2D { .. } | .Vector3 { .. }
+            | .Vector3i { .. } | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+            | .Quaternion { .. } | .Aabb { .. } | .Basis { .. } | .Transform3D { .. }
+            | .Projection { .. } | .Color { .. } | .Object { .. } | .Callable { .. }
+            | .Signal { .. } | .Array { .. } | .Dictionary { .. }
+            | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+            | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+            | .PackedStringArray { .. } | .PackedVector2Array { .. }
+            | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+            | .PackedColorArray { .. } => fail host_net_fault(
+                "scenario.argument_invalid",
+                "$what requires a PackedByteArray",
+                .Cli,
+            ),
+    }
+}
+
+priv fn enet_live_peer_setup_host(
+    mut state: Execution,
+    peer_object_id: u64,
+    port: i64,
+    server: bool,
+    remote_host: str,
+    remote_port: i64,
+) -> Option<u64> {
+    let host_id: u64 = match bloodot.binding.enet_peer_host_id(state.native, peer_object_id) {
+        .Some(found) => found,
+        .None => 0u64,
+    }
+    if host_id == 0u64 {
+        return .None
+    }
+    let host_idx: u64 = enet_live_host_ensure(mut state, host_id)
+    state.enet_hosts[host_idx].server = server
+    state.enet_hosts[host_idx].local_peer_id = bloodot.binding.enet_peer_net_id(
+        state.native,
+        peer_object_id,
+    )
+    state.enet_hosts[host_idx].remote_host = remote_host.clone()
+    state.enet_hosts[host_idx].remote_port = remote_port
+    state.enet_hosts[host_idx].connecting = !server
+    state.enet_hosts[host_idx].remotes.clear()
+    state.enet_hosts[host_idx].events.clear()
+    bloodot.binding.enet_set_connection_local_port(mut state.native, host_id, port)
+    .Some(host_idx)
+}
+
+fn enet_live_peer_create_server(
+    mut state: Execution,
+    peer_object_id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if args.len() < 1u64 || args.len() > 5u64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "ENetMultiplayerPeer.create_server expects between 1 and 5 arguments",
+            .Cli,
+        )
+    }
+    let port: i64 = bloodot.binding.int_arg(
+        args,
+        0u64,
+        "ENetMultiplayerPeer.create_server",
+    )?
+    let max_clients: i64 = enet_live_optional_int(
+        args,
+        1u64,
+        32i64,
+        "ENetMultiplayerPeer.create_server",
+    )?
+    let max_channels: i64 = enet_live_optional_int(
+        args,
+        2u64,
+        0i64,
+        "ENetMultiplayerPeer.create_server",
+    )?
+    let in_bandwidth: i64 = enet_live_optional_int(
+        args,
+        3u64,
+        0i64,
+        "ENetMultiplayerPeer.create_server",
+    )?
+    let out_bandwidth: i64 = enet_live_optional_int(
+        args,
+        4u64,
+        0i64,
+        "ENetMultiplayerPeer.create_server",
+    )?
+    if port < 0i64 || port > 65_535i64 || max_clients < 0i64 || max_channels < 0i64
+        || max_channels > bloodot.net.NET_MAX_CHANNELS.to_i64()
+        || in_bandwidth < 0i64 || out_bandwidth < 0i64
+        || bloodot.binding.enet_peer_is_created(state.native, peer_object_id)
+    {
+        return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+    }
+    let bind_ip: str = match bloodot.binding.enet_peer_bind_ip(state.native, peer_object_id) {
+        .Some(found) => found,
+        .None => "0.0.0.0",
+    }
+    let outcome: UdpBindOutcome = udp_live_bind(bind_ip, port)
+    if outcome.code != HOST_UDP_OK {
+        if outcome.code == HOST_UDP_ERR_INVALID_PARAMETER {
+            return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+        }
+        return bloodot.core.Variant.from_int(HOST_ENET_ERR_CANT_CREATE)
+    }
+    let created: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+        .Ok(bloodot.binding.net_object_method(
+            mut state.native,
+            peer_object_id,
+            "ENetMultiplayerPeer",
+            "create_server",
+            args,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match created {
+        .Ok(result) => {
+            let code: i64 = match result {
+                .Some(value) => match value {
+                    .Int { value: number } => number,
+                    .Null | .Bool { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Rid { .. }
+                        | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+                        | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+                        | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+                        | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+                        | .Object { .. } | .Callable { .. } | .Signal { .. }
+                        | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                        | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                        | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                        | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                        | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                        | .PackedColorArray { .. } => HOST_ENET_ERR_INVALID_PARAMETER,
+                },
+                .None => HOST_ENET_ERR_INVALID_PARAMETER,
+            }
+            if code != HOST_ENET_OK {
+                let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+                std.sys.Net.close_quiet(move fd)
+                return bloodot.core.Variant.from_int(code)
+            }
+            let resolved_host: u64 = match bloodot.binding.enet_peer_host_id(
+                state.native,
+                peer_object_id,
+            ) {
+                .Some(found) => found,
+                .None => 0u64,
+            }
+            if resolved_host == 0u64 {
+                let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+                std.sys.Net.close_quiet(move fd)
+                return bloodot.core.Variant.from_int(HOST_ENET_ERR_CANT_CREATE)
+            }
+            let idx: u64 = enet_live_host_ensure(mut state, resolved_host)
+            state.enet_hosts[idx].raw_fd = outcome.raw_fd
+            state.enet_hosts[idx].bound = true
+            state.enet_hosts[idx].local_port = outcome.local_port
+            state.enet_hosts[idx].bind_host = bind_ip.clone()
+            state.enet_hosts[idx].server = true
+            state.enet_hosts[idx].local_peer_id = bloodot.binding.enet_peer_net_id(
+                state.native,
+                peer_object_id,
+            )
+            state.enet_hosts[idx].connecting = false
+            state.enet_hosts[idx].remotes.clear()
+            state.enet_hosts[idx].events.clear()
+            bloodot.binding.enet_set_connection_local_port(
+                mut state.native,
+                resolved_host,
+                outcome.local_port,
+            )
+            bloodot.core.Variant.from_int(HOST_ENET_OK)
+        },
+        .Err(fault) => {
+            let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+            std.sys.Net.close_quiet(move fd)
+            fail fault
+        },
+    }
+}
+
+fn enet_live_peer_create_client(
+    mut state: Execution,
+    peer_object_id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if args.len() < 2u64 || args.len() > 6u64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "ENetMultiplayerPeer.create_client expects between 2 and 6 arguments",
+            .Cli,
+        )
+    }
+    let address: str = enet_live_string_arg(
+        args,
+        0u64,
+        "ENetMultiplayerPeer.create_client",
+    )?
+    let port: i64 = bloodot.binding.int_arg(
+        args,
+        1u64,
+        "ENetMultiplayerPeer.create_client",
+    )?
+    let channel_count: i64 = enet_live_optional_int(
+        args,
+        2u64,
+        0i64,
+        "ENetMultiplayerPeer.create_client",
+    )?
+    let in_bandwidth: i64 = enet_live_optional_int(
+        args,
+        3u64,
+        0i64,
+        "ENetMultiplayerPeer.create_client",
+    )?
+    let out_bandwidth: i64 = enet_live_optional_int(
+        args,
+        4u64,
+        0i64,
+        "ENetMultiplayerPeer.create_client",
+    )?
+    let local_port: i64 = enet_live_optional_int(
+        args,
+        5u64,
+        0i64,
+        "ENetMultiplayerPeer.create_client",
+    )?
+    if address.len() == 0u64 || port < 1i64 || port > 65_535i64 || channel_count < 0i64
+        || channel_count > bloodot.net.NET_MAX_CHANNELS.to_i64()
+        || in_bandwidth < 0i64 || out_bandwidth < 0i64
+        || local_port < 0i64 || local_port > 65_535i64
+        || bloodot.binding.enet_peer_is_created(state.native, peer_object_id)
+    {
+        return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+    }
+    let .Some(remote_addr) = udp_parse_addr(address, port) else {
+        return bloodot.core.Variant.from_int(HOST_ENET_ERR_CANT_CREATE)
+    }
+    let canonical_remote: str = std.sys.IpAddr.text(std.sys.SocketAddr.ip(remote_addr))
+    let bind_ip: str = if local_port == 0i64 {
+        "0.0.0.0"
+    } else {
+        match bloodot.binding.enet_peer_bind_ip(state.native, peer_object_id) {
+            .Some(found) => found,
+            .None => "0.0.0.0",
+        }
+    }
+    let outcome: UdpBindOutcome = udp_live_bind(bind_ip, local_port)
+    if outcome.code != HOST_UDP_OK {
+        if outcome.code == HOST_UDP_ERR_INVALID_PARAMETER {
+            return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+        }
+        return bloodot.core.Variant.from_int(HOST_ENET_ERR_CANT_CREATE)
+    }
+    let created: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+        .Ok(bloodot.binding.net_object_method(
+            mut state.native,
+            peer_object_id,
+            "ENetMultiplayerPeer",
+            "create_client",
+            args,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match created {
+        .Ok(result) => {
+            let code: i64 = match result {
+                .Some(value) => match value {
+                    .Int { value: number } => number,
+                    .Null | .Bool { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Rid { .. }
+                        | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+                        | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+                        | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+                        | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+                        | .Object { .. } | .Callable { .. } | .Signal { .. }
+                        | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                        | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                        | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                        | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                        | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                        | .PackedColorArray { .. } => HOST_ENET_ERR_INVALID_PARAMETER,
+                },
+                .None => HOST_ENET_ERR_INVALID_PARAMETER,
+            }
+            if code != HOST_ENET_OK {
+                let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+                std.sys.Net.close_quiet(move fd)
+                return bloodot.core.Variant.from_int(code)
+            }
+            let idx: u64 = match enet_live_peer_setup_host(
+                mut state,
+                peer_object_id,
+                outcome.local_port,
+                false,
+                canonical_remote,
+                port,
+            ) {
+                .Some(found) => found,
+                .None => {
+                    let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+                    std.sys.Net.close_quiet(move fd)
+                    return bloodot.core.Variant.from_int(HOST_ENET_ERR_CANT_CREATE)
+                },
+            }
+            state.enet_hosts[idx].raw_fd = outcome.raw_fd
+            state.enet_hosts[idx].bound = true
+            state.enet_hosts[idx].bind_host = bind_ip.clone()
+            let local_id: i64 = state.enet_hosts[idx].local_peer_id
+            if local_id > 0i64 {
+                let marked: Result<(), bloodot.core.Fault> = try {
+                    .Ok(bloodot.net.mark_peer_connecting(mut state.native.net, local_id)?)
+                } catch {
+                    bloodot.core.Fault { code, message, line, class } => .Err(
+                        bloodot.core.Fault { code, message, line, class },
+                    ),
+                }
+                let _ = marked
+                enet_live_send_hello(mut state, idx)
+            }
+            bloodot.core.Variant.from_int(HOST_ENET_OK)
+        },
+        .Err(fault) => {
+            let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+            std.sys.Net.close_quiet(move fd)
+            fail fault
+        },
+    }
+}
+
+fn enet_live_peer_disconnect(
+    mut state: Execution,
+    peer_object_id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if args.len() < 1u64 || args.len() > 2u64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "ENetMultiplayerPeer.disconnect_peer expects one or two arguments",
+            .Cli,
+        )
+    }
+    let target: i64 = bloodot.binding.int_arg(
+        args,
+        0u64,
+        "ENetMultiplayerPeer.disconnect_peer",
+    )?
+    if args.len() == 2u64 {
+        let _ = bloodot.binding.bool_argument(
+            args,
+            1u64,
+            "ENetMultiplayerPeer.disconnect_peer",
+        )?
+    }
+    let host_id: u64 = match bloodot.binding.enet_peer_host_id(state.native, peer_object_id) {
+        .Some(found) => found,
+        .None => 0u64,
+    }
+    if host_id != 0u64 {
+        match enet_live_host_index(state, host_id) {
+            .Some(host_idx) => if state.enet_hosts[host_idx].bound {
+                let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+                if state.enet_hosts[host_idx].server {
+                    match enet_live_remote_index(state, host_idx, target) {
+                        .Some(ri) => {
+                            let remote = state.enet_hosts[host_idx].remotes[ri]
+                            let payload: Vec<u8> = Vec.new()
+                            let _ = enet_live_send_message(
+                                mut state,
+                                host_idx,
+                                remote.host.clone(),
+                                remote.port,
+                                HOST_ENET_WIRE_DISCONNECT,
+                                local_id,
+                                payload,
+                                false,
+                            )
+                        },
+                        .None => (),
+                    }
+                } else {
+                    let target_host: str = state.enet_hosts[host_idx].remote_host.clone()
+                    let target_port: i64 = state.enet_hosts[host_idx].remote_port
+                    let payload: Vec<u8> = Vec.new()
+                    let _ = enet_live_send_message(
+                        mut state,
+                        host_idx,
+                        target_host,
+                        target_port,
+                        HOST_ENET_WIRE_DISCONNECT,
+                        local_id,
+                        payload,
+                        false,
+                    )
+                }
+            },
+            .None => (),
+        }
+    }
+    let result: Option<bloodot.core.Variant> = bloodot.binding.net_object_method(
+        mut state.native,
+        peer_object_id,
+        "ENetMultiplayerPeer",
+        "disconnect_peer",
+        args,
+    )?
+    match result {
+        .Some(value) => return value,
+        .None => fail host_net_fault(
+            "scenario.method_unsupported",
+            "method 'disconnect_peer' is not supported on ENetMultiplayerPeer",
+            .Unsupported,
+        ),
+    }
+}
+
+fn enet_live_peer_close(
+    mut state: Execution,
+    peer_object_id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    bloodot.binding.ensure_no_args(args, "MultiplayerPeer.close")?
+    let host_id: u64 = match bloodot.binding.enet_peer_host_id(state.native, peer_object_id) {
+        .Some(found) => found,
+        .None => 0u64,
+    }
+    if host_id != 0u64 {
+        match enet_live_host_index(state, host_id) {
+            .Some(host_idx) => {
+                if state.enet_hosts[host_idx].bound {
+                    let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+                    if state.enet_hosts[host_idx].server {
+                        let i: u64 = 0u64
+                        while i < state.enet_hosts[host_idx].remotes.len() {
+                            let remote = state.enet_hosts[host_idx].remotes[i]
+                            if remote.connected {
+                                let payload: Vec<u8> = Vec.new()
+                                let _ = enet_live_send_message(
+                                    mut state,
+                                    host_idx,
+                                    remote.host.clone(),
+                                    remote.port,
+                                    HOST_ENET_WIRE_DISCONNECT,
+                                    local_id,
+                                    payload,
+                                    false,
+                                )
+                            }
+                            i += 1u64
+                        }
+                    } else {
+                        let target_host: str = state.enet_hosts[host_idx].remote_host.clone()
+                        let target_port: i64 = state.enet_hosts[host_idx].remote_port
+                        let payload: Vec<u8> = Vec.new()
+                        let _ = enet_live_send_message(
+                            mut state,
+                            host_idx,
+                            target_host,
+                            target_port,
+                            HOST_ENET_WIRE_DISCONNECT,
+                            local_id,
+                            payload,
+                            false,
+                        )
+                    }
+                    let raw: i32 = state.enet_hosts[host_idx].raw_fd
+                    if raw >= 0i32 {
+                        let fd: std.os.Fd = std.os.from_raw(raw)
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                    state.enet_hosts[host_idx].raw_fd = -1i32
+                    state.enet_hosts[host_idx].bound = false
+                    state.enet_hosts[host_idx].local_port = 0i64
+                    state.enet_hosts[host_idx].connecting = false
+                    state.enet_hosts[host_idx].remotes.clear()
+                }
+            },
+            .None => (),
+        }
+    }
+    let result: Option<bloodot.core.Variant> = bloodot.binding.net_object_method(
+        mut state.native,
+        peer_object_id,
+        "ENetMultiplayerPeer",
+        "close",
+        args,
+    )?
+    if host_id != 0u64 {
+        bloodot.binding.enet_set_connection_local_port(mut state.native, host_id, 0i64)
+    }
+    match result {
+        .Some(value) => return value,
+        .None => bloodot.core.Variant.nil(),
+    }
+}
+
+fn enet_live_peer_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if method == "create_server" {
+        return enet_live_peer_create_server(mut state, id, args)?
+    }
+    if method == "create_client" {
+        return enet_live_peer_create_client(mut state, id, args)?
+    }
+    if method == "poll" {
+        bloodot.binding.ensure_no_args(args, "MultiplayerPeer.poll")?
+        enet_live_pump_all(mut state)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "close" {
+        return enet_live_peer_close(mut state, id, args)?
+    }
+    if method == "disconnect_peer" {
+        return enet_live_peer_disconnect(mut state, id, args)?
+    }
+    let result: Option<bloodot.core.Variant> = bloodot.binding.net_object_method(
+        mut state.native,
+        id,
+        "ENetMultiplayerPeer",
+        method,
+        args,
+    )?
+    match result {
+        .Some(value) => return value,
+        .None => fail host_net_fault(
+            "scenario.method_unsupported",
+            "method '$method' is not supported on ENetMultiplayerPeer",
+            .Unsupported,
+        ),
+    }
+}
+
+fn enet_live_connection_create_host(
+    mut state: Execution,
+    id: u64,
+    args: Vec<bloodot.core.Variant>,
+    bounded: bool,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if bloodot.binding.enet_connection_peer_id(state.native, id) != 0i64 {
+        return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+    }
+    let mut_bind_address: str = "*"
+    let mut_bind_port: i64 = 0i64
+    if bounded {
+        if args.len() < 2u64 || args.len() > 6u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "ENetConnection.create_host_bound expects between 2 and 6 arguments",
+                .Cli,
+            )
+        }
+        mut_bind_address = enet_live_string_arg(
+            args,
+            0u64,
+            "ENetConnection.create_host_bound",
+        )?
+        mut_bind_port = bloodot.binding.int_arg(
+            args,
+            1u64,
+            "ENetConnection.create_host_bound",
+        )?
+        let max_peers: i64 = enet_live_optional_int(
+            args,
+            2u64,
+            32i64,
+            "ENetConnection.create_host_bound",
+        )?
+        let max_channels: i64 = enet_live_optional_int(
+            args,
+            3u64,
+            0i64,
+            "ENetConnection.create_host_bound",
+        )?
+        let in_bandwidth: i64 = enet_live_optional_int(
+            args,
+            4u64,
+            0i64,
+            "ENetConnection.create_host_bound",
+        )?
+        let out_bandwidth: i64 = enet_live_optional_int(
+            args,
+            5u64,
+            0i64,
+            "ENetConnection.create_host_bound",
+        )?
+        if mut_bind_address.len() == 0u64 || mut_bind_port < 0i64 || mut_bind_port > 65_535i64
+            || max_peers < 0i64 || max_channels < 0i64
+            || max_channels > bloodot.net.NET_MAX_CHANNELS.to_i64()
+            || in_bandwidth < 0i64 || out_bandwidth < 0i64
+        {
+            return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+        }
+    } else {
+        if args.len() > 4u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "ENetConnection.create_host expects at most 4 arguments",
+                .Cli,
+            )
+        }
+        let max_peers: i64 = enet_live_optional_int(
+            args,
+            0u64,
+            32i64,
+            "ENetConnection.create_host",
+        )?
+        let max_channels: i64 = enet_live_optional_int(
+            args,
+            1u64,
+            0i64,
+            "ENetConnection.create_host",
+        )?
+        let in_bandwidth: i64 = enet_live_optional_int(
+            args,
+            2u64,
+            0i64,
+            "ENetConnection.create_host",
+        )?
+        let out_bandwidth: i64 = enet_live_optional_int(
+            args,
+            3u64,
+            0i64,
+            "ENetConnection.create_host",
+        )?
+        if max_peers < 0i64 || max_channels < 0i64
+            || max_channels > bloodot.net.NET_MAX_CHANNELS.to_i64()
+            || in_bandwidth < 0i64 || out_bandwidth < 0i64
+        {
+            return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+        }
+    }
+    let outcome: UdpBindOutcome = udp_live_bind(mut_bind_address, mut_bind_port)
+    if outcome.code != HOST_UDP_OK {
+        if outcome.code == HOST_UDP_ERR_INVALID_PARAMETER {
+            return bloodot.core.Variant.from_int(HOST_ENET_ERR_INVALID_PARAMETER)
+        }
+        return bloodot.core.Variant.from_int(HOST_ENET_ERR_CANT_CREATE)
+    }
+    let method_name: str = if bounded {
+        "create_host_bound"
+    } else {
+        "create_host"
+    }
+    let created: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+        .Ok(bloodot.binding.net_object_method(
+            mut state.native,
+            id,
+            "ENetConnection",
+            method_name,
+            args,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match created {
+        .Ok(result) => {
+            let code: i64 = match result {
+                .Some(value) => match value {
+                    .Int { value: number } => number,
+                    .Null | .Bool { .. } | .Float { .. } | .String { .. }
+                        | .StringName { .. } | .NodePath { .. } | .Rid { .. }
+                        | .Vector2 { .. } | .Vector2i { .. } | .Rect2 { .. }
+                        | .Transform2D { .. } | .Vector3 { .. } | .Vector3i { .. }
+                        | .Vector4 { .. } | .Vector4i { .. } | .Plane { .. }
+                        | .Quaternion { .. } | .Aabb { .. } | .Basis { .. }
+                        | .Transform3D { .. } | .Projection { .. } | .Color { .. }
+                        | .Object { .. } | .Callable { .. } | .Signal { .. }
+                        | .Array { .. } | .Dictionary { .. } | .PackedByteArray { .. }
+                        | .PackedInt32Array { .. } | .PackedInt64Array { .. }
+                        | .PackedFloat32Array { .. } | .PackedFloat64Array { .. }
+                        | .PackedStringArray { .. } | .PackedVector2Array { .. }
+                        | .PackedVector3Array { .. } | .PackedVector4Array { .. }
+                        | .PackedColorArray { .. } => HOST_ENET_ERR_INVALID_PARAMETER,
+                },
+                .None => HOST_ENET_ERR_INVALID_PARAMETER,
+            }
+            if code != HOST_ENET_OK {
+                let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+                std.sys.Net.close_quiet(move fd)
+                return bloodot.core.Variant.from_int(code)
+            }
+            let host_idx: u64 = enet_live_host_ensure(mut state, id)
+            state.enet_hosts[host_idx].raw_fd = outcome.raw_fd
+            state.enet_hosts[host_idx].bound = true
+            state.enet_hosts[host_idx].local_port = outcome.local_port
+            state.enet_hosts[host_idx].bind_host = mut_bind_address.clone()
+            state.enet_hosts[host_idx].server = true
+            state.enet_hosts[host_idx].local_peer_id = bloodot.binding.enet_connection_peer_id(
+                state.native,
+                id,
+            )
+            state.enet_hosts[host_idx].connecting = false
+            state.enet_hosts[host_idx].remotes.clear()
+            state.enet_hosts[host_idx].events.clear()
+            bloodot.binding.enet_set_connection_local_port(
+                mut state.native,
+                id,
+                outcome.local_port,
+            )
+            bloodot.core.Variant.from_int(HOST_ENET_OK)
+        },
+        .Err(fault) => {
+            let fd: std.os.Fd = std.os.from_raw(outcome.raw_fd)
+            std.sys.Net.close_quiet(move fd)
+            fail fault
+        },
+    }
+}
+
+fn enet_live_connection_connect(
+    mut state: Execution,
+    id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if args.len() < 2u64 || args.len() > 4u64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "ENetConnection.connect_to_host expects between 2 and 4 arguments",
+            .Cli,
+        )
+    }
+    let address: str = enet_live_string_arg(args, 0u64, "ENetConnection.connect_to_host")?
+    let port: i64 = bloodot.binding.int_arg(args, 1u64, "ENetConnection.connect_to_host")?
+    let channels: i64 = enet_live_optional_int(
+        args,
+        2u64,
+        0i64,
+        "ENetConnection.connect_to_host",
+    )?
+    let data: i64 = enet_live_optional_int(args, 3u64, 0i64, "ENetConnection.connect_to_host")?
+    if address.len() == 0u64 || port < 1i64 || port > 65_535i64 || channels < 0i64
+        || channels > bloodot.net.NET_MAX_CHANNELS.to_i64() || data < 0i64
+        || bloodot.binding.enet_connection_peer_id(state.native, id) != 0i64
+    {
+        return bloodot.core.Variant.nil()
+    }
+    let .Some(remote_addr) = udp_parse_addr(address, port) else {
+        return bloodot.core.Variant.nil()
+    }
+    let canonical_remote: str = std.sys.IpAddr.text(std.sys.SocketAddr.ip(remote_addr))
+    let host_idx: u64 = enet_live_host_ensure(mut state, id)
+    if !state.enet_hosts[host_idx].bound || state.enet_hosts[host_idx].raw_fd < 0i32 {
+        let outcome: UdpBindOutcome = udp_live_bind("0.0.0.0", 0i64)
+        if outcome.code != HOST_UDP_OK {
+            return bloodot.core.Variant.nil()
+        }
+        state.enet_hosts[host_idx].raw_fd = outcome.raw_fd
+        state.enet_hosts[host_idx].bound = true
+        state.enet_hosts[host_idx].local_port = outcome.local_port
+        state.enet_hosts[host_idx].bind_host = "0.0.0.0"
+    }
+    let created: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+        .Ok(bloodot.binding.net_object_method(
+            mut state.native,
+            id,
+            "ENetConnection",
+            "connect_to_host",
+            args,
+        )?)
+    } catch {
+        bloodot.core.Fault { code, message, line, class } => .Err(
+            bloodot.core.Fault { code, message, line, class },
+        ),
+    }
+    match created {
+        .Ok(_) => {
+            let local_id: i64 = bloodot.binding.enet_connection_peer_id(state.native, id)
+            state.enet_hosts[host_idx].server = false
+            state.enet_hosts[host_idx].local_peer_id = local_id
+            state.enet_hosts[host_idx].remote_host = canonical_remote
+            state.enet_hosts[host_idx].remote_port = port
+            state.enet_hosts[host_idx].connecting = true
+            state.enet_hosts[host_idx].remotes.clear()
+            state.enet_hosts[host_idx].events.clear()
+            bloodot.binding.enet_set_connection_local_port(
+                mut state.native,
+                id,
+                state.enet_hosts[host_idx].local_port,
+            )
+            if local_id > 0i64 {
+                let marked: Result<(), bloodot.core.Fault> = try {
+                    .Ok(bloodot.net.mark_peer_connecting(mut state.native.net, local_id)?)
+                } catch {
+                    bloodot.core.Fault { code, message, line, class } => .Err(
+                        bloodot.core.Fault { code, message, line, class },
+                    ),
+                }
+                let _ = marked
+                state.enet_hosts[host_idx].local_peer_id = local_id
+                enet_live_send_hello(mut state, host_idx)
+            }
+            bloodot.core.Variant.nil()
+        },
+        .Err(fault) => fail fault,
+    }
+}
+
+fn enet_live_connection_service(
+    mut state: Execution,
+    id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if args.len() > 1u64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "ENetConnection.service accepts at most one argument",
+            .Cli,
+        )
+    }
+    if args.len() == 1u64 {
+        let _ = bloodot.binding.int_arg(args, 0u64, "ENetConnection.service")?
+    }
+    enet_live_pump_all(mut state)
+    let mut_kind: i64 = 0i64
+    let mut_data: i64 = 0i64
+    let mut_channel: i64 = 0i64
+    match enet_live_host_index(state, id) {
+        .Some(host_idx) => if state.enet_hosts[host_idx].events.len() > 0u64 {
+            let event: EnetLiveEvent = state.enet_hosts[host_idx].events[0u64]
+            mut_kind = event.kind
+            mut_data = event.data
+            mut_channel = event.channel
+            let kept: Vec<EnetLiveEvent> = Vec.new()
+            let i: u64 = 1u64
+            while i < state.enet_hosts[host_idx].events.len() {
+                kept.push(state.enet_hosts[host_idx].events[i])
+                i += 1u64
+            }
+            state.enet_hosts[host_idx].events = kept
+        },
+        .None => (),
+    }
+    let values: Vec<bloodot.core.Variant> = [
+        bloodot.core.Variant.from_int(mut_kind),
+        bloodot.core.Variant.nil(),
+        bloodot.core.Variant.from_int(mut_data),
+        bloodot.core.Variant.from_int(mut_channel),
+    ].to_vec()
+    state.native.store.array_new(values)
+}
+
+fn enet_live_connection_broadcast(
+    mut state: Execution,
+    id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if args.len() != 3u64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "ENetConnection.broadcast expects 3 arguments",
+            .Cli,
+        )
+    }
+    let channel: i64 = bloodot.binding.int_arg(args, 0u64, "ENetConnection.broadcast")?
+    let bytes: Vec<u8> = enet_live_packed_arg(
+        state,
+        args,
+        1u64,
+        "ENetConnection.broadcast",
+    )?
+    let flags: i64 = bloodot.binding.int_arg(args, 2u64, "ENetConnection.broadcast")?
+    if channel < 0i64 || channel.to_u64() >= bloodot.net.NET_MAX_CHANNELS {
+        fail host_net_fault(
+            "net.invalid_channel",
+            "broadcast channel ${channel} is out of range",
+            .Project,
+        )
+    }
+    if flags < 0i64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "broadcast flags must be non-negative",
+            .Cli,
+        )
+    }
+    let mode: i64 = if (flags & 1i64) != 0i64 {
+        2i64
+    } else if (flags & 2i64) != 0i64 {
+        0i64
+    } else {
+        1i64
+    }
+    let size: u64 = bytes.len()
+    match enet_live_host_index(state, id) {
+        .Some(host_idx) => if state.enet_hosts[host_idx].bound {
+            let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+            if local_id > 0i64 {
+                let any_remote: bool = state.enet_hosts[host_idx].remotes.len() > 0u64
+                if any_remote {
+                    let queued: Result<(), bloodot.core.Fault> = try {
+                        .Ok(bloodot.net.enqueue_packet(
+                            mut state.native.net,
+                            local_id,
+                            0i64,
+                            channel,
+                            mode,
+                            bytes,
+                        )?)
+                    } catch {
+                        bloodot.core.Fault { code, message, line, class } => .Err(
+                            bloodot.core.Fault { code, message, line, class },
+                        ),
+                    }
+                    let _ = queued
+                }
+                enet_live_add_sent(mut state, host_idx, size)
+            }
+        },
+        .None => (),
+    }
+    enet_live_pump_all(mut state)
+    bloodot.core.Variant.nil()
+}
+
+fn enet_live_connection_socket_send(
+    mut state: Execution,
+    id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if args.len() != 3u64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "ENetConnection.socket_send expects 3 arguments",
+            .Cli,
+        )
+    }
+    let address: str = enet_live_string_arg(args, 0u64, "ENetConnection.socket_send")?
+    let port: i64 = bloodot.binding.int_arg(args, 1u64, "ENetConnection.socket_send")?
+    let bytes: Vec<u8> = enet_live_packed_arg(
+        state,
+        args,
+        2u64,
+        "ENetConnection.socket_send",
+    )?
+    if address.len() == 0u64 || port < 1i64 || port > 65_535i64 {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "socket_send requires a valid address and port",
+            .Cli,
+        )
+    }
+    let .Some(_) = udp_parse_addr(address, port) else {
+        fail host_net_fault(
+            "scenario.argument_invalid",
+            "socket_send requires a valid address and port",
+            .Cli,
+        )
+    }
+    match enet_live_host_index(state, id) {
+        .Some(host_idx) => if state.enet_hosts[host_idx].bound
+            && state.enet_hosts[host_idx].raw_fd >= 0i32
+        {
+            let raw: i32 = state.enet_hosts[host_idx].raw_fd
+            let size: u64 = bytes.len()
+            let code: i64 = udp_live_send(raw, address, port, bytes)
+            if code == HOST_UDP_OK {
+                enet_live_add_sent(mut state, host_idx, size)
+            }
+        },
+        .None => (),
+    }
+    bloodot.core.Variant.nil()
+}
+
+fn enet_live_connection_destroy(
+    mut state: Execution,
+    id: u64,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    bloodot.binding.ensure_no_args(args, "ENetConnection.destroy")?
+    match enet_live_host_index(state, id) {
+        .Some(host_idx) => {
+            if state.enet_hosts[host_idx].bound {
+                let local_id: i64 = state.enet_hosts[host_idx].local_peer_id
+                if state.enet_hosts[host_idx].server {
+                    let i: u64 = 0u64
+                    while i < state.enet_hosts[host_idx].remotes.len() {
+                        let remote = state.enet_hosts[host_idx].remotes[i]
+                        if remote.connected {
+                            let payload: Vec<u8> = Vec.new()
+                            let _ = enet_live_send_message(
+                                mut state,
+                                host_idx,
+                                remote.host.clone(),
+                                remote.port,
+                                HOST_ENET_WIRE_DISCONNECT,
+                                local_id,
+                                payload,
+                                false,
+                            )
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    let target_host: str = state.enet_hosts[host_idx].remote_host.clone()
+                    let target_port: i64 = state.enet_hosts[host_idx].remote_port
+                    let payload: Vec<u8> = Vec.new()
+                    let _ = enet_live_send_message(
+                        mut state,
+                        host_idx,
+                        target_host,
+                        target_port,
+                        HOST_ENET_WIRE_DISCONNECT,
+                        local_id,
+                        payload,
+                        false,
+                    )
+                }
+                let raw: i32 = state.enet_hosts[host_idx].raw_fd
+                if raw >= 0i32 {
+                    let fd: std.os.Fd = std.os.from_raw(raw)
+                    std.sys.Net.close_quiet(move fd)
+                }
+                state.enet_hosts[host_idx].raw_fd = -1i32
+                state.enet_hosts[host_idx].bound = false
+                state.enet_hosts[host_idx].local_port = 0i64
+                state.enet_hosts[host_idx].connecting = false
+                state.enet_hosts[host_idx].remotes.clear()
+            }
+        },
+        .None => (),
+    }
+    let result: Option<bloodot.core.Variant> = bloodot.binding.net_object_method(
+        mut state.native,
+        id,
+        "ENetConnection",
+        "destroy",
+        args,
+    )?
+    bloodot.binding.enet_set_connection_local_port(mut state.native, id, 0i64)
+    match result {
+        .Some(value) => return value,
+        .None => bloodot.core.Variant.nil(),
+    }
+}
+
+fn enet_live_connection_method(
+    mut state: Execution,
+    id: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if method == "create_host" {
+        return enet_live_connection_create_host(mut state, id, args, false)?
+    }
+    if method == "create_host_bound" {
+        return enet_live_connection_create_host(mut state, id, args, true)?
+    }
+    if method == "connect_to_host" {
+        return enet_live_connection_connect(mut state, id, args)?
+    }
+    if method == "service" {
+        return enet_live_connection_service(mut state, id, args)?
+    }
+    if method == "flush" {
+        bloodot.binding.ensure_no_args(args, "ENetConnection.flush")?
+        enet_live_pump_all(mut state)
+        return bloodot.core.Variant.nil()
+    }
+    if method == "broadcast" {
+        return enet_live_connection_broadcast(mut state, id, args)?
+    }
+    if method == "socket_send" {
+        return enet_live_connection_socket_send(mut state, id, args)?
+    }
+    if method == "destroy" {
+        return enet_live_connection_destroy(mut state, id, args)?
+    }
+    let result: Option<bloodot.core.Variant> = bloodot.binding.net_object_method(
+        mut state.native,
+        id,
+        "ENetConnection",
+        method,
+        args,
+    )?
+    match result {
+        .Some(value) => return value,
+        .None => fail host_net_fault(
+            "scenario.method_unsupported",
+            "method '$method' is not supported on ENetConnection",
+            .Unsupported,
+        ),
+    }
+}
+
+pub fn host_net_enet_method(
+    mut state: Execution,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    state.host_net_requests.push(HostNetRequest.EnetMethod {
+        id,
+        class_name: class_name.clone(),
+        method: method.clone(),
+        args: args.clone(),
+    })
+    let _ = load_miss(mut state, "res://__bloodot_host_net__", "")
+    let response_count: u64 = state.host_net_responses.len()
+    if response_count == 0u64 {
+        fail host_net_fault(
+            "script.host_net_failed",
+            "host ENet call did not produce a response",
+            .Project,
+        )
+    }
+    let response: HostNetResponse = state.host_net_responses[response_count - 1u64].clone()
+    state.host_net_responses.truncate(response_count - 1u64)
+    match response {
+        .MaybeValue(value) => match value {
+            .Some(found) => found,
+            .None => bloodot.core.Variant.nil(),
+        },
+        .Failed(fault) => fail fault,
+    }
+}
+
+pub fn host_net_enet_method_dispatch(
+    mut state: Execution,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if class_name == "ENetConnection" {
+        return .Some(enet_live_connection_method(mut state, id, method, args)?)
+    }
+    if class_name == "ENetMultiplayerPeer" {
+        return .Some(enet_live_peer_method(mut state, id, method, args)?)
     }
     .None
 }

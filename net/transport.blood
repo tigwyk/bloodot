@@ -236,6 +236,8 @@ pub struct NetWorld {
     pub peers: Vec<NetPeer>,
     pub links: Vec<LinkState>,
     pub schedule: Vec<ScheduledFrame>,
+    pub wire_links: Vec<(i64, i64)>,
+    pub wire_out: Vec<ScheduledFrame>,
     pub events: Vec<NetEvent>,
 }
 
@@ -247,6 +249,8 @@ pub fn NetWorld.new() -> NetWorld {
         peers: Vec.new(),
         links: Vec.new(),
         schedule: Vec.new(),
+        wire_links: Vec.new(),
+        wire_out: Vec.new(),
         events: Vec.new(),
     }
 }
@@ -720,6 +724,18 @@ fn schedule_link_frame(
     raw: Vec<u8>,
     ctx: FrameContext,
 ) {
+    if wire_link_exists(world, from_peer, to_peer) {
+        let order: u64 = world.next_order
+        world.next_order = world.next_order + 1u64
+        world.wire_out.push(ScheduledFrame {
+            deliver_tick: 0u64,
+            order,
+            from_peer,
+            to_peer,
+            raw: raw.clone(),
+        })
+        return
+    }
     let li: i64 = link_index(world, from_peer, to_peer)
     let latency: u64 = if li >= 0i64 { world.links[li.to_u64()].latency } else { 0u64 }
     let loss_permille: u64 = if li >= 0i64 { world.links[li.to_u64()].loss_permille } else { 0u64 }
@@ -1451,6 +1467,78 @@ fn process_timeouts(mut world: NetWorld) {
         }
         pi += 1u64
     }
+}
+
+fn wire_link_exists(world: view NetWorld, from_peer: i64, to_peer: i64) -> bool {
+    let i: u64 = 0u64
+    while i < world.wire_links.len() {
+        if world.wire_links[i].0 == from_peer && world.wire_links[i].1 == to_peer {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Marks a live wire link so scheduled frames are routed through `wire_out` instead of
+/// being delivered inside the deterministic in-process world.
+pub fn mark_wire_link(mut world: NetWorld, from_peer: i64, to_peer: i64) {
+    if wire_link_exists(world, from_peer, to_peer) {
+        return
+    }
+    world.wire_links.push((from_peer, to_peer))
+}
+
+pub fn unmark_wire_link(mut world: NetWorld, from_peer: i64, to_peer: i64) {
+    let kept: Vec<(i64, i64)> = Vec.new()
+    let i: u64 = 0u64
+    while i < world.wire_links.len() {
+        if !(world.wire_links[i].0 == from_peer && world.wire_links[i].1 == to_peer) {
+            kept.push(world.wire_links[i])
+        }
+        i += 1u64
+    }
+    world.wire_links = kept
+}
+
+/// Drains frames queued for live UDP transmission.
+pub fn drain_wire_out(mut world: NetWorld) -> Vec<ScheduledFrame> {
+    std.mem.take(mut world.wire_out)
+}
+
+/// Handles one decoded frame received from a live wire peer without local scheduling.
+pub fn receive_wire_frame(
+    mut world: NetWorld,
+    from_peer: i64,
+    to_peer: i64,
+    raw: Vec<u8>,
+) fails { bloodot.core.Fault } {
+    let _ = peer_index_required(world, from_peer)?
+    let _ = peer_index_required(world, to_peer)?
+    if !is_connected(world, from_peer, to_peer) {
+        return
+    }
+    let wire: WireFrame = decode_frame(raw.view_of())?
+    if wire.kind == FRAME_KIND_ACK {
+        handle_ack(mut world, from_peer, to_peer, wire)?
+    } else {
+        handle_data_frame(mut world, from_peer, to_peer, wire)?
+    }
+}
+
+/// Marks a newly created client peer as connecting before the live handshake completes.
+pub fn mark_peer_connecting(mut world: NetWorld, peer_id: i64) fails { bloodot.core.Fault } {
+    let pi: u64 = peer_index_required(world, peer_id)?
+    world.peers[pi].status = ConnectionStatus.Connecting
+}
+
+/// Flushes live peer queues and retransmits without local delivery, advancing the wire clock.
+pub fn service_live_peer(mut world: NetWorld, peer_id: i64) fails { bloodot.core.Fault } {
+    let _ = peer_index_required(world, peer_id)?
+    flush_outgoing(mut world, .Some(peer_id))?
+    process_retransmits(mut world)?
+    process_timeouts(mut world)
+    world.clock = world.clock + 1u64
 }
 
 /// Advances the deterministic clock by `ticks`, flushing queued packets, delivering due frames

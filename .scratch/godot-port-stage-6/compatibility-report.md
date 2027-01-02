@@ -100,9 +100,10 @@ Stage 6 closes the P0 corpus path on the verified macOS arm64 target:
 - Deterministic ENet surface and editable scene metadata: `ENetConnection` and
   `ENetMultiplayerPeer` map onto the virtual transport with deterministic loopback peers,
   compression/bandwidth/statistics state, `MultiplayerAPI` lifecycle signals, and explicit
-  `net.unsupported_feature` for DTLS; `[editable path="..."]` sections parse, round-trip, and
-  remain editor-only metadata at runtime. This completes `multiplayer-pong` (P0, 27 trace
-  lines) without claiming real host sockets.
+  `net.unsupported_feature` for DTLS; `--net-driver system` moves live ENet peers onto real UDP
+  sockets using a Bloodot-internal framed wire protocol (not native Godot ENet binary
+  compatibility). `[editable path="..."]` sections parse, round-trip, and remain editor-only
+  metadata at runtime. This completes `multiplayer-pong` (P0, 27 trace lines).
 - Asset loaders normalized for the P0 projects: `.mesh` (including compressed `RSCC` opaque
   meshes), `.ttf`/`.otf` metrics, `.ogg`/`.oga` audio containers, image/audio sidecar import
   options, and glTF sidecar options used by the corpus.
@@ -146,11 +147,11 @@ run. Other platform profiles remain metadata-only and never claim executable sup
   support; full interactive behavior is outside P0 scope.
 - **Particle validation fix**: inverted Curve/Gradient validity predicates in
   `scene/particles.blood` were corrected (a bug fix, not a compatibility relaxation).
-- **Out of scope / post-1.0**: real host socket/HTTP/WebSocket transports and live cross-machine
-  networking (the deterministic ENet API surface lands with issue 12 partial; real host
-  transports remain pending), real host actions (clipboard writes, shell open, OS alert/kill,
-  window management), editor UI, C#/.NET, native GDExtension ABI execution, full renderer/audio/
-  font fidelity, and full physics/engine parity.
+- **Out of scope / post-1.0**: real host TLS/HTTP/WebSocket transports and live cross-machine
+  multiplayer (PacketPeerUDP, StreamPeerTCP/TCPServer, and live ENet loopback/cross-process UDP
+  wire have landed as issue 12 partial), real host actions (clipboard writes, shell open, OS
+  alert/kill, window management), editor UI, C#/.NET, native GDExtension ABI execution, full
+  renderer/audio/font fidelity, and full physics/engine parity.
 
 ## Post-1.0 UI and host OS surface (issue 11)
 
@@ -221,9 +222,17 @@ The deterministic ENet/editable-scene portion is implemented and verified on mac
   ENet surface, loopback peer status, signals, and `Node.get_window`/Window title access;
   `multiplayer-pong` is promoted to P0 (27 trace lines, deterministic, immutable).
 - The corpus surface inventory is empty (0 unsupported classes, 0 unsupported member tokens).
-- Remaining issue 12 work: real host UDP/TCP/TLS/HTTP/WebSocket transport FFI boundaries,
-  live cross-machine networking, and real OS loopback tests. ENet remains a deterministic
-  virtual transport, not a socket implementation.
+- Live transport slices added behind the existing runtime `.Net` capability with no new FFI
+  symbols: `PacketPeerUDP` live loopback, `StreamPeerTCP`/`TCPServer` live loopback, and live
+  ENet (`ENetConnection`/`ENetMultiplayerPeer` plus `MultiplayerAPI` poll/RPC) on real UDP
+  sockets under `--net-driver system`. Default `--net-driver virtual` remains deterministic;
+  live ENet uses a Bloodot-internal `BENW` framed wire protocol carrying `bloodot.net` wire
+  frames and is not native Godot ENet binary-compatible.
+- Runtime tests cover live loopback ENet handshake/packets/variables/close, MultiplayerAPI
+  peer/RPC dispatch, and client-first host creation; manual two-process loopback verified
+  ENet packet/variable exchange. Live evidence is runtime-only Darwin arm64.
+- Remaining issue 12 work: `StreamPeerTLS`, `WebSocket*`, HTTP, live cross-machine/oracle
+  comparisons, and live lifecycle-signal assertions.
 
 ### Full asset and rendering fidelity
 
@@ -248,4 +257,4 @@ classification and determinism.
 | 9 | 09 Linux x86_64 tier-one execution | P0 | ready-for-human | unverified target; requires executed Linux gate |
 | 10 | 10 P1 clean unsupported classification | P1 | resolved | P1 exit-3 stable diagnostics enforced; ranked project-evidenced inventory checked fresh |
 | 11 | 11 Post-1.0 UI and host OS surface | Post-1.0 | resolved | `control-gallery` and `os-test` pass P0; widget/host surface implemented, evidence and inventory refreshed |
-| 12 | 12 Post-1.0 real network transports | Post-1.0 | partial | deterministic ENet/editable surface shipped, `multiplayer-pong` P0; real host sockets/live cross-machine networking remain |
+| 12 | 12 Post-1.0 real network transports | Post-1.0 | partial | deterministic ENet/editable surface shipped, `multiplayer-pong` P0; live UDP/TCP/ENet loopback landed; TLS/WebSocket/HTTP and live oracle comparison remain |

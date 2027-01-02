@@ -2,7 +2,9 @@ namespace bloodot.runtime
 
 priv const HOST_NET_PROJECT: str = "config_version=5\n\n[application]\n\nconfig/name=\"Bloodot Host Net\"\nrun/main_scene=\"res://main.tscn\"\n"
 priv const HOST_NET_SCENE: str = "[gd_scene format=3]\n\n[node name=\"Main\" type=\"Node\"]\n"
+priv const HOST_NET_SCRIPT_SCENE: str = "[gd_scene load_steps=2 format=3]\n\n[ext_resource type=\"Script\" path=\"res://main.gd\" id=\"1_main\"]\n\n[node name=\"Main\" type=\"Node\"]\nscript = ExtResource(\"1_main\")\n"
 priv const HOST_NET_SCENARIO: str = "{\"schema\":1,\"name\":\"host-net\",\"steps\":[{\"action\":\"run_script\",\"path\":\"res://main.gd\",\"method\":\"run\"}]}\n"
+priv const HOST_NET_SCENE_SCENARIO: str = "{\"schema\":1,\"name\":\"host-net-scene\",\"steps\":[{\"action\":\"load_scene\",\"scene\":\"res://main.tscn\"},{\"action\":\"call\",\"target\":\"/root/Main\",\"method\":\"run\"}]}\n"
 
 priv fn host_net_virtual_run(script: str) -> (u8, str, str) fails {
     std.sys.IoError,
@@ -344,5 +346,214 @@ func run():
         assert out.contains("\"text\":\"reply_avail=true\"")
         assert out.contains("\"text\":\"reply=43981\"")
         assert out.contains("\"text\":\"closed=0,false\"")
+    }
+}
+
+test "ENet live loopback handshakes, exchanges packets, and dispatches RPCs" {
+    let script: str = """
+extends Node
+
+@rpc("any_peer", "call_remote", "reliable")
+func ping(value: int) -> void:
+	print("in_ping=", value, ",", multiplayer.get_remote_sender_id() > 0)
+
+func run() -> void:
+	var conn = ENetConnection.new()
+	print("conn_initial=", conn.get_local_port(), ",", conn.get_max_channels(), ",", conn.get_peers().size())
+	print("conn_bind=", conn.create_host_bound("127.0.0.1", 0, 16, 4, 0, 0))
+	print("conn_ready=", conn.get_local_port() > 0, ",", conn.get_max_channels())
+	var events = conn.service(0)
+	print("conn_service=", events.size(), ",", events[0])
+	conn.channel_limit(2)
+	conn.refuse_new_connections(true)
+	print("conn_config=", conn.get_max_channels(), ",", conn.get_max_channels() > 0)
+	conn.socket_send("127.0.0.1", 9, PackedByteArray([1, 2, 3]))
+	print("conn_stats=", conn.pop_statistic(ENetConnection.HOST_TOTAL_SENT_PACKETS) >= 1.0, ",", conn.pop_statistic(ENetConnection.HOST_TOTAL_SENT_DATA) >= 3.0)
+	conn.destroy()
+	print("conn_destroyed=", conn.get_local_port())
+	var server = ENetMultiplayerPeer.new()
+	server.set_bind_ip("127.0.0.1")
+	print("server_create=", server.create_server(0, 4, 4, 0, 0))
+	var host = server.get_host()
+	var port = host.get_local_port()
+	print("server=", server.get_connection_status(), ",", server.get_unique_id() > 0, ",", host != null, ",", port > 0)
+	var client = ENetMultiplayerPeer.new()
+	print("client_create=", client.create_client("127.0.0.1", port))
+	print("client_connecting=", client.get_connection_status(), ",", client.get_unique_id() > 0, ",", client.get_unique_id() != server.get_unique_id())
+	var tries = 0
+	while (client.get_connection_status() != 2 or server.get_connection_status() != 2) and tries < 200:
+		server.poll()
+		client.poll()
+		tries += 1
+	print("connected=", server.get_connection_status(), ",", client.get_connection_status(), ",", host.get_local_port() == port)
+	print("hosts=", client.get_host() != null, ",", client.get_host().get_local_port() > 0, ",", host.get_max_channels())
+	client.set_target_peer(server.get_unique_id())
+	print("put=", client.put_packet(PackedByteArray([4, 5, 6])))
+	var n = 0
+	while server.get_available_packet_count() == 0 and n < 200:
+		server.poll()
+		client.poll()
+		n += 1
+	var got = server.get_packet()
+	print("got=", server.get_available_packet_count() == 0, ",", got.size(), ",", got[0], ",", got[1], ",", got[2], ",", server.get_packet_peer() == client.get_unique_id())
+	server.set_target_peer(client.get_unique_id())
+	print("putvar=", server.put_var(77))
+	n = 0
+	while client.get_available_packet_count() == 0 and n < 200:
+		server.poll()
+		client.poll()
+		n += 1
+	var value = client.get_var()
+	print("var=", value, ",", client.get_packet_peer() == server.get_unique_id())
+	client.close()
+	n = 0
+	while n < 20:
+		server.poll()
+		n += 1
+	print("closed=", client.get_connection_status(), ",", server.get_connection_status())
+	server.close()
+	var server2 = ENetMultiplayerPeer.new()
+	server2.set_bind_ip("127.0.0.1")
+	print("server2_create=", server2.create_server(0, 4, 4, 0, 0))
+	var port2 = server2.get_host().get_local_port()
+	var client2 = ENetMultiplayerPeer.new()
+	print("client2_create=", client2.create_client("127.0.0.1", port2))
+	var server_id = server2.get_unique_id()
+	var client_id = client2.get_unique_id()
+	print("pair2=", server_id > 0, ",", client_id > 0, ",", server_id != client_id)
+	multiplayer.multiplayer_peer = server2
+	tries = 0
+	while (client2.get_connection_status() != 2 or multiplayer.get_peers().size() == 0) and tries < 200:
+		multiplayer.poll()
+		client2.poll()
+		tries += 1
+	print("server_peers=", multiplayer.get_peers().size(), ",", multiplayer.get_peers()[0] == client_id)
+	multiplayer.multiplayer_peer = client2
+	tries = 0
+	while multiplayer.get_peers().size() == 0 and tries < 200:
+		multiplayer.poll()
+		tries += 1
+	print("client_peers=", multiplayer.get_peers().size(), ",", multiplayer.get_peers()[0] == server_id)
+	rpc_id(server_id, "ping", 42)
+	for i in range(10):
+		multiplayer.poll()
+		client2.poll()
+		server2.poll()
+	multiplayer.multiplayer_peer = server2
+	for i in range(10):
+		multiplayer.poll()
+	print("rpc_done=true")
+	client2.close()
+	server2.close()
+"""
+    provide {
+        std.sys.Net.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bloodot-host-enet-live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let project: str = std.path.join(base, "project")
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Fs.write(std.path.join(project, "project.godot"), std.bytes.of_str(HOST_NET_PROJECT))?
+        std.sys.Fs.write(std.path.join(project, "main.tscn"), std.bytes.of_str(HOST_NET_SCRIPT_SCENE))?
+        std.sys.Fs.write(std.path.join(project, "main.gd"), std.bytes.of_str(script))?
+        let scenario_path: str = std.path.join(base, "scenario.json")
+        std.sys.Fs.write(scenario_path, std.bytes.of_str(HOST_NET_SCENE_SCENARIO))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute_net([
+            "scenario",
+            "--headless",
+            "--path",
+            project,
+            "--scenario",
+            scenario_path,
+            "--net-driver",
+            "system",
+        ])
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert code == 0u8
+        assert err == ""
+        assert out.contains("\"text\":\"conn_initial=0,1,0\"")
+        assert out.contains("\"text\":\"conn_bind=0\"")
+        assert out.contains("\"text\":\"conn_ready=true,4\"")
+        assert out.contains("\"text\":\"conn_service=4,0\"")
+        assert out.contains("\"text\":\"conn_config=2,true\"")
+        assert out.contains("\"text\":\"conn_stats=true,true\"")
+        assert out.contains("\"text\":\"conn_destroyed=0\"")
+        assert out.contains("\"text\":\"server_create=0\"")
+        assert out.contains("\"text\":\"server=2,true,true,true\"")
+        assert out.contains("\"text\":\"client_create=0\"")
+        assert out.contains("\"text\":\"client_connecting=1,true,true\"")
+        assert out.contains("\"text\":\"connected=2,2,true\"")
+        assert out.contains("\"text\":\"hosts=true,true,4\"")
+        assert out.contains("\"text\":\"put=0\"")
+        assert out.contains("\"text\":\"got=true,3,4,5,6,true\"")
+        assert out.contains("\"text\":\"putvar=0\"")
+        assert out.contains("\"text\":\"var=77,true\"")
+        assert out.contains("\"text\":\"closed=0,2\"")
+        assert out.contains("\"text\":\"server2_create=0\"")
+        assert out.contains("\"text\":\"client2_create=0\"")
+        assert out.contains("\"text\":\"pair2=true,true,true\"")
+        assert out.contains("\"text\":\"server_peers=1,true\"")
+        assert out.contains("\"text\":\"client_peers=1,true\"")
+        assert out.contains("\"text\":\"in_ping=42,true\"")
+        assert out.contains("\"text\":\"rpc_done=true\"")
+    }
+}
+
+test "ENet live client can bind as the first host in an execution" {
+    let script: str = """
+extends Node
+
+func run() -> void:
+	var client = ENetMultiplayerPeer.new()
+	print("create=", client.create_client("127.0.0.1", 9))
+	print("connecting=", client.get_connection_status(), ",", client.get_unique_id() > 0)
+	client.poll()
+	print("polled=true")
+	client.close()
+	print("closed=", client.get_connection_status())
+"""
+    provide {
+        std.sys.Net.Live,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Stdio.Capture,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bloodot-host-enet-client")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.r#test.TempDir.path(dir)
+        let project: str = std.path.join(base, "project")
+        std.sys.Fs.make_dir_all(project)?
+        std.sys.Fs.write(std.path.join(project, "project.godot"), std.bytes.of_str(HOST_NET_PROJECT))?
+        std.sys.Fs.write(std.path.join(project, "main.tscn"), std.bytes.of_str(HOST_NET_SCENE))?
+        std.sys.Fs.write(std.path.join(project, "main.gd"), std.bytes.of_str(script))?
+        let scenario_path: str = std.path.join(base, "scenario.json")
+        std.sys.Fs.write(scenario_path, std.bytes.of_str(HOST_NET_SCENARIO))?
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let code: u8 = execute_net([
+            "scenario",
+            "--headless",
+            "--path",
+            project,
+            "--scenario",
+            scenario_path,
+            "--net-driver",
+            "system",
+        ])
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert code == 0u8
+        assert err == ""
+        assert out.contains("\"text\":\"create=0\"")
+        assert out.contains("\"text\":\"connecting=1,true\"")
+        assert out.contains("\"text\":\"polled=true\"")
+        assert out.contains("\"text\":\"closed=0\"")
     }
 }
