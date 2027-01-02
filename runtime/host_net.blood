@@ -58,6 +58,12 @@ pub enum HostNetRequest {
         method: str,
         args: Vec<bloodot.core.Variant>,
     },
+    TcpMethod {
+        id: u64,
+        class_name: str,
+        method: str,
+        args: Vec<bloodot.core.Variant>,
+    },
 }
 
 pub enum HostNetResponse {
@@ -73,6 +79,19 @@ pub fn dispatch_host_net_request(
         .UdpMethod { id, method, args } => {
             let outcome: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
                 .Ok(host_net_udp_method_dispatch(mut state, id, method, args)?)
+            } catch {
+                bloodot.core.Fault { code, message, line, class } => .Err(
+                    bloodot.core.Fault { code, message, line, class },
+                ),
+            }
+            match outcome {
+                .Ok(value) => state.host_net_responses.push(HostNetResponse.MaybeValue(value)),
+                .Err(fault) => state.host_net_responses.push(HostNetResponse.Failed(fault)),
+            }
+        },
+        .TcpMethod { id, class_name, method, args } => {
+            let outcome: Result<Option<bloodot.core.Variant>, bloodot.core.Fault> = try {
+                .Ok(host_net_tcp_method_dispatch(mut state, id, class_name, method, args)?)
             } catch {
                 bloodot.core.Fault { code, message, line, class } => .Err(
                     bloodot.core.Fault { code, message, line, class },
@@ -264,6 +283,158 @@ priv fn udp_virtual_bind(mut state: Execution, idx: u64, host: str, port: i64) -
 
 pub fn host_net_udp_set_execution_live(mut state: Execution, live: bool) {
     state.net_live = live
+}
+
+// --- Real host TCP boundary (`StreamPeerTCP`/`TCPServer`) ---
+// Deterministic runs use in-process paired streams; `--net-driver system` opts into
+// blocking TCP sockets behind `std.sys.Net`.
+
+pub const HOST_TCP_OK: i64 = 0i64
+pub const HOST_TCP_ERR_FAILED: i64 = 1i64
+pub const HOST_TCP_ERR_UNAVAILABLE: i64 = 2i64
+pub const HOST_TCP_ERR_ALREADY_IN_USE: i64 = 22i64
+pub const HOST_TCP_ERR_CANT_RESOLVE: i64 = 26i64
+pub const HOST_TCP_ERR_CONNECTION: i64 = 27i64
+pub const HOST_TCP_ERR_INVALID_PARAMETER: i64 = 31i64
+pub const HOST_TCP_STATUS_NONE: i64 = 0i64
+pub const HOST_TCP_STATUS_CONNECTING: i64 = 1i64
+pub const HOST_TCP_STATUS_CONNECTED: i64 = 2i64
+pub const HOST_TCP_STATUS_ERROR: i64 = 3i64
+
+pub struct TcpStreamState {
+    pub object_id: u64,
+    pub live: bool,
+    pub raw_fd: i32,
+    pub status: i64,
+    pub local_port: i64,
+    pub bind_host: str,
+    pub bound: bool,
+    pub bound_port: i64,
+    pub connected_host: str,
+    pub connected_port: i64,
+    pub no_delay: bool,
+    pub big_endian: bool,
+    pub peer_stream_id: u64,
+    pub rx: Vec<u8>,
+}
+
+pub fn TcpStreamState.new(object_id: u64, live: bool) -> TcpStreamState {
+    TcpStreamState {
+        object_id,
+        live,
+        raw_fd: -1i32,
+        status: HOST_TCP_STATUS_NONE,
+        local_port: 0i64,
+        bind_host: "",
+        bound: false,
+        bound_port: 0i64,
+        connected_host: "",
+        connected_port: 0i64,
+        no_delay: false,
+        big_endian: false,
+        peer_stream_id: 0u64,
+        rx: Vec.new(),
+    }
+}
+
+pub struct TcpServerState {
+    pub object_id: u64,
+    pub live: bool,
+    pub raw_fd: i32,
+    pub listening: bool,
+    pub local_port: i64,
+    pub bind_host: str,
+    pub pending_streams: Vec<u64>,
+    pub pending_fds: Vec<i32>,
+}
+
+pub fn TcpServerState.new(object_id: u64, live: bool) -> TcpServerState {
+    TcpServerState {
+        object_id,
+        live,
+        raw_fd: -1i32,
+        listening: false,
+        local_port: 0i64,
+        bind_host: "",
+        pending_streams: Vec.new(),
+        pending_fds: Vec.new(),
+    }
+}
+
+pub fn host_net_tcp_stream_construct(mut state: Execution) -> bloodot.core.Variant {
+    let id: u64 = state.native.store.object_new("StreamPeerTCP", true)
+    state.tcp_streams.push(TcpStreamState.new(id, state.net_live))
+    bloodot.core.Variant.from_object(id)
+}
+
+pub fn host_net_tcp_server_construct(mut state: Execution) -> bloodot.core.Variant {
+    let id: u64 = state.native.store.object_new("TCPServer", true)
+    state.tcp_servers.push(TcpServerState.new(id, state.net_live))
+    bloodot.core.Variant.from_object(id)
+}
+
+pub fn host_net_tcp_stream_index(state: view Execution, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.tcp_streams.len() {
+        if state.tcp_streams[i].object_id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn host_net_tcp_server_index(state: view Execution, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.tcp_servers.len() {
+        if state.tcp_servers[i].object_id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Closes every live TCP listener and stream owned by this execution. Called at run teardown.
+pub fn host_net_tcp_close_all(mut state: Execution) needs { std.sys.Net } {
+    let i: u64 = 0u64
+    while i < state.tcp_streams.len() {
+        let raw: i32 = state.tcp_streams[i].raw_fd
+        if raw >= 0i32 {
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            state.tcp_streams[i].raw_fd = -1i32
+        }
+        state.tcp_streams[i].status = HOST_TCP_STATUS_NONE
+        state.tcp_streams[i].local_port = 0i64
+        state.tcp_streams[i].bound = false
+        state.tcp_streams[i].peer_stream_id = 0u64
+        state.tcp_streams[i].rx.clear()
+        i += 1u64
+    }
+    let s: u64 = 0u64
+    while s < state.tcp_servers.len() {
+        let raw: i32 = state.tcp_servers[s].raw_fd
+        if raw >= 0i32 {
+            let fd: std.os.Fd = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move fd)
+            state.tcp_servers[s].raw_fd = -1i32
+        }
+        let p: u64 = 0u64
+        while p < state.tcp_servers[s].pending_fds.len() {
+            let pending_raw: i32 = state.tcp_servers[s].pending_fds[p]
+            if pending_raw >= 0i32 {
+                let pfd: std.os.Fd = std.os.from_raw(pending_raw)
+                std.sys.Net.close_quiet(move pfd)
+            }
+            p += 1u64
+        }
+        state.tcp_servers[s].pending_fds.clear()
+        state.tcp_servers[s].pending_streams.clear()
+        state.tcp_servers[s].listening = false
+        state.tcp_servers[s].local_port = 0i64
+        s += 1u64
+    }
 }
 
 /// Starts a fresh live socket bound to `host:port`. Nonblocking mode is enabled so polling
@@ -1146,6 +1317,1556 @@ pub fn host_net_udp_method_dispatch(
         }
         state.udp_peers[idx].encode_buffer_max_size = size.to_u64()
         return .Some(bloodot.core.Variant.nil())
+    }
+    .None
+}
+
+priv fn tcp_parse_connect_addr(host: str, port: i64) -> Option<std.sys.SocketAddr> {
+    if port < 1i64 || port > 65_535i64 {
+        return .None
+    }
+    let raw: str = udp_trim_brackets(host)
+    if raw.len() == 0u64 || raw == "*" || raw == "0.0.0.0" || raw == "::" {
+        return .None
+    }
+    udp_parse_addr(raw, port)
+}
+
+priv fn tcp_loopback_host(host: str) -> bool {
+    match udp_canonical_host(host) {
+        .Some(canon) => canon == "127.0.0.1" || canon == "::1",
+        .None => false,
+    }
+}
+
+priv fn tcp_virtual_port_used(
+    state: view Execution,
+    port: i64,
+    skip_stream_id: u64,
+    skip_server_id: u64,
+) -> bool {
+    let i: u64 = 0u64
+    while i < state.tcp_streams.len() {
+        let stream = state.tcp_streams[i]
+        if stream.object_id != skip_stream_id && stream.local_port == port
+            && (stream.bound || stream.status == HOST_TCP_STATUS_CONNECTED)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    let s: u64 = 0u64
+    while s < state.tcp_servers.len() {
+        let server = state.tcp_servers[s]
+        if server.object_id != skip_server_id && server.listening
+            && server.local_port == port
+        {
+            return true
+        }
+        s += 1u64
+    }
+    false
+}
+
+priv fn tcp_virtual_alloc_port(mut state: Execution) -> i64 {
+    let port: i64 = state.next_tcp_port
+    let limit: i64 = 60_000i64
+    while port < limit
+        && tcp_virtual_port_used(state, port, 0u64, 0u64)
+    {
+        port += 1i64
+    }
+    state.next_tcp_port = port + 1i64
+    port
+}
+
+priv fn tcp_find_listener(state: view Execution, dest_host: str, port: i64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < state.tcp_servers.len() {
+        if state.tcp_servers[i].listening && state.tcp_servers[i].local_port == port
+            && udp_host_matches_bind(state.tcp_servers[i].bind_host, dest_host)
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tcp_new_stream_object(mut state: Execution, live: bool) -> u64 {
+    let id: u64 = state.native.store.object_new("StreamPeerTCP", true)
+    state.tcp_streams.push(TcpStreamState.new(id, live))
+    id
+}
+
+priv fn tcp_live_close_raw(raw: i32) needs { std.sys.Net } {
+    if raw >= 0i32 {
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+@derive(Copy)
+priv struct TcpBindOutcome {
+    code: i64,
+    raw_fd: i32,
+    local_port: i64,
+}
+
+priv fn tcp_live_bind_socket(host: str, port: i64) -> TcpBindOutcome needs { std.sys.Net } {
+    if port < 0i64 || port > 65_535i64 {
+        return TcpBindOutcome {
+            code: HOST_TCP_ERR_INVALID_PARAMETER,
+            raw_fd: -1i32,
+            local_port: 0i64,
+        }
+    }
+    let .Some(addr) = udp_parse_addr(host, port) else {
+        return TcpBindOutcome {
+            code: HOST_TCP_ERR_INVALID_PARAMETER,
+            raw_fd: -1i32,
+            local_port: 0i64,
+        }
+    }
+    let sock: std.os.Fd = try {
+        std.sys.Net.socket(std.sys.SocketAddr.family(addr), std.sys.SockKind.Stream)?
+    } catch {
+        err => return TcpBindOutcome {
+            code: tcp_io_error_code(err),
+            raw_fd: -1i32,
+            local_port: 0i64,
+        },
+    }
+    let bind_err: Option<std.sys.IoError> = try {
+        std.sys.Net.bind(sock, addr)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match bind_err {
+        .Some(err) => {
+            std.sys.Net.close_quiet(move sock)
+            return TcpBindOutcome {
+                code: tcp_io_error_code(err),
+                raw_fd: -1i32,
+                local_port: 0i64,
+            }
+        },
+        .None => (),
+    }
+    let local_port: i64 = try {
+        std.sys.Net.local_port(sock)?.to_i64()
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move sock)
+            return TcpBindOutcome {
+                code: tcp_io_error_code(err),
+                raw_fd: -1i32,
+                local_port: 0i64,
+            }
+        },
+    }
+    let raw: i32 = std.os.into_raw(move sock)
+    TcpBindOutcome {
+        code: HOST_TCP_OK,
+        raw_fd: raw,
+        local_port,
+    }
+}
+
+priv fn tcp_io_error_code(err: view std.sys.IoError) -> i64 {
+    match err.kind {
+        std.sys.IoKind.WouldBlock => HOST_TCP_ERR_UNAVAILABLE,
+        std.sys.IoKind.Invalid => HOST_TCP_ERR_INVALID_PARAMETER,
+        std.sys.IoKind.Exists => HOST_TCP_ERR_ALREADY_IN_USE,
+        _ => HOST_TCP_ERR_UNAVAILABLE,
+    }
+}
+
+priv fn tcp_live_listen(host: str, port: i64) -> TcpBindOutcome needs { std.sys.Net } {
+    if port < 0i64 || port > 65_535i64 {
+        return TcpBindOutcome {
+            code: HOST_TCP_ERR_INVALID_PARAMETER,
+            raw_fd: -1i32,
+            local_port: 0i64,
+        }
+    }
+    let .Some(addr) = udp_parse_addr(host, port) else {
+        return TcpBindOutcome {
+            code: HOST_TCP_ERR_INVALID_PARAMETER,
+            raw_fd: -1i32,
+            local_port: 0i64,
+        }
+    }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(
+            addr,
+            std.sys.ListenOptions {
+                reuse_addr: true,
+                reuse_port: false,
+                backlog: 64i32,
+            },
+        )?
+    } catch {
+        err => return TcpBindOutcome {
+            code: tcp_io_error_code(err),
+            raw_fd: -1i32,
+            local_port: 0i64,
+        },
+    }
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+    match nb_err {
+        .Some(err) => {
+            std.sys.Net.close_quiet(move listener)
+            return TcpBindOutcome {
+                code: tcp_io_error_code(err),
+                raw_fd: -1i32,
+                local_port: 0i64,
+            }
+        },
+        .None => (),
+    }
+    let local_port: i64 = try {
+        std.sys.Net.local_port(listener)?.to_i64()
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move listener)
+            return TcpBindOutcome {
+                code: tcp_io_error_code(err),
+                raw_fd: -1i32,
+                local_port: 0i64,
+            }
+        },
+    }
+    let raw: i32 = std.os.into_raw(move listener)
+    TcpBindOutcome {
+        code: HOST_TCP_OK,
+        raw_fd: raw,
+        local_port,
+    }
+}
+
+priv fn tcp_live_connect_stored(raw: i32, addr: std.sys.SocketAddr) -> Option<i64> needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Net.connect_fd(fd, addr)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let local_port: i64 = if err is .None {
+        try {
+            std.sys.Net.local_port(fd)?.to_i64()
+        } catch {
+            std.sys.IoError { .. } => 0i64
+        }
+    } else {
+        0i64
+    }
+    let _ = std.os.into_raw(move fd)
+    match err {
+        .Some(_) => .None,
+        .None => .Some(local_port),
+    }
+}
+
+priv fn tcp_live_connect_new(addr: std.sys.SocketAddr) -> (i32, i64) needs { std.sys.Net } {
+    let timeout: std.os.Timespec = std.os.Timespec { sec: 1i64, nsec: 0i64 }
+    let fd: std.os.Fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { .. } => return (-1i32, 0i64),
+    }
+    let nb_err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    if nb_err is .Some(_) {
+        std.sys.Net.close_quiet(move fd)
+        return (-1i32, 0i64)
+    }
+    let local_port: i64 = try {
+        std.sys.Net.local_port(fd)?.to_i64()
+    } catch {
+        std.sys.IoError { .. } => 0i64,
+    }
+    let raw: i32 = std.os.into_raw(move fd)
+    (raw, local_port)
+}
+
+priv fn tcp_live_send(raw: i32, bytes: Vec<u8>) -> i64 needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Net.send(fd, bytes.view_of())?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    let _ = std.os.into_raw(move fd)
+    match err {
+        .Some(_) => HOST_TCP_ERR_FAILED,
+        .None => HOST_TCP_OK,
+    }
+}
+
+priv fn tcp_live_accept_pending(mut state: Execution, sidx: u64) needs { std.sys.Net } {
+    let raw: i32 = state.tcp_servers[sidx].raw_fd
+    if raw < 0i32 || !state.tcp_servers[sidx].listening {
+        return
+    }
+    let more: bool = true
+    while more {
+        let listener: std.os.Fd = std.os.from_raw(raw)
+        let accepted_raw: i32 = try {
+            let client: std.os.Fd = std.sys.Net.accept_nonblocking(listener)?
+            std.os.into_raw(move client)
+        } catch {
+            std.sys.IoError { .. } => -1i32,
+        }
+        let _ = std.os.into_raw(move listener)
+        if accepted_raw >= 0i32 {
+            state.tcp_servers[sidx].pending_fds.push(accepted_raw)
+        } else {
+            more = false
+        }
+    }
+}
+
+priv fn tcp_live_drain(mut state: Execution, idx: u64) needs { std.sys.Net } {
+    if state.tcp_streams[idx].status != HOST_TCP_STATUS_CONNECTED {
+        return
+    }
+    let raw: i32 = state.tcp_streams[idx].raw_fd
+    if raw < 0i32 {
+        return
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let stop: bool = false
+    let failed: bool = false
+    while !stop {
+        let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = try {
+            std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?
+        } catch {
+            e => {
+                if e.kind is std.sys.IoKind.WouldBlock {
+                    stop = true
+                } else {
+                    failed = true
+                    stop = true
+                }
+                0u64
+            },
+        }
+        if got == 0u64 {
+            if !stop {
+                failed = true
+                stop = true
+            }
+        } else {
+            let bytes: [u8] = rx.view_of()
+            let i: u64 = 0u64
+            while i < got && i < bytes.len() {
+                state.tcp_streams[idx].rx.push(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if failed {
+        state.tcp_streams[idx].status = HOST_TCP_STATUS_ERROR
+    }
+}
+
+pub fn host_net_tcp_property_get(
+    state: view Execution,
+    id: u64,
+    property: str,
+) -> Option<bloodot.core.Variant> {
+    if property != "big_endian" {
+        return .None
+    }
+    match host_net_tcp_stream_index(state, id) {
+        .Some(idx) => .Some(bloodot.core.Variant.from_bool(state.tcp_streams[idx].big_endian)),
+        .None => .None,
+    }
+}
+
+pub fn host_net_tcp_property_set(
+    mut state: Execution,
+    id: u64,
+    property: str,
+    value: bloodot.core.Variant,
+) -> Option<bloodot.core.Variant> fails { bloodot.core.Fault } {
+    if property != "big_endian" {
+        return .None
+    }
+    let flag: bool = match value {
+        .Bool { value: flag } => flag,
+        _ => fail host_net_fault(
+            "scenario.argument_invalid",
+            "StreamPeer.big_endian requires a bool value",
+            .Cli,
+        ),
+    }
+    match host_net_tcp_stream_index(state, id) {
+        .Some(idx) => {
+            state.tcp_streams[idx].big_endian = flag
+            .Some(bloodot.core.Variant.from_bool(flag))
+        },
+        .None => .None,
+    }
+}
+
+priv fn tcp_stream_send_bytes(
+    mut state: Execution,
+    idx: u64,
+    bytes: Vec<u8>,
+) -> i64 needs { std.sys.Net } {
+    if state.tcp_streams[idx].status != HOST_TCP_STATUS_CONNECTED {
+        return HOST_TCP_ERR_FAILED
+    }
+    if state.tcp_streams[idx].live {
+        let raw: i32 = state.tcp_streams[idx].raw_fd
+        if raw < 0i32 {
+            return HOST_TCP_ERR_FAILED
+        }
+        let code: i64 = tcp_live_send(raw, bytes)
+        if code != HOST_TCP_OK {
+            tcp_live_close_raw(raw)
+            state.tcp_streams[idx].raw_fd = -1i32
+            state.tcp_streams[idx].status = HOST_TCP_STATUS_ERROR
+            return HOST_TCP_ERR_FAILED
+        }
+        return HOST_TCP_OK
+    }
+    let peer_id: u64 = state.tcp_streams[idx].peer_stream_id
+    if peer_id == 0u64 {
+        return HOST_TCP_ERR_FAILED
+    }
+    match host_net_tcp_stream_index(state, peer_id) {
+        .Some(peer_idx) => if state.tcp_streams[peer_idx].status != HOST_TCP_STATUS_CONNECTED {
+            return HOST_TCP_ERR_FAILED
+        } else {
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                state.tcp_streams[peer_idx].rx.push(bytes[i])
+                i += 1u64
+            }
+            return HOST_TCP_OK
+        },
+        .None => return HOST_TCP_ERR_FAILED,
+    }
+}
+
+priv fn tcp_stream_refresh(mut state: Execution, idx: u64) needs { std.sys.Net } {
+    if state.tcp_streams[idx].live {
+        tcp_live_drain(mut state, idx)
+    }
+}
+
+priv fn tcp_stream_take_bytes(
+    mut state: Execution,
+    idx: u64,
+    count: u64,
+) -> Option<Vec<u8>> needs { std.sys.Net } {
+    tcp_stream_refresh(mut state, idx)
+    if state.tcp_streams[idx].status != HOST_TCP_STATUS_CONNECTED {
+        return .None
+    }
+    if state.tcp_streams[idx].rx.len() < count {
+        return .None
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < count {
+        out.push(state.tcp_streams[idx].rx[i])
+        i += 1u64
+    }
+    let rest: Vec<u8> = Vec.new()
+    let j: u64 = count
+    while j < state.tcp_streams[idx].rx.len() {
+        rest.push(state.tcp_streams[idx].rx[j])
+        j += 1u64
+    }
+    state.tcp_streams[idx].rx = rest
+    .Some(out)
+}
+
+priv fn tcp_stream_peek_u32(
+    state: view Execution,
+    idx: u64,
+) -> Option<u32> fails { bloodot.core.Fault } {
+    if state.tcp_streams[idx].rx.len() < 4u64 {
+        return .None
+    }
+    let bytes: Vec<u8> = Vec.new()
+    bytes.push(state.tcp_streams[idx].rx[0u64])
+    bytes.push(state.tcp_streams[idx].rx[1u64])
+    bytes.push(state.tcp_streams[idx].rx[2u64])
+    bytes.push(state.tcp_streams[idx].rx[3u64])
+    let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+        state.tcp_streams[idx].big_endian,
+        64u64,
+    )
+    b.set_data(bytes)?
+    .Some(b.get_u32())
+}
+
+priv fn tcp_array_pair(
+    mut state: Execution,
+    code: i64,
+    bytes: Vec<u8>,
+) -> bloodot.core.Variant {
+    let packed: bloodot.core.Variant = state.native.store.packed_byte_new(bytes.clone())
+    state.native.store.array_new([
+        bloodot.core.Variant.from_int(code),
+        packed,
+    ])
+}
+
+priv fn tcp_zero_bytes(count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < count {
+        out.push(0u8)
+        i += 1u64
+    }
+    out
+}
+
+priv fn tcp_packed_arg(
+    state: view Execution,
+    args: Vec<bloodot.core.Variant>,
+    index: u64,
+    what: str,
+) -> Vec<u8> fails { bloodot.core.Fault } {
+    let value: bloodot.core.Variant = bloodot.binding.variant_arg(args, index, what)?
+    match value {
+        .PackedByteArray { id } => state.native.store.packed_byte_items(id),
+        _ => fail host_net_fault(
+            "scenario.argument_invalid",
+            "$what requires a PackedByteArray argument",
+            .Cli,
+        ),
+    }
+}
+
+fn host_net_tcp_server_method(
+    mut state: Execution,
+    idx: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    let object_id: u64 = state.tcp_servers[idx].object_id
+    if method == "listen" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "TCPServer.listen expects one or two arguments",
+                .Cli,
+            )
+        }
+        let port: i64 = bloodot.binding.numeric_i64_arg(args, 0u64, "TCPServer.listen")?
+        let host: str = if args.len() == 2u64 {
+            let gs: bloodot.core.GodotString = bloodot.binding.string_arg(
+                args,
+                1u64,
+                "TCPServer.listen",
+            )?
+            bloodot.core.GodotString.to_str_lossy(gs)
+        } else {
+            "*"
+        }
+        if port < 0i64 || port > 65_535i64 || udp_parse_addr(host, 0i64) is .None {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_INVALID_PARAMETER)
+        }
+        if state.tcp_servers[idx].listening || state.tcp_servers[idx].raw_fd >= 0i32 {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_ALREADY_IN_USE)
+        }
+        if state.tcp_servers[idx].live {
+            let outcome: TcpBindOutcome = tcp_live_listen(host, port)
+            if outcome.code != HOST_TCP_OK {
+                return bloodot.core.Variant.from_int(outcome.code)
+            }
+            state.tcp_servers[idx].raw_fd = outcome.raw_fd
+            state.tcp_servers[idx].listening = true
+            state.tcp_servers[idx].local_port = outcome.local_port
+            state.tcp_servers[idx].bind_host = host
+            state.tcp_servers[idx].pending_fds.clear()
+            state.tcp_servers[idx].pending_streams.clear()
+            return bloodot.core.Variant.from_int(HOST_TCP_OK)
+        }
+        let chosen: i64 = if port == 0i64 {
+            tcp_virtual_alloc_port(mut state)
+        } else if tcp_virtual_port_used(state, port, 0u64, object_id) {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_ALREADY_IN_USE)
+        } else {
+            port
+        }
+        if chosen <= 0i64 || chosen > 65_535i64 {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_UNAVAILABLE)
+        }
+        state.tcp_servers[idx].listening = true
+        state.tcp_servers[idx].local_port = chosen
+        state.tcp_servers[idx].bind_host = host
+        state.tcp_servers[idx].pending_fds.clear()
+        state.tcp_servers[idx].pending_streams.clear()
+        return bloodot.core.Variant.from_int(HOST_TCP_OK)
+    }
+    if method == "get_local_port" {
+        bloodot.binding.ensure_no_args(args, "TCPServer.get_local_port")?
+        return bloodot.core.Variant.from_int(state.tcp_servers[idx].local_port)
+    }
+    if method == "is_listening" {
+        bloodot.binding.ensure_no_args(args, "TCPServer.is_listening")?
+        return bloodot.core.Variant.from_bool(state.tcp_servers[idx].listening)
+    }
+    if method == "is_connection_available" {
+        bloodot.binding.ensure_no_args(args, "TCPServer.is_connection_available")?
+        if state.tcp_servers[idx].live {
+            tcp_live_accept_pending(mut state, idx)
+        }
+        return bloodot.core.Variant.from_bool(
+            state.tcp_servers[idx].pending_fds.len() > 0u64
+                || state.tcp_servers[idx].pending_streams.len() > 0u64,
+        )
+    }
+    if method == "stop" {
+        bloodot.binding.ensure_no_args(args, "TCPServer.stop")?
+        let raw: i32 = state.tcp_servers[idx].raw_fd
+        if raw >= 0i32 {
+            tcp_live_close_raw(raw)
+            state.tcp_servers[idx].raw_fd = -1i32
+        }
+        let p: u64 = 0u64
+        while p < state.tcp_servers[idx].pending_fds.len() {
+            let pending_raw: i32 = state.tcp_servers[idx].pending_fds[p]
+            if pending_raw >= 0i32 {
+                tcp_live_close_raw(pending_raw)
+            }
+            p += 1u64
+        }
+        state.tcp_servers[idx].pending_fds.clear()
+        state.tcp_servers[idx].pending_streams.clear()
+        state.tcp_servers[idx].listening = false
+        state.tcp_servers[idx].local_port = 0i64
+        return bloodot.core.Variant.nil()
+    }
+    if method == "take_connection" || method == "take_socket_connection" {
+        bloodot.binding.ensure_no_args(args, "TCPServer.${method}")?
+        if state.tcp_servers[idx].live {
+            tcp_live_accept_pending(mut state, idx)
+        }
+        let pending_count: u64 = state.tcp_servers[idx].pending_fds.len()
+        if pending_count > 0u64 {
+            let raw: i32 = state.tcp_servers[idx].pending_fds[pending_count - 1u64]
+            state.tcp_servers[idx].pending_fds.truncate(pending_count - 1u64)
+            let stream_id: u64 = state.native.store.object_new("StreamPeerTCP", true)
+            let mut_stream: TcpStreamState = TcpStreamState.new(stream_id, true)
+            mut_stream.raw_fd = raw
+            mut_stream.status = HOST_TCP_STATUS_CONNECTED
+            mut_stream.local_port = 0i64
+            mut_stream.connected_host = ""
+            mut_stream.connected_port = 0i64
+            state.tcp_streams.push(mut_stream)
+            return bloodot.core.Variant.from_object(stream_id)
+        }
+        let stream_count: u64 = state.tcp_servers[idx].pending_streams.len()
+        if stream_count > 0u64 {
+            let stream_id: u64 = state.tcp_servers[idx].pending_streams[stream_count - 1u64]
+            state.tcp_servers[idx].pending_streams.truncate(stream_count - 1u64)
+            return bloodot.core.Variant.from_object(stream_id)
+        }
+        return bloodot.core.Variant.nil()
+    }
+    fail host_net_fault(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on TCPServer",
+        .Unsupported,
+    )
+}
+
+fn host_net_tcp_stream_method(
+    mut state: Execution,
+    idx: u64,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> bloodot.core.Variant needs { std.sys.Net } fails { bloodot.core.Fault } {
+    let object_id: u64 = state.tcp_streams[idx].object_id
+    if method == "bind" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeerTCP.bind expects one or two arguments",
+                .Cli,
+            )
+        }
+        let port: i64 = bloodot.binding.numeric_i64_arg(args, 0u64, "StreamPeerTCP.bind")?
+        let host: str = if args.len() == 2u64 {
+            let gs: bloodot.core.GodotString = bloodot.binding.string_arg(
+                args,
+                1u64,
+                "StreamPeerTCP.bind",
+            )?
+            bloodot.core.GodotString.to_str_lossy(gs)
+        } else {
+            "*"
+        }
+        if port < 0i64 || port > 65_535i64 || udp_parse_addr(host, 0i64) is .None {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_INVALID_PARAMETER)
+        }
+        if state.tcp_streams[idx].bound || state.tcp_streams[idx].raw_fd >= 0i32
+            || state.tcp_streams[idx].status != HOST_TCP_STATUS_NONE
+        {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_ALREADY_IN_USE)
+        }
+        if state.tcp_streams[idx].live {
+            let outcome: TcpBindOutcome = tcp_live_bind_socket(host, port)
+            if outcome.code != HOST_TCP_OK {
+                return bloodot.core.Variant.from_int(outcome.code)
+            }
+            state.tcp_streams[idx].raw_fd = outcome.raw_fd
+            state.tcp_streams[idx].bound = true
+            state.tcp_streams[idx].bound_port = outcome.local_port
+            state.tcp_streams[idx].local_port = outcome.local_port
+            state.tcp_streams[idx].bind_host = host
+            return bloodot.core.Variant.from_int(HOST_TCP_OK)
+        }
+        let chosen: i64 = if port == 0i64 {
+            tcp_virtual_alloc_port(mut state)
+        } else if tcp_virtual_port_used(state, port, object_id, 0u64) {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_ALREADY_IN_USE)
+        } else {
+            port
+        }
+        if chosen <= 0i64 || chosen > 65_535i64 {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_UNAVAILABLE)
+        }
+        state.tcp_streams[idx].bound = true
+        state.tcp_streams[idx].bound_port = chosen
+        state.tcp_streams[idx].local_port = chosen
+        state.tcp_streams[idx].bind_host = host
+        return bloodot.core.Variant.from_int(HOST_TCP_OK)
+    }
+    if method == "connect_to_host" {
+        if args.len() != 2u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeerTCP.connect_to_host expects two arguments",
+                .Cli,
+            )
+        }
+        let host_gs: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            0u64,
+            "StreamPeerTCP.connect_to_host",
+        )?
+        let host: str = bloodot.core.GodotString.to_str_lossy(host_gs)
+        let port: i64 = bloodot.binding.numeric_i64_arg(
+            args,
+            1u64,
+            "StreamPeerTCP.connect_to_host",
+        )?
+        if state.tcp_streams[idx].status != HOST_TCP_STATUS_NONE
+            || state.tcp_streams[idx].raw_fd >= 0i32
+        {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_ALREADY_IN_USE)
+        }
+        let raw_host: str = udp_trim_brackets(host)
+        if port < 1i64 || port > 65_535i64 || raw_host.len() == 0u64
+            || raw_host == "*"
+        {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_INVALID_PARAMETER)
+        }
+        let .Some(addr) = tcp_parse_connect_addr(host, port) else {
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_CANT_RESOLVE)
+        }
+        let canonical: str = match udp_canonical_host(host) {
+            .Some(value) => value,
+            .None => host.clone(),
+        }
+        if state.tcp_streams[idx].live {
+            if state.tcp_streams[idx].bound && state.tcp_streams[idx].raw_fd >= 0i32 {
+                let raw: i32 = state.tcp_streams[idx].raw_fd
+                match tcp_live_connect_stored(raw, addr) {
+                    .Some(local_port) => {
+                        state.tcp_streams[idx].status = HOST_TCP_STATUS_CONNECTED
+                        state.tcp_streams[idx].local_port = local_port
+                        state.tcp_streams[idx].connected_host = canonical
+                        state.tcp_streams[idx].connected_port = port
+                        return bloodot.core.Variant.from_int(HOST_TCP_OK)
+                    },
+                    .None => {
+                        tcp_live_close_raw(raw)
+                        state.tcp_streams[idx].raw_fd = -1i32
+                        state.tcp_streams[idx].bound = false
+                        state.tcp_streams[idx].bound_port = 0i64
+                        state.tcp_streams[idx].local_port = 0i64
+                        return bloodot.core.Variant.from_int(HOST_TCP_ERR_FAILED)
+                    },
+                }
+            }
+            let outcome: (i32, i64) = tcp_live_connect_new(addr)
+            let raw: i32 = outcome.0
+            let local_port: i64 = outcome.1
+            if raw < 0i32 {
+                state.tcp_streams[idx].status = HOST_TCP_STATUS_NONE
+                state.tcp_streams[idx].raw_fd = -1i32
+                state.tcp_streams[idx].local_port = 0i64
+                return bloodot.core.Variant.from_int(HOST_TCP_ERR_FAILED)
+            }
+            state.tcp_streams[idx].raw_fd = raw
+            state.tcp_streams[idx].status = HOST_TCP_STATUS_CONNECTED
+            state.tcp_streams[idx].local_port = local_port
+            state.tcp_streams[idx].connected_host = canonical
+            state.tcp_streams[idx].connected_port = port
+            return bloodot.core.Variant.from_int(HOST_TCP_OK)
+        }
+        if !tcp_loopback_host(host) {
+            state.tcp_streams[idx].status = HOST_TCP_STATUS_NONE
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_FAILED)
+        }
+        let .Some(sidx) = tcp_find_listener(state, canonical, port) else {
+            state.tcp_streams[idx].status = HOST_TCP_STATUS_NONE
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_FAILED)
+        }
+        let chosen: i64 = if state.tcp_streams[idx].bound {
+            state.tcp_streams[idx].bound_port
+        } else {
+            tcp_virtual_alloc_port(mut state)
+        }
+        if chosen <= 0i64 || chosen > 65_535i64 {
+            state.tcp_streams[idx].status = HOST_TCP_STATUS_NONE
+            return bloodot.core.Variant.from_int(HOST_TCP_ERR_FAILED)
+        }
+        let accepted_id: u64 = tcp_new_stream_object(mut state, false)
+        let accepted_idx: u64 = state.tcp_streams.len() - 1u64
+        state.tcp_streams[accepted_idx].status = HOST_TCP_STATUS_CONNECTED
+        state.tcp_streams[accepted_idx].local_port = 0i64
+        state.tcp_streams[accepted_idx].connected_host = canonical.clone()
+        state.tcp_streams[accepted_idx].connected_port = chosen
+        state.tcp_streams[accepted_idx].peer_stream_id = object_id
+        state.tcp_streams[idx].status = HOST_TCP_STATUS_CONNECTED
+        state.tcp_streams[idx].local_port = chosen
+        state.tcp_streams[idx].connected_host = canonical
+        state.tcp_streams[idx].connected_port = port
+        state.tcp_streams[idx].peer_stream_id = accepted_id
+        state.tcp_servers[sidx].pending_streams.push(accepted_id)
+        return bloodot.core.Variant.from_int(HOST_TCP_OK)
+    }
+    if method == "get_connected_host" {
+        bloodot.binding.ensure_no_args(args, "StreamPeerTCP.get_connected_host")?
+        let gs: bloodot.core.GodotString = bloodot.core.GodotString.from_str(
+            state.tcp_streams[idx].connected_host.clone(),
+        )
+        return bloodot.core.Variant.from_string(gs)
+    }
+    if method == "get_connected_port" {
+        bloodot.binding.ensure_no_args(args, "StreamPeerTCP.get_connected_port")?
+        return bloodot.core.Variant.from_int(state.tcp_streams[idx].connected_port)
+    }
+    if method == "get_local_port" {
+        bloodot.binding.ensure_no_args(args, "StreamPeerTCP.get_local_port")?
+        return bloodot.core.Variant.from_int(state.tcp_streams[idx].local_port)
+    }
+    if method == "set_no_delay" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeerTCP.set_no_delay expects one argument",
+                .Cli,
+            )
+        }
+        let enabled: bool = bloodot.binding.bool_argument(
+            args,
+            0u64,
+            "StreamPeerTCP.set_no_delay",
+        )?
+        state.tcp_streams[idx].no_delay = enabled
+        return bloodot.core.Variant.nil()
+    }
+    if method == "poll" {
+        bloodot.binding.ensure_no_args(args, "StreamPeerTCP.poll")?
+        tcp_stream_refresh(mut state, idx)
+        return bloodot.core.Variant.from_int(HOST_TCP_OK)
+    }
+    if method == "get_status" {
+        bloodot.binding.ensure_no_args(args, "StreamPeerTCP.get_status")?
+        return bloodot.core.Variant.from_int(state.tcp_streams[idx].status)
+    }
+    if method == "disconnect_from_host" {
+        bloodot.binding.ensure_no_args(args, "StreamPeerTCP.disconnect_from_host")?
+        let raw: i32 = state.tcp_streams[idx].raw_fd
+        if raw >= 0i32 {
+            tcp_live_close_raw(raw)
+            state.tcp_streams[idx].raw_fd = -1i32
+        }
+        state.tcp_streams[idx].status = HOST_TCP_STATUS_NONE
+        state.tcp_streams[idx].local_port = 0i64
+        state.tcp_streams[idx].bound = false
+        state.tcp_streams[idx].bound_port = 0i64
+        state.tcp_streams[idx].connected_host = ""
+        state.tcp_streams[idx].connected_port = 0i64
+        state.tcp_streams[idx].peer_stream_id = 0u64
+        state.tcp_streams[idx].rx.clear()
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_data" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.put_data expects one argument",
+                .Cli,
+            )
+        }
+        let bytes: Vec<u8> = tcp_packed_arg(
+            state,
+            args,
+            0u64,
+            "StreamPeer.put_data",
+        )?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, bytes)
+        return bloodot.core.Variant.from_int(code)
+    }
+    if method == "put_partial_data" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.put_partial_data expects one argument",
+                .Cli,
+            )
+        }
+        let bytes: Vec<u8> = tcp_packed_arg(
+            state,
+            args,
+            0u64,
+            "StreamPeer.put_partial_data",
+        )?
+        let count: i64 = bytes.len().to_i64()
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, bytes)
+        let sent: i64 = if code == 0i64 { count } else { 0i64 }
+        let result: bloodot.core.Variant = state.native.store.array_new([
+            bloodot.core.Variant.from_int(code),
+            bloodot.core.Variant.from_int(sent),
+        ])
+        return result
+    }
+    if method == "get_data" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.get_data expects one argument",
+                .Cli,
+            )
+        }
+        let count: i64 = bloodot.binding.numeric_i64_arg(args, 0u64, "StreamPeer.get_data")?
+        if count < 0i64 {
+            return tcp_array_pair(mut state, HOST_TCP_ERR_INVALID_PARAMETER, Vec.new())
+        }
+        if count.to_u64() > bloodot.net.NET_MAX_STREAM_BUFFER_BYTES {
+            fail host_net_fault(
+                "net.buffer_limit",
+                "get_data size exceeds the stream buffer limit",
+                .Project,
+            )
+        }
+        let wanted: u64 = count.to_u64()
+        match tcp_stream_take_bytes(mut state, idx, wanted) {
+            .Some(bytes) => return tcp_array_pair(mut state, HOST_TCP_OK, bytes),
+            .None => return tcp_array_pair(
+                mut state,
+                HOST_TCP_ERR_UNAVAILABLE,
+                tcp_zero_bytes(wanted),
+            ),
+        }
+    }
+    if method == "get_partial_data" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.get_partial_data expects one argument",
+                .Cli,
+            )
+        }
+        let count: i64 = bloodot.binding.numeric_i64_arg(
+            args,
+            0u64,
+            "StreamPeer.get_partial_data",
+        )?
+        if count < 0i64 {
+            return tcp_array_pair(mut state, HOST_TCP_ERR_INVALID_PARAMETER, Vec.new())
+        }
+        if count.to_u64() > bloodot.net.NET_MAX_STREAM_BUFFER_BYTES {
+            fail host_net_fault(
+                "net.buffer_limit",
+                "get_partial_data size exceeds the stream buffer limit",
+                .Project,
+            )
+        }
+        tcp_stream_refresh(mut state, idx)
+        if state.tcp_streams[idx].status != HOST_TCP_STATUS_CONNECTED {
+            return tcp_array_pair(mut state, HOST_TCP_ERR_UNAVAILABLE, Vec.new())
+        }
+        let available: u64 = state.tcp_streams[idx].rx.len()
+        let take: u64 = std.num.min<u64>(count.to_u64(), available)
+        match tcp_stream_take_bytes(mut state, idx, take) {
+            .Some(bytes) => return tcp_array_pair(mut state, HOST_TCP_OK, bytes),
+            .None => return tcp_array_pair(mut state, HOST_TCP_ERR_UNAVAILABLE, Vec.new()),
+        }
+    }
+    if method == "get_available_bytes" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_available_bytes")?
+        tcp_stream_refresh(mut state, idx)
+        if state.tcp_streams[idx].status != HOST_TCP_STATUS_CONNECTED {
+            return bloodot.core.Variant.from_int(0i64)
+        }
+        return bloodot.core.Variant.from_int(state.tcp_streams[idx].rx.len().to_i64())
+    }
+    if method == "set_big_endian" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.set_big_endian expects one argument",
+                .Cli,
+            )
+        }
+        let flag: bool = bloodot.binding.bool_argument(
+            args,
+            0u64,
+            "StreamPeer.set_big_endian",
+        )?
+        state.tcp_streams[idx].big_endian = flag
+        return bloodot.core.Variant.nil()
+    }
+    if method == "is_big_endian_enabled" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.is_big_endian_enabled")?
+        return bloodot.core.Variant.from_bool(state.tcp_streams[idx].big_endian)
+    }
+    if method == "put_8" || method == "put_u8" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.${method} expects one argument",
+                .Cli,
+            )
+        }
+        let value: i64 = bloodot.binding.numeric_i64_arg(args, 0u64, "StreamPeer.${method}")?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_u8((value & 0xFFi64).to_u8())?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_16" || method == "put_u16" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.${method} expects one argument",
+                .Cli,
+            )
+        }
+        let value: i64 = bloodot.binding.numeric_i64_arg(args, 0u64, "StreamPeer.${method}")?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_u16((value & 0xFFFFi64).to_u16())?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_32" || method == "put_u32" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.${method} expects one argument",
+                .Cli,
+            )
+        }
+        let value: i64 = bloodot.binding.numeric_i64_arg(args, 0u64, "StreamPeer.${method}")?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_u32((value & 0xFFFFFFFFi64).to_u32())?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_64" || method == "put_u64" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.${method} expects one argument",
+                .Cli,
+            )
+        }
+        let value: i64 = bloodot.binding.numeric_i64_arg(args, 0u64, "StreamPeer.${method}")?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_u64(value.to_u64())?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_half" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.put_half expects one argument",
+                .Cli,
+            )
+        }
+        let value: f64 = bloodot.binding.numeric_f64_arg(args, 0u64, "StreamPeer.put_half")?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_half(value.to_f32())?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_float" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.put_float expects one argument",
+                .Cli,
+            )
+        }
+        let value: f64 = bloodot.binding.numeric_f64_arg(args, 0u64, "StreamPeer.put_float")?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_f32(value.to_f32())?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_double" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.put_double expects one argument",
+                .Cli,
+            )
+        }
+        let value: f64 = bloodot.binding.numeric_f64_arg(args, 0u64, "StreamPeer.put_double")?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_f64(value)?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_string" || method == "put_utf8_string" {
+        if args.len() != 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.${method} expects one argument",
+                .Cli,
+            )
+        }
+        let text: bloodot.core.GodotString = bloodot.binding.string_arg(
+            args,
+            0u64,
+            "StreamPeer.${method}",
+        )?
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        if method == "put_string" {
+            b.put_string(text)?
+        } else {
+            b.put_utf8_string(text)?
+        }
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "put_var" {
+        if args.len() < 1u64 || args.len() > 2u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.put_var expects one or two arguments",
+                .Cli,
+            )
+        }
+        let value: bloodot.core.Variant = bloodot.binding.variant_arg(
+            args,
+            0u64,
+            "StreamPeer.put_var",
+        )?
+        let full_objects: bool = if args.len() == 2u64 {
+            bloodot.binding.bool_argument(args, 1u64, "StreamPeer.put_var")?
+        } else {
+            false
+        }
+        if full_objects {
+            fail host_net_fault(
+                "net.unsupported_feature",
+                "full_objects encoding is not supported",
+                .Unsupported,
+            )
+        }
+        let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+            state.tcp_streams[idx].big_endian,
+            bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+        )
+        b.put_variant(state.native.store, value)?
+        let code: i64 = tcp_stream_send_bytes(mut state, idx, b.data_copy())
+        let _ = code
+        return bloodot.core.Variant.nil()
+    }
+    if method == "get_8" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_8")?
+        match tcp_stream_take_bytes(mut state, idx, 1u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                let raw: u8 = b.get_u8()
+                let value: i64 = if raw >= 128u8 {
+                    raw.to_i64() - 256i64
+                } else {
+                    raw.to_i64()
+                }
+                return bloodot.core.Variant.from_int(value)
+            },
+            .None => return bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "get_u8" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_u8")?
+        match tcp_stream_take_bytes(mut state, idx, 1u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                return bloodot.core.Variant.from_int(b.get_u8().to_i64())
+            },
+            .None => return bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "get_16" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_16")?
+        match tcp_stream_take_bytes(mut state, idx, 2u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                let raw: u16 = b.get_u16()
+                let value: i64 = if raw >= 32768u16 {
+                    raw.to_i64() - 65536i64
+                } else {
+                    raw.to_i64()
+                }
+                return bloodot.core.Variant.from_int(value)
+            },
+            .None => return bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "get_u16" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_u16")?
+        match tcp_stream_take_bytes(mut state, idx, 2u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                return bloodot.core.Variant.from_int(b.get_u16().to_i64())
+            },
+            .None => return bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "get_32" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_32")?
+        match tcp_stream_take_bytes(mut state, idx, 4u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                let raw: u32 = b.get_u32()
+                let value: i64 = if raw >= 2147483648u32 {
+                    raw.to_i64() - 4294967296i64
+                } else {
+                    raw.to_i64()
+                }
+                return bloodot.core.Variant.from_int(value)
+            },
+            .None => return bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "get_u32" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_u32")?
+        match tcp_stream_take_bytes(mut state, idx, 4u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                return bloodot.core.Variant.from_int(b.get_u32().to_i64())
+            },
+            .None => return bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "get_64" || method == "get_u64" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.${method}")?
+        match tcp_stream_take_bytes(mut state, idx, 8u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                return bloodot.core.Variant.from_int(b.get_u64().to_i64())
+            },
+            .None => return bloodot.core.Variant.from_int(0i64),
+        }
+    }
+    if method == "get_half" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_half")?
+        match tcp_stream_take_bytes(mut state, idx, 2u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                return bloodot.core.Variant.from_float(b.get_half().to_f64())
+            },
+            .None => return bloodot.core.Variant.from_float(0.0f64),
+        }
+    }
+    if method == "get_float" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_float")?
+        match tcp_stream_take_bytes(mut state, idx, 4u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                return bloodot.core.Variant.from_float(b.get_f32().to_f64())
+            },
+            .None => return bloodot.core.Variant.from_float(0.0f64),
+        }
+    }
+    if method == "get_double" {
+        bloodot.binding.ensure_no_args(args, "StreamPeer.get_double")?
+        match tcp_stream_take_bytes(mut state, idx, 8u64) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    64u64,
+                )
+                b.set_data(bytes)?
+                return bloodot.core.Variant.from_float(b.get_f64())
+            },
+            .None => return bloodot.core.Variant.from_float(0.0f64),
+        }
+    }
+    if method == "get_string" || method == "get_utf8_string" {
+        if args.len() > 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.${method} accepts at most one argument",
+                .Cli,
+            )
+        }
+        let length: i64 = if args.len() == 1u64 {
+            bloodot.binding.numeric_i64_arg(args, 0u64, "StreamPeer.${method}")?
+        } else {
+            -1i64
+        }
+        tcp_stream_refresh(mut state, idx)
+        let total: i64 = if length < 0i64 {
+            match tcp_stream_peek_u32(state, idx)? {
+                .Some(len) => 4i64 + len.to_i64(),
+                .None => return bloodot.core.Variant.from_string(
+                    bloodot.core.GodotString.empty(),
+                ),
+            }
+        } else {
+            length
+        }
+        if total < 0i64 || total.to_u64() > bloodot.net.NET_MAX_STREAM_BUFFER_BYTES {
+            return bloodot.core.Variant.from_string(bloodot.core.GodotString.empty())
+        }
+        match tcp_stream_take_bytes(mut state, idx, total.to_u64()) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+                )
+                b.set_data(bytes)?
+                let text: bloodot.core.GodotString = if method == "get_string" {
+                    b.get_string(length)
+                } else {
+                    b.get_utf8_string(length)
+                }
+                return bloodot.core.Variant.from_string(text)
+            },
+            .None => return bloodot.core.Variant.from_string(
+                bloodot.core.GodotString.empty(),
+            ),
+        }
+    }
+    if method == "get_var" {
+        if args.len() > 1u64 {
+            fail host_net_fault(
+                "scenario.argument_invalid",
+                "StreamPeer.get_var accepts at most one argument",
+                .Cli,
+            )
+        }
+        if args.len() == 1u64 {
+            let allow_objects: bool = bloodot.binding.bool_argument(
+                args,
+                0u64,
+                "StreamPeer.get_var",
+            )?
+            if allow_objects {
+                fail host_net_fault(
+                    "net.unsupported_feature",
+                    "allow_objects decoding is not supported",
+                    .Unsupported,
+                )
+            }
+        }
+        tcp_stream_refresh(mut state, idx)
+        let total: u64 = match tcp_stream_peek_u32(state, idx)? {
+            .Some(len) => 4u64 + len.to_u64(),
+            .None => return bloodot.core.Variant.nil(),
+        }
+        if total > bloodot.net.MULTIPLAYER_MAX_PACKET_BYTES {
+            fail host_net_fault(
+                "net.buffer_limit",
+                "variant payload exceeds the stream limit",
+                .Project,
+            )
+        }
+        match tcp_stream_take_bytes(mut state, idx, total) {
+            .Some(bytes) => {
+                let b: bloodot.net.StreamBuffer = bloodot.net.StreamBuffer.new(
+                    state.tcp_streams[idx].big_endian,
+                    bloodot.net.NET_MAX_STREAM_BUFFER_BYTES,
+                )
+                b.set_data(bytes)?
+                let value: bloodot.core.Variant = b.get_variant(mut state.native.store)?
+                return value
+            },
+            .None => return bloodot.core.Variant.nil(),
+        }
+    }
+    fail host_net_fault(
+        "scenario.method_unsupported",
+        "method '$method' is not supported on StreamPeerTCP",
+        .Unsupported,
+    )
+}
+
+/// Effect-free adapter for `StreamPeerTCP` and `TCPServer`: queues a request and runs it through
+/// the capability-bearing `runtime_script_load_miss` trampoline.
+pub fn host_net_tcp_method(
+    mut state: Execution,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+    load_miss: (mut Execution, str, str) -> u64,
+) -> bloodot.core.Variant fails { bloodot.core.Fault } {
+    state.host_net_requests.push(HostNetRequest.TcpMethod {
+        id,
+        class_name: class_name.clone(),
+        method: method.clone(),
+        args: args.clone(),
+    })
+    let _ = load_miss(mut state, "res://__bloodot_host_net__", "")
+    let response_count: u64 = state.host_net_responses.len()
+    if response_count == 0u64 {
+        fail host_net_fault(
+            "script.host_net_failed",
+            "host TCP call did not produce a response",
+            .Project,
+        )
+    }
+    let response: HostNetResponse = state.host_net_responses[response_count - 1u64].clone()
+    state.host_net_responses.truncate(response_count - 1u64)
+    match response {
+        .MaybeValue(value) => match value {
+            .Some(found) => found,
+            .None => bloodot.core.Variant.nil(),
+        },
+        .Failed(fault) => fail fault,
+    }
+}
+
+pub fn host_net_tcp_method_dispatch(
+    mut state: Execution,
+    id: u64,
+    class_name: str,
+    method: str,
+    args: Vec<bloodot.core.Variant>,
+) -> Option<bloodot.core.Variant> needs { std.sys.Net } fails { bloodot.core.Fault } {
+    if class_name == "TCPServer" {
+        match host_net_tcp_server_index(state, id) {
+            .Some(idx) => return .Some(host_net_tcp_server_method(
+                mut state,
+                idx,
+                method,
+                args,
+            )?),
+            .None => fail host_net_fault(
+                "scenario.target_invalid",
+                "target is not a TCPServer",
+                .Project,
+            ),
+        }
+    }
+    if class_name == "StreamPeerTCP" {
+        match host_net_tcp_stream_index(state, id) {
+            .Some(idx) => return .Some(host_net_tcp_stream_method(
+                mut state,
+                idx,
+                method,
+                args,
+            )?),
+            .None => fail host_net_fault(
+                "scenario.target_invalid",
+                "target is not a StreamPeerTCP",
+                .Project,
+            ),
+        }
     }
     .None
 }
